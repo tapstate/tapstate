@@ -19,7 +19,10 @@ import java.util.function.Consumer;
 /** Records the connector-side outcome of each synchronous delivery in the test's own directory. */
 public final class DirectDrainSource implements TapConnector {
     @Override public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
-        functions.supportTimestampToStreamOffset((context, time) -> 10L);
+        functions.supportTimestampToStreamOffset((context, time) -> {
+            if (context.getConnectionConfig().getObject("resolving") instanceof Runnable resolving) resolving.run();
+            return 10L;
+        });
         functions.supportStreamRead((context, tables, offset, size, consumer) -> {
             var directory = Path.of(context.getConnectionConfig().getString("directory"));
             consumer.streamReadStarted();

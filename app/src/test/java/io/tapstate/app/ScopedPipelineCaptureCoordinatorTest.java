@@ -256,6 +256,147 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    private static final class StartupBarrier {
+        private final CountDownLatch parked = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final AtomicReference<Thread> worker = new AtomicReference<>();
+
+        void pause() {
+            worker.set(Thread.currentThread());
+            parked.countDown();
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("startup was not released");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
+        }
+
+        boolean drain(PdkCapturePort.HostShutdown host) throws Exception {
+            CompletableFuture<Void> drained;
+            boolean pending;
+            try {
+                assertThat(parked.await(5, TimeUnit.SECONDS)).isTrue();
+                drained = host.drain();
+                pending = !drained.isDone();
+            } finally {
+                release.countDown();
+            }
+            drained.get(3, TimeUnit.SECONDS);
+            worker.get().join(3000);
+            assertThat(worker.get().isAlive()).isFalse();
+            return pending;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"admitted", "late", "fenced"})
+    void hostDrainAccountsForThePrivateStartAnchor(String outcome, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+            throws Exception {
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var context = new DirectChannelContext(SCOPE, "channel", "input", "capture");
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, "capture"), OWNER, 4, 0, 1);
+        var cursor = new ConsumerOffset(context.consumerId(), Map.of(), null, List.of(), null, 0, Map.of(),
+                ConsumerProgressKind.DIRECT_SOURCE);
+        var opened = new DirectChannelProgress(context, Set.of("orders"), 1,
+                new DirectCaptureWindow(1, fence, PIPELINE, null, 0, 0, null, null), null, cursor, null);
+        var channels = mock(DirectChannelStore.class, RETURNS_SELF);
+        var barrier = new StartupBarrier();
+        boolean admitted = !outcome.equals("late");
+        var refusal = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        Runnable resolving = () -> {
+            if (!admitted) barrier.pause();
+        };
+        var anchors = new CopyOnWriteArrayList<String>();
+        when(channels.confirmAnchor(eq(context), eq(1L), anyString(), isNull(), eq(fence), eq(PIPELINE))).thenAnswer(call -> {
+            if (admitted) barrier.pause();
+            if (outcome.equals("fenced")) throw refusal;
+            anchors.add(call.getArgument(2));
+            return true;
+        });
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(), "resolving", resolving),
+                List.of("orders"), new PipelineNode("flow", "input"));
+        var host = new PdkCapturePort.HostShutdown();
+        var health = new CaptureHealth();
+        try (var port = new PdkCapturePort(id -> ref);
+                var writer = new DirectCaptureWriter(opened, fence, PIPELINE, channels, row -> fail("late row"), 8, () -> {})) {
+            host.bind(port);
+            try (var subscription = writer.start(port, config, CaptureStart.present(), health)) {
+                boolean pending = barrier.drain(host);
+                assertThat(pending).as("drain waits only for an admitted start").isEqualTo(admitted);
+                if (outcome.equals("fenced")) assertThat(health.failure().orElseThrow()).isSameAs(refusal);
+                else assertThat(health.failure()).isEmpty();
+                if (outcome.equals("admitted")) assertThat(anchors).singleElement().asString().isNotBlank();
+                else assertThat(anchors).isEmpty();
+                verify(channels, never()).recordBatch(any(), anyLong(), any(), any());
+                assertThat(directory.resolve("flush")).doesNotExist();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void hostDrainAccountsForSharedStartupWrites(boolean atCheckpoint, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+            throws Exception {
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString()), List.of("orders"));
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, "capture"), OWNER, 4, 0, 1);
+        var tables = Set.of("orders");
+        var opened = new SrsChainState("chain", "capture", null, 1, tables, tables, 0, null, null, 0, 0);
+        var chains = mock(SrsChainStore.class, RETURNS_SELF);
+        var models = mock(SrsModelStore.class, RETURNS_SELF);
+        var log = mock(SrsLogStore.class);
+        var stores = new SrsStores(chains, models, log, mock(SrsConsumerStore.class));
+        var ring = SrsRingbuffer.ringName("chain", "orders");
+        var member = mock(HazelcastInstance.class);
+        var hz = new com.hazelcast.config.Config();
+        hz.addRingBufferConfig(new com.hazelcast.config.RingbufferConfig(ring)
+                .setInMemoryFormat(com.hazelcast.config.InMemoryFormat.OBJECT)
+                .setRingbufferStoreConfig(new com.hazelcast.config.RingbufferStoreConfig().setEnabled(true)
+                        .setFactoryImplementation(new SrsLogRingbufferStoreFactory(log))));
+        when(member.getConfig()).thenReturn(hz);
+        var key = new SrsModelKey("chain", "orders", BUSINESS.cacheIncarnation(), 1, 0);
+        when(models.publishObservedInitials(anyMap(), eq(fence), any())).thenAnswer(call -> {
+            Map<SrsModelKey, SrsModelStore.InitialObservation> observed = call.getArgument(0);
+            return Map.of(key, new SrsModel(key, ring, observed.get(key).table(), 0));
+        });
+        var barrier = new StartupBarrier();
+        var writes = new CopyOnWriteArrayList<String>();
+        when(chains.checkpoint(eq("chain"), eq(0L), any(), eq(fence))).thenAnswer(call -> {
+            SrsCaptureCheckpoint checkpoint = call.getArgument(2);
+            assertThat(checkpoint.position().order()).isEqualTo(SourceOrder.snapshotRow(1));
+            if (atCheckpoint) barrier.pause();
+            writes.add("checkpoint");
+            return Optional.of(new SrsChainState("chain", "capture", null, 1, tables, tables, 1, checkpoint, Instant.EPOCH, 0, 0));
+        });
+        doAnswer(call -> {
+            if (!atCheckpoint) barrier.pause();
+            writes.add("capabilities");
+            return null;
+        }).when(log).declareCdcCapabilities(eq(ring), eq(1L), eq(fence), anyMap());
+        var host = new PdkCapturePort.HostShutdown();
+        var health = new CaptureHealth();
+        try (var writer = new SrsCaptureWriter(BUSINESS, opened, fence, stores, member, () -> {});
+                var port = new PdkCapturePort(id -> ref).withStreamPreparation(writer::prepare)) {
+            host.bind(port);
+            try (var subscription = writer.start(port, config, CaptureStart.present(), health)) {
+                boolean pending = barrier.drain(host);
+                assertThat(health.failure()).isEmpty();
+                org.assertj.core.api.SoftAssertions.assertSoftly(check -> {
+                    check.assertThat(pending).as("drain waits for the active write").isTrue();
+                    check.assertThat(writes).containsExactlyElementsOf(atCheckpoint
+                            ? List.of("checkpoint") : List.of("checkpoint", "capabilities"));
+                    check.assertThat(directory.resolve("first-returned")).doesNotExist();
+                    check.assertThat(directory.resolve("flush")).doesNotExist();
+                });
+            }
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"complete", "timeout", "fenced"})
     void orderlyShutdownDrainsThePrivateCdcWriterUnderItsOriginalFence(

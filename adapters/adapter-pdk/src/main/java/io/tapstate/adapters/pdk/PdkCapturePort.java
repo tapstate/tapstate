@@ -1785,13 +1785,15 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 // instant, keeping a null offset out of schema-only recovery.
                 Object startOffset = replay != null ? replay : startOffset(connector, startAt);
                 if (delivery.closed) return null;
-                notifyStreamStarted(connector, listener, resumePosition, startOffset);
+                startupCallback(delivery, () -> notifyStreamStarted(connector, listener, resumePosition, startOffset));
                 Map<String, PdkRowSchema> declared = declaredTypes(tables);
                 var callbackFailure = new AtomicReference<Throwable>();
                 StreamReadConsumer consumer = streamConsumer(connector, declared, listener,
                         acknowledgements, delivery, recovery, boundary, callbackFailure);
                 Object readerOffset = readerOffset(connector, startOffset, resumeAt != null, true);
-                if (!delivery.closed) observeReader(observer, connector, config, start, reference, readerOffset, tables);
+                if (!delivery.closed && observer != null) {
+                    startupCallback(delivery, () -> observeReader(observer, connector, config, start, reference, readerOffset, tables));
+                }
                 if (!recovery.beginRead(delivery)) return null;
                 return invokeStream(() -> {
                     stream.streamRead(connector.context(), config.streams(), readerOffset, BATCH_SIZE, consumer);
@@ -1805,6 +1807,12 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         } catch (Throwable failure) {
             verification.reportFailure(connector, preflight, recovery, interrupted, captured.get(), failure);
         }
+    }
+
+    // The host can start draining between the anchor and the capability write. Admit them separately.
+    private void startupCallback(CdcDelivery delivery, Runnable callback) {
+        if (hostShutdown == null) callback.run();
+        else delivery.accept(callback);
     }
 
     private void observeReader(CdcCapabilitiesObserver observer, PdkConnector connector, CaptureConfig config,
