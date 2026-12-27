@@ -750,14 +750,17 @@ public final class MongoJoinResultStore {
             } else {
                 previous = results.find(session, new Document("_id", id)).first();
             }
+            // A target receipt confirms the new delivery, not the previous owner's identity.
+            if (previous != null && !checkedContribution(previous).getBoolean("keyed"))
+                throw access.unreadable("join-results");
             if (head.getBoolean("target") && head.getLong("count") != 0L) return Optional.empty();
             if (head.getLong("count") == 0L) {
                 // A withdrawal cannot change the native predicate of the frozen contribution.
-                if (!checkedContribution(previous).getBoolean("keyed") || !head.get("row").equals(previous.get("row")))
+                if (previous == null || !head.get("row").equals(previous.get("row")))
                     throw access.unreadable("join-results");
                 return Optional.empty();
             }
-            if (previous == null || head.get("row").equals(checkedContribution(previous).get("row"))) return Optional.empty();
+            if (previous == null || head.get("row").equals(previous.get("row"))) return Optional.empty();
             return Optional.of(previous.get("row", Binary.class).getData());
         });
     }

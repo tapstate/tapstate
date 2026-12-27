@@ -767,7 +767,11 @@ class PdkSinkPortTest {
                         response.setResults(List.of(Map.of("id", 101, "created_at", stored)));
                         consumer.accept(response);
                     });
-            for (var value : List.of(instant, carriedTimestamp(instant))) {
+            var boxed = new io.tapdata.entity.schema.value.TapRawValue(new io.tapdata.entity.schema.value.TapRawValue(
+                    instant.atZone(java.time.ZoneId.of("Asia/Kathmandu"))));
+            var clock = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                    .after(Map.of("stamp", boxed)), new TapCodecsRegistry(), Map.of()).after().get("stamp");
+            for (var value : List.of(instant, carriedTimestamp(instant), clock)) {
                 calls.clear();
                 for (var keys : List.of(List.of("created_at"), List.of("id"), List.<String>of())) {
                     try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
@@ -933,7 +937,22 @@ class PdkSinkPortTest {
                     });
             var stamp = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
             var carried = carriedTimestamp(stamp);
-            for (Object value : List.of(stamp, Map.of("rows", List.of(carried)), carried)) {
+            var zone = stamp.atZone(java.time.ZoneId.of("Asia/Kathmandu"));
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapRawValue.class, raw ->
+                    switch (raw.getValue()) {
+                        case java.time.ZonedDateTime time -> java.util.Date.from(time.toInstant());
+                        case java.time.OffsetDateTime time -> java.util.Date.from(time.toInstant());
+                        default -> raw.getValue();
+                    });
+            var cases = new java.util.ArrayList<Object>(List.of(stamp, Map.of("rows", List.of(carried)), carried));
+            for (var clock : List.of(zone, zone.toOffsetDateTime())) {
+                var nested = new io.tapdata.entity.schema.value.TapRawValue(new io.tapdata.entity.schema.value.TapRawValue(clock));
+                for (Object value : List.of(nested, Map.of("nested", List.of(nested)))) {
+                    var input = TapInsertRecordEvent.create().table("orders").after(Map.of("time", value));
+                    cases.add(TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of()).after().get("time"));
+                }
+            }
+            for (Object value : cases) {
                 var row = Map.<String, Object>of("id", 1, "created_at", value);
                 for (var keys : List.of(List.of("id"), List.<String>of())) {
                     try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
@@ -942,7 +961,8 @@ class PdkSinkPortTest {
                         assertThatThrownBy(() -> writer.reconcile(row, 1, peers, () -> {}))
                                 .isInstanceOfSatisfying(TapstateException.class, failure -> {
                                     assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
-                                    assertThat(failure.args()).containsEntry("detail", "Join target loses timestamp precision for created_at");
+                                    assertThat(failure.args()).containsOnly(Map.entry("detail", "Join target loses timestamp precision for created_at"),
+                                            Map.entry("table", "orders"), Map.entry("connector", "demo"));
                                 });
                         assertThat(calls).isEmpty();
                     }

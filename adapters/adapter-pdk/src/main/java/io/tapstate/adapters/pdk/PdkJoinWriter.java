@@ -126,13 +126,14 @@ public final class PdkJoinWriter implements AutoCloseable {
                             return (keys.isEmpty() ? fields : keys).stream().allMatch(field ->
                                     sameValue(encoded.get(field), other.get(field), Comparison.RESULT_KEY));
                         })) throw refused("target key equivalence conflict");
+                // Before either confirming or replacing a shared group, account
+                // for this contribution independently of the retained sibling total.
+                if (siblings > 0 && peers instanceof CountedPeers counted
+                        && counted.confirmedCount(observed, observed).orElse(-1) != observed)
+                    throw refused("target key equivalence conflict");
                 // Logical readback cannot prove delivery of a changed width or zone. A settled
                 // contribution with identical bytes still takes the lookup-only replay path.
                 if (previous == null && current.exact == required && (keys.isEmpty() || current.total == desired)) {
-                    // A sibling total alone cannot prove that the current contribution was withdrawn.
-                    if (siblings > 0 && peers instanceof CountedPeers counted
-                            && counted.confirmedCount(observed, observed).orElse(-1) != observed)
-                        throw refused("target key equivalence conflict");
                     if (current.total != current.exact) {
                         read(projection, encoded, peers, true);
                         if (peers.next(null) != null) throw refused("unconfirmed target peers");
@@ -436,7 +437,7 @@ public final class PdkJoinWriter implements AutoCloseable {
     }
 
     private boolean matchesCarrier(String field, ConvertedValue expected, Object stored) {
-        if (expected.value() instanceof Instant instant) return instant.equals(timestampValue(stored));
+        if (payload(expected) instanceof Instant instant) return instant.equals(timestampValue(stored));
         // Binary equality includes the subtype. Never collapse native identifiers into plain text.
         if (stored == null || !(expected.value() instanceof Bytes bytes)) return false;
         var decoded = TapEventCodec.row(Map.of(field, stored), connector.conversions(), PdkRowSchema.EMPTY);
@@ -486,17 +487,22 @@ public final class PdkJoinWriter implements AutoCloseable {
         return values;
     }
 
+    // Inspect the scalar without changing the carried image or its children.
+    private static Object payload(Object value) {
+        while (value instanceof ConvertedValue carrier) value = carrier.value();
+        return value;
+    }
+
     /** Group by the logical number or clock. The full carrier stays in the delivery image. */
     public static Object contributionValue(Object value) {
-        if (!(value instanceof ConvertedValue carrier)) return value;
-        if (ConvertedValue.unwrap(carrier) instanceof Number number) {
+        if (!(value instanceof ConvertedValue)) return value;
+        var raw = payload(value);
+        if (raw instanceof Number number) {
             return number instanceof BigDecimal decimal ? decimal.stripTrailingZeros() : number;
         }
-        return switch (carrier.valueKind()) {
-            case "ZonedDateTime", "OffsetDateTime", "RawZonedDateTime", "RawOffsetDateTime",
-                    "LocalDateTime", "LocalDate", "LocalTime", "OffsetTime" -> carrier.value();
-            case null, default -> carrier;
-        };
+        if (raw instanceof Instant || raw instanceof java.time.LocalDateTime || raw instanceof java.time.LocalDate
+                || raw instanceof java.time.LocalTime || raw instanceof java.time.OffsetTime) return raw;
+        return value;
     }
 
     // A nested binary can borrow its source type from an unrelated field.
@@ -533,7 +539,7 @@ public final class PdkJoinWriter implements AutoCloseable {
     }
 
     private void checkTimestamps(String field, Object value, Object encoded) {
-        if (value instanceof ConvertedValue carrier) value = carrier.value();
+        value = payload(value);
         if (value instanceof Map<?, ?> map) {
             map.forEach((key, child) -> checkTimestamps(field, child,
                     encoded instanceof Map<?, ?> target ? target.get(key) : null));

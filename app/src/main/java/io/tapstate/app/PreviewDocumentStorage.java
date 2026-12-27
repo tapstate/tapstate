@@ -283,12 +283,19 @@ final class PreviewDocumentStorage {
             String valueKind, String typeDescription, String temporalDescription, Carrier outer) {
         boolean accepts(Carrier inner) {
             if (!"json".equals(kind) || temporalDescription != null) return false;
-            // Adjacent JSON boxes share one logical value. The innermost wire
-            // value may instead use a typed representation such as decimal text.
-            if ("json".equals(inner.kind()) && !java.util.Objects.equals(value, inner.value())) return false;
-            if ("TapRawValue".equals(valueKind)) return true;
+            // Compare the logical JSON view. Typed wire data, including decimal
+            // text and instants, is decoded before the outer box can accept it.
+            var payload = readWireValue(inner.kind(), inner.value());
+            if ("TapRawValue".equals(valueKind)) {
+                if ("json".equals(inner.kind())) return java.util.Objects.equals(value, payload);
+                var logical = PreviewJsonValues.normalize(payload);
+                if (java.util.Objects.equals(value, logical)) return true;
+                if (value instanceof Number && logical instanceof Number
+                        && number(value).compareTo(number(logical)) == 0) return true;
+                return java.util.Objects.equals(value, JsonReader.parse(JsonWriter.write(logical)));
+            }
             if (!"RawNumber".equals(valueKind) && !"ExactNumber".equals(valueKind)) return false;
-            var number = inner.wrap(readWireValue(inner.kind(), inner.value()));
+            var number = inner.wrap(payload);
             return SourceNumbers.marked(number) && java.util.Objects.equals(value, number.value());
         }
 

@@ -65,6 +65,27 @@ class PreviewDocumentStorageTest {
     }
 
     @Test
+    void rawBoxesRetainTheTypedNumberEvenWhenTheJsonViewIsApproximate() {
+        for (Object value : List.of(25L, 9007199254740993L, 0.1d, -0.0d,
+                new BigDecimal("0.1234567890123456789012345678901234"), new BigDecimal("7.00"))) {
+            var inner = new ConvertedValue(value, null, "ExactNumber", null, null);
+            Map<String, Object> row = Map.of("n", new ConvertedValue(inner, null, "TapRawValue", null, null));
+            assertThat(PreviewDocumentStorage.decode(PreviewDocumentStorage.encode(row))).isEqualTo(row);
+        }
+    }
+
+    @Test
+    void typedPayloadMustAgreeWithTheOuterRawBox() {
+        var duplicate = """
+                {"document":{"n":25},"carriers":[
+                  {"path":"/n","kind":"json","value":25,"valueKind":"TapRawValue"},
+                  {"path":"/n","kind":"long","value":26,"valueKind":"ExactNumber"}]}
+                """;
+        assertThatThrownBy(() -> PreviewDocumentStorage.decode(duplicate))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("duplicate type metadata");
+    }
+
+    @Test
     void preservesCompleteConversionMetadataAndNanoseconds() {
         ConvertedValue stamp = new ConvertedValue(Instant.parse("2021-11-22T00:08:03.849711123Z"),
                 "timestamp(9)", "TapDateTimeValue", "{\"fraction\":9}", "{\"nano\":849711123}");
