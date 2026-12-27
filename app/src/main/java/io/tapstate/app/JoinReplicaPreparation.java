@@ -29,10 +29,10 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         Map<String, String> anchors, String pipeline, Map<String, Input> inputs,
         io.tapstate.spi.store.SrsStores stores, io.tapstate.spi.store.SrsReplicaControlStore controls) {
     record Input(PipelineCaptureBindings.LoggedSource binding, String sourceId, String database, String schema,
-            String table, String stream, DimensionKey replayKey) implements java.io.Serializable {
+            String table, String stream, DimensionKey replayKey, boolean sampled) implements java.io.Serializable {
         Input(PipelineCaptureBindings.LoggedSource binding, String sourceId, String database, String schema,
                 String table, String stream) {
-            this(binding, sourceId, database, schema, table, stream, null);
+            this(binding, sourceId, database, schema, table, stream, null, false);
         }
 
         SrsReplicaSettingsStore.Identity identity() {
@@ -40,12 +40,12 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         }
 
         Input pin(DimensionKey key) {
-            return new Input(binding, sourceId, database, schema, table, stream, key);
+            return new Input(binding, sourceId, database, schema, table, stream, key, sampled);
         }
 
-        Input(PipelineCaptureBindings.LoggedSource binding, SourceResource source, String table, String stream) {
+        Input(PipelineCaptureBindings.LoggedSource binding, SourceResource source, String table, String stream, boolean sampled) {
             this(binding, source.id(), source.config().get("database") instanceof String value ? value : "",
-                    source.config().get("schema") instanceof String value ? value : "", table, stream);
+                    source.config().get("schema") instanceof String value ? value : "", table, stream, null, sampled);
         }
     }
 
@@ -137,7 +137,8 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                 generation = current.generation();
                 var rows = NativeSrsReplicaCoordinator.target(model.table(), key, current.collection()).rows();
                 var scan = new SrsReplicaScan.Table(id, generation, keyVersion, floor,
-                        needsNumericProof(plan, alias.name(), associations, key.fields(), selected, model.table().fields()));
+                        input.sampled() || needsNumericProof(plan, alias.name(), associations, key.fields(), selected,
+                                model.table().fields()));
                 scan.requireCompatible(current);
                 dimensions.put(alias.name(), new JoinReplicaMatches.Dimension(
                         scan, rows, run.miningChainId(),

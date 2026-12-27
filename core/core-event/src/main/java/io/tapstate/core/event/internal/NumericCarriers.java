@@ -21,14 +21,16 @@ public final class NumericCarriers {
     }
 
     private static boolean validPayload(ConvertedValue value, boolean unknown) {
-        return switch (value.valueKind()) {
-            case "Int8" -> value.value() instanceof Long n && n == n.byteValue();
-            case "Int16" -> value.value() instanceof Long n && n == n.shortValue();
-            case "Int32" -> value.value() instanceof Long n && n == n.intValue();
-            case "BigInteger" -> value.value() instanceof Long;
-            case "WideInteger" -> value.value() instanceof BigInteger;
-            case "Float32" -> value.value() instanceof Double n && Double.compare(n, n.floatValue()) == 0;
-            case null, default -> unknown;
-        };
+        boolean valid;
+        switch (value.valueKind()) {
+            case "Int8" -> valid = value.value() instanceof Long n && n == n.byteValue();
+            case "Int16" -> valid = value.value() instanceof Long n && n == n.shortValue();
+            case "Int32" -> valid = value.value() instanceof Long n && n == n.intValue();
+            case "BigInteger" -> valid = value.value() instanceof Long;
+            case "WideInteger" -> valid = value.value() instanceof BigInteger;
+            case "Float32" -> valid = value.value() instanceof Double n && Double.compare(n, n.floatValue()) == 0;
+            case null, default -> { return unknown; }
+        }
+        return valid && value.temporalDescription() == null;
     }
 }

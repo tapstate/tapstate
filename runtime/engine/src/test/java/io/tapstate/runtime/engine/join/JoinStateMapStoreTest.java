@@ -51,6 +51,41 @@ class JoinStateMapStoreTest {
         }
     }
 
+    @Test void physicalValuesCannotAlsoDeclareAPdkTime() {
+        var time = java.time.Instant.EPOCH;
+        var date = java.time.LocalDate.EPOCH;
+        var local = java.time.LocalTime.NOON;
+        var carriers = List.of(
+                new ConvertedValue(25L, null, "Int8", null, null),
+                new ConvertedValue(25L, null, "Int16", null, null),
+                new ConvertedValue(25L, null, "Int32", null, null),
+                new ConvertedValue(25L, null, "BigInteger", null, null),
+                new ConvertedValue(java.math.BigInteger.TWO.pow(64), null, "WideInteger", null, null),
+                new ConvertedValue(0.5d, null, "Float32", null, null),
+                new ConvertedValue(time, null, "ZonedDateTime", "UTC", null),
+                new ConvertedValue(time, null, "RawZonedDateTime", "UTC", null),
+                new ConvertedValue(time, null, "OffsetDateTime", "Z", null),
+                new ConvertedValue(time, null, "RawOffsetDateTime", "Z", null),
+                new ConvertedValue(date.atTime(local), null, "LocalDateTime", null, null),
+                new ConvertedValue(date, null, "LocalDate", null, null),
+                new ConvertedValue(local, null, "LocalTime", null, null),
+                new ConvertedValue(local.atOffset(java.time.ZoneOffset.UTC), null, "OffsetTime", null, null));
+        var row = Map.<String, Object>of("items", carriers,
+                "other", new ConvertedValue(time, null, "FutureKind", "opaque", "opaque"));
+        assertThat(JoinStateEncoding.decodeRow(JoinStateEncoding.encodeRow(row))).isEqualTo(row);
+        for (var carrier : carriers) {
+            var conflict = new ConvertedValue(carrier.value(), null, carrier.valueKind(),
+                    carrier.typeDescription(), "private-time");
+            var bytes = JoinStateEncoding.encodeRow(Map.of("items", List.of(conflict)));
+            assertThatThrownBy(() -> JoinStateEncoding.decodeRow(bytes)).as(carrier.valueKind())
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", "join-result"), Map.entry("field", "join-state"));
+                        assertThat(failure.getCause()).isNull();
+                    });
+        }
+    }
+
     @Test void retainedClocksRequireTheirDeclaredTypeAndDescriptor() {
         var time = java.time.Instant.EPOCH;
         var local = java.time.LocalTime.NOON;

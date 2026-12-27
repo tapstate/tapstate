@@ -1228,8 +1228,12 @@ public final class MongoJoinResultStore {
 
     private Document checkedContribution(Document row) {
         checked(row);
-        if (!(row.get("row") instanceof Binary) || !(row.get("value") instanceof String)
-                || !(row.get("keyed") instanceof Boolean keyed) || !(row.get("count") instanceof Long count)
+        if (!(row.get("_id") instanceof Document id) || !run.equals(id.get("run")) || !run.equals(row.get("run"))
+                || !(row.get("fact") instanceof String fact) || !fact.equals(id.get("fact"))
+                || !(row.get("value") instanceof String value) || !value.equals(id.get("value"))
+                || !(row.get("active") instanceof Boolean active)
+                || (active ? id.containsKey("staged") : !Boolean.TRUE.equals(id.get("staged")))
+                || !(row.get("row") instanceof Binary) || !(row.get("keyed") instanceof Boolean keyed) || !(row.get("count") instanceof Long count)
                 || count < 1 || keyed && count != 1) throw access.unreadable("join-results");
         return row;
     }

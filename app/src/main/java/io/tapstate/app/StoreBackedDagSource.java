@@ -7313,7 +7313,8 @@ final class StoreBackedDagSource implements DagSource {
             if (vertex == null || bindings == null) throw ThreeLayerStorePort.refused();
             var binding = bindings.require(vertex.sourceId(), vertex.resolution().chainId().value(), vertex.table());
             var source = StoredArtifacts.requireSource(artifacts(), vertex.artifactId());
-            inputs.put(alias.name(), new JoinReplicaPreparation.Input(binding, source, vertex.table(), vertex.stream()));
+            inputs.put(alias.name(), new JoinReplicaPreparation.Input(binding, source, vertex.table(), vertex.stream(),
+                    bindings.sampledSources().contains(vertex.sourceId())));
         }
         var fact = inputs.get(join.plan().factSource().name());
         var dimensions = inputs.values().stream().filter(input -> !input.stream().equals(fact.stream()))

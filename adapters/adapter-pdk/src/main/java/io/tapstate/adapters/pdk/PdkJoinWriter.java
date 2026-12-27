@@ -205,6 +205,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         long count = 0;
         int index = 0;
         long candidates = 0;
+        boolean partial = false;
         var possible = new java.util.BitSet(0);
         // The intent freezes this ordered scan. Only retain positions, never sibling payloads.
         for (var variant = counted.variant(null); variant != null; variant = counted.variant(variant.identity())) {
@@ -219,7 +220,10 @@ public final class PdkJoinWriter implements AutoCloseable {
             if (!fields.stream().allMatch(field -> sameKeyPredicate(encoded.get(field), nativeRow.get(field)))) {
                 // An ordered document predicate can leave an equivalent sibling untouched.
                 current.ambiguous = true;
-                if (current.sample != null && sameReadback(nativeRow, current)) {
+                if (current.sample == null) continue;
+                var overlap = readbackOverlap(nativeRow, current);
+                if (overlap != Overlap.NONE) {
+                    partial |= overlap == Overlap.PARTIAL;
                     possible.set(position);
                     candidates = Math.addExact(candidates, variant.count());
                 }
@@ -229,15 +233,14 @@ public final class PdkJoinWriter implements AutoCloseable {
             count = Math.addExact(count, variant.count());
         }
         if (candidates == 0) return count;
-        // A strict predicate can find a disjoint group of exactly the same size and
-        // width-normalized contents. Confirm how many rows the current image accounts
-        // for before accepting any overlap. A partial subset has no proven identities.
+        // Strict predicates can find disjoint groups with indistinguishable readback.
+        // First account for the current image. Only complete overlap can include peers.
         long max = current.exact - count;
         if (max < 0) throw refused("target key equivalence conflict");
         long min = max - candidates;
         long own = counted.confirmedCount(min, max).orElseThrow(() -> refused("target key equivalence conflict"));
         if (own == max) return count;
-        if (own != min) throw refused("target key equivalence conflict");
+        if (partial || own != min) throw refused("target key equivalence conflict");
         current.covered.or(possible);
         return Math.addExact(count, candidates);
     }
@@ -319,7 +322,9 @@ public final class PdkJoinWriter implements AutoCloseable {
         final java.util.BitSet covered = new java.util.BitSet(0);
     }
 
-    private boolean sameReadback(Map<String, Object> variant, Group current) throws Throwable {
+    private enum Overlap { NONE, PARTIAL, FULL }
+
+    private Overlap readbackOverlap(Map<String, Object> variant, Group current) throws Throwable {
         var comparison = new Group();
         query(variant, raw -> {
             if (!raw.keySet().containsAll(fields)) throw refused("incomplete target image");
@@ -328,10 +333,9 @@ public final class PdkJoinWriter implements AutoCloseable {
             if (fields.stream().allMatch(field -> sameDelivery(current.sample.get(field), raw.get(field))))
                 comparison.exact++;
         });
-        if (comparison.exact == 0) return false;
-        if (comparison.total != current.total || comparison.exact != current.sampleCount)
-            throw refused("target key equivalence conflict");
-        return true;
+        if (comparison.exact == 0) return Overlap.NONE;
+        return comparison.total == current.total && comparison.exact == current.sampleCount
+                ? Overlap.FULL : Overlap.PARTIAL;
     }
 
     private void query(Map<String, Object> encoded, Consumer<Map<String, Object>> accept) throws Throwable {

@@ -22,15 +22,17 @@ public final class ClockCarriers {
         var value = carrier.value();
         var description = carrier.typeDescription();
         try {
-            return switch (carrier.valueKind()) {
+            boolean invalid;
+            switch (carrier.valueKind()) {
                 case "ZonedDateTime", "RawZonedDateTime", "OffsetDateTime", "RawOffsetDateTime" ->
-                        invalidZone(carrier);
-                case "LocalDateTime" -> !(value instanceof LocalDateTime) || !matches(value, description);
-                case "LocalDate" -> !(value instanceof LocalDate) || !matches(value, description);
-                case "LocalTime" -> !(value instanceof LocalTime) || !matches(value, description);
-                case "OffsetTime" -> !(value instanceof OffsetTime) || !matches(value, description);
-                case null, default -> false;
-            };
+                        invalid = invalidZone(carrier);
+                case "LocalDateTime" -> invalid = !(value instanceof LocalDateTime) || !matches(value, description);
+                case "LocalDate" -> invalid = !(value instanceof LocalDate) || !matches(value, description);
+                case "LocalTime" -> invalid = !(value instanceof LocalTime) || !matches(value, description);
+                case "OffsetTime" -> invalid = !(value instanceof OffsetTime) || !matches(value, description);
+                case null, default -> { return false; }
+            }
+            return invalid || carrier.temporalDescription() != null;
         } catch (DateTimeException | IllegalArgumentException malformed) {
             return true;
         }

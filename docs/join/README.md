@@ -184,8 +184,9 @@ the lost digits. A Join checks the configured replica row key, every alternative
 association and the dimension columns used to compute a selected result key.
 A rounded row key can overwrite another row even when their text labels differ.
 An older generation remains usable when all these keys exclude numbers, for
-example when they contain only text or dates. Numeric keys and keys whose
-type cannot rule out numbers require a verified generation.
+example when a strict model declares only text or dates. A document sample
+cannot exclude numbers in other rows. Sampled models, numeric keys and keys
+whose type cannot rule out numbers require a verified generation.
 
 If you see `TS0480074`, take these steps.
 
