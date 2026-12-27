@@ -114,6 +114,10 @@ esac
 # Leave time for cache publication and for saving manual progress on failure.
 preparation_deadline=$((SECONDS + 65 * 60))
 
+# Resolver uses the repository prefix list to filter requests. It does not
+# select versions. Keep every other metadata failure fatal, even in a mixed log.
+prefix_warning=false
+mode=$1
 run_maven() {
   local attempt=1 status remaining timed_out limit=720 offline=false
   if [[ "$1" == -o ]]; then
@@ -140,9 +144,17 @@ run_maven() {
            -Daether.transport.http.retryHandler.intervalMax.central=30000 \
            "$@" > "$work/maven.log" 2>&1; then
       cat "$work/maven.log"
-      if grep -Ei 'Could not transfer metadata|metadata .*failed to transfer' "$work/maven.log"; then
-        echo "Could not establish current Maven SNAPSHOT metadata." >&2
-        return 1
+      if grep -Eiq 'Could not transfer metadata|metadata .*failed to transfer' "$work/maven.log"; then
+        if [[ "$mode" != prepare-ci || "${CONNECTOR_MAVEN_PUBLIC_INPUTS:-}" != true ]] ||
+           ! awk '
+             tolower($0) !~ /could not transfer metadata|metadata .*failed to transfer/ { next }
+             /^\[WARNING\] Could not transfer metadata \/\.meta\/prefixes\.txt from\/to [^ ]+ \(https:\/\/[^ )]+\): HTTP Status: (403|503)$/ { next }
+             { exit 1 }
+           ' "$work/maven.log"; then
+          echo "Could not establish current Maven SNAPSHOT metadata." >&2
+          return 1
+        fi
+        prefix_warning=true
       fi
       return 0
     else
@@ -239,6 +251,9 @@ if [[ "$1" == prepare-ci ]]; then
   run_maven -nsu -C -N "-Dmaven.repo.local=$repo" \
     "org.apache.maven.plugins:maven-dependency-plugin:$dependency_plugin:get" \
     "-Dartifact=org.apache.maven.surefire:surefire-junit-platform:$failsafe_plugin"
+  if [[ "$prefix_warning" == true ]]; then
+    "${helper[@]}" verify-snapshots "$repo"
+  fi
   exec bash "$0" seal "$repo"
 fi
 if [[ "$1" == prepare-image ]]; then

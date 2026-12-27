@@ -134,8 +134,23 @@ def remote_files(record):
 
 
 def snapshot_lock(repository, target):
+    # Before tolerating a prefix warning, check the original downloads. The
+    # public split drops aliases and filters origins, losing that evidence.
+    verify_downloads = target is None
+    references = snapshot_references(repository) if verify_downloads else set()
     allowed = public_origins(include_legacy=True)
     entries = {}
+    if verify_downloads:
+        for directory in repository.rglob("*-SNAPSHOT"):
+            if not directory.is_dir():
+                continue
+            record = directory / "_remote.repositories"
+            tracked = {line.partition(">")[0] for line in record.read_text().splitlines()
+                       if ">" in line and line.endswith("=")} if record.is_file() else set()
+            for path in directory.iterdir():
+                if (path.name.startswith(directory.parent.name + "-") and path.name not in tracked
+                        and path.suffix in {".jar", ".pom", ".zip", ".war", ".xml"}):
+                    raise ValueError(f"Untracked Maven SNAPSHOT input: {path.name}")
     for record in sorted(repository.rglob("_remote.repositories")):
         directory = record.parent
         base_version = directory.name
@@ -144,6 +159,7 @@ def snapshot_lock(repository, target):
         group, artifact, _ = directory.relative_to(repository).as_posix().rsplit("/", 2)
         group = group.replace("/", ".")
         origins = remote_files(record)
+        verified = {}
         timestamp_prefix = base_version.removesuffix("-SNAPSHOT")
         version_pattern = re.compile(re.escape(timestamp_prefix) + r"-[0-9]{8}\.[0-9]{6}-[0-9]+")
         for path in sorted(directory.glob("maven-metadata-*.xml")):
@@ -176,6 +192,24 @@ def snapshot_lock(repository, target):
                 if coordinate in entries and entries[coordinate] != entry:
                     raise ValueError(f"Conflicting Maven SNAPSHOT sources for {coordinate}")
                 entries[coordinate] = entry
+                if verify_downloads:
+                    verified[filename] = verified[f"{artifact}-{base_version}{suffix}"] = entry
+        if verify_downloads:
+            pins = {v for g, a, v in references if (g, a) == (group, artifact)}
+            downloads, pinned_aliases = split_snapshots(directory, origins, pins)
+            for name, ids in origins.items():
+                path = directory / name
+                sources = {allowed.get(i) for i in ids}
+                if not path.is_file() or path.is_symlink() or None in sources or len(sources) != 1:
+                    raise ValueError(f"Unverified Maven SNAPSHOT input: {name}")
+                if name in pinned_aliases or (
+                        name not in downloads and not dynamic_artifact(path.relative_to(repository).as_posix())):
+                    continue
+                entry = verified.get(name)
+                if not entry or sources != {entry["source"]} or digest(path) != entry["sha256"]:
+                    raise ValueError(f"Unverified Maven SNAPSHOT input: {name}")
+    if verify_downloads:
+        return
     target.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
 
 def split(repository, stable, overlay):
@@ -287,6 +321,9 @@ def main():
         discard_untracked(*paths)
     elif command == "mirror-settings":
         mirror_settings(*paths)
+    elif command == "verify-snapshots":
+        repository, = paths
+        snapshot_lock(repository, None)
     elif command == "snapshot-lock":
         snapshot_lock(*paths)
     elif command == "split":
