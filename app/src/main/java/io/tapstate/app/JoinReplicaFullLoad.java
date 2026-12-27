@@ -319,8 +319,34 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 store.peer(operation, countedKey(image, bytes), bytes, verify);
             }
 
+            private Long confirmed;
+
+            private long confirmed() {
+                if (confirmed == null) confirmed = store.confirmedCount(operation);
+                return confirmed;
+            }
+
+            @Override public boolean owns(long observed, java.util.function.Predicate<Map<String, Object>> samePredicate) {
+                if (observed <= confirmed()) return true;
+                if (!replaying || observed != effect.desired()) return false;
+                // A commit may have succeeded before the receipt was recorded. Only this
+                // ambiguous case needs to rule out other owners under the target codec.
+                var identity = effect.identity();
+                var prefix = effect.keyed() ? identity : identity.substring(0, identity.indexOf(':') + 1);
+                String after = null;
+                while (true) {
+                    var page = store.countedImages(operation, after);
+                    if (page.isEmpty()) return true;
+                    for (var candidate : page) {
+                        if (!candidate.identity().startsWith(prefix) && samePredicate.test(resultRow(candidate.before())))
+                            return false;
+                    }
+                    after = page.getLast().identity();
+                }
+            }
+
             @Override public java.util.OptionalLong confirmedCount(long min, long max) {
-                long prior = store.confirmedCount(operation);
+                long prior = confirmed();
                 // An interrupted transaction can commit without a receipt. If the observed
                 // range admits both counts, the predicates may address disjoint rows.
                 if (replaying && prior != effect.desired() && min <= effect.desired() && effect.desired() <= max) {

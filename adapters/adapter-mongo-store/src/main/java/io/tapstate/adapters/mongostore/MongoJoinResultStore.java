@@ -648,12 +648,11 @@ public final class MongoJoinResultStore {
         }
     }
 
-    /** Only needed when two different predicates return indistinguishable target rows. */
+    /** Number this identity can account for through active contributions or a durable receipt. */
     public long confirmedCount(String operation) {
         return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
             requireWriter(session);
             var head = intent(session, state(session), operation);
-            if (head.getBoolean("keyed")) throw refused();
             long desired = head.getLong("desired");
             if (head.getBoolean("target")) return desired;
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
@@ -700,8 +699,8 @@ public final class MongoJoinResultStore {
     public java.util.List<Peer> countedImages(String operation, String after) {
         return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
             requireWriter(session);
-            if (intent(session, state(session), operation).getBoolean("keyed")) throw refused();
-            var filter = new Document("run", run).append("active", true).append("keyed", false);
+            boolean keyed = intent(session, state(session), operation).getBoolean("keyed");
+            var filter = new Document("run", run).append("active", true).append("keyed", keyed);
             if (after != null) filter.append("value", new Document("$gt", after));
             var page = new java.util.ArrayList<Peer>();
             int bytes = 0;

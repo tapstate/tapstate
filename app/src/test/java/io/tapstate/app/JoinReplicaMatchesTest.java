@@ -636,6 +636,36 @@ class JoinReplicaMatchesTest {
         verify(store).confirmPrivate("41", false);
     }
 
+    @Test void onlyAnUnconfirmedReplayChecksOtherOwnersAcrossPages() throws Exception {
+        var store = mock(MongoJoinResultStore.class);
+        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L));
+        var key = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(row));
+        when(store.pending()).thenReturn(Optional.of(new MongoJoinResultStore.Effect("op", "41", key, row, 1, true)));
+        when(store.confirmedCount("op")).thenReturn(1L, 0L);
+        var other = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", "other"));
+        var alias = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", "alias"));
+        when(store.countedImages("op", null)).thenReturn(List.of(new MongoJoinResultStore.Peer("a", other, 1)));
+        when(store.countedImages("op", "a")).thenReturn(List.of(new MongoJoinResultStore.Peer("b", alias, 1)));
+        var refused = new IllegalStateException("alias");
+        doAnswer(call -> {
+            var owners = call.getArgument(2, io.tapstate.adapters.pdk.PdkJoinWriter.CountedPeers.class);
+            var prior = owners.confirmedCount(1, 1);
+            assertThat(prior).hasValue(1);
+            if (!owners.owns(1, candidate -> candidate.get("id").equals("alias"))) throw refused;
+            return null;
+        }).when(writer).reconcile(any(), eq(1L), any(), any(), isNull());
+        var load = new JoinReplicaFullLoad("pipeline", mock(JoinReplicaMatches.class), store,
+                List.of("id"), writer, Runnable::run, null);
+        assertThat(load.resume("41", null)).isTrue();
+        verify(store).confirmedCount("op");
+        verify(store, never()).countedImages(any(), any());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> load.resume("41", null)).isSameAs(refused);
+        verify(store, times(2)).confirmedCount("op");
+        verify(store).countedImages("op", "a");
+        verify(store).settle("op");
+    }
+
     @Test void equalResultsAcrossPagesUseOneCountButStillCheckEveryConfiguredKey() {
         var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),

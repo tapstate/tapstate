@@ -90,6 +90,7 @@ public final class PdkJoinWriter implements AutoCloseable {
     public interface CountedPeers extends Peers {
         Peer variant(String after);
         java.util.OptionalLong confirmedCount(long min, long max);
+        boolean owns(long observed, Predicate<Map<String, Object>> samePredicate);
     }
 
     public record Peer(String identity, Map<String, Object> image, long count) {}
@@ -115,6 +116,15 @@ public final class PdkJoinWriter implements AutoCloseable {
                 if (keys.isEmpty() && current.total != current.exact) peers.validate();
                 if (!keys.isEmpty() && current.total > 1)
                     throw refused("another row occupies the selected key");
+                // An unrelated logical result can encode to exactly the same native predicate.
+                // A matching lookup alone cannot transfer ownership of those rows.
+                long observed = keys.isEmpty() ? current.exact - siblings : current.total;
+                if (observed > 0 && peers instanceof CountedPeers counted
+                        && !counted.owns(observed, candidate -> {
+                            var other = targetRow(candidate);
+                            return (keys.isEmpty() ? fields : keys).stream().allMatch(field ->
+                                    sameValue(encoded.get(field), other.get(field), Comparison.RESULT_KEY));
+                        })) throw refused("target key equivalence conflict");
                 // Logical readback cannot prove delivery of a changed width or zone. A settled
                 // contribution with identical bytes still takes the lookup-only replay path.
                 if (previous == null && current.exact == required && (keys.isEmpty() || current.total == desired)) {

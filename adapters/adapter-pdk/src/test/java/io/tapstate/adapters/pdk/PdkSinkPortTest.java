@@ -435,6 +435,9 @@ class PdkSinkPortTest {
         private int validations;
         private PdkJoinWriter.Peer variant;
         private long own;
+        @Override public boolean owns(long observed, java.util.function.Predicate<Map<String, Object>> samePredicate) {
+            return variant == null || observed <= own;
+        }
         @Override public java.util.OptionalLong confirmedCount(long min, long max) { return java.util.OptionalLong.of(own); }
         @Override public PdkJoinWriter.Peer variant(String after) { return after == null ? variant : null; }
         private final Map<String, Object> confirmed;

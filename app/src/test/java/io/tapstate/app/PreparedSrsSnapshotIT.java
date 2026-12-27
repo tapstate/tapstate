@@ -330,6 +330,15 @@ class PreparedSrsSnapshotIT {
         replicaJoin(scenario, dir);
     }
 
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"ALIAS_KEY", "ALIAS_KEY_REVERSE", "ALIAS_OWNER",
+            "ALIAS_OWNER_REVERSE", "ALIAS_COUNT", "ALIAS_COUNT_REVERSE", "ALIAS_KEY_LOST",
+            "ALIAS_KEY_CONFIRMED", "ALIAS_COUNT_LOST", "ALIAS_COUNT_CONFIRMED"})
+    void distinctLogicalRowsCannotClaimOneReverseCodecImage(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
     private record WrappedDouble(double value) {}
 
     private static final class ConnectorNumber extends io.tapdata.entity.schema.value.TapValue<Double, io.tapdata.entity.schema.type.TapNumber> {
@@ -349,6 +358,8 @@ class PreparedSrsSnapshotIT {
 
     private enum JoinScenario {
         ACK_IMAGE, INVALID_CLOCK, INVALID_ZONE,
+        ALIAS_KEY_LOST, ALIAS_KEY_CONFIRMED, ALIAS_COUNT_LOST, ALIAS_COUNT_CONFIRMED,
+        ALIAS_KEY, ALIAS_KEY_REVERSE, ALIAS_OWNER, ALIAS_OWNER_REVERSE, ALIAS_COUNT, ALIAS_COUNT_REVERSE,
         WRONG_PRIOR, NATIVE_PRIOR, INVALID_INT32, INVALID_FLOAT32, INVALID_EXACT, INVALID_RAW,
         CURRENT_NUMBER, HALF_FIRST, HALF_SECOND, SHARED_HALF, REVERSE_SHARED_HALF, KEY_BINARY, KEY_DECIMAL,
         SHARED_LONG_DOUBLE, SHARED_DECIMAL_LONG, SHARED_SCALE,
@@ -408,6 +419,8 @@ class PreparedSrsSnapshotIT {
     private void replicaJoin(JoinScenario scenario, Path directory) throws Exception {
         boolean offsetKey = scenario == JoinScenario.OFFSET_ASSOCIATION;
         boolean selectedInput = scenario == JoinScenario.SELECTED_INPUT;
+        boolean alias = scenario.name().startsWith("ALIAS_");
+        boolean countedAlias = scenario.name().startsWith("ALIAS_COUNT");
         boolean acknowledged = scenario == JoinScenario.ACK_IMAGE;
         boolean delivery = scenario == JoinScenario.KEYED_DELIVERY || scenario == JoinScenario.INVALID_CLOCK
                 || scenario == JoinScenario.INVALID_ZONE;
@@ -433,7 +446,7 @@ class PreparedSrsSnapshotIT {
         boolean widthCount = widenDocuments || scenario == JoinScenario.WIDTH_COUNT || scenario == JoinScenario.REVERSE_WIDTH_COUNT;
         boolean orderedKey = widthKey || scenario == JoinScenario.ORDERED_KEY || scenario == JoinScenario.REVERSE_KEY;
         boolean orderedCount = widthCount || scenario == JoinScenario.ORDERED_COUNT || scenario == JoinScenario.REVERSE_COUNT;
-        boolean order = badCounted || countedNumbers || mixedArrays || widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
+        boolean order = countedAlias || badCounted || countedNumbers || mixedArrays || widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
                 || scenario == JoinScenario.ARRAY_PEERS;
         boolean refusal = scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
@@ -443,7 +456,7 @@ class PreparedSrsSnapshotIT {
         boolean full = scenario == JoinScenario.CAPACITY;
         boolean nested = scenario == JoinScenario.NESTED_KEY || scenario == JoinScenario.NESTED_OWNER;
         boolean conflict = scenario == JoinScenario.JSON_OWNER || scenario == JoinScenario.NESTED_OWNER;
-        boolean nativeKey = keyedNumbers || badWithdrawal || clockKey || scenario == JoinScenario.NATIVE_KEY || scenario == JoinScenario.NATIVE_MAP;
+        boolean nativeKey = alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey || scenario == JoinScenario.NATIVE_KEY || scenario == JoinScenario.NATIVE_MAP;
         boolean json = scenario == JoinScenario.CURRENT_NUMBER || selectedFloat || orderedKey || nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
         boolean legacyKeyed = scenario == JoinScenario.LEGACY_KEYED || scenario == JoinScenario.EARLIER_KEYED;
         boolean wideKey = json || legacyKeyed || scenario == JoinScenario.WIDE_KEY;
@@ -655,7 +668,7 @@ class PreparedSrsSnapshotIT {
             if (directory != null) {
                 org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenAnswer(invocation ->
                         io.tapstate.adapters.pdk.SyntheticSinkJars.joinWriter(directory, table.writeKey(), targetRows,
-                                calls, scenario.lookupFails(), nativeKey || acknowledged || countedNumbers && !sharedPredicate || scenario.changedPrior()
+                                calls, scenario.lookupFails(), nativeKey || countedAlias || acknowledged || countedNumbers && !sharedPredicate || scenario.changedPrior()
                                         || badCounted, orderedKey || orderedCount && !interrupted,
                                 widened || selectedFloat, widenDocuments,
                                 delivery ? List.of("code", "amount") : List.of("code"),
@@ -716,6 +729,76 @@ class PreparedSrsSnapshotIT {
                     assertThat(targetRows).containsExactly(Map.of("code", 0.1d));
                     assertThat(resumed.fact("41", null)).isTrue();
                     assertThat(targetRows).isEmpty();
+                }
+                return;
+            }
+            if (alias) {
+                boolean reverse = scenario.name().endsWith("_REVERSE");
+                boolean replace = scenario == JoinScenario.ALIAS_KEY || scenario == JoinScenario.ALIAS_KEY_REVERSE;
+                boolean confirmed = scenario.name().endsWith("_CONFIRMED");
+                boolean exclusive = confirmed || scenario.name().endsWith("_LOST");
+                var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                java.util.function.Function<Object, Map<String, Object>> image = amount ->
+                        io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                        .after(Map.of("code", 7L, "amount", amount)), codecs, Map.of()).after();
+                var number = image.apply(io.tapdata.entity.schema.value.TapNumberValue.ofNumber(7L));
+                var text = image.apply("exact:7");
+                var row = Map.<String, Object>of("code", "exact:7");
+                java.util.function.Consumer<Throwable> conflictCheck = error -> {
+                    assertThat(error).as("rows %s calls %s", targetRows, calls)
+                            .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                assertThat(failure.code().code()).isEqualTo("TS0060003");
+                                assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
+                                        Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
+                            });
+                    assertThat(calls).containsExactly("lookup");
+                    assertThat(targetRows).containsExactly(row);
+                    assertThat(consumers.progress(run.context())).contains(pinned);
+                };
+                try (load) {
+                    if (exclusive) {
+                        // The target committed the text row, with or without a durable receipt.
+                        var payload = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(row);
+                        var group = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(payload));
+                        results.beginFact("42", io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(text));
+                        var change = new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                                "42", countedAlias ? group + ":" + group : group, payload, 1, !countedAlias);
+                        results.stage(change);
+                        var intent = results.dispatch(change);
+                        targetRows.add(row);
+                        if (confirmed) results.committed(intent.operation());
+                    } else {
+                        assertThat(load.fact("41", reverse ? text : number)).isTrue();
+                        assertThat(targetRows).containsExactly(row);
+                        calls.clear();
+                        var prefix = results.checkpoint().prefix();
+                        conflictCheck.accept(catchThrowable(() -> load.fact(replace ? "41" : "42", reverse ? number : text)));
+                        assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                    }
+                }
+                var retained = results.pending().orElseThrow();
+                var checkpoint = results.checkpoint();
+                var next = open.get().orElseThrow().results();
+                signer.initSign(issuer.getPrivate());
+                signer.update(next.prepare(destination.contract(), "allocation", expires));
+                next.submit(destination.contract(), signer.sign());
+                var takeover = submitted.get();
+                try (var resumed = takeover.open(sinks, cleanup::add, privateState)) {
+                    calls.clear();
+                    var saved = takeover.prepared().results();
+                    if (exclusive) {
+                        resumed.beginScan();
+                        assertThat(calls).containsOnly("lookup");
+                        assertThat(saved.pending()).isEmpty();
+                        assertThat(targetRows).containsExactly(row);
+                        assertThat(resumed.fact("42", null)).isTrue();
+                        assertThat(targetRows).isEmpty();
+                    } else {
+                        conflictCheck.accept(catchThrowable(resumed::beginScan));
+                        assertThat(saved.pending()).contains(retained);
+                        assertThat(saved.checkpoint()).isEqualTo(checkpoint);
+                    }
                 }
                 return;
             }
