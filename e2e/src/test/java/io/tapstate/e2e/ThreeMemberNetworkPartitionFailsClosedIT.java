@@ -189,11 +189,16 @@ class ThreeMemberNetworkPartitionFailsClosedIT {
                 long rowsAtTheTakeover = files.count(targetAddress, TABLE);
                 files.cdc(sourceAddress, TABLE, CdcOp.INSERT, 1);
 
+                // A replay of a seeded row could increase the count without delivering the new insert.
+                var inserted = Map.of(SeedRows.ID, SEEDED_ROWS + 1, SeedRows.SEQ, SEEDED_ROWS + 1);
                 Await.until("a change made after the takeover to reach the target, which no reading of "
                                 + "the job's state can stand in for", TAKEOVER,
-                        () -> files.count(targetAddress, TABLE) > rowsAtTheTakeover,
+                        () -> files.count(targetAddress, TABLE) > rowsAtTheTakeover
+                                && files.fetch(targetAddress, TABLE, Map.of(SeedRows.ID, SEEDED_ROWS + 1))
+                                        .filter(inserted::equals).isPresent(),
                         () -> "rows at target = " + files.count(targetAddress, TABLE)
-                                + ", was " + rowsAtTheTakeover + " when the pair took over; the majority "
+                                + ", expected row " + inserted + ", was " + rowsAtTheTakeover
+                                + " when the pair took over; the majority "
                                 + "reports " + survivor.state(PIPELINE) + " and captures owned by "
                                 + survivor.captureOwnersOf(PIPELINE).values());
 

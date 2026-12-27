@@ -211,6 +211,77 @@ class SampleInstallJobControllerTest {
         }
     }
 
+    private static final String ORDERS_MYSQL = "sample_orders_mysql";
+    private static final String ORDERS_POSTGRES = "sample_orders_postgres";
+    private static final String SNAPSHOT_SAMPLE = "sample_snapshot_control";
+
+    @Test
+    void freshGuidedOrderSamplesPersistCdcModeThroughSelectedInstallation() throws Exception {
+        try (Fixture fixture = new Fixture(orderSamples(), true)) {
+            var result = fixture.finished(fixture.start(ORDERS_MYSQL, ORDERS_POSTGRES).id());
+            assertThat(result.items()).extracting(SampleInstallJobController.Item::stage)
+                    .containsExactly("READY", "READY");
+            assertThat(fixture.sources.get(ORDERS_MYSQL).mode()).isEqualTo("cdc");
+            assertThat(fixture.sources.get(ORDERS_POSTGRES).mode()).isEqualTo("cdc");
+        }
+    }
+
+    @Test
+    void nonGuidedSampleRetainsSnapshotDefaultAndReinstallPreservesExistingMode() throws Exception {
+        var provider = orderSamples();
+        try (Fixture fixture = new Fixture(provider, true)) {
+            assertThat(fixture.finished(fixture.start(SNAPSHOT_SAMPLE).id()).items())
+                    .extracting(SampleInstallJobController.Item::stage).containsExactly("READY");
+            assertThat(fixture.sources.get(SNAPSHOT_SAMPLE).mode()).isEqualTo("snapshot");
+
+            fixture.sources.create("sample-owner", new io.tapstate.control.core.SourceInput(
+                    ORDERS_MYSQL, new io.tapstate.core.model.Metadata(Map.of("sample", "true"), "Existing sample"),
+                    "mysql", provider.settingsFor(ORDERS_MYSQL), "snapshot", null, null, null, null, null));
+            assertThat(fixture.finished(fixture.start(ORDERS_MYSQL).id()).items())
+                    .extracting(SampleInstallJobController.Item::stage).containsExactly("READY");
+            assertThat(fixture.sources.get(ORDERS_MYSQL).mode()).isEqualTo("snapshot");
+        }
+    }
+
+    @Test
+    void legacyInstallAlsoPersistsCdcModeForBothNewSamples() {
+        try (Fixture fixture = new Fixture(new SampleSourceCredentialsProvider() {
+            @Override public boolean available() { return true; }
+            @Override public Credentials fetch() { return new Credentials("sample.invalid", "test-password"); }
+        }, true)) {
+            var result = new SampleSourceController(fixture.samples).install();
+            assertThat(result.added()).extracting(view -> view.id()).containsExactly(SAMPLE, OTHER);
+            assertThat(fixture.sources.get(SAMPLE).mode()).isEqualTo("cdc");
+            assertThat(fixture.sources.get(OTHER).mode()).isEqualTo("cdc");
+        }
+    }
+
+    private static SampleSourceCredentialsProvider orderSamples() {
+        return new SampleSourceCredentialsProvider() {
+            @Override public boolean available() { return true; }
+            @Override public Credentials fetch() { throw new AssertionError("legacy fetch is not selected"); }
+
+            @Override public List<Definition> catalog() {
+                return List.of(
+                        new Definition(ORDERS_MYSQL, "Orders MySQL", "Guided demo", "mysql",
+                                true, true, "orders", "order_items", null),
+                        new Definition(ORDERS_POSTGRES, "Orders PostgreSQL", "Guided demo", "postgres",
+                                true, true, "orders", "order_items", null),
+                        new Definition(SNAPSHOT_SAMPLE, "Snapshot control", "Non-guided sample", "mysql",
+                                true, false, null, null, null));
+            }
+
+            @Override public Map<String, Object> settingsFor(String id) {
+                if (ORDERS_POSTGRES.equals(id)) {
+                    return Map.of("host", "sample.invalid", "port", 5432, "database", "tapstate_demo",
+                            "schema", "demo", "user", "sample", "password", "test-password");
+                }
+                return Map.of("host", "sample.invalid", "port", 3306, "database", "tapstate_demo",
+                        "username", "sample", "password", "test-password");
+            }
+        };
+    }
+
     private static Map<String, Object> codedFailure() {
         throw new TapstateException(ControlError.MALFORMED_REQUEST,
                 Map.of("reason", "owned-password-sentinel"), null);
@@ -226,12 +297,21 @@ class SampleInstallJobControllerTest {
         private final SampleInstallJobController controller;
         private final PipelineApiTest.FakeArtifactStore store = new PipelineApiTest.FakeArtifactStore();
         private final SourceProjectionService sources;
+        private final SampleSourceService samples;
 
         private Fixture(Supplier<Map<String, Object>> settings) {
             this(settings, false);
         }
 
         private Fixture(Supplier<Map<String, Object>> settings, boolean cloud) {
+            this(new SampleSourceCredentialsProvider() {
+                @Override public boolean available() { return true; }
+                @Override public Credentials fetch() { throw new AssertionError("legacy fetch is not selected"); }
+                @Override public Map<String, Object> settingsFor(String id) { return settings.get(); }
+            }, cloud);
+        }
+
+        private Fixture(SampleSourceCredentialsProvider provider, boolean cloud) {
             Clock clock = Clock.systemUTC();
             var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), clock);
             var services = new PipelineApiTest.TestApp();
@@ -259,12 +339,7 @@ class SampleInstallJobControllerTest {
                     schemas, audit, clock, null,
                     io.tapstate.control.core.SourceConnectionResolver.forAdHocConnections())
                     : unusedProbes.schemaDiscoveryService(audit);
-            var samples = new SampleSourceService(sources, discovery, connections,
-                    catalog(), new SampleSourceCredentialsProvider() {
-                        @Override public boolean available() { return true; }
-                        @Override public Credentials fetch() { throw new AssertionError("legacy fetch is not selected"); }
-                        @Override public Map<String, Object> settingsFor(String id) { return settings.get(); }
-                    });
+            samples = new SampleSourceService(sources, discovery, connections, catalog(), provider);
             context.registerBean(SampleInstallJobController.class, () -> new SampleInstallJobController(samples));
             context.refresh();
             controller = context.getBean(SampleInstallJobController.class);

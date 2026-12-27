@@ -189,21 +189,24 @@ class AtlasPdkSourcePermissionsIT {
                     Await.until("the first runtime attempted its completed checkpoint", Duration.ofSeconds(25),
                             runtime::sawRejectedRun, () -> "waiting for first delivery");
                     Await.until("the failed run reached Cloud", Duration.ofSeconds(25),
-                            () -> runtime.productEventCount("task_run_failed") == 1, () -> "waiting for failed run");
+                            () -> runtime.productEventCount("pipeline_start_failed") + runtime.productEventCount("pipeline_run_failed") == 1, () -> "waiting for failed run");
                 }
             }
             if (mode == AtlasRuntime.Mode.CLOUD) {
                 int liveActivations = runtime.activationRequests();
                 runtime.rejectSuccessfulRuns(false);
                 try (var replacement = launchWithProductEvents(runtime, mode)) {
-                    var expected = List.of("pipeline_created", "pipeline_activated", "task_run_failed", "task_run_success");
+                    var expected = List.of("pipeline_created", "pipeline_activated", "pipeline_run_completed");
                     Await.until("replacement replays the original checkpoint key and time exactly once", TIMEOUT,
                             () -> runtime.replayedRejectedRun() && expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),
                             () -> expected.stream().map(name -> name + "=" + runtime.productEventCount(name)).toList().toString());
-                    var starts = runtime.productPayloads("task_run_start");
+                    var starts = runtime.productPayloads("pipeline_run_start");
                     assertThat(starts).as("both accepted Starts have their own attempt").hasSize(2);
-                    var first = runtime.productPayloads("task_run_failed").getFirst();
-                    var retry = runtime.productPayloads("task_run_success").getFirst();
+                    var first = java.util.stream.Stream.concat(runtime.productPayloads("pipeline_start_failed").stream(),
+                            runtime.productPayloads("pipeline_run_failed").stream()).findFirst().orElseThrow();
+                    var retry = runtime.productPayloads("pipeline_run_completed").getFirst();
+                    Await.until("the recovered attempt really started", TIMEOUT, () -> runtime.productPayloads("pipeline_start_success")
+                            .stream().anyMatch(p -> retry.get("attempt_id").equals(p.get("attempt_id"))), () -> "waiting for startup");
                     assertThat(first.get("operation_id")).isInstanceOf(String.class).isEqualTo(retry.get("operation_id"));
                     assertThat(first.get("attempt_id")).isInstanceOf(String.class).isNotEqualTo(retry.get("attempt_id"));
                     assertThat(first.get("retry_count")).isEqualTo(0L);

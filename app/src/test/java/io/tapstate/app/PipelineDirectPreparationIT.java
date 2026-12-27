@@ -4,7 +4,9 @@ import com.hazelcast.core.HazelcastInstance;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.*;
+import io.tapstate.control.core.ApplyService;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.*;
@@ -1676,6 +1678,10 @@ class PipelineDirectPreparationIT {
                 assertThat(requested.directChannels().getFirst().context()).isEqualTo(old.directChannels().getFirst().context());
                 assertThat(requested.directChannels().getFirst().sourceIdentity()).isNotEqualTo(old.directChannels().getFirst().sourceIdentity());
             }
+            if (change.equals("read-mode")) {
+                assertFirstCaptureRequiresPreparedInputs(f, old, requested);
+                return;
+            }
             var before = f.cacheSnapshot(); var mapping = f.configDatabase.getCollection("operator_generations").find().first();
             var expected = change.equals("srs") ? IoError.SRS_SOURCE_LOG_DISABLED : IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN;
             assertCode(() -> f.preparer(f.configuration,f.cache).prepare(f.scope,requested),expected);
@@ -1683,6 +1689,176 @@ class PipelineDirectPreparationIT {
             assertThat(f.configuration.pipelineStates().read("flow").orElseThrow().stateGeneration()).isOne();
         });
     }
+
+    private static void assertFirstCaptureRequiresPreparedInputs(Fixture f, PipelinePreparationInputs old,
+            PipelinePreparationInputs requested) throws Exception {
+        var execution = advanceExecution(f);
+        var before = f.cacheSnapshot();
+        var mapping = f.configDatabase.getCollection("operator_generations").find().first();
+        var checkpoint = f.cache.startCheckpoint(f.scope, ACTIVE);
+        assertThat(checkpoint.stateJson()).isEqualTo("NEW");
+        assertThat(f.pipeline().settings().startFrom()).isNull();
+        assertThat(requested.sourceHashes()).isEqualTo(old.sourceHashes());
+        assertThat(requested.selectedTables()).isEqualTo(old.selectedTables());
+        assertThat(old.directChannels()).hasSize(1);
+        assertThat(requested.directChannels()).isEmpty();
+        // Structural admission allows a route change. NEW still requires the original first capture inputs.
+        f.preparer(f.configuration, f.cache).prepare(f.scope, requested);
+        assertThat(f.cacheSnapshot()).isEqualTo(before);
+        withCaptureRun(f, execution, (fixed, config, guard, preparation, stream) -> {
+            throw new AssertionError("A refused capture must not open a reader");
+        }, run -> assertCode(() -> startCapture(f, run), IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN));
+        assertThat(f.cacheSnapshot()).isEqualTo(before);
+        assertThat(f.cache.startCheckpoint(f.scope, ACTIVE)).isEqualTo(checkpoint);
+        assertThat(f.configDatabase.getCollection("operator_generations").find().first()).isEqualTo(mapping);
+        assertThat(f.configuration.pipelineStates().read("flow").orElseThrow().stateGeneration()).isOne();
+    }
+
+    @Test void snapshotPublicationRequiresOmittingTheIncrementalStart() {
+        withFixture(f -> {
+            var publication = publicationService(f);
+            var invalid = pipeline("input", false, ReadMode.SNAPSHOT_ONLY, "latest", null);
+            var stored = f.pipeline();
+            var before = f.cacheSnapshot();
+
+            // The preparation fixture alone has no output, so publication checks composition first.
+            assertCode(() -> publication.planDraftPublication(invalid), DslError.COMPOSITION);
+            assertThatThrownBy(() -> publication.planDraftPublication(snapshotPipeline("latest")))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(DslError.MODE_MISMATCH);
+                        assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                                "field", "start_from", "path", "settings.start_from", "mode", "snapshot_only"));
+                    });
+            publication.planDraftPublication(snapshotPipeline(null));
+            assertThat(f.pipeline()).isEqualTo(stored);
+            assertThat(f.cacheSnapshot()).isEqualTo(before);
+        });
+    }
+
+    private static ApplyService publicationService(Fixture f) {
+        return new ApplyService(io.tapstate.core.catalog.TapstateCatalog::load, f.configuration.artifacts(),
+                mock(io.tapstate.control.core.AuditGate.class), f.cache.schemas(f.business(), ACTIVE),
+                io.tapstate.control.core.PlanAdvisories.none(), io.tapstate.control.core.SchemaDerivation.none());
+    }
+
+    private static PipelineResource snapshotPipeline(String start) {
+        var output = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: [{id: input, srs: false}]
+                serve:
+                  from: [orders, quiet]
+                  sync: [{id: copy, source: %s, on_full_load: clear}]
+                """.formatted(StorageBinding.defaultSourceId(StorageBinding.Mode.OP)));
+        return new PipelineResource(output.id(), null, output.sources(), null, null, output.serve(),
+                new Settings(null, null, null, null, ReadMode.SNAPSHOT_ONLY, start), null);
+    }
+
+    @Test void unchangedDirectInputsCanStartFirstCaptureFromNew() {
+        withFixture(f -> {
+            var inputs = f.inputs();
+            f.preparer(f.configuration, f.cache).prepare(f.scope, inputs);
+            var execution = advanceExecution(f);
+            assertThat(f.cache.startCheckpoint(f.scope, ACTIVE).stateJson()).isEqualTo("NEW");
+            var port = new DirectPort("original");
+            withCaptureRun(f, execution, (fixed, config, guard, preparation, stream) -> port, run -> {
+                startCapture(f, run);
+                awaitStarted(port);
+                assertThat(run.captureBindings().direct().get("input").context())
+                        .isEqualTo(inputs.directChannels().getFirst().context());
+                run.stopCapture("flow", false);
+            });
+        });
+    }
+
+    @Test void retainedSnapshotReadsBothTablesWithoutMovingTheDirectCheckpoint() {
+        withFixture(f -> {
+            var inputs = f.inputs();
+            var preparer = f.preparer(f.configuration, f.cache);
+            preparer.prepare(f.scope, inputs);
+            var execution = advanceExecution(f);
+            var context = inputs.directChannels().getFirst().context();
+            var channels = f.cache.directChannels(f.business(), ACTIVE);
+            var capture = f.capture(execution, inputs);
+            assertThat(channels.beginCapture(context, 0, 0, capture, execution)).hasValue(1);
+            channels.confirmAnchor(context, 1, "anchor", capture, execution);
+            var claims = f.cache.workloadClaims(f.business());
+            claims.release(claims.read(capture.key()).orElseThrow().claim());
+            var channel = channels.load(context);
+            assertThat(channel.cursor().sinkAckedSrcpos()).isEqualTo("anchor");
+
+            status(f, f.scope, execution, "RUNNING");
+            var checkpoint = f.cache.startCheckpoint(f.scope, ACTIVE);
+            assertThat(checkpoint.stateJson()).isEqualTo("RUNNING");
+            var generations = f.configDatabase.getCollection("operator_generations");
+            var mapping = generations.find().first();
+            var snapshot = snapshotPipeline(null);
+            publicationService(f).planDraftPublication(snapshot);
+            f.configuration.artifacts().save(snapshot);
+            var requested = f.inputs();
+            assertThat(requested.selectedTables()).isEqualTo(inputs.selectedTables());
+            assertThat(requested.directChannels()).isEmpty();
+            preparer.prepare(f.scope, requested);
+            f.cache.verifyRetainedTableSelection(f.scope, requested, ReadMode.SNAPSHOT_ONLY, false, ACTIVE);
+            preparer.verifyRetainedSources(f.scope, requested, ReadMode.SNAPSHOT_ONLY);
+            assertThat(f.cache.startCheckpoint(f.scope, ACTIVE)).isEqualTo(checkpoint);
+            assertThat(channels.load(context)).isEqualTo(channel);
+            // Saving the new output and starting its capture each advance the note fence once.
+            var saved = new Document(mapping).append("noteWriteFence", mapping.getLong("noteWriteFence") + 1);
+            assertThat(generations.find().first()).isEqualTo(saved);
+
+            withCaptureRun(f, execution, (fixed, config, guard, preparation, stream) -> new NativeBoundedPort(guard), run -> {
+                startCapture(f, run);
+                awaitLoadedCounts(run);
+                var binding = run.captureBindings().snapshots().get("input");
+                assertThat(binding.epoch()).isOne();
+                assertThat(binding.tables()).containsExactlyInAnyOrder("orders", "quiet");
+                var tables = run.snapshotProgress("flow").byTable();
+                assertThat(tables.get("orders").rowsDone()).isOne();
+                assertThat(tables.get("quiet").rowsDone()).isZero();
+                run.stopCapture("flow", false);
+            });
+            assertThat(channels.load(context)).isEqualTo(channel);
+            assertThat(f.cache.startCheckpoint(f.scope, ACTIVE)).isEqualTo(checkpoint);
+            assertThat(generations.find().first()).isEqualTo(
+                    new Document(saved).append("noteWriteFence", saved.getLong("noteWriteFence") + 1));
+            assertThat(f.configuration.pipelineStates().read("flow").orElseThrow().stateGeneration()).isOne();
+        });
+    }
+
+    private static WorkloadClaimFence advanceExecution(Fixture f) {
+        var claims = f.cache.workloadClaims(f.business());
+        var initial = claims.readPipeline(f.scope).orElseThrow().claim();
+        return WorkloadClaimFence.from(claims.advanceExecution(initial, 1, Set.of(OWNER.nodeId())).orElseThrow());
+    }
+
+    private static void startCapture(Fixture f, PipelineCaptureCoordinator run) {
+        var models = SourceModelSnapshot.capture("flow", List.of(f.source()), f.cache.schemas(f.business(), ACTIVE));
+        run.startCapture("flow", ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()), models);
+    }
+
+    @FunctionalInterface private interface CaptureScenario {
+        void run(PipelineCaptureCoordinator run) throws Exception;
+    }
+
+    private static void withCaptureRun(Fixture f, WorkloadClaimFence execution,
+            ScopedPipelineCaptureCoordinator.Ports ports, CaptureScenario scenario) throws Exception {
+        var claims = f.cache.workloadClaims(f.business());
+        var stores = new ScopedPipelineCaptureCoordinator.Stores(f.business(), f.cache, f.cache,
+                f.configuration.capturePreparations(), f.cache.capturePreparations(f.business(), ACTIVE),
+                f.configuration.requiredNotes());
+        try (var authorization = ExecutionAuthorization.scoped(f.business(), claims, Duration.ofSeconds(2),
+                     System::nanoTime, () -> true);
+             var runtime = new NativeSrsCaptureRunUnit(f.business(), f.cache.srs(f.business(), ACTIVE), mock(HazelcastInstance.class));
+             var coordinator = new ScopedPipelineCaptureCoordinator(stores,
+                     new ScopedPipelineCaptureCoordinator.Execution(() -> Optional.of(f.node), authorization,
+                             cacheOwnership(f, OWNER), Duration.ofSeconds(10), ACTIVE, CLOCK),
+                     runtime, new SnapshotBuffer(8), fixtureProvisioner(), ports)) {
+            scenario.run(coordinator.forRun(f.scope, execution, new ExecutionFence(f.scope, execution)));
+        }
+    }
+
     @Test void enabledSharedRouteForTheSameSourcePassesRetainedPreparationWithoutChangingIt() {
         withFixture(f -> {
             f.enableSharedSource();
@@ -1829,10 +2005,37 @@ class PipelineDirectPreparationIT {
     @ParameterizedTest @ValueSource(strings={"not-an-instant","+1000000000-12-31T23:59:59.999999999Z","at:2026-10-19T00:00:00Z"})
     void invalidStartsCannotSpendTheIrreversibleConfigurationGrant(String start) {
         withFixture(f -> {
-            f.configuration.artifacts().save(pipeline("input",false,ReadMode.CDC_ONLY,start,null)); var before = f.cacheSnapshot();
-            assertCode(() -> f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs()),IoError.DOCUMENT_INVALID);
-            assertThat(f.configuration.preparations().read("flow").orElseThrow().phase()).isEqualTo(PipelinePreparation.Phase.UNASSIGNED);
-            assertThat(f.cacheSnapshot()).isEqualTo(before);
+            var valid = f.pipeline();
+            var stored = rawPipeline(f);
+            long version = f.version();
+            var before = rawCache(f);
+            assertStartError(() -> f.configuration.artifacts().save(
+                    pipeline("input",false,ReadMode.CDC_ONLY,start,null)),IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.pipeline()).isEqualTo(valid);
+            assertThat(rawPipeline(f)).isEqualTo(stored);
+            assertThat(f.version()).isEqualTo(version);
+            assertUnassigned(f);
+            assertThat(rawCache(f)).isEqualTo(before);
+
+            var source = f.source();
+            var sources = Map.of(source.id(),source);
+            var models = SourceModelSnapshot.capture(f.scope.pipelineId(),sources.values(),f.cache.schemas(f.business(),ACTIVE));
+            var transientPipeline = pipeline("input",false,ReadMode.CDC_ONLY,start,null);
+            assertStartError(() -> models.preparationInputs(f.scope,transientPipeline,transientPipeline,sources),IoError.DOCUMENT_INVALID);
+            assertThat(f.pipeline()).isEqualTo(valid);
+            assertUnassigned(f);
+            assertThat(rawCache(f)).isEqualTo(before);
+        });
+    }
+    @ParameterizedTest @ValueSource(strings={"latest","2026-10-19T00:00:00Z"})
+    void validStartsCompleteOriginalPreparation(String start) {
+        withFixture(f -> {
+            f.configuration.artifacts().save(pipeline("input",false,ReadMode.CDC_ONLY,start,null));
+            assertUnassigned(f);
+            var inputs = f.inputs();
+            assertThat(inputs.directChannels()).hasSize(1);
+            assertThat(f.preparer(f.configuration,f.cache).prepare(f.scope,inputs).phase()).isEqualTo(PipelinePreparation.Phase.COMPLETE);
+            assertThat(f.configuration.preparations().read("flow").orElseThrow().phase()).isEqualTo(PipelinePreparation.Phase.COMPLETE);
         });
     }
     @ParameterizedTest @ValueSource(strings={"capture","channel","missing-direct","selection"})
@@ -2001,6 +2204,40 @@ class PipelineDirectPreparationIT {
                 out.put(table,cacheDatabase.getCollection(table).find().sort(new Document("_id",1)).into(new ArrayList<>()));
             return out;
         }
+    }
+    private static String rawPipeline(Fixture f) {
+        var row = SystemCollections.PIPELINES.on(f.configDatabase).withDocumentClass(org.bson.RawBsonDocument.class)
+                .find(new Document("_id","flow")).first();
+        assertThat(row).isNotNull();
+        var buffer = row.getByteBuffer().asNIO();
+        var bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        return java.util.HexFormat.of().formatHex(bytes);
+    }
+    private static void assertStartError(org.assertj.core.api.ThrowableAssert.ThrowingCallable action,IoError expected) {
+        assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class,failure -> {
+            assertThat(failure.code()).isEqualTo(expected);
+            assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(Map.of("id","flow","field","settings.start_from"));
+            assertThat(failure.getCause()).isNull();
+        });
+    }
+    private static void assertUnassigned(Fixture f) {
+        assertThat(f.configuration.preparations().read("flow").orElseThrow().phase()).isEqualTo(PipelinePreparation.Phase.UNASSIGNED);
+    }
+    private static Map<String,List<String>> rawCache(Fixture f) {
+        var snapshot = new TreeMap<String,List<String>>();
+        for (String collection : f.cacheSnapshot().keySet()) {
+            var rows = f.cacheDatabase.getCollection(collection,org.bson.RawBsonDocument.class)
+                    .find().sort(new Document("_id",1)).into(new ArrayList<>());
+            snapshot.put(collection,rows.stream().map(row -> {
+                var buffer = row.getByteBuffer().asNIO();
+                var bytes = new byte[buffer.remaining()];
+                buffer.get(bytes);
+                return java.util.HexFormat.of().formatHex(bytes);
+            }).toList());
+        }
+        assertThat(snapshot.get("workload_claims")).isNotEmpty();
+        return snapshot;
     }
     @FunctionalInterface private interface Scenario { void run(Fixture fixture) throws Exception; }
 }

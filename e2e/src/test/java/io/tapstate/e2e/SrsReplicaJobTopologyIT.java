@@ -7,6 +7,7 @@ import com.hazelcast.jet.Job;
 import com.hazelcast.jet.core.JobStatus;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnection;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.spi.store.SrsReplicaSettingsStore.Identity;
@@ -90,6 +91,8 @@ class SrsReplicaJobTopologyIT {
                 var independent = controls.find(items).first();
                 assertThat(original).containsEntry("formatVersion", 2);
                 assertThat(original.getString("homeJob")).isEqualTo(independent.getString("homeJob"));
+                assertIdleControlReads(cache.getDatabase(storage.cacheDatabase()), control.clusterMembers().getFirst().bootId(),
+                        List.of(original.get("_id", Document.class), independent.get("_id", Document.class)));
                 var details = control.srsDetails(SOURCE, "/replicas/orders?capture=" + capture);
                 var rebuild = control.sourceResponse("POST", "/api/sources/" + SOURCE + "/srs/replicas/orders/rebuild?capture=" + capture,
                         Map.of("expectedKeyVersion", details.get("keyVersion"), "expectedGeneration", details.get("generation"),
@@ -156,6 +159,33 @@ class SrsReplicaJobTopologyIT {
             }
         }
     }
+
+    private static void assertIdleControlReads(com.mongodb.client.MongoDatabase cache, String bootId, List<Document> ids) {
+        // The idle vertices perform transactional point reads. Reconciliation uses a batch filter.
+        var filter = new Document("appName", MongoConnection.processTag(bootId))
+                .append("command.find", SystemCollections.SRS_REPLICA_CONTROL.collectionName())
+                .append("command.autocommit", false).append("command.filter._id", new Document("$in", ids));
+        var profile = cache.getCollection("system.profile");
+        cache.runCommand(new Document("profile", 1).append("filter", filter));
+        try {
+            var start = Await.answered("the first idle control read", WAIT,
+                    () -> java.util.Optional.ofNullable(profile.find(filter).first())).getDate("ts");
+            var window = Duration.ofSeconds(4);
+            var end = java.util.Date.from(start.toInstant().plus(window));
+            var sample = new Document(filter).append("ts", new Document("$gte", start).append("$lt", end));
+            Await.until("two authority checks per ready table and a read past the sample window", WAIT,
+                    () -> ids.stream().allMatch(id -> profile.countDocuments(new Document(filter)
+                            .append("command.filter._id", id).append("ts", new Document("$gte", start))) >= 2)
+                            && profile.countDocuments(new Document(filter).append("ts", new Document("$gte", end))) > 0,
+                    () -> "replica control reads: " + profile.countDocuments(sample));
+            long reads = profile.countDocuments(sample);
+            assertThat((double) reads / window.toSeconds()).as("idle replica control reads per second for two ready tables")
+                    .isPositive().isLessThanOrEqualTo(10);
+        } finally {
+            cache.runCommand(new Document("profile", 0).append("filter", "unset"));
+        }
+    }
+
     private static List<Long> replicaJobs(PreparedNativeStore storage) {
         return Hazelcast.getAllHazelcastInstances().stream()
                 .filter(member -> storage.clusterId().equals(member.getConfig().getClusterName()))

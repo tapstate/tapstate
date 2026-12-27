@@ -11,6 +11,7 @@ import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.CaptureError;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.testsupport.DockerGate;
@@ -369,8 +370,7 @@ class IndependentCdcRecoveryIT {
         control.discoverSchema(ROOT_SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", fixture.source().toString()));
         control.lifecycle(ROOT_PIPELINE, LifecycleVerb.START);
         awaitState(control, ROOT_PIPELINE, PipelineState.RUNNING);
-        Await.until("the direct capture to start", TIMEOUT,
-                () -> activeStreams(CdcRecoveryFixture.streams(fixture.source())) == 1, () -> streamText(fixture));
+        awaitDirectStreams(fixture, Map.of(ROOT_PIPELINE, ROOT_SOURCE));
     }
 
     private static long receiptPosition(Fixture fixture) {
@@ -398,8 +398,9 @@ class IndependentCdcRecoveryIT {
                         : launch(fixture, List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"))) {
             MongoDatabase database = database(reader, fixture.storage().cacheUri());
             ControlPlane control = start(server, fixture, readMode, false, true);
+            var streams = awaitDirectStreams(fixture, Map.of(ROOT_PIPELINE, ROOT_SOURCE, MAIL_PIPELINE, MAIL_SOURCE));
             CdcRecoveryFixture.change(fixture.source(), 1, ROOT, "1", "Low", "Low");
-            awaitSourceBatch(fixture, 1, 2);
+            streams.awaitBatch(1);
             awaitPriority(control, fixture, fixture.rootTarget(), ROOT, "1", "Low");
             awaitPriority(control, fixture, fixture.mailTarget(), ROOT, "1", "Low");
             CdcRecoveryFixture.change(fixture.source(), 2, ROOT, "2", "", "baseline");
@@ -409,10 +410,15 @@ class IndependentCdcRecoveryIT {
                     () -> sourceSequence(directConsumer(fixture, database, ROOT_PIPELINE, ROOT_SOURCE)) >= 1
                             && sourceSequence(directConsumer(fixture, database, MAIL_PIPELINE, MAIL_SOURCE)) >= 1,
                     () -> consumersText(fixture, database));
-            assertThat(directConsumer(fixture, database, ROOT_PIPELINE, ROOT_SOURCE).get("_id", Document.class).getString("channelId"))
+            var root = directConsumer(fixture, database, ROOT_PIPELINE, ROOT_SOURCE);
+            var mail = directConsumer(fixture, database, MAIL_PIPELINE, MAIL_SOURCE);
+            assertThat(root.get("_id", Document.class).getString("channelId"))
                     .as("identical physical-source configuration must not mix independent channel recovery records")
-                    .isNotEqualTo(directConsumer(fixture, database, MAIL_PIPELINE, MAIL_SOURCE).get("_id", Document.class).getString("channelId"));
-            assertThat(activeStreams(CdcRecoveryFixture.streams(fixture.source()))).isEqualTo(2);
+                    .isNotEqualTo(mail.get("_id", Document.class).getString("channelId"));
+            assertThat(streams.owners()).containsExactlyInAnyOrder(directOwner(root), directOwner(mail));
+            System.out.println("Direct baseline " + readMode + " (stop evidence=" + retainStopEvidence + "): "
+                    + channelText(root) + ", " + channelText(mail) + ", streams=" + streamText(fixture));
+            streams.assertActive();
 
             hold(fixture);
             CdcRecoveryFixture.change(fixture.source(), 3, ROOT, "1", "Low", "High");
@@ -433,7 +439,7 @@ class IndependentCdcRecoveryIT {
                     CdcRecoveryFixture.change(fixture.source(), sequence, ROOT,
                             Integer.toString(sequence), "", "held");
                 }
-                awaitSourceBatch(fixture, 20, 2);
+                streams.awaitBatch(20);
                 Await.until("three independent target calls to enter the unchanged hold", TIMEOUT,
                         () -> CdcRecoveryFixture.heldWrites(fixture.signals()) >= 3,
                         () -> "held writes=" + CdcRecoveryFixture.heldWrites(fixture.signals())
@@ -454,9 +460,11 @@ class IndependentCdcRecoveryIT {
             awaitPriority(control, fixture, fixture.rootTarget(), ROOT, "3", "later");
             Await.until("the held channel to reopen before its unconfirmed High", TIMEOUT,
                     () -> newStreams(fixture, beforeRestart).stream().anyMatch(path -> {
-                        String[] start = firstLine(path).split(" ");
-                        return start.length >= 2 && Long.parseLong(start[1]) < 3;
+                        var lines = CdcRecoveryFixture.lines(path);
+                        return active(lines) && lines.contains("OWNER " + directOwner(root))
+                                && Long.parseLong(lines.getFirst().split(" ")[1]) < 3;
                     }), () -> streamText(fixture));
+            streams.assertActive();
             assertThat(Await.answered("the restarted Direct execution's first observation", TIMEOUT,
                     () -> control.errorCount(ROOT_PIPELINE))).isZero();
         } finally {
@@ -792,12 +800,13 @@ class IndependentCdcRecoveryIT {
         }
         awaitState(control, ROOT_PIPELINE, PipelineState.RUNNING);
         awaitState(control, MAIL_PIPELINE, PipelineState.RUNNING);
-        int expectedStreams = srs ? 1 : 2;
-        Await.until("the selected source streams to open", TIMEOUT,
-                () -> activeStreams(CdcRecoveryFixture.streams(fixture.source())) == expectedStreams
-                        && (secondReadsRoot || CdcRecoveryFixture.streams(fixture.source()).stream()
-                                .anyMatch(path -> firstLine(path).contains(MAIL))),
-                () -> streamText(fixture));
+        if (srs) {
+            Await.until("the shared source stream to open", TIMEOUT,
+                    () -> activeStreams(CdcRecoveryFixture.streams(fixture.source())) == 1
+                            && (secondReadsRoot || CdcRecoveryFixture.streams(fixture.source()).stream()
+                                    .anyMatch(path -> firstLine(path).contains(MAIL))),
+                    () -> streamText(fixture));
+        }
         return control;
     }
 
@@ -961,9 +970,96 @@ class IndependentCdcRecoveryIT {
                 () -> streamText(fixture));
     }
 
+    private static String channelText(Document channel) {
+        var key = channel.get("_id", Document.class);
+        var window = channel.get("current", Document.class);
+        var execution = window.get("pipelineFence", Document.class);
+        return directOwner(channel) + " execution=" + execution.getLong("executionGeneration")
+                + " boot=" + execution.getString("ownerBootId") + " channel=" + key.getString("channelId")
+                + " capture=" + key.getString("captureId") + " epoch=" + window.getLong("epoch");
+    }
+
+    private static String directOwner(Document channel) {
+        var scope = channel.get("_id", Document.class).get("scope", Document.class);
+        return scope.getString("pipelineId") + "@" + scope.getLong("stateGeneration");
+    }
+
+    private static DirectStreams awaitDirectStreams(Fixture fixture, Map<String, String> sources) {
+        // Each pipeline has one Direct source. Its state generation must match the connector drive.
+        var owners = new java.util.ArrayList<String>();
+        sources.forEach((pipeline, source) -> {
+            var channel = Await.answered("the Direct channel for " + pipeline, TIMEOUT,
+                    () -> java.util.Optional.ofNullable(fixture.srs().directChannel(pipeline, source)));
+            owners.add(directOwner(channel));
+        });
+        String chain = SourceCaptureIdentity.pipelineShared(E2eConnectorJar.CONNECTOR_ID,
+                Map.of("uri", fixture.source().toString()), null, Map.of());
+        var streams = new DirectStreams(fixture.source(), "srs-" + SourceCaptureIdentity.sharedCapture(chain), owners);
+        Await.until("the Direct readers for " + owners, TIMEOUT, streams::ready, () -> streamText(fixture));
+        return streams;
+    }
+
+    record DirectStreams(Path source, String sourceLog, List<String> owners) {
+        DirectStreams {
+            owners = owners.stream().sorted().toList();
+        }
+
+        boolean ready() {
+            return activeOwners(activeReaders()).equals(owners);
+        }
+
+        void assertActive() {
+            assertThat(activeOwners(activeReaders())).as("active Direct readers in %s", source)
+                    .containsExactlyElementsOf(owners);
+        }
+
+        boolean delivered(long through) {
+            var readers = activeReaders();
+            return activeOwners(readers).equals(owners)
+                    && readers.stream().allMatch(reader -> reader.delivered(through));
+        }
+
+        void awaitBatch(long through) {
+            Await.until("both Direct readers to hand over batch " + through, TIMEOUT,
+                    () -> delivered(through), () -> "expected " + owners + ", streams=" + streamText(source));
+        }
+
+        private record Reader(String owner, List<String> lines) {
+            boolean delivered(long through) {
+                return lines.stream().anyMatch(line -> line.startsWith("BATCH ")
+                        && Long.parseLong(line.split(" ")[2]) == through);
+            }
+        }
+
+        private static List<String> activeOwners(List<Reader> readers) {
+            return readers.stream().map(Reader::owner).sorted().toList();
+        }
+
+        private List<Reader> activeReaders() {
+            var readers = new java.util.ArrayList<Reader>();
+            boolean skippedSourceLog = false;
+            for (Path file : CdcRecoveryFixture.streams(source)) {
+                var lines = CdcRecoveryFixture.lines(file);
+                if (!active(lines)) continue;
+                String owner = lines.stream().filter(line -> line.startsWith("OWNER ")).map(line -> line.substring(6))
+                        .findFirst().orElseThrow(() -> new AssertionError("unattributed stream " + file + ": " + lines));
+                // A saved CDC source can mine its own log. Keep every duplicate and unexpected reader.
+                if (!skippedSourceLog && sourceLog.equals(owner)) {
+                    skippedSourceLog = true;
+                    continue;
+                }
+                readers.add(new Reader(owner, lines));
+            }
+            return readers;
+        }
+    }
+
+    private static boolean active(List<String> lines) {
+        return !lines.isEmpty() && lines.stream().noneMatch(line -> line.startsWith("END "));
+    }
+
     private static long activeStreams(List<Path> streams) {
-        return streams.stream().filter(path -> !CdcRecoveryFixture.lines(path).isEmpty()
-                && CdcRecoveryFixture.lines(path).stream().noneMatch(line -> line.startsWith("END "))).count();
+        return streams.stream().map(CdcRecoveryFixture::lines).filter(IndependentCdcRecoveryIT::active).count();
     }
 
     private static String firstLine(Path stream) {
@@ -975,7 +1071,11 @@ class IndependentCdcRecoveryIT {
     }
 
     private static String streamText(Fixture fixture) {
-        return CdcRecoveryFixture.streams(fixture.source()).stream()
+        return streamText(fixture.source());
+    }
+
+    private static String streamText(Path source) {
+        return CdcRecoveryFixture.streams(source).stream()
                 .map(path -> path.getFileName() + ":" + CdcRecoveryFixture.lines(path)).toList().toString();
     }
 
