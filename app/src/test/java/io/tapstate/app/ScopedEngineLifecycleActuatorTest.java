@@ -1783,7 +1783,7 @@ class ScopedEngineLifecycleActuatorTest {
         when(consumers.retainsUnpublishedSnapshot(member, "capture", claim(2))).thenReturn(pinned);
         when(consumers.detach(context, 1, claim(2))).thenReturn(Optional.of(member));
         doAnswer(call -> {
-            executions.joinedReplacement(SCOPE, 1, "capture", existing ? member : null, member);
+            executions.joinedShared(SCOPE, 1, "capture", existing ? member : null, member);
             throw new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"));
         }).when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
         when(engine.captureRun("p")).thenReturn(Optional.empty());

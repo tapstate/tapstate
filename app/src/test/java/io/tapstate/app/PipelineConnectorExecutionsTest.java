@@ -142,14 +142,37 @@ class PipelineConnectorExecutionsTest {
         var prepared = state(1, List.of(), new Handoff(2, Phase.PREPARED, sink, List.of()));
         var published = state(2, sink, new Handoff(2, Phase.PUBLISHED, sink, List.of()));
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(published), Optional.of(prepared));
-        f.executions.joinedReplacement(SCOPE, 2, "capture", null, candidate);
-        f.executions.joinedReplacement(SCOPE, 2, "capture", null, other);
+        f.executions.joinedShared(SCOPE, 2, "capture", null, candidate);
+        f.executions.joinedShared(SCOPE, 2, "capture", null, other);
         f.executions.abandon(START, CLAIM, ACTIVE);
         verify(f.consumers, never()).detach(any(), anyLong(), any());
         f.executions.abandon(START, CLAIM, ACTIVE);
         verify(f.consumers).detach(candidate.context(), candidate.revision(), CLAIM);
         verify(f.consumers, never()).detach(eq(other.context()), anyLong(), any());
         verify(f.bindings).abort(SCOPE, 2);
+    }
+
+    @Test
+    void retryWithAnExistingSinkRetainsItsRosterAndRollsBackOnlyTheNewSource() {
+        var f = new Fixture();
+        var sink = privateBinding(TARGET, OLD_HASH);
+        var partial = state(1, List.of(sink), null);
+        when(f.intents.load(SCOPE.pipelineId())).thenReturn(Optional.of(START));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(partial));
+        var selection = f.executions.selection(SCOPE, ACTIVE);
+        assertThat(selection.current()).containsExactly(sink);
+        assertThat(selection.intentRevision()).isEqualTo(START.intentRevision());
+        assertThat(selection.prepared()).isTrue();
+        var candidate = f.member(CHAIN);
+        f.executions.joinedShared(SCOPE, START.intentRevision(), "capture", null, candidate);
+        f.executions.prepare(START, List.of(TARGET), CLAIM, ACTIVE);
+        var next = new SrsConsumerMembership(candidate.context(), candidate.revision() + 1, false, candidate.tables(), CLAIM);
+        when(f.consumers.find(candidate.context().key())).thenReturn(Optional.of(next));
+        when(f.consumers.detach(next.context(), next.revision(), CLAIM)).thenReturn(Optional.of(next));
+        f.executions.joinedShared(SCOPE, START.intentRevision(), "capture", candidate, next);
+        f.executions.abandon(START, CLAIM, ACTIVE);
+        verify(f.consumers).detach(next.context(), next.revision(), CLAIM);
+        verify(f.bindings, never()).abort(any(), anyLong());
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -171,10 +194,10 @@ class PipelineConnectorExecutionsTest {
         when(f.capture.read(replacement.scope(), capture)).thenReturn(Optional.of(replacement));
         f.publishedReplacement(SOURCE.id(), replacement);
         var fresh = f.consumers.forPipeline(SCOPE).getFirst();
-        f.executions.joinedReplacement(SCOPE, 1, capture, null, fresh);
+        f.executions.joinedShared(SCOPE, 1, capture, null, fresh);
         f.executions.prepare(first, List.of(), CLAIM, ACTIVE);
         var pinned = f.member("second", "srs-recovery-pinned");
-        f.executions.joinedReplacement(SCOPE, 1, "second", null, pinned);
+        f.executions.joinedShared(SCOPE, 1, "second", null, pinned);
         when(f.consumers.retainsUnpublishedSnapshot(pinned, "second", CLAIM)).thenReturn(true);
         switch (outcome) {
             case "stop" -> f.executions.stopped(STOPPED, CLAIM, ACTIVE);
@@ -206,9 +229,9 @@ class PipelineConnectorExecutionsTest {
         var existing = f.member("other", "srs-recovery-original");
         var pending = new Handoff(2, Phase.PREPARED, List.of(privateBinding(TARGET, OLD_HASH)), List.of());
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(), pending)));
-        f.executions.joinedReplacement(SCOPE, 2, "first", null, fresh);
-        f.executions.joinedReplacement(SCOPE, 2, "second", null, pinned);
-        f.executions.joinedReplacement(SCOPE, 2, "third", existing, existing);
+        f.executions.joinedShared(SCOPE, 2, "first", null, fresh);
+        f.executions.joinedShared(SCOPE, 2, "second", null, pinned);
+        f.executions.joinedShared(SCOPE, 2, "third", existing, existing);
         when(f.consumers.retainsUnpublishedSnapshot(pinned, "second", CLAIM)).thenReturn(true);
         f.executions.stopped(START, CLAIM, ACTIVE);
         verify(f.consumers, never()).detach(any(), anyLong(), any());
@@ -228,11 +251,11 @@ class PipelineConnectorExecutionsTest {
         var previous = new PipelineIntentScope("cluster", 1, "cache", "flow", 6);
         var old = new SrsConsumerMembership(new SrsConsumerContext(member.context().key(), 6),
                 1, false, member.tables(), CLAIM);
-        f.executions.joinedReplacement(previous, 2, "first", null, old);
+        f.executions.joinedShared(previous, 2, "first", null, old);
         var pending = new Handoff(2, Phase.PREPARED, List.of(privateBinding(TARGET, OLD_HASH)), List.of());
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(), pending)));
         f.executions.prepare(START, List.of(), CLAIM, ACTIVE);
-        f.executions.joinedReplacement(SCOPE, 2, "first", member, member);
+        f.executions.joinedShared(SCOPE, 2, "first", member, member);
         f.executions.abandon(START, CLAIM, ACTIVE);
         verify(f.consumers, never()).detach(any(), anyLong(), any());
         verify(f.bindings).abort(SCOPE, 2);
@@ -800,7 +823,8 @@ class PipelineConnectorExecutionsTest {
                 .isInstanceOfSatisfying(TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
         when(f.connectors.resolve(CONNECTOR)).thenReturn(previous);
-        f.executions.prepare(START, List.of(reader), CLAIM, ACTIVE);
+        assertThat(f.executions.prepare(START, List.of(reader), CLAIM, ACTIVE))
+                .containsEntry(reader.id(), shared(reader.subscription(), CHAIN, OLD_HASH));
         verify(f.bindings, never()).prepare(any(), any());
         verify(f.connectors, never()).retain(any());
     }
@@ -1167,6 +1191,12 @@ class PipelineConnectorExecutionsTest {
         assertThatThrownBy(() -> f.executions.prepare(START, List.of(edited), CLAIM, ACTIVE))
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        f.executions.abandon(START, CLAIM, ACTIVE);
+        verify(f.bindings).abort(SCOPE, START.intentRevision());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(old), null)));
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(edited), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
         verify(f.bindings, never()).prepare(any(), any());
     }
 
@@ -1300,7 +1330,7 @@ class PipelineConnectorExecutionsTest {
                 ACTIVE, new PipelineConnectorExecutions(f.intents, f.capture, f.notes, f.srs, f.connectors,
                         ignored -> false, Duration.ofSeconds(30)));
         var current = f.consumers.forPipeline(SCOPE).getFirst();
-        f.executions.joinedReplacement(SCOPE, 2, capture, null, current);
+        f.executions.joinedShared(SCOPE, 2, capture, null, current);
         assertThat(usage.forPipeline(pipeline.id())).extracting(version -> version.purpose()).containsExactly(PipelineNode.Purpose.SYNC);
         assertThat(usage.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isZero();
         assertThat(peer.forPipeline(pipeline.id())).extracting(version -> version.purpose()).containsExactly(PipelineNode.Purpose.SYNC);
@@ -1312,7 +1342,7 @@ class PipelineConnectorExecutionsTest {
         assertThat(peer.forPipeline(pipeline.id())).extracting(version -> version.purpose()).containsExactly(PipelineNode.Purpose.SYNC);
         assertThat(peer.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isZero();
         f.publishedReplacement(node.id(), recovery);
-        f.executions.joinedReplacement(SCOPE, 2, capture, null, current);
+        f.executions.joinedShared(SCOPE, 2, capture, null, current);
         var committed = state(2, List.of(sink), new Handoff(2, Phase.PUBLISHED, List.of(sink), List.of(sink)));
         when(f.bindings.publish(START)).thenReturn(committed);
         f.executions.publish(START, List.of(node), CLAIM, ACTIVE);

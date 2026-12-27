@@ -505,6 +505,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         private final ExecutionFence original;
         private final AtomicReference<io.tapstate.core.common.FailureFact> openingFailure = new AtomicReference<>();
         private final RetainedStart retained;
+        private Map<String, ConnectorRunBindings.Binding> retryBindings = Map.of();
+        @Override public void retryBindings(Map<String, ConnectorRunBindings.Binding> admitted) {
+            retryBindings = admitted;
+        }
         Run(PipelineIntentScope commandScope,WorkloadClaimFence command,ExecutionFence original,RetainedStart retained) {
             this.commandScope=commandScope; this.command=command; this.original=original;
             this.retained=retained;
@@ -764,6 +768,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         ? ReadMode.SNAPSHOT_AND_CDC
                         : pipeline.settings().readMode();
         var session = new Session(run.original, inputs.preparation(), execution.clock().instant(), mode, run.openingFailure);
+        session.retryBindings = run.retryBindings;
         if (replicas != null && mode == ReadMode.SNAPSHOT_AND_CDC) session.nestChildren = List.copyOf(children);
         session.replaysKeyedCopies = replayableKeyedCopy(pipeline);
         if (connectorExecutions != null)
@@ -963,6 +968,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private boolean isFreshSharedCapture(Session session, CaptureInputs inputs, WorkloadClaimFence node,
             SourceRef reference, SourceResource source) {
         var binding = session.selection.binding(reference.binding(), PipelineNode.Purpose.CAPTURE);
+        if (binding == null) binding = session.retryBindings.get(reference.binding());
         var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
         if (previous != null && (binding == null || previous.chainId() == null
                 || previous.chainId().equals(binding.chainId()))) return false;
@@ -1021,6 +1027,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             throw new TapstateException(IoError.SRS_SOURCE_LOG_DISABLED,
                     Map.of("pipeline", session.original.pipelineId(), "source", definition.id()), null);
         var binding = session.selection.binding(reference.binding(), PipelineNode.Purpose.CAPTURE);
+        if (binding == null && shared) binding = session.retryBindings.get(reference.binding());
         if (binding == null && shared && connectorExecutions != null && stores.recoveryPinned().test(session.original.scope())) {
             var selectedSource = selected.orElseThrow();
             binding = connectorExecutions.recoveryBinding(session.original.scope(),
@@ -1220,7 +1227,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var sourceIdentity = source.identity == null ? null : source.identity.identity();
         Optional<SrsConsumerMembership> attached;
         boolean provisional = session.selection.intentRevision() > 0
-                && source.prepared.replacement() && source.artifact == null && !session.changedRoutes.contains(source.id);
+                && (source.prepared.replacement() && source.artifact == null || session.retryBindings.containsKey(source.id))
+                && !session.changedRoutes.contains(source.id);
         if (source.legacyMember != null) {
             // A committed direct handoff has already advanced this member and its cursor.
             var member = session.changedRoutes.contains(source.id)
@@ -1233,8 +1241,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     ? consumers.find(key).filter(member::equals)
                     : consumers.attach(context, member.revision(), tables, fence, sourceIdentity);
             var relation = resumed.orElseThrow(ScopedPipelineCaptureCoordinator::refused);
-            if (provisional && session.selection.prepared()) connectorExecutions.joinedReplacement(session.original.scope(),
-                    session.selection.intentRevision(), source.prepared.captureId(), member, relation);
+            // A wait can turn the command's first join into a retained reader. Only an exact
+            // predecessor recorded by this process can renew the rollback proof.
+            if (session.selection.prepared() && !session.changedRoutes.contains(source.id))
+                connectorExecutions.joinedShared(session.original.scope(), session.selection.intentRevision(),
+                        source.prepared.captureId(), member, relation);
             source.consumer = SrsConsumerRun.of(session.original.scope(), relation);
             return;
         }
@@ -1261,7 +1272,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     && (sourceIdentity == null || member.sourceIdentity() != null))
                     .or(() -> consumers.attach(context, held.map(SrsConsumerMembership::revision).orElse(0L), tables, fence, sourceIdentity));
             if (provisional && session.selection.prepared() && attached.isPresent())
-                connectorExecutions.joinedReplacement(session.original.scope(), session.selection.intentRevision(),
+                connectorExecutions.joinedShared(session.original.scope(), session.selection.intentRevision(),
                         source.prepared.captureId(), held.orElse(null), attached.orElseThrow());
         }
         var relation = attached.orElseThrow(ScopedPipelineCaptureCoordinator::refused);
@@ -2545,6 +2556,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         boolean starting = true;
         boolean waitingForNestReplicas;
         boolean stopping;
+        Map<String, ConnectorRunBindings.Binding> retryBindings = Map.of();
         PipelineConnectorExecutions.Selection selection = PipelineConnectorExecutions.Selection.EMPTY;
         boolean replaysKeyedCopies;
         final AtomicReference<io.tapstate.core.common.FailureFact> openingFailure;

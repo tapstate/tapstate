@@ -2636,7 +2636,8 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"local", "conflict", "timeout", "fresh-local", "fresh-conflict", "fresh-timeout", "fresh-published", "cancel-timeout", "generation-timeout"})
+    @ValueSource(strings = {"local", "conflict", "timeout", "fresh-local", "fresh-conflict", "fresh-timeout", "fresh-published",
+            "retry-local", "retry-conflict", "retry-timeout", "cancel-timeout", "generation-timeout"})
     void aPreparedReaderWaitsForTheRemoteOriginBeforeRequestingReplicas(String outcome) {
         boolean local = outcome.endsWith("local");
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
@@ -2658,7 +2659,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             when(f.notes.originIfPresent(notes)).thenReturn(Optional.empty());
             var executions = mock(PipelineConnectorExecutions.class);
             when(executions.selection(eq(SCOPE), any())).thenReturn(
-                    new PipelineConnectorExecutions.Selection(1, List.of(binding), List.of(), true));
+                    new PipelineConnectorExecutions.Selection(1, outcome.startsWith("retry-") ? List.of() : List.of(binding), List.of(), true));
             var configuration = mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.class);
             var settings = mock(SrsReplicaSettingsStore.class);
             when(configuration.srsReplicaSettings()).thenReturn(settings);
@@ -2669,6 +2670,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var replicas = new NativeSrsReplicaCoordinator(configuration, null, null, null, f.connectors, () -> {});
             f.coordinator.withConnectorExecutions(executions).withReplicas(replicas);
             ownedShared(f, false, run -> {
+                if (outcome.startsWith("retry-")) run.retryBindings(Map.of("input", binding));
                 if (outcome.startsWith("fresh-")) {
                     var existing = (CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null);
                     var preparation = existing.preparation();
@@ -2686,6 +2688,9 @@ class ScopedPipelineCaptureCoordinatorTest {
                         .thenReturn(Optional.of(new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE)));
                 if (local) {
                     run.startCapture("flow", f.snapshot(), f.models());
+                    if (outcome.equals("retry-local"))
+                        verify(executions).joinedShared(eq(SCOPE), eq(1L), eq(binding.captureId()), isNull(),
+                                eq(new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE)));
                     verify(settings).compareAndSave(id, 0, true, key);
                     return;
                 }
@@ -2706,6 +2711,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 if (!timeout) when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
                 if (!outcome.equals("cancel-timeout")) {
                     var next = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+                    if (outcome.startsWith("retry-")) next.retryBindings(Map.of("input", binding));
                     assertThatThrownBy(() -> next.startCapture("flow", f.snapshot(), f.models()))
                             .isInstanceOfSatisfying(TapstateException.class, error ->
                                     assertThat(error.code()).isEqualTo(timeout ? CaptureError.NO_RING_TO_ATTACH

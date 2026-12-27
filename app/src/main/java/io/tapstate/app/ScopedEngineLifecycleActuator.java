@@ -580,10 +580,12 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         }
     }
 
+    private Map<String, io.tapstate.spi.store.ConnectorRunBindings.Binding> retryBindings = Map.of();
+
     private boolean prepareConnectorBindings(DagSource.StartPreparation prepared) {
         if (ports.connectorExecutions() == null) return true;
         try {
-            ports.connectorExecutions().prepare(pass.intent(), prepared.connectorNodes(), command, this::require);
+            retryBindings = ports.connectorExecutions().prepare(pass.intent(), prepared.connectorNodes(), command, this::require);
             return true;
         } catch (RingNotOpenYet waiting) {
             manifest = null;
@@ -623,6 +625,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     }
 
     private boolean openCapture(DagSource.StartPreparation prepared, List<String> members, boolean deferMaps) {
+        capture.retryBindings(retryBindings);
         Runnable openCapture;
         try (var captureInputs = new PipelineStartWork<Runnable>()) {
             var captureClaim = command;
