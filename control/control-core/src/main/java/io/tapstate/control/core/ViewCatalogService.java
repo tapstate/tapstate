@@ -131,12 +131,13 @@ public final class ViewCatalogService {
             PipelineStatus status = publication == null ? null : publication.status();
             PipelineMetrics metrics = publication == null ? null : publication.metrics();
             PipelineSnapshot snapshot = publication == null ? null : publication.snapshot();
+            var measurements = MeasurementKeys.of(description);
             for (PipelineOutputNames.Output output : description.names().outputs()) {
                 var stats = resources.get(output.connection()) instanceof SourceResource
                         ? targetStats.apply(output.connection(), output.table()).orElse(null) : null;
                 result.add(item(output.kind(), pipelineId, pipelineId + ":" + output.identity(),
                         output.connection(), output.table(), status, metrics, snapshot, resources,
-                        description.inputs().getOrDefault(output.identity(), Set.of()), description.qualifiedTables(),
+                        description.inputs().getOrDefault(output.identity(), Set.of()), measurements,
                         description.nestMeasurements().get(output.identity()), stats));
             }
         }
@@ -147,24 +148,25 @@ public final class ViewCatalogService {
     private ViewCatalogItem item(String kind, String pipelineId, String id, String sourceId,
             String collection, PipelineStatus pipelineStatus, PipelineMetrics metrics,
             PipelineSnapshot snapshot, Map<String, Resource> resources, Set<PipelineInputs.Input> inputs,
-            Set<String> qualifiedTables, PipelineOutputNames.NestMeasurement nest, DataBrowserStatsReport stats) {
+            MeasurementKeys measurements, PipelineOutputNames.NestMeasurement nest, DataBrowserStatsReport stats) {
         Resource resource = resources.get(sourceId);
         String database = resource instanceof SourceResource source ? database(source) : null;
         return new ViewCatalogItem(id, kind,
                 new ViewCatalogItem.Location(sourceId, database, collection), pipelineId,
-                freshness(pipelineStatus, metrics, snapshot, inputs, qualifiedTables, nest),
+                freshness(pipelineStatus, metrics, snapshot, inputs, measurements, nest),
                 stats == null ? null : stats.numOfRows(), stats == null ? null : stats.storageSize(), null);
     }
 
     private ViewCatalogItem.Freshness freshness(PipelineStatus status, PipelineMetrics metrics,
-            PipelineSnapshot snapshot, Set<PipelineInputs.Input> inputs, Set<String> qualifiedTables,
+            PipelineSnapshot snapshot, Set<PipelineInputs.Input> inputs, MeasurementKeys measurements,
             PipelineOutputNames.NestMeasurement nest) {
         Instant now = clock.instant();
         // An assembled event carries one source timestamp. It does not measure the age of every input.
         String aggregation = nest == null ? INPUT_AGE_AGGREGATION : null;
         if (status == null || status.state() == PipelineState.NEW)
             return freshness("not-loaded", null, null, null, now, null, aggregation, "not-loaded");
-        var measurement = eventAge(metrics, inputs, qualifiedTables, nest, now);
+        var tables = measurements.forInputs(inputs);
+        var measurement = eventAge(metrics, inputs, measurements, tables, nest, now);
         Instant observed = status.observedAt();
         Long eventAge = measurement == null ? null : measurement.seconds();
         if (measurement != null && measurement.clockInvalid())
@@ -177,7 +179,6 @@ public final class ViewCatalogService {
             return freshness("stale", eventAge, age, observed, now, null, aggregation, "pipeline-inactive");
         if (age > FRESH_LIMIT_SECONDS)
             return freshness("stale", eventAge, age, observed, now, null, aggregation, "observation-stale");
-        var tables = inputTables(inputs, qualifiedTables);
         List<TableSnapshot> progressByTable = snapshot == null ? List.of() : snapshot.snapshot().entrySet().stream()
                 .filter(entry -> tables.contains(entry.getKey())).map(Map.Entry::getValue).toList();
         boolean awaitingDelivery = progressByTable.stream().anyMatch(table -> !table.landed());
@@ -197,17 +198,39 @@ public final class ViewCatalogService {
                 state.equals("stale") ? age : null, progress, eventAge, observed, now, age, "s", aggregation, reason);
     }
     private record EventAge(Long seconds,Instant observedAt,boolean clockInvalid) { }
-    private static Set<String> inputTables(Set<PipelineInputs.Input> inputs,Set<String> qualifiedTables) {
-        var tables=new java.util.HashSet<String>();
-        for(var input:inputs)if(input.table()!=null){if(!qualifiedTables.contains(input.table()))tables.add(input.table());tables.add(input.source()+"."+input.table());}
-        return Set.copyOf(tables);
+    /** A physical table named src.orders owns that measurement even when src also has an orders table. */
+    private record MeasurementKeys(Set<String> qualified, Set<String> literal) {
+        static MeasurementKeys of(PipelineOutputNames.Description description) {
+            var physical = description.inputs().values().stream().flatMap(Set::stream)
+                    .map(PipelineInputs.Input::table).filter(Objects::nonNull)
+                    .filter(table -> !description.qualifiedTables().contains(table))
+                    .collect(java.util.stream.Collectors.toSet());
+            return new MeasurementKeys(description.qualifiedTables(), physical);
+        }
+
+        String alias(PipelineInputs.Input input) {
+            String key = input.source() + "." + input.table();
+            return literal.contains(key) ? null : key;
+        }
+
+        Set<String> forInputs(Set<PipelineInputs.Input> inputs) {
+            var tables = new java.util.HashSet<String>();
+            for (var input : inputs) {
+                if (input.table() == null) continue;
+                if (!qualified.contains(input.table())) tables.add(input.table());
+                String key = alias(input);
+                if (key != null) tables.add(key);
+            }
+            return tables;
+        }
     }
+
     private static EventAge eventAge(PipelineMetrics metrics, Set<PipelineInputs.Input> inputs,
-            Set<String> qualifiedTables, PipelineOutputNames.NestMeasurement nest, Instant now) {
+            MeasurementKeys measurements, Set<String> inputTables, PipelineOutputNames.NestMeasurement nest, Instant now) {
         if(metrics==null || inputs.isEmpty() || inputs.stream().anyMatch(input->input.table()==null))return null;
         if (nest != null && nest.key() == null) return null;
         var points=new LinkedHashMap<String,MetricPoint>();
-        var tables = nest == null ? inputTables(inputs, qualifiedTables) : Set.of(nest.key());
+        var tables = nest == null ? inputTables : Set.of(nest.key());
         for(var fact:metrics.facts())if(LAG_METRIC.equals(fact.name()) && fact.type()==io.tapstate.core.lifecycle.MetricType.GAUGE && fact.unit().equals("s"))
             for(var point:fact.points()) {
                 String table=point.attributes().get(MetricAttributes.TABLE_ID);
@@ -218,9 +241,10 @@ public final class ViewCatalogService {
         if (nest != null) return ageOf(points.get(nest.key()), now);
         long maximum=0;Instant measured=null;
         for(var input:inputs) {
-            var point=points.get(input.source()+"."+input.table());
+            var alias = measurements.alias(input);
+            var point = alias == null ? null : points.get(alias);
             if(point==null) {
-                if(qualifiedTables.contains(input.table()) || inputs.stream().filter(other->input.table().equals(other.table())).count()>1)return null;
+                if(measurements.qualified().contains(input.table()) || inputs.stream().filter(other->input.table().equals(other.table())).count()>1)return null;
                 point=points.get(input.table());
             }
             var reading = ageOf(point, now);

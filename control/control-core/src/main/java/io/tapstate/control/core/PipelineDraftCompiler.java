@@ -1782,7 +1782,7 @@ public final class PipelineDraftCompiler {
         Object retained = target.metadata().get("retainedTableNames");
         Object literals = target.metadata().get("retainedLiteralTables");
         Set<String> active = retained instanceof List<?> || literals instanceof List<?>
-                ? graphOutputTables(target, graph, steps) : Set.of();
+                ? selectedOutputs(graphOutputTables(target, graph, steps), tableMappings.keySet(), retained) : Set.of();
         // An absent literal named binding.table must not turn into a legacy alias for table.
         if (!tableMappings.isEmpty() && literals instanceof List<?> hidden) {
             for (Object name : hidden) {
@@ -1793,6 +1793,28 @@ public final class PipelineDraftCompiler {
         }
         var rename = PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings);
         return new GraphTargetNames(rename, detachedTargets(retained, active, rename));
+    }
+
+    /** A retained physical name can still be selected by a pattern after its literal row is removed. */
+    private static Set<String> selectedOutputs(Set<String> selectors, Set<String> mapped, Object retained) {
+        Set<String> active = new LinkedHashSet<>();
+        List<Pattern> patterns = new ArrayList<>();
+        for (String selector : selectors) {
+            addTableSelection(selector, isRegexReference(selector), active, patterns);
+        }
+        if (patterns.isEmpty()) return active;
+        Set<String> candidates = new LinkedHashSet<>(mapped);
+        if (retained instanceof List<?> entries) {
+            for (Object entry : entries) {
+                if (!(entry instanceof Map<?, ?> mapping)) continue;
+                String source = mapText(mapping, "sourceTable");
+                if (source != null) candidates.add(source);
+            }
+        }
+        for (String table : candidates) {
+            if (patterns.stream().anyMatch(pattern -> pattern.matcher(table).matches())) active.add(table);
+        }
+        return active;
     }
 
     /** Keep inactive overrides in the editable draft. Unmarked unknown fields still require validation. */
@@ -1806,7 +1828,7 @@ public final class PipelineDraftCompiler {
             if (source != null && output != null && !active.contains(source)) detached.add(output);
         }
         for (String table : active) {
-            if (!isRegexReference(table)) detached.remove(TableRename.apply(table, rename));
+            detached.remove(TableRename.apply(table, rename));
         }
         return Set.copyOf(detached);
     }

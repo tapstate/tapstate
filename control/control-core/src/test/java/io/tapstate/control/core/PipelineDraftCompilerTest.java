@@ -1347,6 +1347,39 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void graphRulesKeepKeysAndDottedExceptionsForTablesCoveredByAPattern() {
+        var fields = Map.of("live_orders", List.of("order_id"), "special", List.of("external_id"),
+                "removed", List.of("removed_id"));
+        var dotted = Map.of("sourceTable", "old_region.orders", "targetTable", "special");
+        var inactive = Map.of("sourceTable", "archive.orders", "targetTable", "removed");
+        var target = new PipelineDraft.Node("target", "target", "mongo", "live_orders",
+                Map.of("rename", Map.of("replace", Map.of("from", "old_", "to", "live_")),
+                        "tableMappings", List.of(dotted, inactive), "matchFieldsByTable", fields),
+                Map.of("retainedLiteralTables", List.of("old_region.orders", "archive.orders"),
+                        "retainedTableNames", List.of(dotted, inactive,
+                                Map.of("sourceTable", "old_orders", "targetTable", "live_orders"))));
+        for (String pattern : List.of("/^old_.*$/", "/^archive[.].*$/")) {
+            var source = new PipelineDraft.Node("source", "source", "mysql", pattern,
+                    Map.of("tables", List.of(Map.of("table", pattern, "tableKind", "regex"))), Map.of());
+            var draft = dagDraft(new PipelineDraft.Graph(List.of(source, target),
+                    List.of(new PipelineDraft.Edge("to-target", "source", "target")),
+                    new PipelineDraft.Viewport(0, 0, 1)));
+            var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+            var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+            assertThat(sync.rename()).isEqualTo(compiler.compileGraphModelBranch(draft, "target").rename());
+            if (pattern.contains("old_")) {
+                assertThat(sync.matchFieldsByTable()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                        "live_orders", List.of("order_id"), "special", List.of("external_id")));
+                assertThat(sync.rename().map()).containsExactlyEntriesOf(Map.of("old_region.orders", "special"));
+            } else {
+                assertThat(sync.matchFieldsByTable()).containsExactlyEntriesOf(Map.of("removed", List.of("removed_id")));
+                assertThat(sync.rename().map()).containsExactlyEntriesOf(Map.of("archive.orders", "removed"));
+            }
+            assertThat(target.config().get("matchFieldsByTable")).isEqualTo(fields);
+        }
+    }
+
+    @Test
     void graphRulesOmitOnlyDetachedKeysAndLiteralExceptionsFromTheActiveSync() {
         var fields = Map.of("live_old_orders", List.of("order_id"), "removed", List.of("archived_id"),
                 "unrecognized", List.of("unknown_id"));

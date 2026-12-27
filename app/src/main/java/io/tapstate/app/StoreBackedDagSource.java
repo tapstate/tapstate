@@ -723,8 +723,10 @@ final class StoreBackedDagSource implements DagSource {
 
     /** Check all affected destinations before recording schemas or binding the first writer. */
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
-        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null
-                || serve.sync().stream().noneMatch(TargetModelResolver::needsDestinationCheck)) return;
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
+        // Individually injective rules can still collide across syncs on the same connection.
+        if (serve.sync().stream().noneMatch(TargetModelResolver::needsDestinationCheck)
+                && serve.sync().stream().map(SyncElement::source).distinct().count() == serve.sync().size()) return;
         var keys = sourceKeyByTable(vertices);
         var sources = sourceKeysById(vertices);
         var steps = stepIds(pipeline);
@@ -733,7 +735,7 @@ final class StoreBackedDagSource implements DagSource {
         var landed = landing(pipeline.id(), streams, names,
                 passedOnStreams(pipeline, keys, sources, vertices, steps));
         var owners = sourceIdByTable(pipeline, vertices);
-        TargetModelResolver.checkDestinations(pipeline, serve.sync(), landed, names,
+        TargetModelResolver.checkDestinations(pipeline, serve.sync(), landed, names, owners,
                 (sink, stream) -> TargetModelResolver.renameForStream(stream, names.get(stream), sink.rename(), owners));
     }
 
@@ -7292,13 +7294,9 @@ final class StoreBackedDagSource implements DagSource {
     private static String outputIdentity(SyncElement sync, String stream, Map<String, TargetTable> names,
             Map<String, String> owners, Map<String, SourceVertex> vertices) {
         String original = names.get(stream).name();
-        String identity = vertices.values().stream().anyMatch(v -> v.stream().equals(stream)) ? stream : original;
-        String qualified = owners.get(stream) == null ? null : owners.get(stream) + "." + original;
-        if (sync.rename() != null && sync.rename().map() != null && qualified != null
-                && !sync.rename().map().containsKey(original) && sync.rename().map().containsKey(qualified)) {
-            return qualified;
-        }
-        return identity;
+        String key = TargetModelResolver.mappingKey(stream, original, sync.rename(), owners);
+        if (!key.equals(original)) return key;
+        return vertices.values().stream().anyMatch(v -> v.stream().equals(stream)) ? stream : original;
     }
 
     private static PipelineOutputNames.Unresolved outputProblem(PipelineResource pipeline, TapstateException error) {

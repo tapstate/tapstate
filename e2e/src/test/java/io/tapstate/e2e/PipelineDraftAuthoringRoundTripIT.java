@@ -86,6 +86,12 @@ class PipelineDraftAuthoringRoundTripIT {
         try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
+            String incompleteId = "incomplete_target";
+            var incomplete = Map.<String, Object>of("pipelineId", incompleteId, "mode", "dag", "graph", Map.of(
+                    "nodes", List.of(Map.of("id", "target", "type", "target", "sourceId", "output")),
+                    "edges", List.of(), "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+            var stored = control.createPipelineDraft(incompleteId, incomplete);
+            assertBlockedModel(control, incompleteId, null, "incomplete-draft-node");
             for (var example : Map.of(
                     "bad_case", Map.entry(Map.of("case", "private-case-value"), "rename.case has an unsupported value"),
                     "bad_replace", Map.entry(Map.of("replace", Map.of("from", "", "to", "ignored")), "rename.replace.from must be non-empty"),
@@ -96,7 +102,13 @@ class PipelineDraftAuthoringRoundTripIT {
                         "table", "orders", "config", Map.of("rename", example.getValue().getKey()));
                 var draft = namingDraft(id, List.of("orders"), target);
                 var saved = control.createPipelineDraft(id, draft);
-                assertBlockedModels(control, id, draft, ControlError.MALFORMED_REQUEST.code());
+                assertBlockedModel(control, id, null, ControlError.MALFORMED_REQUEST.code());
+                // A candidate ignored in favor of the saved graph would yield incomplete-draft-node.
+                var candidate = namingDraft(incompleteId, List.of("orders"), target);
+                assertBlockedModel(control, incompleteId, candidate, ControlError.MALFORMED_REQUEST.code());
+                assertBlockedModel(control, incompleteId, null, "incomplete-draft-node");
+                assertThat(control.pipelineDraft(incompleteId)).contains(stored);
+                assertThat(control.artifact(incompleteId)).isEmpty();
                 for (String action : List.of("preview", "publish")) {
                     var response = control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:" + action,
                             Map.of("revision", 1), null, 400);
@@ -109,37 +121,31 @@ class PipelineDraftAuthoringRoundTripIT {
                     assertThat(control.artifact(id)).isEmpty();
                 }
             }
-            String id = "incomplete_target";
-            var incomplete = Map.<String, Object>of("pipelineId", id, "mode", "dag", "graph", Map.of(
-                    "nodes", List.of(Map.of("id", "target", "type", "target", "sourceId", "output")),
-                    "edges", List.of(), "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
-            control.createPipelineDraft(id, incomplete);
-            assertBlockedModels(control, id, incomplete, "incomplete-draft-node");
         }
     }
 
-    private static void assertBlockedModels(ControlPlane control, String id, Map<String, Object> draft, String reason) {
+    private static void assertBlockedModel(ControlPlane control, String id, Map<String, Object> candidate, String reason) {
         String url = "/api/pipelines/" + id + "/draft:node-models";
-        for (boolean candidate : List.of(false, true)) {
-            var request = new HashMap<String, Object>();
-            request.put("revision", 1);
-            request.put("nodeIds", List.of("target"));
-            if (candidate) request.put("candidate", draft);
-            var output = new HashMap<Object, Object>();
-            Await.until("draft target model classification", () -> {
-                var response = control.sourceRequest("POST", url, request, null, 200);
-                assertThat(response.body()).doesNotContain("private-", "ignored");
-                var rows = (List<?>) ((Map<?, ?>) JsonReader.parse(response.body())).get("outputs");
-                assertThat(rows).hasSize(1);
-                output.clear();
-                output.putAll((Map<?, ?>) rows.getFirst());
-                return !List.of("QUEUED", "DERIVING").contains(output.get("phase"));
-            }, output::toString);
-            assertThat(output).containsEntry("nodeId", "target").containsEntry("phase", "BLOCKED")
-                    .containsEntry("diagnostic", reason);
-            assertThat(output.get("model")).isNull();
-            assertThat(output.get("modelId")).isNull();
-        }
+        var request = new HashMap<String, Object>();
+        request.put("revision", 1);
+        request.put("nodeIds", List.of("target"));
+        if (candidate != null) request.put("candidate", candidate);
+        var output = new HashMap<Object, Object>();
+        Await.until("draft target model classification", () -> {
+            var response = control.sourceRequest("POST", url, request, null, 200);
+            assertThat(response.body()).doesNotContain("private-", "ignored");
+            var rows = (List<?>) ((Map<?, ?>) JsonReader.parse(response.body())).get("outputs");
+            assertThat(rows).hasSize(1);
+            output.clear();
+            output.putAll((Map<?, ?>) rows.getFirst());
+            return !List.of("QUEUED", "DERIVING").contains(output.get("phase"));
+        }, output::toString);
+        assertThat(output).containsEntry("nodeId", "target").containsEntry("phase", "BLOCKED")
+                .containsEntry("diagnostic", reason);
+        assertThat(output.get("model")).isNull();
+        assertThat(output.get("modelId")).isNull();
+        assertThat(output.get("table")).isNull();
+        assertThat(output.get("stream")).isNull();
     }
 
     @Test

@@ -1006,6 +1006,7 @@ public final class DslParser {
             return null;
         }
         r.requireOnly(RENAME_KEYS);
+        if (r.has("replace")) r.requireUniqueKeys();
         return new RenameSpec(
                 stringMap(r, "map"),
                 enumByYaml(RenameCase.values(), RenameCase::yaml, r, "case"),

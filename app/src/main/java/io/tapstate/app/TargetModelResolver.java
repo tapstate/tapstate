@@ -361,7 +361,8 @@ final class TargetModelResolver {
 
     /** Recheck names that could not be enumerated when the workspace was validated. */
     static void checkDestinations(PipelineResource pipeline, List<SyncElement> sinks, Set<String> streams,
-            Map<String, TargetTable> inputs, java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {
+            Map<String, TargetTable> inputs, Map<String, String> owners,
+            java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {
         record Destination(String connection, String table) {}
         record Claim(int index, String source) {}
         boolean union = RenameRules.servesUnion(pipeline);
@@ -371,7 +372,7 @@ final class TargetModelResolver {
             for (String stream : streams) {
                 var model = resolved.apply(sink, stream);
                 var destination = new Destination(sink.source(), model.name());
-                var source = inputs.get(stream).name();
+                var source = mappingKey(stream, inputs.get(stream).name(), sink.rename(), owners);
                 var previous = claimed.putIfAbsent(destination, new Claim(index, source));
                 if (previous == null) continue;
                 if (previous.index() == index
@@ -447,7 +448,7 @@ final class TargetModelResolver {
         if (resolved.size() < 2) return resolved;
         if (!RenameRules.servesUnion(pipeline)) {
             if (needsDestinationCheck(sync)) {
-                checkDestinations(pipeline, List.of(sync), resolved.keySet(), targets,
+                checkDestinations(pipeline, List.of(sync), resolved.keySet(), targets, owners,
                         (sink, stream) -> resolved.get(stream));
             }
             return resolved;
@@ -714,18 +715,20 @@ final class TargetModelResolver {
 
     static TargetTable renameForStream(String stream, TargetTable target, RenameSpec rename,
             Map<String, String> sourceIdByTable) {
-        if (rename == null || rename.map() == null || rename.map().containsKey(target.name())) {
-            return rename(target, rename);
-        }
+        String key = mappingKey(stream, target.name(), rename, sourceIdByTable);
+        return key.equals(target.name()) ? rename(target, rename) : renamedTable(target, rename.map().get(key));
+    }
+
+    /** Keep writer selection, collision checks and catalog identity on the same mapping entry. */
+    static String mappingKey(String stream, String table, RenameSpec rename, Map<String, String> sourceIdByTable) {
+        if (rename == null || rename.map() == null || rename.map().containsKey(table)) return table;
         // A literal sibling named binding.table owns that spelling. Qualified stream identities
         // used to distinguish two sources of the same table still select their own legacy aliases.
-        String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(target.name()));
-        if (sourceId == null) return rename(target, rename);
-        String qualified = sourceId + "." + target.name();
-        if (stream.equals(target.name()) && sourceIdByTable.containsKey(qualified)) return rename(target, rename);
-        String legacyName = rename.map().get(qualified);
-        return legacyName == null ? rename(target, rename)
-                : renamedTable(target, legacyName);
+        String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(table));
+        if (sourceId == null) return table;
+        String qualified = sourceId + "." + table;
+        if (stream.equals(table) && sourceIdByTable.containsKey(qualified)) return table;
+        return rename.map().get(qualified) == null ? table : qualified;
     }
 
     /** The discovered field a key column names; a key naming no discovered field is a broken source model. */

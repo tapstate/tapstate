@@ -1366,6 +1366,39 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void dottedLiteralAndSiblingHaveIndependentCatalogHealthAndLag() {
+        var store = mixedSourceStore("[orders, src.orders]");
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target, rename: {map: {src.orders: special}, prefix: live_}}]
+                """);
+        lag(store, Map.of("orders", 1L, "src.orders", 900L));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        var rows = query.list();
+        assertThat(rows).extracting(row -> row.id()).containsExactlyInAnyOrder("p:sink:orders", "p:sink:src.orders");
+        assertThat(rows).allSatisfy(row -> {
+            var plain = row.id().equals("p:sink:orders");
+            assertThat(row.location().collection()).isEqualTo(plain ? "live_orders" : "special");
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(plain ? 2L : 901L);
+            assertThat(query.healthTarget("p", row.id()).orElseThrow().view().location()).isEqualTo(row.location());
+        });
+        lag(store, Map.of("src.orders", 77L));
+        assertThat(query.list()).allSatisfy(row -> {
+            if (row.id().equals("p:sink:orders")) {
+                assertThat(row.status().eventAgeSeconds()).isNull();
+                assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+            } else assertThat(row.status().eventAgeSeconds()).isEqualTo(78L);
+        });
+        lag(store, Map.of("orders", 5L, "src.orders", 90L),
+                Map.of("src.orders", new TableSnapshot(2, null, null, false)));
+        assertThat(query.list()).allSatisfy(row -> {
+            if (row.id().equals("p:sink:orders")) assertThat(row.status().eventAgeSeconds()).isEqualTo(6L);
+            else assertThat(row.status().reason()).isEqualTo("snapshot-loading");
+        });
+    }
+
+    @Test
     void collidingPhysicalTargetsKeepEveryContributingInputMeasurement() {
         var store = sources();
         var pipeline = pipeline(store, """

@@ -66,6 +66,28 @@ class RenameRulesTest {
     }
 
     @Test
+    void duplicateReplacementObjectsCannotHideTheFirstRuleInEitherServeForm() {
+        var parser = new DslParser();
+        for (boolean inline : List.of(true, false)) {
+            String header = inline
+                    ? "version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\nserve:\n  from: src\n  "
+                    : "version: tapstate/v1\nkind: serve\nid: reusable\n";
+            for (String first : List.of("private-first", "''")) {
+                String document = header + "sync: [{source: dst, rename: {replace: {from: " + first
+                        + ", to: ''}, replace: {from: private-second, to: ''}}}]\n";
+                assertThatThrownBy(() -> parser.parse(document))
+                        .isInstanceOfSatisfying(DslException.class, error -> {
+                            assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                            assertThat(error.path()).isEqualTo((inline ? "serve." : "") + "sync[0].rename.replace");
+                            assertThat(error.line()).isEqualTo(inline ? 7 : 4);
+                            assertThat(error.column()).isEqualTo(document.lines().toList().getLast().lastIndexOf("replace:") + 1);
+                            assertThat(error.getMessage()).doesNotContain("private-");
+                        });
+            }
+        }
+    }
+
+    @Test
     void replacementRejectsTheSecondOccurrenceOfEachOperandAtItsLocation() {
         var parser = new DslParser();
         for (String field : List.of("from", "to")) {

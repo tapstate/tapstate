@@ -11,12 +11,14 @@ import static org.mockito.Mockito.when;
 
 import com.hazelcast.function.SupplierEx;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.control.core.PipelineDraftCompiler;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.core.lifecycle.ParallelismBudget;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
@@ -44,6 +46,7 @@ import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetIndex;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.store.DiscoveredSourceModel;
+import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
@@ -1835,6 +1838,99 @@ class StoreBackedDagSourceTargetModelTest {
                 null, null, null, List.of("id"), null);
         assertRefusedBeforeBinding(discoveredCopy(List.of("orders_eu", "orders_us"), replaced),
                 DslError.COMPOSITION);
+    }
+
+    @Test
+    void switchingToASelectorKeepsOnlyTheMatchedWriterOverride() {
+        var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "live_orders",
+                Map.of("writeMode", "upsert", "rename", Map.of("replace", Map.of("from", "old_", "to", "live_")),
+                        "matchFieldsByTable", Map.of("live_orders", List.of("tag"))),
+                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_orders"))));
+        var instant = java.time.Instant.EPOCH;
+        for (String selection : List.of("/old_.*/", "/old_customers/")) {
+            var source = new PipelineDraft.Node("source", "source", "orders_src", selection,
+                    Map.of("tables", List.of(selection)), Map.of("sourceSrs", true));
+            var graph = new PipelineDraft.Graph(List.of(source, target),
+                    List.of(new PipelineDraft.Edge("out", "source", "warehouse")),
+                    new PipelineDraft.Viewport(0, 0, 1));
+            var draft = new PipelineDraft("p", 1, 1, PipelineDraft.Mode.DAG, "p", "", graph, null,
+                    null, null, null, instant, instant, "test");
+            var published = (PipelineResource) new DslParser().parse(
+                    new CanonicalWriter().write(new PipelineDraftCompiler().compile(draft)));
+            var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+            var store = discoveredCopy(List.of("old_orders", "old_customers"), sync);
+            store.artifacts().save(published);
+            var tables = List.of("old_orders", "old_customers").stream().map(name -> new SourceTable(name,
+                    List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                            new SourceField("tag", "varchar", TapstateType.STRING)), List.of("id"), List.of())).toList();
+            store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 0L, new SourceModel(tables)));
+            var bound = new LinkedHashMap<String, TargetTable>();
+            var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+            dag.validateStart("p");
+            dag.dagFor("p");
+            assertThat(bound.get("old_customers").name()).isEqualTo("live_customers");
+            assertThat(bound.get("old_customers").writeKey()).containsExactly("id");
+            if (selection.equals("/old_.*/")) {
+                assertThat(sync.matchFieldsByTable()).isEqualTo(Map.of("live_orders", List.of("tag")));
+                assertThat(bound.get("old_orders").name()).isEqualTo("live_orders");
+                assertThat(bound.get("old_orders").writeKey()).containsExactly("tag");
+            } else {
+                assertThat(sync.matchFieldsByTable()).isNullOrEmpty();
+                assertThat(bound).containsOnlyKeys("old_customers");
+            }
+        }
+    }
+
+    @Test
+    void qualifiedMappingsAllowOnlyTheExplicitMembersOfALegacySharedWriter() {
+        var rule = new RenameSpec(Map.of("orders_src.orders_eu", "orders", "orders_src.orders_us", "orders"),
+                null, null, null);
+        for (boolean keyed : List.of(false, true)) {
+            var sink = new SyncElement("warehouse", "orders_dest", null, rule, null, null, null,
+                    keyed ? List.of("id") : null, null);
+            var names = List.of("orders_eu", "orders_us");
+            var store = discoveredCopy(names, sink);
+            if (!keyed) {
+                var tables = names.stream().map(name -> new SourceTable(name, List.of(new SourceField("id", "INT")),
+                        List.of(), List.of())).toList();
+                store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 0L, new SourceModel(tables)));
+            }
+            var bound = new ArrayList<Map<String, TargetTable>>();
+            var dag = new StoreBackedDagSource(store, mapCapturingBinder(bound));
+            dag.validateStart("p");
+            dag.dagFor("p");
+            assertThat(bound).singleElement().satisfies(targets -> {
+                assertThat(targets).containsOnlyKeys("orders_eu", "orders_us");
+                assertThat(targets.values()).allSatisfy(table -> {
+                    assertThat(table.name()).isEqualTo("orders");
+                    if (keyed) assertThat(table.matchFields()).containsExactly("id");
+                    else assertThat(table.writeKey()).isEmpty();
+                });
+            });
+            assertRefusedBeforeBinding(discoveredCopy(List.of("orders_eu", "orders_us", "orders"), sink),
+                    DslError.COMPOSITION);
+        }
+    }
+
+    @Test
+    void differentSyncsCannotClaimAnAffixedNameOnTheSameConnection() {
+        var prefixed = new SyncElement("warehouse", "orders_dest", null,
+                new RenameSpec(null, null, "live_", null), null);
+        var tables = List.of("orders", "live_orders");
+        var unchanged = new SyncElement("second", "orders_dest", null, null, null);
+        assertRefusedBeforeBinding(discoveredCopy(tables, prefixed, unchanged), DslError.COMPOSITION);
+
+        var other = new SyncElement("second", "other_dest", null, null, null);
+        var separate = discoveredCopy(tables, prefixed, other);
+        separate.artifacts().save(new SourceResource("other_dest", null, "mongodb", Map.of("uri", "other"),
+                null, null, null, null));
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var dag = new StoreBackedDagSource(separate, mapCapturingBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound).hasSize(2);
+        assertThat(bound.stream().flatMap(targets -> targets.values().stream()).map(TargetTable::name))
+                .containsExactlyInAnyOrder("orders", "live_orders", "live_orders", "live_live_orders");
     }
 
     @Test
