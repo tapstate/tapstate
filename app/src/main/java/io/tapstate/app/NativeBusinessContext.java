@@ -764,6 +764,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         ShutdownAwait.stage("OP capture drain", () -> {
             if (owners.driver() != null) owners.driver().stopForShutdown();
             if (owners.pipelines() != null) owners.pipelines().stopForShutdown();
+            // The planning scheduler must not keep polling a fenced host during reader shutdown.
+            var alerts = alertRuntime.get();
+            if (alerts != null) alerts.close();
             if (owners.driver() != null) owners.driver().awaitStopped(deadline);
             if (owners.pipelines() != null) owners.pipelines().awaitStopped(deadline);
             coordinator.closeForOrderlyStop(deadline);

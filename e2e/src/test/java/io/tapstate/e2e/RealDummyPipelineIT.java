@@ -206,11 +206,11 @@ class RealDummyPipelineIT {
     }
 
     static void assertCaptureShutdown(String output) {
-        assertThat(output.contains("Graceful shutdown complete")).as("OP completed graceful shutdown").isTrue();
-        assertThat(output.contains("Shutdown stage failed [OP capture drain]"))
-                .as("the original capture drained within its deadline").isFalse();
-        assertThat(output.contains("Invocation of close method failed on bean with name 'pipelineCaptureCoordinator'"))
-                .as("capture coordinator closed").isFalse();
+        assertThat(output).withFailMessage("OP did not complete graceful shutdown").contains("Graceful shutdown complete");
+        assertThat(output).withFailMessage("OP capture drain failed")
+                .doesNotContain("Shutdown stage failed [OP capture drain]");
+        assertThat(output).withFailMessage("Capture coordinator close failed")
+                .doesNotContain("Invocation of close method failed on bean with name 'pipelineCaptureCoordinator'");
         assertThat(output.lines().filter(line -> line.startsWith("Exception in thread ")).count())
                 .as("uncaught exceptions in this isolated OP process").isZero();
     }

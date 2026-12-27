@@ -32,6 +32,8 @@ class NativeBusinessShutdownTest {
             var driver = mock(ConvergenceDriver.class);
             var pipelines = mock(PipelineActuationOwnership.class);
             var capture = mock(ScopedPipelineCaptureCoordinator.class);
+            var alerts = mock(PipelineAlertRuntime.class);
+            ReflectionTestUtils.setField(owner, "alertRuntime", new AtomicReference<>(alerts));
             var beans = child.getBeanFactory();
             beans.registerSingleton("convergenceDriver", driver);
             beans.registerSingleton("pipelineActuationOwnership", pipelines);
@@ -43,12 +45,13 @@ class NativeBusinessShutdownTest {
             listener.onApplicationEvent(new org.springframework.context.event.ContextClosedEvent(child));
             when(root.mode()).thenReturn(io.tapstate.spi.store.StorageBinding.Mode.CLOUD);
             listener.onApplicationEvent(new org.springframework.context.event.ContextClosedEvent(parent));
-            verifyNoInteractions(driver, pipelines, capture);
+            verifyNoInteractions(driver, pipelines, alerts, capture);
             when(root.mode()).thenReturn(io.tapstate.spi.store.StorageBinding.Mode.OP);
             listener.onApplicationEvent(new org.springframework.context.event.ContextClosedEvent(parent));
-            var order = inOrder(driver, pipelines, capture);
+            var order = inOrder(driver, pipelines, alerts, capture);
             order.verify(driver).stopForShutdown();
             order.verify(pipelines).stopForShutdown();
+            order.verify(alerts).close();
             order.verify(driver).awaitStopped(anyLong());
             order.verify(pipelines).awaitStopped(anyLong());
             order.verify(capture).closeForOrderlyStop(anyLong());

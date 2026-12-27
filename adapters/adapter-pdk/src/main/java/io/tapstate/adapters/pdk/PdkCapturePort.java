@@ -820,25 +820,29 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             public void close() {
                 recovery.close();closeObserver(connector);acknowledgements.close();
                 stop.run();
-                try {
-                    if (hostShutdown == null)
-                        ended.get(CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS, TimeUnit.MILLISECONDS);
-                    else ended.get(hostShutdown.remainingNanos(), TimeUnit.NANOSECONDS);
-                    if (hostShutdown != null) hostShutdown.remove(delivery);
-                } catch (TimeoutException waiting) {
-                    throw new TapstateException(ConnectorError.CAPTURE_FAILED, Map.of(CONNECTOR, connector.connectorId(),
-                            DETAIL, "the original capture is still ending; retry its stop"), waiting);
-                } catch (InterruptedException stopping) {
-                    Thread.currentThread().interrupt();
-                    throw new TapstateException(ConnectorError.CAPTURE_FAILED, Map.of(CONNECTOR, connector.connectorId(),
-                            DETAIL, "waiting for the original capture to stop was interrupted"), stopping);
-                } catch (ExecutionException failed) {
-                    if(failed.getCause() instanceof RuntimeException runtime)throw runtime;
-                    if(failed.getCause() instanceof Error error)throw error;
-                    throw new IllegalStateException("unexpected capture cleanup failure",failed.getCause());
-                }
+                awaitCdcExit(connector, delivery, ended);
             }
         };
+    }
+
+    private void awaitCdcExit(PdkConnector connector, CdcDelivery delivery, CompletableFuture<Void> ended) {
+        try {
+            if (hostShutdown == null)
+                ended.get(CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS, TimeUnit.MILLISECONDS);
+            else ended.get(hostShutdown.remainingNanos(), TimeUnit.NANOSECONDS);
+            if (hostShutdown != null) hostShutdown.remove(delivery);
+        } catch (TimeoutException waiting) {
+            throw new TapstateException(ConnectorError.CAPTURE_FAILED, Map.of(CONNECTOR, connector.connectorId(),
+                    DETAIL, "the original capture is still ending; retry its stop"), waiting);
+        } catch (InterruptedException stopping) {
+            Thread.currentThread().interrupt();
+            throw new TapstateException(ConnectorError.CAPTURE_FAILED, Map.of(CONNECTOR, connector.connectorId(),
+                    DETAIL, "waiting for the original capture to stop was interrupted"), stopping);
+        } catch (ExecutionException failed) {
+            if(failed.getCause() instanceof RuntimeException runtime)throw runtime;
+            if(failed.getCause() instanceof Error error)throw error;
+            throw new IllegalStateException("unexpected capture cleanup failure",failed.getCause());
+        }
     }
 
     /** Waits for configured source and host metadata preparation, cleaning up a refusal. */
@@ -959,13 +963,19 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         private volatile boolean closed;
 
         private CompletableFuture<Void> draining;
-        private static final class HostCancellation extends CancellationException {
-            private static final long serialVersionUID = 1L;
-            HostCancellation() { super("the change capture was closed"); }
+        private static final String CAPTURE_CLOSED = "the change capture was closed";
+        // Match only refusals issued by this delivery, even when the source also uses cancellation.
+        private CancellationException drainStarted;
+
+        synchronized boolean refusedByHost(Throwable failure) {
+            return drainStarted != null && failure instanceof CancellationException && failure.getCause() == drainStarted;
         }
 
         synchronized CompletableFuture<Void> drain() {
-            if (draining == null) draining = new CompletableFuture<>();
+            if (draining == null) {
+                draining = new CompletableFuture<>();
+                drainStarted = new CancellationException("the host started draining capture callbacks");
+            }
             if (active.isEmpty()) draining.complete(null);
             return draining;
         }
@@ -1002,17 +1012,21 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             Thread current = Thread.currentThread();
             synchronized (this) {
                 // A normal return could let the source commit an undelivered batch.
-                if (draining != null) throw new HostCancellation();
-                if (closed) throw new CancellationException("the change capture was closed");
+                if (draining != null) {
+                    var cancelled = new CancellationException(CAPTURE_CLOSED);
+                    cancelled.initCause(drainStarted);
+                    throw cancelled;
+                }
+                if (closed) throw new CancellationException(CAPTURE_CLOSED);
                 active.add(current);
             }
             try {
                 stage(staging, () -> {
-                    if (closed) throw new CancellationException("the change capture was closed");
+                    if (closed) throw new CancellationException(CAPTURE_CLOSED);
                     batch.run();
                 });
                 if (closed) {
-                    throw new CancellationException("the change capture was closed");
+                    throw new CancellationException(CAPTURE_CLOSED);
                 }
             } finally {
                 synchronized (this) {
@@ -1650,9 +1664,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         try {
             Map<String, TapTable> tables = connector.underLoader(
                     () -> prepareStreamForRead(connector, config, delivery, interrupted, captured));
-            if (!prepareStreamHost(config, tables, delivery, preflight) || delivery.closed) return;
-            // The metadata deadline does not govern binlog verification or its retry interval.
-            if (preflight != null) preflight.complete(null);
+            if (!completeStreamPreflight(config, tables, delivery, preflight)) return;
             Object replay = verifiedReplay(connector, resumeAt, verification, interrupted, captured);
             if (!verification.canContinue()) return;
             Throwable downstreamFailure = connector.underLoader(() -> {
@@ -1674,25 +1686,25 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 StreamReadConsumer consumer = streamConsumer(connector, declared, listener,
                         acknowledgements, delivery, recovery, boundary, callbackFailure);
                 Object readerOffset = readerOffset(connector, startOffset, resumeAt != null, true);
-                if (observer != null && !delivery.closed) {
-                    var probe = fixedReaderProbe(connector, config, start, reference, readerOffset, tables);
-                    observer.beforeRead(probe);
-                }
-                if (delivery.closed || !recovery.beginInvocation()) return null;
+                if (!delivery.closed) observeReader(observer, connector, config, start, reference, readerOffset, tables);
+                if (!recovery.beginRead(delivery)) return null;
                 return invokeStream(() -> {
                     stream.streamRead(connector.context(), config.streams(), readerOffset, BATCH_SIZE, consumer);
                     return null;
                 }, recovery, callbackFailure, failure -> {
-                    if (failure instanceof CdcDelivery.HostCancellation) return;
                     recordStreamFailureFact(connector, delivery, captured, failure);
                     recordStreamReadFailure(connector, config, tables, delivery, interrupted, failure);
                 });
             });
             if (downstreamFailure != null) throw downstreamFailure;
         } catch (Throwable failure) {
-            if (!(failure instanceof CdcDelivery.HostCancellation))
-                verification.reportFailure(connector, preflight, recovery, interrupted, captured.get(), failure);
+            verification.reportFailure(connector, preflight, recovery, interrupted, captured.get(), failure);
         }
+    }
+
+    private void observeReader(CdcCapabilitiesObserver observer, PdkConnector connector, CaptureConfig config,
+            CaptureStart start, ConnectorRef reference, Object readerOffset, Map<String, TapTable> tables) {
+        if (observer != null) observer.beforeRead(fixedReaderProbe(connector, config, start, reference, readerOffset, tables));
     }
 
     private Object verifiedReplay(PdkConnector connector, Object resumeAt, ReplayVerification verification,
@@ -1750,6 +1762,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
         private void reportFailure(PdkConnector connector, CompletableFuture<Void> preflight, StreamRecovery recovery,
                 AtomicReference<Throwable> interrupted, PdkConnector.CapturedReadFailure captured, Throwable failure) {
+            if (delivery.refusedByHost(failure)) return;
             if (!expired() || failure instanceof VirtualMachineError) {
                 reportStreamFailure(connector, listener, preflight, delivery, recovery, interrupted, captured, failure);
             }
@@ -1886,6 +1899,14 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         }
     }
 
+    private boolean completeStreamPreflight(CaptureConfig config, Map<String, TapTable> tables,
+            CdcDelivery delivery, CompletableFuture<Void> preflight) {
+        if (!prepareStreamHost(config, tables, delivery, preflight) || delivery.closed) return false;
+        // The metadata deadline does not govern binlog verification or its retry interval.
+        if (preflight != null) preflight.complete(null);
+        return true;
+    }
+
     private boolean prepareStreamHost(CaptureConfig config, Map<String, TapTable> tables,
             CdcDelivery delivery, CompletableFuture<Void> preflight) {
         if (delivery.closed) return false;
@@ -1962,7 +1983,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     private void recordStreamReadFailure(PdkConnector connector, CaptureConfig config, Map<String, TapTable> tables,
             CdcDelivery delivery, AtomicReference<Throwable> interrupted,
             Throwable failure) {
-        if (delivery.closed) return;
+        if (delivery.closed || delivery.refusedByHost(failure)) return;
         for (String table : config.streams().isEmpty() ? tables.keySet() : config.streams()) {
             reportOperation(connector, table, SourceOperationObserver.Capability.STREAM_READ, failure);
         }
@@ -2038,6 +2059,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
     /** Serializes recovery signals and owns the no-callback observation timer for one invocation. */
     private final class StreamRecovery {
+        private boolean beginRead(CdcDelivery delivery) {
+            return !delivery.closed && beginInvocation();
+        }
+
         private boolean closed;
         private boolean invocationActive;
         private boolean reportingRecovery;

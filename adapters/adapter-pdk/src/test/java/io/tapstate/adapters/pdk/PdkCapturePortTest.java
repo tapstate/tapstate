@@ -75,7 +75,11 @@ class PdkCapturePortTest {
                 var drain = host.drain();
                 assertThat(drain.isDone()).isFalse();
                 assertThatThrownBy(() -> delivery.accept(() -> { throw new AssertionError("late position"); }))
-                        .isInstanceOf(CancellationException.class);
+                        .isInstanceOf(CancellationException.class)
+                        .satisfies(failure -> {
+                            assertThat(delivery.refusedByHost(failure)).isTrue();
+                            assertThat(delivery.refusedByHost(new CancellationException(failure.getMessage()))).isFalse();
+                        });
                 resume.countDown();
                 batch.get(5, TimeUnit.SECONDS);
                 drain.get(5, TimeUnit.SECONDS);
