@@ -45,9 +45,10 @@ public final class ClockCarriers {
         if (!(carrier.value() instanceof Instant instant) || zone == null) return true;
         // Only typed carriers can include a second, serialized type descriptor.
         if (zone.startsWith("[") && !carrier.valueKind().startsWith("Raw")) zone = typedClock(zone);
-        if (carrier.valueKind().endsWith("OffsetDateTime")) instant.atOffset(ZoneOffset.of(zone));
-        else instant.atZone(ZoneId.of(zone));
-        return false;
+        var restored = carrier.valueKind().endsWith("OffsetDateTime")
+                ? instant.atOffset(ZoneOffset.of(zone)).toInstant()
+                : instant.atZone(ZoneId.of(zone)).toInstant();
+        return !instant.equals(restored);
     }
 
     /** Parser failures can quote field contents. Only return a payload-free rejection. */
