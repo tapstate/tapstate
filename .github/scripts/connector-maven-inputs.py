@@ -147,8 +147,11 @@ def snapshot_lock(repository, target, *, seed=None):
             record = directory / "_remote.repositories"
             tracked = {line.partition(">")[0] for line in record.read_text().splitlines()
                        if ">" in line and line.endswith("=")} if record.is_file() else set()
+            # A repository metadata file can start with the artifact ID (e.g. maven).
+            prefix = directory.parent.name + "-" + directory.name.removesuffix("-SNAPSHOT")
+            artifact_name = re.compile(re.escape(prefix) + r"-(?:SNAPSHOT|[0-9]{8}\.[0-9]{6}-[0-9]+)[.-]")
             for path in directory.iterdir():
-                if (path.name.startswith(directory.parent.name + "-") and path.name not in tracked
+                if (artifact_name.match(path.name) and path.name not in tracked
                         and path.suffix in {".jar", ".pom", ".zip", ".war", ".xml"}):
                     raise ValueError(f"Untracked Maven SNAPSHOT input: {path.name}")
     for record in sorted(repository.rglob("_remote.repositories")):

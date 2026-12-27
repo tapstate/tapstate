@@ -119,7 +119,7 @@ preparation_deadline=$((SECONDS + 65 * 60))
 prefix_warning=false
 mode=$1
 run_maven() {
-  local attempt=1 status remaining timed_out limit=720 offline=false
+  local attempt=1 status metadata remaining timed_out limit=720 offline=false
   if [[ "$1" == -o ]]; then
     limit=480
     offline=true
@@ -143,22 +143,32 @@ run_maven() {
            -Daether.transport.http.retryHandler.count.central=2 \
            -Daether.transport.http.retryHandler.intervalMax.central=30000 \
            "$@" > "$work/maven.log" 2>&1; then
-      cat "$work/maven.log"
-      if grep -Eiq 'Could not transfer metadata|metadata .*failed to transfer' "$work/maven.log"; then
-        if [[ "$mode" != prepare-ci || "${CONNECTOR_MAVEN_PUBLIC_INPUTS:-}" != true ]] ||
-           ! awk '
-             tolower($0) !~ /could not transfer metadata|metadata .*failed to transfer/ { next }
-             /^\[WARNING\] Could not transfer metadata \/\.meta\/prefixes\.txt from\/to [^ ]+ \(https:\/\/[^ )]+\): HTTP Status: (403|503)$/ { next }
-             { exit 1 }
-           ' "$work/maven.log"; then
-          echo "Could not establish current Maven SNAPSHOT metadata." >&2
-          return 1
-        fi
-        prefix_warning=true
-      fi
-      return 0
+      status=0
     else
       status=$?
+    fi
+    # Retry attempts share the repository. Remember a prefix warning even
+    # when a later successful attempt does not repeat it.
+    metadata=$(awk '
+      /^\[WARNING\] Could not transfer metadata \/\.meta\/prefixes\.txt from\/to [^ ]+ \(https:\/\/[^ )]+\): HTTP Status: (403|503)$/ { prefix=1; next }
+      tolower($0) ~ /could not transfer metadata|metadata .*failed to transfer/ { other=1 }
+      END { if (prefix) print "prefix"; if (other) print "other" }
+    ' "$work/maven.log") || {
+      cat "$work/maven.log" >&2
+      echo "Could not inspect Maven metadata warnings." >&2
+      return 1
+    }
+    if [[ "$metadata" == *prefix* ]]; then
+      prefix_warning=true
+    fi
+    if [[ "$status" == 0 ]]; then
+      cat "$work/maven.log"
+      if [[ "$metadata" == *other* || ( -n "$metadata" &&
+            ( "$mode" != prepare-ci || "${CONNECTOR_MAVEN_PUBLIC_INPUTS:-}" != true ) ) ]]; then
+        echo "Could not establish current Maven SNAPSHOT metadata." >&2
+        return 1
+      fi
+      return 0
     fi
     cat "$work/maven.log" >&2
     timed_out=false
