@@ -84,7 +84,7 @@ def run_cli_fixture(mode, source, target):
 if sys.argv[1:2] == ['--publication-fixture']:
     from urllib.error import HTTPError
     from io import BytesIO
-    from http.client import IncompleteRead
+    from http.client import HTTPMessage, IncompleteRead
 
     mode = Path(sys.argv[-1]).name.removeprefix('candidate-')
     calls = []
@@ -98,8 +98,20 @@ if sys.argv[1:2] == ['--publication-fixture']:
         if not mode.isdigit():
             assert len(calls) == 1 and url.startswith(releases.URL)
             body = ShortBody() if mode == 'short' else BytesIO(b'fixture-secret')
-            headers = {'Content-Length': 'fixture-length'} if mode == 'malformed' else {}
-            raise HTTPError(url, 404, 'fixture-reason', headers, body)
+            headers = HTTPMessage()
+            if mode == 'malformed':
+                headers['Content-Length'] = 'fixture-length'
+            if mode in ('conflict', 'ambiguous'):
+                body = BytesIO()
+                headers['Content-Length'] = '0'
+                if mode == 'conflict':
+                    headers['Content-Length'] = '7'
+                else:
+                    headers['Transfer-Encoding'] = 'chunked'
+            if mode == 'redirect':
+                headers['Location'] = 'https://example.invalid/fixture-secret'
+            code = {'redirect': 302, 'denied': 403}.get(mode, 404)
+            raise HTTPError(url, code, 'fixture-reason', headers, body)
         code = 404 if url.startswith(releases.URL) else int(mode)
         raise HTTPError(url, code, 'fixture-reason', {}, BytesIO(b'fixture-secret'))
 
@@ -331,14 +343,18 @@ with tempfile.TemporaryDirectory() as temporary:
     item = 'io/grpc/protoc-gen-grpc-java/1.43.0/protoc-gen-grpc-java-1.43.0.pom'
     receipt = root / 'receipt'
     receipt.write_text(json.dumps({item: '0' * 64}))
-    for status in (404, 503, 'short', 'malformed'):
+    for status in (404, 503, 'conflict', 'ambiguous', 'redirect', 'denied', 'short', 'malformed'):
         target = root / f'candidate-{status}'
         result = subprocess.run([sys.executable, '-B', __file__, '--publication-fixture', str(receipt), str(target)],
                                 capture_output=True, text=True)
         assert result.returncode == 1 and not result.stdout
         if isinstance(status, int):
             assert result.stderr == f'Maven Central transfer failed for {item} (HTTP {status}) after mirror HTTP 404\n'
+        elif status in ('redirect', 'denied'):
+            code = 302 if status == 'redirect' else 403
+            assert result.stderr == f'Central mirror transfer failed for {item} (HTTP {code})\n'
         else:
-            detail = 'IncompleteRead' if status == 'short' else 'invalid content length'
+            detail = {'short': 'IncompleteRead', 'malformed': 'invalid content length',
+                      'conflict': 'conflicting content lengths', 'ambiguous': 'ambiguous framing'}[status]
             assert result.stderr == f'Central mirror response rejected for {item} (HTTP 404, {detail})\n'
         assert not list(target.rglob('_remote.repositories'))

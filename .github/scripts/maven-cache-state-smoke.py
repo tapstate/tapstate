@@ -363,7 +363,8 @@ class ConnectorReleaseTest(unittest.TestCase):
             unknown = item.replace('io/grpc/', 'io/grpc/unknown/')
             receipt.write_text(json.dumps({unknown: digest}))
             with patch.object(helper, 'urlopen', side_effect=missing(helper.URL + unknown)) as get:
-                with self.assertRaises(HTTPError):
+                with self.assertRaisesRegex(helper.PublicationTransferError,
+                                            r'^Central mirror transfer failed for unverified release \(HTTP 404\)$'):
                     helper.publish(receipt, root / 'unknown', None)
                 get.assert_called_once_with(helper.URL + unknown, timeout=45)
             for prefix in ('io/tapdata', 'io/tapstate', '../private', 'io/grpc?key=private'):

@@ -1,6 +1,7 @@
 """Bridge verified repository URL keys and Maven 3.9's ID-only tracking."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from functools import lru_cache
 from hashlib import sha256
 from http.client import HTTPException, IncompleteRead
@@ -117,28 +118,36 @@ class PublicationTransferError(ValueError):
     """Safe transfer context for an approved public release."""
 
 
+def framing_error(headers, size):
+    if isinstance(headers, Message):
+        lengths = headers.get_all('Content-Length', [])
+        encodings = headers.get_all('Transfer-Encoding', [])
+    else:
+        lengths = [headers['Content-Length']] if 'Content-Length' in headers else []
+        encodings = [headers['Transfer-Encoding']] if 'Transfer-Encoding' in headers else []
+    if encodings and (lengths or len(encodings) != 1 or encodings[0].lower() != 'chunked'):
+        return 'ambiguous framing'
+    if any(not re.fullmatch(r'[0-9]+', value) for value in lengths):
+        return 'invalid content length'
+    if len(set(lengths)) > 1:
+        return 'conflicting content lengths'
+    if lengths and (lengths[0].lstrip('0') or '0') != str(size):
+        return 'incomplete body'
+    return None
+
+
 def check_mirror_miss(error, relative):
     # Never include the server-controlled reason, headers or body in the failure.
     try:
         with error:
             body = error.read(65537)
-            length = error.headers.get('Content-Length')
+            detail = 'oversized body' if len(body) > 65536 else framing_error(error.headers, len(body))
     except (OSError, HTTPException, ValueError) as failure:
         detail = type(failure).__name__
-    else:
-        if len(body) > 65536:
-            detail = 'oversized body'
-        elif length is None:
-            return
-        elif not re.fullmatch(r'[0-9]+', length):
-            detail = 'invalid content length'
-        elif (length.lstrip('0') or '0') != str(len(body)):
-            detail = 'incomplete body'
-        else:
-            return
-    raise PublicationTransferError(
-        f'Central mirror response rejected for {relative.as_posix()} (HTTP 404, {detail})'
-    ) from None
+    if detail:
+        raise PublicationTransferError(
+            f'Central mirror response rejected for {relative.as_posix()} (HTTP 404, {detail})'
+        ) from None
 
 
 def fetch_release(relative, destination):
@@ -151,9 +160,11 @@ def fetch_release(relative, destination):
                 if response.geturl() != url:
                     raise ValueError('Unexpected Maven redirect')
                 shutil.copyfileobj(response, output)
-                length = response.headers.get('Content-Length')
-                if length is not None and output.tell() != int(length):
+                detail = framing_error(response.headers, output.tell())
+                if detail == 'incomplete body':
                     raise IncompleteRead(b'')
+                if detail:
+                    raise ValueError(detail)
             return url != mirror
         except (OSError, HTTPException, ValueError) as error:
             if url != mirror:
@@ -182,6 +193,7 @@ def publish(receipt, target, previous):
     if not isinstance(files, dict) or not files:
         raise ValueError('Missing connector release digests')
     verified = set(releases(previous, KEY)) if previous else set()
+    approved = public_paths()
 
     def validate(item):
         name, expected = item
@@ -195,12 +207,19 @@ def publish(receipt, target, previous):
         destination = target / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         fallback = False
+        label = name if name in approved else 'unverified release'
         if relative in verified:
             shutil.copyfile(previous / relative, destination)
         else:
-            fallback = fetch_release(relative, destination)
+            try:
+                fallback = fetch_release(relative, destination)
+            except PublicationTransferError:
+                raise
+            except (OSError, HTTPException, ValueError) as error:
+                detail = f'HTTP {error.code}' if isinstance(error, HTTPError) else type(error).__name__
+                raise PublicationTransferError(f'Central mirror transfer failed for {label} ({detail})') from None
         if fingerprint(destination) != expected:
-            raise ValueError('Public release mismatch: ' + name)
+            raise PublicationTransferError('Public release mismatch: ' + label)
         if fallback:
             print(f'Maven Central after mirror HTTP 404: {name} SHA-256 {expected}')
         return relative
