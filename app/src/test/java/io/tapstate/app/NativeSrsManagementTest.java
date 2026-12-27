@@ -21,7 +21,6 @@ import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.provider.Arguments;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -29,7 +28,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Stream;
 
 import static io.tapstate.spi.store.SrsManagementViews.LogState.*;
 import static io.tapstate.spi.store.SrsManagementViews.ReplicaState.*;
@@ -214,18 +212,19 @@ class NativeSrsManagementTest {
         assertThat(fixture.management.replica(SOURCE, override, TABLE, null)).isEmpty();
     }
 
-    static Stream<Arguments> historicalReplicas() {
-        var scenarios = Stream.of("stopped", "nest", "join", "nest-running", "join-paused",
-            "versioned", "versioned-default", "repeat-default", "predecessor", "foreign-base", "unpublished", "running", "paused", "pending", "unknown",
-            "foreign", "wrong-table", "stale", "concurrent-edit", "rekey", "enable", "missing-control", "missing-setting")
-                .flatMap(scenario -> Stream.of(false, true)
-                        .map(pending -> Arguments.of(scenario, pending)));
-        return Stream.concat(scenarios, Stream.of("ahead", "gap", "building", "writing")
-                .map(scenario -> Arguments.of(scenario, true)));
-    }
-
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.MethodSource("historicalReplicas")
+    @org.junit.jupiter.params.provider.CsvSource({
+            "stopped,false", "stopped,true", "nest,false", "nest,true", "join,false", "join,true",
+            "nest-running,false", "nest-running,true", "join-paused,false", "join-paused,true",
+            "versioned,false", "versioned,true", "versioned-default,false", "versioned-default,true",
+            "repeat-default,false", "repeat-default,true", "predecessor,false", "predecessor,true",
+            "foreign-base,false", "foreign-base,true", "unpublished,false", "unpublished,true",
+            "running,false", "running,true", "paused,false", "paused,true", "pending,false", "pending,true",
+            "unknown,false", "unknown,true", "foreign,false", "foreign,true", "wrong-table,false", "wrong-table,true",
+            "stale,false", "stale,true", "concurrent-edit,false", "concurrent-edit,true", "rekey,false", "rekey,true",
+            "enable,false", "enable,true", "missing-control,false", "missing-control,true",
+            "missing-setting,false", "missing-setting,true", "ahead,true", "gap,true", "building,true", "writing,true"
+    })
     void onlyTheOriginalStoppedReaderCanRetireItsHistoricalReplica(String scenario, boolean pendingChange) {
         var f = new Fixture();
         var source = scenario.equals("repeat-default") || scenario.equals("predecessor")
