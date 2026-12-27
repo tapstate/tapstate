@@ -3976,8 +3976,6 @@ class ScopedPipelineCaptureCoordinatorTest {
                 if (restart && stop && withSync) {
                     when(f.configuration.guardedBy(any())).thenReturn(f.configuration);
                     var aborted = new ConnectorRunBindings(SCOPE, 1, List.of(sink), null);
-                    when(bindings.loadCurrent("flow")).thenReturn(Optional.of(aborted));
-                    when(bindings.loadAll()).thenReturn(Map.of("flow", aborted));
                     when(intents.load("flow")).thenReturn(Optional.of(new PipelineIntentSnapshot(SCOPE, 3,
                             new DesiredState("flow", PipelineState.STOPPED, "stop", false))));
                     when(consumers.forPipeline(SCOPE)).thenReturn(List.of(renewed));
@@ -3994,14 +3992,23 @@ class ScopedPipelineCaptureCoordinatorTest {
                     when(saved.context()).thenReturn(context);
                     when(saved.membershipRevision()).thenReturn(renewed.revision());
                     when(consumers.progress(context)).thenReturn(Optional.of(saved));
-                    var purposes = usage.forPipeline("flow").stream().map(value -> value.purpose()).toList();
-                    var count = usage.usages("fixture", hash, null, 1, 10).total();
-                    assertThat(count).as("reported purposes %s", purposes).isZero();
-                    assertThat(purposes).containsExactly(PipelineNode.Purpose.SYNC);
-                    when(saved.writerRun()).thenReturn(mock(io.tapstate.spi.store.SrsConsumerWriterRun.class));
-                    assertThat(usage.forPipeline("flow")).extracting(value -> value.purpose())
-                            .containsExactlyInAnyOrder(PipelineNode.Purpose.CAPTURE, PipelineNode.Purpose.SYNC);
-                    assertThat(usage.usages("fixture", hash, null, 1, 10).total()).isOne();
+                    var requested = new ConnectorRunBindings(SCOPE, 1, List.of(sink),
+                            new ConnectorRunBindings.Handoff(4, ConnectorRunBindings.Phase.REQUESTED, List.of(), List.of()));
+                    for (var roster : List.of(aborted, requested)) {
+                        when(bindings.loadCurrent("flow")).thenReturn(Optional.of(roster));
+                        when(bindings.loadAll()).thenReturn(Map.of("flow", roster));
+                        if (roster == requested) when(intents.load("flow")).thenReturn(Optional.of(new PipelineIntentSnapshot(
+                                SCOPE, 4, new DesiredState("flow", PipelineState.RUNNING, "next"))));
+                        when(saved.writerRun()).thenReturn(null);
+                        var purposes = usage.forPipeline("flow").stream().map(value -> value.purpose()).toList();
+                        var count = usage.usages("fixture", hash, null, 1, 10).total();
+                        assertThat(count).as("reported purposes %s", purposes).isZero();
+                        assertThat(purposes).containsExactly(PipelineNode.Purpose.SYNC);
+                        when(saved.writerRun()).thenReturn(mock(io.tapstate.spi.store.SrsConsumerWriterRun.class));
+                        assertThat(usage.forPipeline("flow")).extracting(value -> value.purpose())
+                                .containsExactlyInAnyOrder(PipelineNode.Purpose.CAPTURE, PipelineNode.Purpose.SYNC);
+                        assertThat(usage.usages("fixture", hash, null, 1, 10).total()).isOne();
+                    }
                 }
             }, () -> {});
         }

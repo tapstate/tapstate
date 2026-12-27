@@ -386,7 +386,7 @@ final class PipelineConnectorExecutions {
             if (readers.size() != 1) return;
             var reader = readers.getFirst();
             boolean needsWriter = unpublished;
-            if (state != null && state.handoff() != null && state.handoff().phase() == Phase.PREPARED) {
+            if (state != null && state.handoff() != null && state.handoff().phase() != Phase.PUBLISHED) {
                 var candidate = find(state.handoff().candidates(), node, PipelineNode.Purpose.CAPTURE);
                 if (candidate != null && candidate.chainId() != null) return;
                 needsWriter = candidate == null;

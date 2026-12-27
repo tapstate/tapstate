@@ -214,6 +214,7 @@ class NativeSrsManagementTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({
+            "versioned-undiscovered,false", "versioned-undiscovered,true",
             "undiscovered,false", "undiscovered,true", "undiscovered-wildcard,false", "undiscovered-wildcard,true",
             "stopped,false", "stopped,true", "nest,false", "nest,true", "join,false", "join,true",
             "nest-running,false", "nest-running,true", "join-paused,false", "join-paused,true",
@@ -229,19 +230,20 @@ class NativeSrsManagementTest {
     })
     void onlyTheOriginalStoppedReaderCanRetireItsHistoricalReplica(String scenario, boolean pendingChange) {
         var f = new Fixture();
+        boolean initialVersion = scenario.equals("versioned-undiscovered");
         boolean intermediate = scenario.equals("intermediate");
         var source = intermediate || scenario.equals("repeat-default") || scenario.equals("predecessor")
                 ? new SourceResource(SOURCE, null, "mongodb", Map.of("database", "events", "preImage", true),
                         SourceMode.CDC, List.of(TableRef.literal(TABLE)), new Srs("orders", "3d", null, null, true), null)
                 : f.source;
         when(f.artifacts.get(SOURCE)).thenReturn(Optional.of(source));
-        if (scenario.startsWith("undiscovered"))
+        if (initialVersion || scenario.startsWith("undiscovered"))
             when(f.schemas.get(SOURCE)).thenReturn(Optional.of(new DiscoveredSourceModel(SOURCE, "mongodb", 2,
                     new SourceModel(List.of(new SourceTable("other", List.of(new SourceField("_id", "objectId")),
                             List.of("_id"), List.of()))))));
         else f.schema(List.of("_id"));
         var ref = new SourceRef.Spec(SOURCE, true,
-                scenario.equals("versioned-default") ? Map.of() : Map.of("preImage", true), "history");
+                initialVersion || scenario.equals("versioned-default") ? Map.of() : Map.of("preImage", true), "history");
         TransformBody body = switch (scenario) {
             case "join", "join-paused" -> new TransformBody.Join(io.tapstate.core.model.JoinEngine.BUILTIN, "SELECT * FROM orders");
             case "nest", "nest-running" -> new TransformBody.Nest(null, null, null, null,
@@ -258,9 +260,9 @@ class NativeSrsManagementTest {
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         when(f.port.scope(pipeline.id())).thenReturn(scope);
         String hash = "a".repeat(64);
-        boolean versioned = intermediate || Set.of("versioned-default", "versioned", "repeat-default", "predecessor", "foreign-base", "unpublished").contains(scenario);
+        boolean versioned = initialVersion || intermediate || Set.of("versioned-default", "versioned", "repeat-default", "predecessor", "foreign-base", "unpublished").contains(scenario);
         var successor = versioned ? SourceCaptureIdentity.versionedSharedChain(base, hash,
-                PipelineConnectorExecutions.discriminator(scope, intermediate ? 5 : 1)) : base;
+                initialVersion ? null : PipelineConnectorExecutions.discriminator(scope, intermediate ? 5 : 1)) : base;
         var chain = intermediate ? SourceCaptureIdentity.versionedSharedChain(base, "b".repeat(64),
                 PipelineConnectorExecutions.discriminator(scope, 3)) : scenario.equals("predecessor") ? base : successor;
         var capture = SourceCaptureIdentity.sharedCapture(chain);
@@ -290,6 +292,7 @@ class NativeSrsManagementTest {
                         scenario.equals("foreign") ? Map.of("database", "other") : PipelineSourceConfig.settings(ref, source)),
                 java.util.UUID.randomUUID().toString());
         when(f.preparations.read(CACHE.businessScope(), capture)).thenReturn(Optional.of(preparation));
+        if (initialVersion) when(f.preparations.readForSource(CACHE.businessScope(), SOURCE, capture)).thenReturn(Optional.of(preparation));
         var id = NativeSrsManagement.identity(source, capture, TABLE);
         var physical = new SrsReplicaId(CACHE.businessScope(), SOURCE, capture, "events", "", TABLE);
         var control = mock(SrsReplicaControl.class);
@@ -336,7 +339,7 @@ class NativeSrsManagementTest {
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
-        if (Set.of("undiscovered", "stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
+        if (initialVersion || Set.of("undiscovered", "stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
             assertThat(edit.get()).hasValueSatisfying(view -> assertThat(view.state()).isEqualTo(DISABLED));
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;

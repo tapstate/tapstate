@@ -303,14 +303,15 @@ final class NativeSrsManagement implements SrsManagementViews {
         var saved = saved(source).orElse(null);
         if (saved == null) return Optional.empty();
         boolean override = preparation(saved, capture).isEmpty();
-        if (override) {
-            if (enabled || key != null || expectedKeyVersion == null) return Optional.empty();
+        var schema = override ? null : discovered(saved);
+        var model = schema == null ? null : schema.tables().stream().filter(value -> value.name().equals(table)).findFirst().orElse(null);
+        if (model == null) {
+            // A versioned first join can still resolve through the Source while its table has disappeared.
+            if (enabled || key != null || expectedKeyVersion == null || canonicalCapture(saved).equals(capture))
+                return Optional.empty();
             var historical = identity(saved, capture, table);
             return disableHistoricalReplica(saved, historical, store.get(historical).orElse(null), expectedKeyVersion, revision);
         }
-        var schema = discovered(saved);
-        var model = schema == null ? null : schema.tables().stream().filter(value -> value.name().equals(table)).findFirst().orElse(null);
-        if (model == null) return Optional.empty();
         var id = identity(saved, capture, table);
         var previous = store.get(id).orElse(null);
         Long keyVersion = previous == null ? null : previous.keyVersion();
