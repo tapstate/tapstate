@@ -14,6 +14,7 @@ import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.capture.CaptureBatch;
 import io.tapstate.core.model.PipelineNode;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.spi.capture.CaptureConfig;
 import io.tapstate.spi.capture.CaptureListener;
 import io.tapstate.spi.capture.CaptureStartedListener;
@@ -183,6 +184,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         }
     }
     private final Set<PendingPreflight> pendingPreflights;
+    private Set<CdcClose> closingStreams = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private java.util.function.Predicate<Throwable> deferredPreflightClose = failure -> false;
 
     /** The original host can take responsibility for closing a specifically identified failed opening. */
@@ -345,6 +347,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     }
 
     private PdkCapturePort withPortSettings(PdkCapturePort configured) {
+        configured.closingStreams = closingStreams;
         configured.streamInterrupted = streamInterrupted;
         configured.streamRecovered = streamRecovered;
         configured.streamReopening = streamReopening;
@@ -690,9 +693,13 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         OracleLogMinerIdentifiers.validateConfigured(config);
         ConnectorRef reference;
         PdkConnector opened;
+        var owner = StreamOwner.of(config);
         try {
+            requireAvailable(owner);
             retryFailedOpenCleanup();
             reference = provisioner.resolve(config.connectorId());
+            // Provisioning may have raced a close on the same source.
+            requireAvailable(owner);
             opened = openConfigured(config, config.node(), config.sharedNotes(), reference);
         } catch (RuntimeException | Error failure) {
             openingFailed(null, failure);
@@ -746,13 +753,13 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         thread.start();
         try{awaitPreflight(preflight,connector,thread,delivery);}
         catch(RuntimeException | Error failure){recovery.close();openingFailed(connector,failure);closeObserver(connector);throw failure;}
-        return cdcSubscription(connector, thread, recovery, acknowledgements, delivery);
+        return cdcSubscription(owner, connector, thread, recovery, acknowledgements, delivery);
     }
 
-    private Subscription cdcSubscription(PdkConnector connector, Thread thread, StreamRecovery recovery,
+    private Subscription cdcSubscription(StreamOwner owner, PdkConnector connector, Thread thread, StreamRecovery recovery,
             Acknowledgements acknowledgements, CdcDelivery delivery) {
+        var closing = new CdcClose(owner, connector, thread, delivery);
         return new Subscription() {
-            private final CompletableFuture<Void> ended = new CompletableFuture<>();
             @Override
             public void acknowledge(SourcePosition durable) {
                 acknowledgements.offer(durable);
@@ -761,12 +768,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             @Override
             public void close() {
                 recovery.close();closeObserver(connector);acknowledgements.close();
-                if (delivery.cancel()) {
-                    Thread cleanup = new Thread(() -> finishCdc(connector, thread, delivery, ended),
-                            "tapstate-cdc-ending-" + connector.connectorId());
-                    cleanup.setDaemon(true);
-                    cleanup.start();
-                }
+                var ended = closing.attempt();
                 try {
                     ended.get(CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS, TimeUnit.MILLISECONDS);
                 } catch (TimeoutException waiting) {
@@ -871,29 +873,93 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         return new TapstateException(ConnectorError.CAPTURE_FAILED,Map.of(CONNECTOR,retained.connectorId(),DETAIL,detail),null);
     }
 
-    /** The caller waits within its old budget; this original owner retains every still-running callback. */
-    // Cleanup retains the original worker and restores interruption only after it and its deliveries finish.
-    @SuppressWarnings("java:S2142")
-    private static void finishCdc(PdkConnector connector, Thread worker, CdcDelivery delivery, CompletableFuture<Void> ended) {
-        Throwable failure = null;
-        try {
-            joinQuietly(worker, CDC_SHUTDOWN_GRACE_MILLIS);
-            if (worker.isAlive()) worker.interrupt();
-            connector.stopQuietly();
-        } catch (RuntimeException | Error stopping) { failure = stopping; }
-        boolean interrupted = false;
-        while (worker.isAlive()) {
-            try { worker.join(); }
-            catch (InterruptedException stopping) { interrupted = true; }
+    /** Freeze the note owner at admission, including the source coordinate for an unscoped read. */
+    private record StreamOwner(String shared, PipelineNode node, String coordinate) {
+        static StreamOwner of(CaptureConfig config) {
+            if (config.sharedNotes() != null) return new StreamOwner(config.sharedNotes().sharedBy(), null, null);
+            if (config.node() != null) return new StreamOwner(null, config.node(), null);
+            String coordinate = config.directCoordinate() != null ? config.directCoordinate()
+                    : SourceCaptureIdentity.resolve(config.connectorId(), config.settings(), null, config.nodeConfig());
+            return new StreamOwner(null, null, coordinate);
         }
-        delivery.awaitDrained();
-        try { connector.close(); }
-        catch (RuntimeException | Error closing) {
-            if (failure == null) failure = closing;
-            else if (failure != closing) failure.addSuppressed(closing);
+    }
+
+    private void requireAvailable(StreamOwner owner) {
+        for (var closing : closingStreams) {
+            if (closing.owner.equals(owner)) {
+                throw new TapstateException(ConnectorError.CAPTURE_FAILED, Map.of(CONNECTOR,
+                        closing.connector.connectorId(), DETAIL, "the original capture has not stopped; retry its close"), null);
+            }
         }
-        if (failure == null) ended.complete(null); else ended.completeExceptionally(failure);
-        if (interrupted) Thread.currentThread().interrupt();
+    }
+
+    /** An open cannot retry a failed subscription stop. Only the original handle owns that operation. */
+    private final class CdcClose {
+        private final StreamOwner owner;
+        private final PdkConnector connector;
+        private final Thread worker;
+        private final CdcDelivery delivery;
+        private CompletableFuture<Void> current;
+        // Published to the next caller by completion of the current attempt.
+        private boolean retryStop;
+
+        CdcClose(StreamOwner owner, PdkConnector connector, Thread worker, CdcDelivery delivery) {
+            this.owner = owner;
+            this.connector = connector;
+            this.worker = worker;
+            this.delivery = delivery;
+        }
+
+        synchronized CompletableFuture<Void> attempt() {
+            boolean first = current == null;
+            if (first) {
+                closingStreams.add(this);
+                delivery.cancel();
+            } else if (!current.isDone() || !retryStop) {
+                return current;
+            }
+            retryStop = false;
+            var result = new CompletableFuture<Void>();
+            current = result;
+            var cleanup = new Thread(() -> finish(first, result), "tapstate-cdc-ending-" + connector.connectorId());
+            cleanup.setDaemon(true);
+            cleanup.start();
+            return result;
+        }
+
+        // Preserve the original grace period once. A failed stop can itself be keeping the worker alive.
+        @SuppressWarnings("java:S2142")
+        private void finish(boolean first, CompletableFuture<Void> result) {
+            boolean interrupted = false;
+            try {
+                if (first) {
+                    joinQuietly(worker, CDC_SHUTDOWN_GRACE_MILLIS);
+                    if (worker.isAlive()) worker.interrupt();
+                }
+                try {
+                    connector.stopForCleanup();
+                } catch (Throwable failure) {
+                    if (failure instanceof Error error) throw error;
+                    retryStop = true;
+                    result.completeExceptionally(new TapstateException(ConnectorError.CAPTURE_FAILED,
+                            Map.of(CONNECTOR, connector.connectorId(), DETAIL,
+                                    "the original capture failed to stop; retry its close"), failure));
+                    return;
+                }
+                while (worker.isAlive()) {
+                    try { worker.join(); }
+                    catch (InterruptedException stopping) { interrupted = true; }
+                }
+                delivery.awaitDrained();
+                connector.close();
+                closingStreams.remove(this);
+                result.complete(null);
+            } catch (RuntimeException | Error failure) {
+                result.completeExceptionally(failure);
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /** Cancels at the consumer boundary without interrupting the source cursor's cleanup. */

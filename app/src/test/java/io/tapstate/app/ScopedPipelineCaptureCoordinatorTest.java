@@ -2635,6 +2635,48 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void hostCloseRetainsTheClaimUntilTheOriginalPluginStops() throws Exception {
+        var type = io.tapstate.adapters.pdk.fixture.StopFailureSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var refused = new IllegalStateException("private plugin detail");
+        var stops = new AtomicInteger();
+        var opened = new AtomicInteger();
+        var delivered = new CountDownLatch(1);
+        java.util.function.Supplier<Runnable> acquire = () -> {
+            opened.incrementAndGet();
+            return () -> { if (stops.incrementAndGet() == 1) throw refused; };
+        };
+        var config = new CaptureConfig("fixture", Map.of("acquire", acquire), List.of("t1"));
+        var stores = new SrsStores(mock(SrsChainStore.class, RETURNS_SELF),
+                mock(SrsModelStore.class, RETURNS_SELF), mock(SrsLogStore.class),
+                mock(SrsConsumerStore.class, RETURNS_SELF));
+        try (var port = new PdkCapturePort(id -> ref);
+                var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", stores)) {
+            var held = ownedShared(f, false, ignored -> {}, () -> {}, true);
+            var source = mock(CapturePort.class);
+            when(source.cdc(any(), any(), any(), any())).thenAnswer(call ->
+                    port.cdc(config, CaptureStart.present(), (events, position) -> delivered.countDown()));
+            f.portOverride.set(source);
+            held.run().startCapture("flow", f.snapshot(), f.models());
+            assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(f.coordinator::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                assertThat(failure.getCause()).isSameAs(refused);
+                assertThat(failure.getMessage()).contains("stop").doesNotContain(refused.getMessage());
+            });
+            verify(f.ownership, never()).release(held.claim());
+            // No position was forwarded to the writer, even though the plugin delivered a row.
+            verify(stores.chains(), never()).checkpoint(anyString(), anyLong(), any(), any());
+            verify(stores.chains(), never()).checkpointWithIndex(anyString(), anyLong(), any(), any());
+            assertThat(stops).hasValue(1);
+            f.coordinator.close();
+            verify(f.ownership).release(held.claim());
+            assertThat(opened).hasValue(1);
+            assertThat(stops).hasValue(2);
+        }
+    }
+
     @Test void aSharedTailOpeningFailureBelongsOnlyToTheRunThatOpenedIt() {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var failure = new TapstateException(ConnectorError.CAPTURE_FAILED,
