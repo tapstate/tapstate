@@ -303,13 +303,16 @@ final class NativeSrsManagement implements SrsManagementViews {
         var saved = saved(source).orElse(null);
         if (saved == null) return Optional.empty();
         boolean override = preparation(saved, capture).isEmpty();
-        if (override && (enabled || key != null || expectedKeyVersion == null)) return Optional.empty();
+        if (override) {
+            if (enabled || key != null || expectedKeyVersion == null) return Optional.empty();
+            var historical = identity(saved, capture, table);
+            return disableHistoricalReplica(saved, historical, store.get(historical).orElse(null), expectedKeyVersion, revision);
+        }
         var schema = discovered(saved);
         var model = schema == null ? null : schema.tables().stream().filter(value -> value.name().equals(table)).findFirst().orElse(null);
         if (model == null) return Optional.empty();
         var id = identity(saved, capture, table);
         var previous = store.get(id).orElse(null);
-        if (override) return disableHistoricalReplica(saved, id, previous, expectedKeyVersion, revision);
         Long keyVersion = previous == null ? null : previous.keyVersion();
         if (!Objects.equals(expectedKeyVersion, keyVersion)) throw ThreeLayerStorePort.refused();
         var desiredKey = key == null && previous != null ? previous.rowKey() : key;
@@ -358,6 +361,7 @@ final class NativeSrsManagement implements SrsManagementViews {
         port.artifacts().list().forEach(value -> resources.put(value.id(), value));
         if (!source.equals(resources.get(source.id()))) return Optional.empty();
         var readers = new TreeSet<String>();
+        boolean explicitTable = false;
         for (var resource : resources.values()) {
             if (!(resource instanceof PipelineResource pipeline)
                     || pipeline.sources().stream().noneMatch(node -> node.id().equals(source.id()))) continue;
@@ -405,9 +409,17 @@ final class NativeSrsManagement implements SrsManagementViews {
                 } else if (!ownsVersion(preparation, base, source.connector(), binding)
                         && !ownsVersion(preparation, PipelineSourceConfig.chain(node, source), source.connector(), binding)) continue;
                 readers.add(pipeline.id());
+                if (id.table().equals(input.table()) && SourceTableSelection.selectsTableName(source, id.table()))
+                    explicitTable = true;
             }
         }
         if (readers.isEmpty()) return Optional.empty();
+        // A renamed table can disappear from discovery. A wildcard alone cannot name the old input.
+        if (!explicitTable) {
+            var schema = discovered(source);
+            if (schema == null || schema.tables().stream().noneMatch(table -> id.table().equals(table.name())))
+                return Optional.empty();
+        }
         var stores = srs.get();
         var attached = stores.consumers().attachedWithChain(preparation.chainId(), stores.chains());
         if (!id.binding().equals(attached.chain().captureId()) || !scope().equals(attached.topology().scope())

@@ -377,10 +377,10 @@ final class PipelineConnectorExecutions {
                 .filter(member -> state == null || state.find(member.context().key().sourceId(), PipelineNode.Purpose.CAPTURE).isEmpty())
                 .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().sourceId()));
         if (members.isEmpty()) return List.of();
+        // A retained stop may abort a prepared replacement without publishing its reader.
         boolean unpublished = state == null || state.handoff() == null
                 && intents.guardedBy(guard).load(scope.pipelineId())
-                        .filter(intent -> scope.equals(intent.scope()) && intent.desired().targetState() == PipelineState.RUNNING
-                                && unpublishedStart(state, intent.intentRevision())).isPresent();
+                        .filter(intent -> scope.equals(intent.scope()) && unpublishedStart(state, intent.intentRevision())).isPresent();
         var versions = new ArrayList<Version>();
         members.forEach((node, readers) -> {
             if (readers.size() != 1) return;

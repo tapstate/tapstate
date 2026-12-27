@@ -214,6 +214,7 @@ class NativeSrsManagementTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({
+            "undiscovered,false", "undiscovered,true", "undiscovered-wildcard,false", "undiscovered-wildcard,true",
             "stopped,false", "stopped,true", "nest,false", "nest,true", "join,false", "join,true",
             "nest-running,false", "nest-running,true", "join-paused,false", "join-paused,true",
             "versioned,false", "versioned,true", "versioned-default,false", "versioned-default,true",
@@ -234,7 +235,11 @@ class NativeSrsManagementTest {
                         SourceMode.CDC, List.of(TableRef.literal(TABLE)), new Srs("orders", "3d", null, null, true), null)
                 : f.source;
         when(f.artifacts.get(SOURCE)).thenReturn(Optional.of(source));
-        f.schema(List.of("_id"));
+        if (scenario.startsWith("undiscovered"))
+            when(f.schemas.get(SOURCE)).thenReturn(Optional.of(new DiscoveredSourceModel(SOURCE, "mongodb", 2,
+                    new SourceModel(List.of(new SourceTable("other", List.of(new SourceField("_id", "objectId")),
+                            List.of("_id"), List.of()))))));
+        else f.schema(List.of("_id"));
         var ref = new SourceRef.Spec(SOURCE, true,
                 scenario.equals("versioned-default") ? Map.of() : Map.of("preImage", true), "history");
         TransformBody body = switch (scenario) {
@@ -243,7 +248,7 @@ class NativeSrsManagementTest {
                     new io.tapstate.core.model.NestRoot("orders", List.of("_id"), null, null, List.of()));
             default -> new TransformBody.Aggregate(List.of("_id"), null, Map.of(), Map.of());
         };
-        var input = FromRef.literal("history.orders");
+        var input = FromRef.literal(scenario.equals("undiscovered-wildcard") ? "history" : "history.orders");
         var step = Step.inline("counts", body instanceof TransformBody.Aggregate ? FromClause.list(input)
                 : FromClause.aliases(Map.of("orders", input)), body, null);
         var pipeline = new PipelineResource("published", null, List.of(ref), List.of(step), null, null, null, null);
@@ -331,7 +336,7 @@ class NativeSrsManagementTest {
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
-        if (Set.of("stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
+        if (Set.of("undiscovered", "stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
             assertThat(edit.get()).hasValueSatisfying(view -> assertThat(view.state()).isEqualTo(DISABLED));
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;

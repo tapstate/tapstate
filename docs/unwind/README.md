@@ -261,6 +261,12 @@ the predecessor's version.
    set to `false` and `expectedKeyVersion` set to that replica's returned
    `keyVersion`. Omit `rowKey`.
 
+   If discovery no longer lists a renamed table, use the original table
+   name, capture ID and version for the historical replica. The saved
+   Pipeline input must still name that table and the Source must select it.
+   A wildcard alone cannot establish ownership. Disabling the old replica
+   leaves the renamed table untouched.
+
    If a rebuild or key change is pending for a stopped historical replica,
    use the latest settings version from GET. Manual disable can proceed when
    the stored replica is READY, exactly one version behind and has no pending

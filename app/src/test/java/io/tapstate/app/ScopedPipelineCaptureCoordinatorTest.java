@@ -3921,8 +3921,9 @@ class ScopedPipelineCaptureCoordinatorTest {
             var state = new ConnectorRunBindings(SCOPE, withSync ? 1 : 0, withSync ? List.of(sink) : List.of(), pending);
             when(bindings.load(SCOPE)).thenReturn(Optional.of(state));
             when(intents.executionBindings(SCOPE)).thenReturn(Optional.of(new PipelineIntentStore.ExecutionBindings(state, 2)));
+            var local = mock(LocalConnectorArtifacts.class);
             java.util.function.Supplier<PipelineConnectorExecutions> create = () -> new PipelineConnectorExecutions(
-                    intents, f.configuration, f.notes, f.sources, mock(LocalConnectorArtifacts.class),
+                    intents, f.configuration, f.notes, f.sources, local,
                     scope -> false, Duration.ofSeconds(30));
             var executions = create.get();
             f.coordinator.withConnectorExecutions(executions);
@@ -3972,6 +3973,36 @@ class ScopedPipelineCaptureCoordinatorTest {
                 verify(consumers, never()).attach(argThat(value -> !context.equals(value)), anyLong(), any(), any(), any());
                 assertThat(f.opened).hasValue(0);
                 verify(bindings).abort(SCOPE, 2);
+                if (restart && stop && withSync) {
+                    when(f.configuration.guardedBy(any())).thenReturn(f.configuration);
+                    var aborted = new ConnectorRunBindings(SCOPE, 1, List.of(sink), null);
+                    when(bindings.loadCurrent("flow")).thenReturn(Optional.of(aborted));
+                    when(bindings.loadAll()).thenReturn(Map.of("flow", aborted));
+                    when(intents.load("flow")).thenReturn(Optional.of(new PipelineIntentSnapshot(SCOPE, 3,
+                            new DesiredState("flow", PipelineState.STOPPED, "stop", false))));
+                    when(consumers.forPipeline(SCOPE)).thenReturn(List.of(renewed));
+                    when(consumers.findMembership(context.key())).thenReturn(Optional.of(renewed));
+                    var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE,
+                            configured.preparation().canonicalChainId()), 1);
+                    var hash = "b".repeat(64);
+                    when(f.notes.originIfPresent(token)).thenReturn(Optional.of(
+                            ConnectorNoteOrigin.capture("fixture", hash, f.source.config())));
+                    when(local.artifactVersion("fixture", hash)).thenReturn(Optional.of("1.0"));
+                    var usage = new PipelineConnectorUsage(intents, mock(io.tapstate.spi.store.PipelineDraftStore.class),
+                            () -> {}, resumed);
+                    var saved = mock(SrsConsumerProgress.class);
+                    when(saved.context()).thenReturn(context);
+                    when(saved.membershipRevision()).thenReturn(renewed.revision());
+                    when(consumers.progress(context)).thenReturn(Optional.of(saved));
+                    var purposes = usage.forPipeline("flow").stream().map(value -> value.purpose()).toList();
+                    var count = usage.usages("fixture", hash, null, 1, 10).total();
+                    assertThat(count).as("reported purposes %s", purposes).isZero();
+                    assertThat(purposes).containsExactly(PipelineNode.Purpose.SYNC);
+                    when(saved.writerRun()).thenReturn(mock(io.tapstate.spi.store.SrsConsumerWriterRun.class));
+                    assertThat(usage.forPipeline("flow")).extracting(value -> value.purpose())
+                            .containsExactlyInAnyOrder(PipelineNode.Purpose.CAPTURE, PipelineNode.Purpose.SYNC);
+                    assertThat(usage.usages("fixture", hash, null, 1, 10).total()).isOne();
+                }
             }, () -> {});
         }
     }
