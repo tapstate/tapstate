@@ -275,6 +275,20 @@ the predecessor's version.
    replica using its recorded pair. If the old replica already returns 404
    and its ID or version was never recorded, stop the upgrade. The public API
    cannot recover that pair. Stopping the reader does not restore access.
+   **Retire replicas before another connector handoff.** For an earlier
+   handoff from A to B, keep the readers stopped and the B binding intact.
+   Use a release that supports historical replica disable. Older releases
+   can return 404 even while B is still bound. Disable B first, then A
+   using its saved capture ID and key version. Verify that sharing can
+   be turned off before proceeding.
+
+   If a second handoff to C has already removed B's binding, a detached
+   membership can lack the original table and Source identity. C's binding
+   cannot prove which base chain B used. Without that proof, disabling B
+   returns 404 even with its saved ID and version, and the enabled replica
+   blocks Source shutdown with `TS0220008`. The sequence above cannot
+   recover a missing binding. Do not clear state to try to restore it.
+
    **Disable before clearing state.** A clear can remove the only
    proof that a versioned replica belongs to this Source. A saved capture ID
    and key version cannot replace that proof.

@@ -218,6 +218,7 @@ class NativeSrsManagementTest {
             "nest-running,false", "nest-running,true", "join-paused,false", "join-paused,true",
             "versioned,false", "versioned,true", "versioned-default,false", "versioned-default,true",
             "repeat-default,false", "repeat-default,true", "predecessor,false", "predecessor,true",
+            "intermediate,false", "intermediate,true",
             "foreign-base,false", "foreign-base,true", "unpublished,false", "unpublished,true",
             "running,false", "running,true", "paused,false", "paused,true", "pending,false", "pending,true",
             "unknown,false", "unknown,true", "foreign,false", "foreign,true", "wrong-table,false", "wrong-table,true",
@@ -227,7 +228,8 @@ class NativeSrsManagementTest {
     })
     void onlyTheOriginalStoppedReaderCanRetireItsHistoricalReplica(String scenario, boolean pendingChange) {
         var f = new Fixture();
-        var source = scenario.equals("repeat-default") || scenario.equals("predecessor")
+        boolean intermediate = scenario.equals("intermediate");
+        var source = intermediate || scenario.equals("repeat-default") || scenario.equals("predecessor")
                 ? new SourceResource(SOURCE, null, "mongodb", Map.of("database", "events", "preImage", true),
                         SourceMode.CDC, List.of(TableRef.literal(TABLE)), new Srs("orders", "3d", null, null, true), null)
                 : f.source;
@@ -251,10 +253,11 @@ class NativeSrsManagementTest {
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         when(f.port.scope(pipeline.id())).thenReturn(scope);
         String hash = "a".repeat(64);
-        boolean versioned = Set.of("versioned-default", "versioned", "repeat-default", "predecessor", "foreign-base", "unpublished").contains(scenario);
+        boolean versioned = intermediate || Set.of("versioned-default", "versioned", "repeat-default", "predecessor", "foreign-base", "unpublished").contains(scenario);
         var successor = versioned ? SourceCaptureIdentity.versionedSharedChain(base, hash,
-                PipelineConnectorExecutions.discriminator(scope, 1)) : base;
-        var chain = scenario.equals("predecessor") ? base : successor;
+                PipelineConnectorExecutions.discriminator(scope, intermediate ? 5 : 1)) : base;
+        var chain = intermediate ? SourceCaptureIdentity.versionedSharedChain(base, "b".repeat(64),
+                PipelineConnectorExecutions.discriminator(scope, 3)) : scenario.equals("predecessor") ? base : successor;
         var capture = SourceCaptureIdentity.sharedCapture(chain);
         if (versioned) {
             var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, successor), 1);
@@ -264,11 +267,17 @@ class NativeSrsManagementTest {
             var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
                     pipeline.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
             var member = new SrsConsumerMembership(new SrsConsumerContext(key, 2), 1, false, Set.of(TABLE), fence);
-            if (!scenario.equals("unpublished")) when(f.consumers.forPipeline(scope)).thenReturn(List.of(member));
+            if (intermediate) {
+                // The previous chain lost its table set and saved Source when the successor took over.
+                var priorKey = new SrsConsumerKey(chain, pipeline.id(), ref.binding());
+                var detached = new SrsConsumerMembership(new SrsConsumerContext(priorKey, 2), 2, true, Set.of(), fence);
+                when(f.consumers.findMembership(priorKey)).thenReturn(Optional.of(detached));
+                when(f.consumers.forPipeline(scope)).thenReturn(List.of(detached, member));
+            } else if (!scenario.equals("unpublished")) when(f.consumers.forPipeline(scope)).thenReturn(List.of(member));
             var bindings = scenario.equals("unpublished")
                     ? new ConnectorRunBindings(scope, 0, List.of(), new ConnectorRunBindings.Handoff(
                             1, ConnectorRunBindings.Phase.PREPARED, List.of(held), List.of()))
-                    : new ConnectorRunBindings(scope, 1, List.of(held), null);
+                    : new ConnectorRunBindings(scope, intermediate ? 5 : 1, List.of(held), null);
             when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(bindings));
         }
         var preparation = new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
