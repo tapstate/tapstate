@@ -354,6 +354,13 @@ final class TargetModelResolver {
         return canCollapseNames(rule) || (rule != null && rule.map() != null && !rule.map().isEmpty());
     }
 
+    static boolean renamesTables(SyncElement sync) {
+        var rule = sync.rename();
+        return rule != null && (needsDestinationCheck(sync)
+                || (rule.prefix() != null && !rule.prefix().isEmpty())
+                || (rule.suffix() != null && !rule.suffix().isEmpty()));
+    }
+
     /** Unlike affixes, case conversion and replacement can collapse distinct source names. */
     static boolean canCollapseNames(RenameSpec rename) {
         return rename != null && (rename.caseMode() != null || rename.replace() != null);
@@ -364,17 +371,20 @@ final class TargetModelResolver {
             Map<String, TargetTable> inputs, Map<String, String> owners,
             java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {
         record Destination(String connection, String table) {}
-        record Claim(int index, String source) {}
+        record Claim(int index, String source, boolean renames) {}
         boolean union = RenameRules.servesUnion(pipeline);
         var claimed = new LinkedHashMap<Destination, Claim>();
         for (int index = 0; index < sinks.size(); index++) {
             var sink = sinks.get(index);
+            boolean renames = renamesTables(sink);
             for (String stream : streams) {
                 var model = resolved.apply(sink, stream);
                 var destination = new Destination(sink.source(), model.name());
                 var source = mappingKey(stream, inputs.get(stream).name(), sink.rename(), owners);
-                var previous = claimed.putIfAbsent(destination, new Claim(index, source));
-                if (previous == null) continue;
+                var previous = claimed.putIfAbsent(destination, new Claim(index, source, renames));
+                // Stored syncs without renames keep their existing writer and target-key checks.
+                // Retain the first claim so a later rename cannot silently overlap either writer.
+                if (previous == null || (!previous.renames() && !renames)) continue;
                 if (previous.index() == index
                         && (union || explicitSharedTable(sink, model.name(), previous.source(), source))) continue;
                 throw new TapstateException(DslError.COMPOSITION,

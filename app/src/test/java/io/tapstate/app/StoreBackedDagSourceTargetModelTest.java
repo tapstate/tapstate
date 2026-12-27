@@ -1998,6 +1998,26 @@ class StoreBackedDagSourceTargetModelTest {
         assertThat(bound.get("orders").name()).isEqualTo("archive");
     }
 
+    @Test
+    void aSeparateRenameDoesNotInvalidatePreviouslyStoredPlainSyncs() {
+        var first = new SyncElement("first", "orders_dest", null, null, null);
+        var second = new SyncElement("second", "orders_dest", null, null, null);
+        var third = new SyncElement("third", "orders_dest", null,
+                new RenameSpec(null, null, "live_", null), null);
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var store = discoveredCopy(List.of("orders"), first, second, third);
+        var dag = new StoreBackedDagSource(store, mapCapturingBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound).extracting(tables -> tables.get("orders").name())
+                .containsExactlyInAnyOrder("orders", "orders", "live_orders");
+
+        // A plain claim still has to be visible to the renamed sink in either order.
+        var colliding = List.of("orders", "live_orders");
+        assertRefusedBeforeBinding(discoveredCopy(colliding, first, second, third), DslError.COMPOSITION);
+        assertRefusedBeforeBinding(discoveredCopy(colliding, third, first, second), DslError.COMPOSITION);
+    }
+
     private static SyncElement stripOld() {
         return new SyncElement("warehouse", "orders_dest", null,
                 new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", "")), null);

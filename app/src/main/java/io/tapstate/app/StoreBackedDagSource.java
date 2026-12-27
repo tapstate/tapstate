@@ -724,6 +724,7 @@ final class StoreBackedDagSource implements DagSource {
     /** Check all affected destinations before recording schemas or binding the first writer. */
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
+        if (serve.sync().stream().noneMatch(TargetModelResolver::renamesTables)) return;
         // Individually injective rules can still collide across syncs on the same connection.
         if (serve.sync().stream().noneMatch(TargetModelResolver::needsDestinationCheck)
                 && serve.sync().stream().map(SyncElement::source).distinct().count() == serve.sync().size()) return;
