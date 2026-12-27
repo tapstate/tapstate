@@ -19,6 +19,7 @@ import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
+import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.Settings;
 import io.tapstate.core.model.ViewBlock;
@@ -479,7 +480,8 @@ public final class PipelineDraftCompiler {
         RenameSpec rename = wizardRename(inputTable, destinationTable);
         String serveId = OUTPUT_KIND_ATLAS.equals(output.kind()) ? OUTPUT_KIND_ATLAS : NODE_TYPE_TARGET;
         return new ServeBlock.Inline(serveId, FromClause.list(FromRef.literal(from)),
-                List.of(syncTarget(syncId, destinationId, outputWriteMode(output.config()), rename, output.config())), null, null);
+                List.of(syncTarget(syncId, destinationId, outputWriteMode(output.config()), rename, output.config(),
+                        Set.of())), null, null);
     }
 
     /**
@@ -527,7 +529,7 @@ public final class PipelineDraftCompiler {
     }
 
     private static SyncElement syncTarget(String id, String destination, WriteMode mode, RenameSpec rename,
-            Map<String, Object> config) {
+            Map<String, Object> config, Set<String> detachedTargets) {
         Object fields = PipelineRepresentation.targetOption(config, "matchFields", "match_fields");
         Object overrides = PipelineRepresentation.targetOption(config, "matchFieldsByTable", "match_fields_by_table");
         Map<String, List<String>> byTable = null;
@@ -542,6 +544,7 @@ public final class PipelineDraftCompiler {
                 }
                 byTable.put(table, fieldNames(entry.getValue(), id + ".matchFieldsByTable." + table));
             }
+            if (byTable.keySet().removeAll(detachedTargets) && byTable.isEmpty()) byTable = null;
         }
         boolean createMatchIndex = PipelineRepresentation.booleanTargetOption(
                 config, "createMatchIndex", "create_match_index", id + ".createMatchIndex");
@@ -1607,7 +1610,7 @@ public final class PipelineDraftCompiler {
         if (refs.isEmpty()) throw new IllegalArgumentException("node requires an input: " + nodeId);
         var active = modelBindings(graph, outputs.keySet(), steps);
         var rename = NODE_TYPE_TARGET.equals(selected.type())
-                ? graphTargetRename(selected, graph.nodes(), graph.inputs(), graph.bindings(), steps) : null;
+                ? graphTargetNames(selected, graph, steps).rename() : null;
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),
                 List.copyOf(steps.values()), null, null, null, Map.of());
         return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename,
@@ -1703,11 +1706,19 @@ public final class PipelineDraftCompiler {
             throw new IllegalArgumentException("target node requires an input: " + node.id());
         }
         String targetSource = requiredNodeText(node.sourceId(), "target source", node.id());
-        RenameSpec rename = graphTargetRename(node, prepared.nodes(), prepared.inputs(), prepared.bindings(), steps);
+        GraphTargetNames names;
+        try {
+            names = graphTargetNames(node, prepared, steps);
+        } catch (TapstateException error) {
+            if (error.code() != ControlError.MALFORMED_REQUEST) throw error;
+            // Draft preview and publication wrap invalid input. Model reads use the typed failure directly.
+            throw new IllegalArgumentException("invalid target rename: " + error.args().get(FIELD_REASON), error);
+        }
         String serveId = allocateServeId(graph, prepared.nodes().keySet(), node.id());
         return new ServeBlock.Inline(serveId,
                 new FromClause.Flow(refs.stream().map(PipelineDraftCompiler::graphFromRef).toList()),
-                List.of(syncTarget(node.id(), targetSource, writeMode(node.config(), node.id()), rename, node.config())),
+                List.of(syncTarget(node.id(), targetSource, writeMode(node.config(), node.id()), names.rename(),
+                        node.config(), names.detachedTargets())),
                 null, null);
     }
 
@@ -1760,26 +1771,64 @@ public final class PipelineDraftCompiler {
         return List.copyOf(result);
     }
 
-    private static RenameSpec graphTargetRename(PipelineDraft.Node target, Map<String, PipelineDraft.Node> nodes,
-            Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps) {
+    private record GraphTargetNames(RenameSpec rename, Set<String> detachedTargets) {}
+
+    private static GraphTargetNames graphTargetNames(PipelineDraft.Node target, GraphInputs graph,
+            Map<String, Step.Inline> steps) {
         Map<String, String> tableMappings = graphTargetMappings(target);
-        if (target.config().containsKey("rename")) {
-            try {
-                return PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings);
-            } catch (TapstateException error) {
-                throw new IllegalArgumentException("invalid target rename: " + error.args().get(FIELD_REASON), error);
+        if (!target.config().containsKey("rename")) {
+            return new GraphTargetNames(legacyTargetRename(target, tableMappings, graph, steps), Set.of());
+        }
+        Object retained = target.metadata().get("retainedTableNames");
+        Object literals = target.metadata().get("retainedLiteralTables");
+        Set<String> active = retained instanceof List<?> || literals instanceof List<?>
+                ? graphOutputTables(target, graph, steps) : Set.of();
+        // An absent literal named binding.table must not turn into a legacy alias for table.
+        if (!tableMappings.isEmpty() && literals instanceof List<?> hidden) {
+            for (Object name : hidden) {
+                if (name instanceof String table && table.contains(".") && !active.contains(table)) {
+                    tableMappings.remove(table);
+                }
             }
         }
+        var rename = PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings);
+        return new GraphTargetNames(rename, detachedTargets(retained, active, rename));
+    }
+
+    /** Keep inactive overrides in the editable draft. Unmarked unknown fields still require validation. */
+    private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename) {
+        if (!(retained instanceof List<?> entries)) return Set.of();
+        Set<String> detached = new HashSet<>();
+        for (Object entry : entries) {
+            if (!(entry instanceof Map<?, ?> mapping)) continue;
+            String source = mapText(mapping, "sourceTable");
+            String output = mapText(mapping, "targetTable");
+            if (source != null && output != null && !active.contains(source)) detached.add(output);
+        }
+        for (String table : active) {
+            if (!isRegexReference(table)) detached.remove(TableRename.apply(table, rename));
+        }
+        return Set.copyOf(detached);
+    }
+
+    private static Set<String> graphOutputTables(PipelineDraft.Node target, GraphInputs graph,
+            Map<String, Step.Inline> steps) {
+        Set<String> tables = new LinkedHashSet<>();
+        for (String input : graph.inputs().getOrDefault(target.id(), List.of())) {
+            collectOutputTables(input, graph.nodes(), graph.inputs(), graph.bindings(), steps, new HashSet<>(), tables);
+        }
+        return tables;
+    }
+
+    private static RenameSpec legacyTargetRename(PipelineDraft.Node target, Map<String, String> tableMappings,
+            GraphInputs graph, Map<String, Step.Inline> steps) {
         if (!tableMappings.isEmpty()) {
             return new RenameSpec(tableMappings, null, null, null);
         }
         if (target.table() == null || target.table().isBlank()) {
             return null;
         }
-        Set<String> inputTables = new LinkedHashSet<>();
-        for (String input : inputs.getOrDefault(target.id(), List.of())) {
-            collectOutputTables(input, nodes, inputs, bindings, steps, new HashSet<>(), inputTables);
-        }
+        Set<String> inputTables = graphOutputTables(target, graph, steps);
         if (inputTables.size() != 1) {
             throw new IllegalArgumentException("target table requires exactly one upstream source table: " + target.id());
         }

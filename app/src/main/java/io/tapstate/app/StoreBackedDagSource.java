@@ -724,7 +724,7 @@ final class StoreBackedDagSource implements DagSource {
     /** Check all affected destinations before recording schemas or binding the first writer. */
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null
-                || serve.sync().stream().noneMatch(TargetModelResolver::replacesNames)) return;
+                || serve.sync().stream().noneMatch(TargetModelResolver::needsDestinationCheck)) return;
         var keys = sourceKeyByTable(vertices);
         var sources = sourceKeysById(vertices);
         var steps = stepIds(pipeline);
@@ -733,7 +733,7 @@ final class StoreBackedDagSource implements DagSource {
         var landed = landing(pipeline.id(), streams, names,
                 passedOnStreams(pipeline, keys, sources, vertices, steps));
         var owners = sourceIdByTable(pipeline, vertices);
-        TargetModelResolver.checkDestinations(pipeline, serve.sync(), landed,
+        TargetModelResolver.checkDestinations(pipeline, serve.sync(), landed, names,
                 (sink, stream) -> TargetModelResolver.renameForStream(stream, names.get(stream), sink.rename(), owners));
     }
 
@@ -6706,7 +6706,7 @@ final class StoreBackedDagSource implements DagSource {
         List<PipelineOutputNames.Output> outputs = new ArrayList<>();
         for (SyncElement sync : serve.sync()) {
             Map<String, String> identities = new LinkedHashMap<>();
-            for (var entry : TargetModelResolver.renameAll(names, streams, sync.rename(), owners).entrySet()) {
+            for (var entry : partial.catalogTargets(names, streams, sync, owners).entrySet()) {
                 String identity = identities.get(entry.getValue().name());
                 if (identity == null) {
                     identity = syncNodeId(sync) + ":" + outputIdentity(sync, entry.getKey(), names, owners, vertices);
@@ -7005,6 +7005,21 @@ final class StoreBackedDagSource implements DagSource {
             } catch (PatternSyntaxException invalid) {
                 return true;
             }
+        }
+
+        // Catalog reads can report a bad landing alongside its healthy siblings. Start and
+        // writer resolution still validate the entire selection before making any changes.
+        private Map<String, TargetTable> catalogTargets(Map<String, TargetTable> names, Set<String> streams,
+                SyncElement sync, Map<String, String> owners) {
+            var result = new LinkedHashMap<String, TargetTable>();
+            for (String stream : streams) {
+                try {
+                    result.put(stream, TargetModelResolver.renameForStream(stream, names.get(stream), sync.rename(), owners));
+                } catch (TapstateException invalid) {
+                    record(invalid);
+                }
+            }
+            return result;
         }
 
         private void record(TapstateException error) {

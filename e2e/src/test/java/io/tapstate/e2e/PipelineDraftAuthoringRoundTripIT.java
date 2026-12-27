@@ -1,5 +1,6 @@
 package io.tapstate.e2e;
 
+import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.dsl.DslParser;
@@ -87,12 +88,15 @@ class PipelineDraftAuthoringRoundTripIT {
             storage.loginAndAwaitBusiness(control);
             for (var example : Map.of(
                     "bad_case", Map.entry(Map.of("case", "private-case-value"), "rename.case has an unsupported value"),
+                    "bad_replace", Map.entry(Map.of("replace", Map.of("from", "", "to", "ignored")), "rename.replace.from must be non-empty"),
                     "bad_field", Map.entry(Map.of("private-key", "ignored"), "rename contains an unsupported rule"))
                     .entrySet()) {
                 String id = example.getKey();
                 var target = Map.of("id", "target", "type", "target", "sourceId", "output",
                         "table", "orders", "config", Map.of("rename", example.getValue().getKey()));
-                var saved = control.createPipelineDraft(id, namingDraft(id, List.of("orders"), target));
+                var draft = namingDraft(id, List.of("orders"), target);
+                var saved = control.createPipelineDraft(id, draft);
+                assertBlockedModels(control, id, draft, ControlError.MALFORMED_REQUEST.code());
                 for (String action : List.of("preview", "publish")) {
                     var response = control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:" + action,
                             Map.of("revision", 1), null, 400);
@@ -105,6 +109,83 @@ class PipelineDraftAuthoringRoundTripIT {
                     assertThat(control.artifact(id)).isEmpty();
                 }
             }
+            String id = "incomplete_target";
+            var incomplete = Map.<String, Object>of("pipelineId", id, "mode", "dag", "graph", Map.of(
+                    "nodes", List.of(Map.of("id", "target", "type", "target", "sourceId", "output")),
+                    "edges", List.of(), "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+            control.createPipelineDraft(id, incomplete);
+            assertBlockedModels(control, id, incomplete, "incomplete-draft-node");
+        }
+    }
+
+    private static void assertBlockedModels(ControlPlane control, String id, Map<String, Object> draft, String reason) {
+        String url = "/api/pipelines/" + id + "/draft:node-models";
+        for (boolean candidate : List.of(false, true)) {
+            var request = new HashMap<String, Object>();
+            request.put("revision", 1);
+            request.put("nodeIds", List.of("target"));
+            if (candidate) request.put("candidate", draft);
+            var output = new HashMap<Object, Object>();
+            Await.until("draft target model classification", () -> {
+                var response = control.sourceRequest("POST", url, request, null, 200);
+                assertThat(response.body()).doesNotContain("private-", "ignored");
+                var rows = (List<?>) ((Map<?, ?>) JsonReader.parse(response.body())).get("outputs");
+                assertThat(rows).hasSize(1);
+                output.clear();
+                output.putAll((Map<?, ?>) rows.getFirst());
+                return !List.of("QUEUED", "DERIVING").contains(output.get("phase"));
+            }, output::toString);
+            assertThat(output).containsEntry("nodeId", "target").containsEntry("phase", "BLOCKED")
+                    .containsEntry("diagnostic", reason);
+            assertThat(output.get("model")).isNull();
+            assertThat(output.get("modelId")).isNull();
+        }
+    }
+
+    @Test
+    void publishingANewNestRootLeavesDetachedMatchKeysInTheDraft(@TempDir Path directory) throws Exception {
+        String pipeline = "renamed_nest";
+        Path input = Files.createDirectories(directory.resolve("input"));
+        Path output = Files.createDirectories(directory.resolve("output"));
+        FileEndpoints.replaceTable(input.resolve("customers.csv"), "id,seq\n1,1\n");
+        FileEndpoints.replaceTable(input.resolve("orders.csv"), "id,customer_id,seq\n2,1,1\n");
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            control.apply(Map.of("input.tap.yml", Workspaces.cdcSourceYaml("input", input,
+                    List.of("customers", "orders"), Map.of()), "output.tap.yml", Workspaces.targetYaml("output", output)));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            var target = Map.of("id", "target", "type", "target", "sourceId", "output", "table", "live_customers",
+                    "config", Map.of("writeMode", "upsert", "rename", Map.of("prefix", "live_"),
+                            "matchFieldsByTable", Map.of("live_orders", List.of("id"))),
+                    "metadata", Map.of("retainedTableNames", List.of(Map.of(
+                            "sourceTable", "orders", "targetTable", "live_orders"))));
+            var nest = Map.of("id", "assembled", "type", "nest", "config", Map.of(
+                    "from", Map.of("c", "input.customers", "o", "input.orders"),
+                    "root", Map.of("from", "c", "key", List.of("id"), "embed", List.of(Map.of(
+                            "from", "o", "as", "array", "path", "orders", "on", Map.of("id", "customer_id"),
+                            "key", List.of("id"))))));
+            var graph = Map.of("nodes", List.of(
+                            Map.of("id", "customers", "type", "source", "sourceId", "input", "table", "customers"),
+                            Map.of("id", "orders", "type", "source", "sourceId", "input", "table", "orders"), nest, target),
+                    "edges", List.of(Map.of("id", "c-in", "source", "customers", "target", "assembled"),
+                            Map.of("id", "o-in", "source", "orders", "target", "assembled"),
+                            Map.of("id", "out", "source", "assembled", "target", "target")),
+                    "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+            control.createPipelineDraft(pipeline, Map.of("pipelineId", pipeline, "mode", "dag", "graph", graph));
+            var result = control.sourceResponse("POST", "/api/pipelines/" + pipeline + "/draft:publish",
+                    Map.of("revision", 1), null);
+            assertThat(result.statusCode()).as(result.body()).isEqualTo(200);
+            var published = (PipelineResource) new DslParser().parse(control.artifact(pipeline).orElseThrow().canonicalForm());
+            var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+            assertThat(TableRename.apply("customers", sync.rename())).isEqualTo("live_customers");
+            assertThat(sync.matchFieldsByTable()).isNullOrEmpty();
+            var saved = (Map<?, ?>) control.pipelineDraft(pipeline).orElseThrow().get("graph");
+            var persisted = (Map<?, ?>) ((List<?>) saved.get("nodes")).getLast();
+            assertThat(persisted.get("metadata")).isEqualTo(target.get("metadata"));
+            assertThat(persisted.get("config")).isEqualTo(target.get("config"));
         }
     }
 

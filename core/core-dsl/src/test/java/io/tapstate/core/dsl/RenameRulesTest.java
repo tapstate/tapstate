@@ -66,6 +66,23 @@ class RenameRulesTest {
     }
 
     @Test
+    void replacementRejectsTheSecondOccurrenceOfEachOperandAtItsLocation() {
+        var parser = new DslParser();
+        for (String field : List.of("from", "to")) {
+            String document = replacementPipeline("from: old_, to: next_, " + field + ": private-value");
+            int duplicateColumn = document.lines().toList().get(6).lastIndexOf(field + ":") + 1;
+            assertThatThrownBy(() -> parser.parse(document))
+                    .isInstanceOfSatisfying(DslException.class, error -> {
+                        assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                        assertThat(error.path()).isEqualTo("serve.sync[0].rename.replace." + field);
+                        assertThat(error.line()).isEqualTo(7);
+                        assertThat(error.column()).isEqualTo(duplicateColumn);
+                        assertThat(error.getMessage()).doesNotContain("private-value");
+                    });
+        }
+    }
+
+    @Test
     void replacementChecksTheYamlTypeOfEachOperandAndPreservesQuotedText() {
         var parser = new DslParser();
         for (var token : List.of("null", "13", "true", "false", "1.25")) {

@@ -1798,6 +1798,49 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void discoveredCaseOnlyRulesCannotMergePhysicalDestinations() {
+        var sink = new SyncElement("warehouse", "orders_dest", null,
+                new RenameSpec(null, RenameCase.UPPER, null, null), null);
+        var store = discoveredCopy(List.of("orders", "ORDERS"), sink);
+        assertRefusedBeforeBinding(store, DslError.COMPOSITION);
+        var pipeline = StoredArtifacts.requirePipeline(store.artifacts(), "p");
+        var models = Map.of("orders", new TargetTable("orders", List.of()),
+                "ORDERS", new TargetTable("ORDERS", List.of()));
+        assertThatThrownBy(() -> TargetModelResolver.syncTargets(pipeline, models, models.keySet(), sink, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+                    assertThat(error.args().get("detail").toString()).contains("ORDERS", "orders_dest");
+                });
+        var bound = new LinkedHashMap<String, TargetTable>();
+        new StoreBackedDagSource(discoveredCopy(List.of("orders", "items"), sink),
+                capturingMapBinder(bound)).dagFor("p");
+        assertThat(bound.values()).extracting(TargetTable::name).containsExactlyInAnyOrder("ORDERS", "ITEMS");
+    }
+
+    @Test
+    void discoveredExplicitMappingCannotCaptureAnUnchangedTable() {
+        var sink = new SyncElement("warehouse", "orders_dest", null,
+                new RenameSpec(Map.of("orders", "archive"), null, null, null), null);
+        assertRefusedBeforeBinding(discoveredCopy(List.of("orders", "archive"), sink), DslError.COMPOSITION);
+        var keyed = new SyncElement("warehouse", "orders_dest", null, sink.rename(), null, null, null,
+                List.of("id"), null);
+        assertRefusedBeforeBinding(discoveredCopy(List.of("orders", "archive"), keyed), DslError.COMPOSITION);
+    }
+
+    @Test
+    void aLiteralDottedTableDoesNotAlsoRenameItsUnqualifiedSibling() {
+        var sink = new SyncElement("warehouse", "orders_dest", null,
+                new RenameSpec(Map.of("orders_src.orders", "special"), null, "live_", null), null);
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var store = discoveredCopy(List.of("orders", "orders_src.orders"), sink);
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound.get("orders").name()).isEqualTo("live_orders");
+        assertThat(bound.get("orders_src.orders").name()).isEqualTo("special");
+    }
+
+    @Test
     void discoveredTablesCannotProduceABlankReplacementTarget() {
         assertRefusedBeforeBinding(discoveredCopy(List.of("old_"), stripOld()), DslError.ILLEGAL_VALUE);
     }

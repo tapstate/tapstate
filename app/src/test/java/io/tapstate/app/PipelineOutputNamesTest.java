@@ -1407,8 +1407,10 @@ class PipelineOutputNamesTest {
                 tables: ["/old_.*/"]
                 """));
         store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("dynamic", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("old_",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+                new io.tapstate.spi.store.SourceModel(List.of("old_", "old_lines").stream()
+                        .map(name -> new io.tapstate.spi.store.SourceTable(name,
+                                List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()))
+                        .toList())));
         store.artifacts().save(parser.parse("""
                 version: tapstate/v1
                 kind: pipeline
@@ -1419,14 +1421,13 @@ class PipelineOutputNamesTest {
                   sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}}}]
                 """));
         var result = catalog(store).catalog();
-        assertThat(result.items()).singleElement().satisfies(row -> {
-            assertThat(row.pipelineId()).isEqualTo("p");
-            assertThat(row.location().collection()).isEqualTo("orders");
-        });
+        assertThat(result.items()).extracting(row -> row.pipelineId() + "." + row.location().collection())
+                .containsExactlyInAnyOrder("p.orders", "bad.lines");
         assertThat(result.unresolved()).singleElement().satisfies(problem -> {
             assertThat(problem.pipelineId()).isEqualTo("bad");
             assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
-            assertThat(problem.params()).containsEntry("expected", "a non-blank target table name");
+            assertThat(problem.params()).containsEntry("expected", "a non-blank target table name")
+                    .containsEntry("path", "serve.sync.rename").containsEntry("value", "old_");
         });
     }
 
@@ -1466,10 +1467,12 @@ class PipelineOutputNamesTest {
         var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
         var broken = mock(StorePort.class, delegatesTo(store));
         doReturn(schemas).when(broken).schemas();
-        doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "unknown"), null))
+        doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "unknown", "field", "schema"), null))
                 .when(schemas).get("unknown");
         var failed = catalog(broken, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
         assertUncertainOrders(failed, IoError.DOCUMENT_UNREADABLE.code(), "id");
+        assertThat(failed.unresolved()).singleElement().satisfies(problem ->
+                assertThat(problem.params()).containsEntry("id", "unknown").containsEntry("field", "schema"));
         verify(schemas).get("unknown");
 
         store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,

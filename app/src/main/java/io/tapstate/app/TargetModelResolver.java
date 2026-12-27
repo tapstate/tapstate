@@ -349,8 +349,9 @@ final class TargetModelResolver {
         return new TargetTable(name, target.fields(), target.indexes(), target.unwindIdentity());
     }
 
-    static boolean replacesNames(SyncElement sync) {
-        return sync.rename() != null && sync.rename().replace() != null;
+    static boolean needsDestinationCheck(SyncElement sync) {
+        var rule = sync.rename();
+        return canCollapseNames(rule) || (rule != null && rule.map() != null && !rule.map().isEmpty());
     }
 
     /** Unlike affixes, case conversion and replacement can collapse distinct source names. */
@@ -360,24 +361,36 @@ final class TargetModelResolver {
 
     /** Recheck names that could not be enumerated when the workspace was validated. */
     static void checkDestinations(PipelineResource pipeline, List<SyncElement> sinks, Set<String> streams,
-            java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {
+            Map<String, TargetTable> inputs, java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {
         record Destination(String connection, String table) {}
+        record Claim(int index, String source) {}
         boolean union = RenameRules.servesUnion(pipeline);
-        var claimed = new LinkedHashMap<Destination, Integer>();
+        var claimed = new LinkedHashMap<Destination, Claim>();
         for (int index = 0; index < sinks.size(); index++) {
             var sink = sinks.get(index);
             for (String stream : streams) {
                 var model = resolved.apply(sink, stream);
                 var destination = new Destination(sink.source(), model.name());
-                var previous = claimed.putIfAbsent(destination, index);
-                if (previous != null && (!union || previous != index)) {
-                    throw new TapstateException(DslError.COMPOSITION,
-                            Map.of("path", "serve.sync.rename",
-                                    "detail", "Multiple streams would write target table '" + model.name()
-                                            + "' on '" + sink.source() + "' without a shared Union"), null);
-                }
+                var source = inputs.get(stream).name();
+                var previous = claimed.putIfAbsent(destination, new Claim(index, source));
+                if (previous == null) continue;
+                if (previous.index() == index
+                        && (union || explicitSharedTable(sink, model.name(), previous.source(), source))) continue;
+                throw new TapstateException(DslError.COMPOSITION,
+                        Map.of("path", "serve.sync.rename",
+                                "detail", "Multiple streams would write target table '" + model.name()
+                                        + "' on '" + sink.source() + "' without a shared Union"), null);
             }
         }
+    }
+
+    // Existing published syncs may explicitly map both sources to one keyed table. Preserve their
+    // preparation and restart checks without allowing a generated name to capture that destination.
+    private static boolean explicitSharedTable(SyncElement sync, String table, String first, String next) {
+        var rule = sync.rename();
+        return rule != null && rule.map() != null && !first.equals(next)
+                && table.equals(rule.map().get(first)) && table.equals(rule.map().get(next))
+                && sync.matchFieldsForTable(table).isPresent();
     }
 
     /**
@@ -434,8 +447,9 @@ final class TargetModelResolver {
         var resolved = syncTargets(targets, streams, sync, owners);
         if (resolved.size() < 2) return resolved;
         if (!RenameRules.servesUnion(pipeline)) {
-            if (replacesNames(sync)) {
-                checkDestinations(pipeline, List.of(sync), resolved.keySet(), (sink, stream) -> resolved.get(stream));
+            if (needsDestinationCheck(sync)) {
+                checkDestinations(pipeline, List.of(sync), resolved.keySet(), targets,
+                        (sink, stream) -> resolved.get(stream));
             }
             return resolved;
         }
@@ -701,11 +715,16 @@ final class TargetModelResolver {
 
     static TargetTable renameForStream(String stream, TargetTable target, RenameSpec rename,
             Map<String, String> sourceIdByTable) {
-        // Older Wizard artifacts used a qualified source reference. Prefer the physical table's mapping.
+        if (rename == null || rename.map() == null || rename.map().containsKey(target.name())) {
+            return rename(target, rename);
+        }
+        // A literal sibling named binding.table owns that spelling. Qualified stream identities
+        // used to distinguish two sources of the same table still select their own legacy aliases.
         String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(target.name()));
-        String qualified = sourceId == null ? null : sourceId + "." + target.name();
-        String legacyName = rename == null || rename.map() == null || qualified == null
-                || rename.map().containsKey(target.name()) ? null : rename.map().get(qualified);
+        if (sourceId == null) return rename(target, rename);
+        String qualified = sourceId + "." + target.name();
+        if (stream.equals(target.name()) && sourceIdByTable.containsKey(qualified)) return rename(target, rename);
+        String legacyName = rename.map().get(qualified);
         return legacyName == null ? rename(target, rename)
                 : renamedTable(target, legacyName);
     }

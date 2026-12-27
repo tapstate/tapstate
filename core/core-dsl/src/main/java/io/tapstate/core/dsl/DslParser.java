@@ -1018,6 +1018,7 @@ public final class DslParser {
         if (rule == null) {
             return null;
         }
+        rule.requireUniqueKeys();
         rule.requireOnly(Set.of("from", "to"));
         String from = rule.requireStringScalar("from");
         if (from.isEmpty()) {

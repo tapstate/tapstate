@@ -1346,12 +1346,40 @@ class PipelineDraftCompilerTest {
         }
     }
 
+    @Test
+    void graphRulesOmitOnlyDetachedKeysAndLiteralExceptionsFromTheActiveSync() {
+        var fields = Map.of("live_old_orders", List.of("order_id"), "removed", List.of("archived_id"),
+                "unrecognized", List.of("unknown_id"));
+        Map<String, Object> config = Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", fields,
+                "tableMappings", List.of(Map.of("sourceTable", "mysql.old_orders", "targetTable", "removed"),
+                        Map.of("sourceTable", "old_items", "targetTable", "custom")));
+        var draft = renameDraft(config, Map.of(
+                "retainedLiteralTables", List.of("mysql.old_orders", "old_items"),
+                "retainedTableNames", List.of(
+                        Map.of("sourceTable", "mysql.old_orders", "targetTable", "removed"),
+                        Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"))));
+        var branch = compiler.compileGraphModelBranch(draft, "target");
+        var sync = ((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst();
+        assertThat(sync.rename()).isEqualTo(branch.rename());
+        assertThat(sync.rename().map()).containsExactlyEntriesOf(Map.of("old_items", "custom"));
+        assertThat(sync.matchFieldsByTable()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "live_old_orders", List.of("order_id"), "unrecognized", List.of("unknown_id")));
+        assertThat(draft.graph().nodes().getLast().config()).isEqualTo(config);
+        var restored = ((ServeBlock.Inline) compiler.compile(renameDraft(config)).serve()).sync().getFirst();
+        assertThat(restored.matchFieldsByTable()).isEqualTo(fields);
+        assertThat(restored.rename().map()).containsEntry("mysql.old_orders", "removed");
+    }
+
     private static PipelineDraft renameDraft(Map<String, Object> config) {
+        return renameDraft(config, Map.of());
+    }
+
+    private static PipelineDraft renameDraft(Map<String, Object> config, Map<String, Object> metadata) {
         return dagDraft(new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "mysql", "old_orders",
                         Map.of("tables", List.of(Map.of("table", "old_orders"), Map.of("table", "old_items"))),
                         Map.of()),
-                new PipelineDraft.Node("target", "target", "mongo", "display_only", config, Map.of())),
+                new PipelineDraft.Node("target", "target", "mongo", "display_only", config, metadata)),
                 List.of(new PipelineDraft.Edge("source-to-target", "source", "target")),
                 new PipelineDraft.Viewport(0, 0, 1)));
     }
