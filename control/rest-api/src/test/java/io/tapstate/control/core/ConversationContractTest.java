@@ -605,7 +605,7 @@ class ConversationContractTest {
                 Map.of("id", "orders-sync"), null);
         when(drafts.find("orders-sync")).thenThrow(conflict);
         var digest = scoped.digest(List.of("apply", "tag", "token", Map.of()));
-        var receipt = scoped.encode(new ConversationReview.Receipt(digest, "applied", 2, "next"));
+        var receipt = scoped.encode(new ConversationReview.Receipt(digest, "applied", 2, DraftVersionTag.format(2, null, null)));
         when(db.receipt("c", "key")).thenReturn(Optional.empty()).thenReturn(Optional.of(receipt));
         var review = new ConversationReview(scoped);
         var result = review.apply("tag", "token", "key", Map.of(), null);

@@ -267,9 +267,11 @@ public final class ConversationTurns {
     private Admission replayAction(Read db, String id, String key, String digest) {
         var previous = db.receipt(id, key);
         if (previous.isEmpty()) return null;
-        var receipt = previous.get();
-        if (!digest.equals(access.fields(receipt).get("digest"))) throw conflict();
-        return new Admission(access.json().readValue(receipt, Receipt.class).result(), false);
+        var receipt = access.json().readReceipt(id, key, previous.get());
+        if (!digest.equals(receipt.get("digest"))) throw conflict();
+        if (!(receipt.get("result") instanceof Map<?, ?> result)) throw ConversationCodec.unreadable(id + "/" + key, null);
+        return new Admission(new Accepted((String) result.get("conversationId"), (String) result.get("turnId"),
+                (String) result.get("attemptId"), (String) result.get("state"), ((Number) result.get("version")).longValue()), false);
     }
 
     private void recordAction(Write db, Header h, String key, String digest, Accepted result, boolean transitioned) {

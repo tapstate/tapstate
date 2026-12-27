@@ -112,7 +112,7 @@ public final class ConversationReview {
             Header h = a.header(db, id);
             var prior = db.receipt(id, action);
             if (prior.isPresent()) {
-                if (!digest.equals(a.fields(prior.get()).get("digest"))) throw conflict();
+                checkReceipt(id, action, prior.get(), digest, "rejected");
                 return null;
             }
             Head head = pending(db, h, input.expectedVersion(), proposal, false, visible);
@@ -126,7 +126,7 @@ public final class ConversationReview {
     public Object receipt(String id, String action) {
         return a.read(db -> {
             a.header(db, id);
-            var receipt = a.fields(db.receipt(id, key(action)).orElseThrow(ConversationState::missing));
+            var receipt = a.json().readReceipt(id, key(action), db.receipt(id, action).orElseThrow(ConversationState::missing));
             receipt.remove("digest");
             return receipt;
         });
@@ -150,7 +150,7 @@ public final class ConversationReview {
             a.header(db, id);
             return db.receipt(id, action);
         });
-        if (prior.isPresent()) return replay(prior.get(), digest);
+        if (prior.isPresent()) return replay(id, action, prior.get(), digest);
         try {
             return commit(proof, tag, action, digest, body, replacement);
         } catch (io.tapstate.core.common.TapstateException failure) {
@@ -159,7 +159,7 @@ public final class ConversationReview {
             // Another copy of this exact action may have committed while we revalidated the schema.
             return a.read(db -> {
                 a.header(db, id);
-                return replay(db.receipt(id, action).orElseThrow(() -> failure), digest);
+                return replay(id, action, db.receipt(id, action).orElseThrow(() -> failure), digest);
             });
         }
     }
@@ -175,7 +175,7 @@ public final class ConversationReview {
             Header h = a.header(db, id);
             var previous = db.receipt(id, action);
             if (previous.isPresent()) {
-                return replay(previous.get(), digest);
+                return replay(id, action, previous.get(), digest);
             }
             Head head = pending(db, h, proof.version(), proof.proposal(), true, visible);
             if (proof.expires() <= System.currentTimeMillis() || !proof.branch().equals(head.path().branch())
@@ -192,13 +192,15 @@ public final class ConversationReview {
 
     public record ApplyResult(PipelineDraft saved, Map<String,Object> receipt) {}
 
-    private void checkReceipt(String receipt, String digest) {
-        if (!digest.equals(a.fields(receipt).get("digest"))) throw conflict();
+    private Map<String,Object> checkReceipt(String id, String action, String receipt, String digest, String status) {
+        var fields = a.json().readReceipt(id, action, receipt);
+        if (!digest.equals(fields.get("digest"))) throw conflict();
+        if (!status.equals(fields.get("status"))) throw ConversationCodec.unreadable(id + "/" + action, null);
+        return fields;
     }
 
-    private ApplyResult replay(String receipt, String digest) {
-        checkReceipt(receipt, digest);
-        var fields = a.fields(receipt);
+    private ApplyResult replay(String id, String action, String receipt, String digest) {
+        var fields = checkReceipt(id, action, receipt, digest, "applied");
         fields.remove("digest");
         return new ApplyResult(null, fields);
     }

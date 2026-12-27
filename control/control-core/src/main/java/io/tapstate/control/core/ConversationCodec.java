@@ -12,6 +12,7 @@ import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /** The same JSON encoding is used for persisted records, signed proofs and HTTP draft normalization. */
@@ -52,6 +53,66 @@ public interface ConversationCodec {
                 frame.get("type") instanceof String type && !type.isBlank()
                 && (!"text-delta".equals(type) || frame.get("delta") instanceof String)
                 && (!type.startsWith("data-") || frame.get("data") != null));
+    }
+
+    @SuppressWarnings("unchecked")
+    default Map<String, Object> readReceipt(String conversation, String action, String data) {
+        return stored(conversation + "/" + action, data, LinkedHashMap.class,
+                receipt -> readableReceipt(conversation, receipt));
+    }
+
+    private static boolean readableReceipt(String conversation, Map<?, ?> receipt) {
+        return hash(receipt.get("digest"))
+                && (readableReviewReceipt(receipt) || readableTurnReceipt(conversation, receipt));
+    }
+
+    private static boolean readableReviewReceipt(Map<?, ?> receipt) {
+        return receipt.keySet().equals(Set.of("digest", "status", "revision", "draftETag"))
+                && ("applied".equals(receipt.get("status")) || "rejected".equals(receipt.get("status")))
+                && positiveLong(receipt.get("revision"))
+                && readableDraftTag(receipt.get("draftETag"), ((Number) receipt.get("revision")).longValue());
+    }
+
+    private static boolean readableTurnReceipt(String conversation, Map<?, ?> receipt) {
+        if (!receipt.keySet().equals(Set.of("digest", "result"))
+                || !(receipt.get("result") instanceof Map<?, ?> result)) return false;
+        return result.keySet().equals(Set.of("conversationId", "turnId", "attemptId", "state", "version"))
+                && conversation.equals(result.get("conversationId"))
+                && result.get("turnId") instanceof String turn && turn.matches("[A-Za-z0-9._:-]{1,128}")
+                && positiveLongString(result.get("attemptId"))
+                // Only a retry admission or an active stop persists an action result.
+                && ("accepted".equals(result.get("state")) || "cancelled".equals(result.get("state")))
+                && positiveLong(result.get("version"));
+    }
+
+    private static boolean readableDraftTag(Object value, long revision) {
+        if (!(value instanceof String tag)) return false;
+        if (tag.equals(DraftVersionTag.format(revision, null, null))) return true;
+        if (!tag.startsWith("\"") || !tag.endsWith("\"") || tag.length() < 2) return false;
+        var parts = tag.substring(1, tag.length() - 1).split(":", -1);
+        if (parts.length != 3 || !parts[1].isEmpty() && !positiveLongString(parts[1])) return false;
+        Long published = parts[1].isEmpty() ? null : Long.valueOf(parts[1]);
+        String artifact = parts[2].isEmpty() ? null : parts[2];
+        return (published != null || artifact != null) && (artifact == null || hash(artifact))
+                && tag.equals(DraftVersionTag.format(revision, published, artifact));
+    }
+
+    private static boolean hash(Object value) {
+        return value instanceof String text && text.matches("[0-9a-f]{64}");
+    }
+
+    private static boolean positiveLong(Object value) {
+        return (value instanceof Integer || value instanceof Long) && ((Number) value).longValue() > 0;
+    }
+
+    private static boolean positiveLongString(Object value) {
+        if (!(value instanceof String text)) return false;
+        try {
+            long number = Long.parseLong(text);
+            return number > 0 && Long.toString(number).equals(text);
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
     }
 
     private <T> T stored(String id, String data, Class<T> type, Predicate<T> valid) {

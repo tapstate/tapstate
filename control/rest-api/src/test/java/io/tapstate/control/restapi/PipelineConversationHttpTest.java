@@ -210,6 +210,168 @@ class PipelineConversationHttpTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"malformed", "null", "empty", "missing-review", "missing-result", "extra-review",
+            "extra-result", "extra-nested", "status", "revision", "fractional-revision", "state", "version",
+            "conversation", "null-result", "digest", "draft-tag", "attempt", "draft-tag-payload",
+            "draft-tag-revision", "draft-tag-overflow", "attempt-overflow", "running-state"})
+    void unreadableActionReceiptUsesStorageDiagnostic(String damage) throws Exception {
+        var first = client();
+        String id = (String) create(first).get("id");
+        String data = damagedReceipt(id, damage);
+        fixture.db.recordReceipt(id, "damaged", data);
+        assertUnreadableReceipt(first, get(ROOT + "/" + id + "/actions/damaged"), "malformed".equals(damage));
+        verify(fixture.db, never()).replaceDraft(any());
+        verify(providers, never()).assistantRoute("local", model);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unpublished", "published", "revision-only", "hash-only", "long-boundary"})
+    void actionReceiptsRetainEveryEmittedDraftTagAndResultShape(String publication) throws Exception {
+        var first = client();
+        String id = (String) create(first).get("id");
+        long revision = "long-boundary".equals(publication) ? Long.MAX_VALUE : 2;
+        Long published = Set.of("published", "revision-only", "long-boundary").contains(publication) ? revision : null;
+        String artifact = Set.of("published", "hash-only", "long-boundary").contains(publication) ? "a".repeat(64) : null;
+        String tag = DraftVersionTag.format(revision, published, artifact);
+        for (String status : List.of("applied", "rejected")) {
+            fixture.db.recordReceipt(id, status, json.writeValueAsString(Map.of("digest", "a".repeat(64),
+                    "status", status, "revision", revision, "draftETag", tag)));
+            assertThat(request(first, get(ROOT + "/" + id + "/actions/" + status), 200))
+                    .containsOnlyKeys("status", "revision", "draftETag").containsEntry("status", status).containsEntry("draftETag", tag);
+        }
+        for (String state : List.of("accepted", "cancelled")) {
+            var result = Map.of("conversationId", id, "turnId", "t", "attemptId", Long.toString(revision),
+                    "state", state, "version", revision);
+            fixture.db.recordReceipt(id, state, json.writeValueAsString(Map.of("digest", "a".repeat(64), "result", result)));
+            var receipt = request(first, get(ROOT + "/" + id + "/actions/" + state), 200);
+            assertThat(receipt).containsOnlyKeys("result");
+            var restored = AssistantWizardJson.object(receipt.get("result"));
+            assertThat(restored).containsOnlyKeys("conversationId", "turnId", "attemptId", "state", "version")
+                    .containsEntry("conversationId", id).containsEntry("state", state).containsEntry("attemptId", Long.toString(revision));
+            assertThat(((Number) restored.get("version")).longValue()).isEqualTo(revision);
+        }
+        verify(fixture.db, never()).replaceDraft(any());
+        verify(providers, never()).assistantRoute("local", model);
+    }
+
+    private String damagedReceipt(String id, String damage) {
+        if ("malformed".equals(damage)) return "private-payload";
+        if ("null".equals(damage)) return "null";
+        if ("empty".equals(damage)) return "{}";
+        var result = new LinkedHashMap<String, Object>(Map.of("conversationId", id, "turnId", "t",
+                "attemptId", "1", "state", "accepted", "version", 2));
+        boolean review = Set.of("missing-review", "extra-review", "status", "revision", "fractional-revision", "draft-tag",
+                "draft-tag-payload", "draft-tag-revision", "draft-tag-overflow").contains(damage);
+        var receipt = new LinkedHashMap<String, Object>();
+        receipt.put("digest", "a".repeat(64));
+        if (review) receipt.putAll(Map.of("status", "applied", "revision", 2, "draftETag", "\"2\""));
+        else receipt.put("result", result);
+        switch (damage) {
+            case "missing-review" -> receipt.remove("draftETag");
+            case "missing-result" -> result.remove("turnId");
+            case "extra-review", "extra-result" -> receipt.put("privateField", "private-payload");
+            case "extra-nested" -> result.put("privateField", "private-payload");
+            case "status" -> receipt.put("status", "private-payload");
+            case "revision" -> receipt.put("revision", 0);
+            case "fractional-revision" -> receipt.put("revision", 1.5);
+            case "state" -> result.put("state", "private-payload");
+            case "version" -> result.put("version", 0);
+            case "conversation" -> result.put("conversationId", "other");
+            case "null-result" -> receipt.put("result", null);
+            case "digest" -> receipt.remove("digest");
+            case "draft-tag" -> receipt.put("draftETag", null);
+            case "attempt" -> result.put("attemptId", 1);
+            case "draft-tag-payload" -> receipt.put("draftETag", "private-payload");
+            case "draft-tag-revision" -> receipt.put("draftETag", "\"3\"");
+            case "draft-tag-overflow" -> receipt.put("draftETag", "\"2:9223372036854775808:\"");
+            case "attempt-overflow" -> result.put("attemptId", "9223372036854775808");
+            case "running-state" -> result.put("state", "running");
+            default -> throw new IllegalArgumentException(damage);
+        }
+        return json.writeValueAsString(receipt);
+    }
+
+    private void assertUnreadableReceipt(MockMvc client, MockHttpServletRequestBuilder operation, boolean parserCause) throws Exception {
+        var result = client.perform(operation).andReturn();
+        var response = result.getResponse();
+        assertThat(response.getStatus()).as(response.getContentAsString()).isEqualTo(500);
+        assertThat(response.getHeader("Cache-Control")).contains("no-store");
+        var failure = json.readValue(response.getContentAsString(), Map.class);
+        assertThat(failure).containsEntry("code", IoError.DOCUMENT_UNREADABLE.code());
+        assertThat(AssistantWizardJson.object(failure.get("params"))).containsEntry("field", "data");
+        assertThat(response.getContentAsString()).doesNotContain("private-payload", "privateField", "Design one record per order");
+        assertThat(result.getResolvedException()).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                error -> {
+                    assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    if (parserCause) assertThat(error.getCause()).isInstanceOf(IllegalArgumentException.class)
+                            .hasCauseInstanceOf(tools.jackson.core.JacksonException.class);
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"malformed", "missing", "extra"})
+    void rejectedActionReplayRefusesUnreadableReceipt(String damage) throws Exception {
+        var first = client();
+        var head = create(first);
+        String id = (String) head.get("id");
+        String path = ROOT + "/" + id;
+        String proposal = propose(first, path, head);
+        var fresh = request(first, get(path), 200);
+        var rejection = Map.of("expectedVersion", fresh.get("version"), "actionKey", "dismiss");
+        request(first, body(post(proposal + ":reject"), rejection), 204);
+        damageRecordedReceipt(id, "dismiss", damage, "status");
+        assertUnreadableReceipt(first, body(post(proposal + ":reject"), rejection), "malformed".equals(damage));
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"malformed", "missing", "extra"})
+    void retryActionReplayRefusesUnreadableReceipt(String damage) throws Exception {
+        var first = client();
+        var head = create(first);
+        String id = (String) head.get("id");
+        String path = ROOT + "/" + id;
+        var accepted = request(first, body(post(path + "/turns"), submission(head, "question")), 202);
+        var fresh = request(first, get(path), 200);
+        var retry = Map.of("expectedVersion", fresh.get("version"), "expectedAttempt", "1", "actionKey", "retry");
+        String turn = path + "/turns/" + accepted.get("turnId");
+        request(first, body(post(turn + ":retry"), retry), 202);
+        damageRecordedReceipt(id, "retry", damage, "result");
+        assertUnreadableReceipt(first, body(post(turn + ":retry"), retry), "malformed".equals(damage));
+        verify(providers, times(2)).assistantRoute("local", model);
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"malformed", "missing", "extra"})
+    void appliedActionReplayRefusesUnreadableReceipt(String damage) throws Exception {
+        var first = client();
+        var head = create(first);
+        String id = (String) head.get("id");
+        String path = ROOT + "/" + id;
+        String proposal = propose(first, path, head);
+        var fresh = request(first, get(path), 200);
+        var mutation = new LinkedHashMap<>(PipelineDraftJson.write(json, draft));
+        mutation.put("wizard", AssistantWizardJson.wire(candidate(), AssistantWizardJson.object(mutation.get("wizard"))));
+        var proof = request(first, body(post(proposal + ":review"), Map.of("draft", mutation,
+                "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"))), 200);
+        when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
+        request(first, reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation), 200);
+        damageRecordedReceipt(id, "apply-model", damage, "revision");
+        assertUnreadableReceipt(first, reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation),
+                "malformed".equals(damage));
+        verify(fixture.db, times(1)).replaceDraft(any());
+    }
+
+    @SuppressWarnings("unchecked")
+    private void damageRecordedReceipt(String id, String action, String damage, String required) {
+        var original = json.readValue(fixture.db.receipt(id, action).orElseThrow(), LinkedHashMap.class);
+        if ("missing".equals(damage)) original.remove(required);
+        if ("extra".equals(damage)) original.put("privateField", "private-payload");
+        fixture.db.recordReceipt(id, action, "malformed".equals(damage) ? "private-payload" : json.writeValueAsString(original));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"private-payload", "null", "{\"acceptedVersion\":2}"})
     void unreadableQuestionUsesStorageDiagnosticWhenReopeningMessages(String data) throws Exception {
         String id = scopedHistory();
@@ -702,6 +864,10 @@ class PipelineConversationHttpTest {
         request(client(), body(post(proposal + ":reject"), rejection), 204);
         var receipt = request(first, get(path + "/actions/dismiss"), 200);
         assertThat(receipt).containsEntry("status", "rejected").doesNotContainKey("digest");
+        var generation = AssistantWizardJson.object(fresh.get("generation"));
+        assertThat(request(first, body(post(path + "/turns/" + generation.get("turnId") + ":retry"),
+                Map.of("actionKey", "dismiss", "expectedAttempt", "1", "expectedVersion", fresh.get("version"))), 409))
+                .containsEntry("code", ControlError.AI_CONVERSATION_CONFLICT.code());
         assertThat(request(first, get(path), 200)).containsEntry("nextAction", "none");
         verify(fixture.db, never()).replaceDraft(any());
     }
@@ -1361,7 +1527,12 @@ class PipelineConversationHttpTest {
                 if (i % 2 == 0) {
                     var action = Map.of("actionKey", "stop-" + i, "expectedVersion", version, "expectedAttempt", "1");
                     String turn = path + "/turns/" + attempts.get(i).get("turnId");
-                    assertThat(request(other, body(post(turn + ":stop"), action), 200)).containsEntry("state", "cancelled");
+                    var stopped = request(other, body(post(turn + ":stop"), action), 200);
+                    assertThat(stopped).containsEntry("state", "cancelled");
+                    var receipt = request(other, get(path + "/actions/stop-" + i), 200);
+                    assertThat(receipt).containsOnlyKeys("result");
+                    assertThat(receipt.get("result")).isEqualTo(stopped);
+                    assertThat(request(other, body(post(turn + ":stop"), action), 200)).isEqualTo(stopped);
                 } else {
                     request(other, delete(path).header("If-Match", "\"" + version + "\""), 204);
                 }
