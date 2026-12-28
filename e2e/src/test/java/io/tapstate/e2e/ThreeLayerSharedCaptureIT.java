@@ -346,7 +346,7 @@ class ThreeLayerSharedCaptureIT {
                 var context=cache.getCollection("srs_model_contexts").find(new Document("_id",contextId)).first();assertThat(context).isNotNull();
                 var nextId=new Document(modelKey);nextId.remove("modelVersion");
                 assertThat(context).containsEntry("nextContext",nextId).containsEntry("nextSequence",model.getLong("ddlSequence"));
-                var bounds=cache.getCollection("srs_log_bounds").find(new Document("_id","srs-log-bounds:"+old.getString("ringName"))).first();assertThat(bounds).isNotNull();
+                var bounds=cache.getCollection("srs_log_bounds").find(new Document("_id","srs-log-tail:"+old.getString("ringName"))).first();assertThat(bounds).isNotNull();
                 assertThat(bounds.getLong("trimmedThrough")).isGreaterThanOrEqualTo(context.getLong("nextSequence")-1);
             }
             assertThat(membership(cache,pipeline,"input")).containsEntry("stateGeneration",2L);

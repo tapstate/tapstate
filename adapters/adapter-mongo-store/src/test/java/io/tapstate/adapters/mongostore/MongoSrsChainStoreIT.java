@@ -248,9 +248,10 @@ class MongoSrsChainStoreIT {
             switch (loss) {
                 case "model" -> SystemCollections.SRS_MODELS.on(f.database()).deleteOne(new Document("_id", MongoSrsModelStore.key(key(QUIET, 1, 0))));
                 case "control" -> SystemCollections.SRS_MODEL_CONTEXTS.on(f.database()).deleteOne(new Document("_id", MongoSrsModelContexts.contextId(key(QUIET, 1, 0))));
-                case "bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteOne(new Document("_id", MongoSrsLogStore.boundsId(ring(QUIET))));
+                case "bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteMany(
+                        new Document("_id", new Document("$in", MongoSrsLogBounds.ids(List.of(ring(QUIET))))));
                 case "event" -> SystemCollections.SRS_EVENTS.on(f.database()).deleteMany(MongoSrsLogStore.ringRange(ring(QUIET), 0));
-                case "malformed-bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(new Document("_id", MongoSrsLogStore.boundsId(ring(QUIET))),
+                case "malformed-bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(MongoSrsLogBounds.tailKey(ring(QUIET)),
                         new Document("$set", new Document("trimmedThrough", 1L)));
                 default -> throw new AssertionError(loss);
             }

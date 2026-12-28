@@ -8,6 +8,7 @@ import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.bulk.BulkWriteUpsert;
 import com.mongodb.client.*;
 import com.mongodb.client.model.BulkWriteOptions;
+import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.result.UpdateResult;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.CdcEventCapability;
@@ -57,11 +58,10 @@ class MongoSrsAdmissionTest {
         when(models.belongsTo(client, "cache")).thenReturn(true);
         var stored = mock(FindIterable.class);
         when(bounds.find(eq(session), any(Bson.class))).thenReturn(stored);
-        when(stored.first()).thenReturn(new Document("_id", MongoSrsLogStore.boundsId(RING))
-                .append("largestSequence", 20L).append("trimmedThrough", 9L));
-        when(models.checkRing(eq(session), eq(RING), nullable(MongoSrsReadFacts.class)))
-                .thenReturn(new Document("_id", MongoSrsLogStore.boundsId(RING))
-                        .append("largestSequence", 20L).append("trimmedThrough", 9L));
+        when(stored.first()).thenReturn(MongoSrsLogBounds.tailKey(RING).append("trimmedThrough", 9L));
+        when(bounds.updateOne(eq(session), any(Bson.class), any(Bson.class), any(UpdateOptions.class)))
+                .thenReturn(UpdateResult.acknowledged(1, 0L, null));
+        when(models.checkRing(eq(session), eq(RING), nullable(MongoSrsReadFacts.class))).thenReturn(new SrsLogBounds(20, 9));
         when(claims.updateOne(eq(session), any(Bson.class), any(Bson.class))).thenReturn(UpdateResult.acknowledged(1, 1L, null));
         when(events.bulkWrite(eq(session), anyList(), any(BulkWriteOptions.class))).thenReturn(write);
         when(models.requireEvent(eq(session), eq(RING), any(), eq(true))).thenReturn(new MongoSrsModelStore.EventModelRange(0, null));
@@ -130,7 +130,7 @@ class MongoSrsAdmissionTest {
         when(write.getUpserts()).thenReturn(List.of(mock(BulkWriteUpsert.class)));
         store.store(RING, 21, row(2));
         verify(capabilities, never()).append(any(), any(), anyLong(), any(), anyLong(), anyLong(), anyBoolean());
-        verify(bounds).bulkWrite(eq(session), anyList());
+        verify(bounds).updateOne(eq(session), eq(MongoSrsLogBounds.headKey(RING)), any(Bson.class), any(UpdateOptions.class));
     }
 
     private static SrsLogRecord row(long epoch) {
@@ -146,7 +146,7 @@ class MongoSrsAdmissionTest {
         store.store(RING, 21, row(2));
         if (kind.equals("unchanged")) verifyNoInteractions(capabilities);
         else verify(capabilities).append(session, RING, 2, FENCE, 21, 21, kind.equals("new"));
-        verify(bounds).bulkWrite(eq(session), anyList());
+        verify(bounds).updateOne(eq(session), eq(MongoSrsLogBounds.headKey(RING)), any(Bson.class), any(UpdateOptions.class));
     }
 
     @Test

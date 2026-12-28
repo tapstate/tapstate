@@ -153,7 +153,7 @@ final class StoreDocuments implements AutoCloseable {
         return ids(nativeSrs ? SystemCollections.SRS_CHAINS.collectionName() : MongoStorePort.SRS_META);
     }
 
-    /** The retained log's bounds, which survive removal of its already confirmed records. */
+    /** The retained log's bounds document holding its largest written sequence, which survives removal of its confirmed records. */
     Document logBounds(String ringName) {
         return database.getCollection(nativeSrs ? SystemCollections.SRS_LOG_BOUNDS.collectionName() : MongoStorePort.SRS_LOG)
                 .find(new Document("_id", "srs-log-bounds:" + ringName)).first();

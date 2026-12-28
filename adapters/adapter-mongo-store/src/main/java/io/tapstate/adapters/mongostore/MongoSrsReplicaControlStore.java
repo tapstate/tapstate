@@ -464,9 +464,8 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
 
     private SrsLogBounds anchorBounds(ClientSession session, SrsTableCheckpoint anchor) {
         var model = new MongoSrsModelStore(client, database, scope).requireSnapshotReference(session, anchor.model());
-        var bounds = SystemCollections.SRS_LOG_BOUNDS.on(database)
-                .find(session, new Document(ID, MongoSrsLogStore.boundsId(model.ringName()))).first();
-        return bounds == null ? new SrsLogBounds(-1, -1) : MongoSrsLogStore.decodeSplitBounds(bounds);
+        var bounds = MongoSrsLogBounds.read(session, SystemCollections.SRS_LOG_BOUNDS.on(database), model.ringName());
+        return bounds == null ? new SrsLogBounds(-1, -1) : bounds;
     }
 
     static long limitOrdinaryTrim(ClientSession session, MongoDatabase database, CacheBusinessScope scope,

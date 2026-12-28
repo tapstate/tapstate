@@ -139,8 +139,8 @@ final class MongoSrsReadFacts {
                     new Document("cacheIncarnation", scope.cacheIncarnation()).append("ringName", ring), false);
             addQuery(requested, SystemCollections.SRS_MODELS,
                     new Document("cacheIncarnation", scope.cacheIncarnation()).append("ringName", ring), true);
-            addQuery(requested, SystemCollections.SRS_LOG_BOUNDS,
-                    new Document("_id", MongoSrsLogStore.boundsId(ring)), false);
+            addQuery(requested, SystemCollections.SRS_LOG_BOUNDS, MongoSrsLogBounds.headKey(ring), false);
+            addQuery(requested, SystemCollections.SRS_LOG_BOUNDS, MongoSrsLogBounds.tailKey(ring), false);
             if (at.sequence() >= 0) {
                 addQuery(requested, SystemCollections.SRS_EVENTS,
                         new Document("_id", MongoSrsLogStore.key(ring, at.sequence())), false);

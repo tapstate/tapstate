@@ -1432,7 +1432,7 @@ class MongoCacheSrsStoresIT {
                     Map.of("orders", new SrsTableCheckpoint(model.key(), 1)));
             assertThat(stores.chains().checkpoint(CHAIN, 2, later, f.capture)).isPresent();
             var bounds = SystemCollections.SRS_LOG_BOUNDS.on(f.database);
-            assertThat(bounds.updateOne(new Document("_id", MongoSrsLogStore.boundsId(RING)),
+            assertThat(bounds.updateOne(MongoSrsLogBounds.headKey(RING),
                     new Document("$set", new Document("largestSequence", 0L))).getModifiedCount()).isOne();
             var anotherId = new SrsReplicaId(f.scope, "other-source", "capture", "sales", "", "orders");
             var another = controls.reserveFirst(anotherId, 1);

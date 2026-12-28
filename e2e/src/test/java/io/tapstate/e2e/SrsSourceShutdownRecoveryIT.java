@@ -364,7 +364,7 @@ class SrsSourceShutdownRecoveryIT {
                     new Document("$set", new Document("ts", 0L))).getModifiedCount()).isOne();
             String ring = SrsRingbuffer.ringName(chain, A);
             var bounds = fixture.cache.getCollection("srs_log_bounds");
-            var ringKey = new Document("_id", "srs-log-bounds:" + ring);
+            var ringKey = new Document("_id", "srs-log-tail:" + ring);
             Await.until("retention maintenance to trim the zero-time marker despite the lagging ACK", WAIT,
                     () -> fixture.marks(chain, A, 3).isEmpty()
                             && bounds.find(ringKey).first().getLong("trimmedThrough") == expired,
@@ -443,7 +443,7 @@ class SrsSourceShutdownRecoveryIT {
                 assertThat(checkpoints.updateOne(checkpointKey, new Document("$set", new Document("committedAt",
                         java.util.Date.from(Instant.now().minus(Duration.ofDays(4)))))).getModifiedCount()).isOne();
                 var bounds = fixture.cache.getCollection("srs_log_bounds");
-                var ringKey = new Document("_id", "srs-log-bounds:" + SrsRingbuffer.ringName(chain, A));
+                var ringKey = new Document("_id", "srs-log-tail:" + SrsRingbuffer.ringName(chain, A));
                 Await.until("the aliased consumer's unread event to expire", WAIT, () ->
                         fixture.marks(chain, A, 3).isEmpty() && bounds.find(ringKey).first().getLong("trimmedThrough") >= expired
                                 && checkpoints.find(checkpointKey).first() == null,

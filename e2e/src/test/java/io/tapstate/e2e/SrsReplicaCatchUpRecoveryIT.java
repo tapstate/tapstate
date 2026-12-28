@@ -621,7 +621,7 @@ class SrsReplicaCatchUpRecoveryIT {
             String logBefore = Files.readString(process.output());
             String ring = SrsRingbuffer.ringName(chain, A);
             var bounds = f.cache.getCollection("srs_log_bounds");
-            var boundsKey = new Document("_id", "srs-log-bounds:" + ring);
+            var boundsKey = new Document("_id", "srs-log-tail:" + ring);
 
             var vm = process.attachDebugger();
             var replay = arm(vm, "replay", null);
