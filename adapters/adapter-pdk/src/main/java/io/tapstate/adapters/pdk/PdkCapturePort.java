@@ -1158,7 +1158,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         private CancellationException drainStarted;
 
         synchronized boolean refusedByHost(Throwable failure) {
-            return drainStarted != null && failure instanceof CancellationException && failure.getCause() == drainStarted;
+            // A reader may relay the callback rejection in a plain wrapper. Keep typed source failures visible.
+            Throwable refusal = failure.getClass() == RuntimeException.class && failure.getSuppressed().length == 0
+                    ? failure.getCause() : failure;
+            return drainStarted != null && refusal instanceof CancellationException && refusal.getCause() == drainStarted
+                    && (refusal == failure || refusal.getSuppressed().length == 0);
         }
 
         synchronized CompletableFuture<Void> drain() {

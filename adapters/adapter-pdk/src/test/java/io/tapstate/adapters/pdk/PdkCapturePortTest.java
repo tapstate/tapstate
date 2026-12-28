@@ -99,6 +99,54 @@ class PdkCapturePortTest {
         assertThat(second.refusedByHost(new CancellationException(refused.get().getMessage()))).isFalse();
     }
 
+    @Test void wrappedHostDrainRefusalDoesNotFailTheReader(@TempDir Path dir) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var reader = new LinkedBlockingQueue<Thread>();
+        var failures = new CopyOnWriteArrayList<FailureFact>();
+        var batches = new AtomicInteger();
+        var listener = new CaptureListener() {
+            @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
+                batches.incrementAndGet();
+            }
+
+            @Override public void onFailure(FailureFact failure) { failures.add(failure); }
+        };
+        var jar = Synthetic.wrappingStreamSource(dir);
+        try (var port = new PdkCapturePort(provisioner(jar, "synthetic.WrappingStream", null))) {
+            host.bind(port);
+            try (var subscription = port.cdc(config("t1"), CaptureStart.present(), listener, probe -> {
+                host.drain();
+                reader.add(Thread.currentThread());
+            })) {
+                var worker = reader.poll(5, TimeUnit.SECONDS);
+                assertThat(worker).isNotNull();
+                worker.join(3000);
+                assertThat(worker.isAlive()).isFalse();
+                assertThat(batches).hasValue(0);
+                assertThat(failures).isEmpty();
+            }
+        }
+    }
+
+    @Test void onlyTheOriginalDeliveryRecognizesItsWrappedDrainRefusal() {
+        var delivery = new PdkCapturePort.CdcDelivery();
+        var other = new PdkCapturePort.CdcDelivery();
+        delivery.drain();
+        other.drain();
+        var refused = org.junit.jupiter.api.Assertions.assertThrows(CancellationException.class,
+                () -> delivery.accept(() -> {}));
+        var wrapped = new RuntimeException("the reader stopped", refused);
+        assertThat(delivery.refusedByHost(wrapped)).isTrue();
+        assertThat(other.refusedByHost(wrapped)).isFalse();
+        wrapped.addSuppressed(new IllegalStateException("independent failure"));
+        assertThat(delivery.refusedByHost(wrapped)).isFalse();
+        assertThat(delivery.refusedByHost(new RuntimeException(new CancellationException(refused.getMessage())))).isFalse();
+        assertThat(delivery.refusedByHost(new IllegalStateException("source failure", refused))).isFalse();
+        assertThat(delivery.refusedByHost(new OutOfMemoryError().initCause(refused))).isFalse();
+        refused.addSuppressed(new IllegalStateException("resource close failed"));
+        assertThat(delivery.refusedByHost(new RuntimeException(refused))).isFalse();
+    }
+
     @Test void hostDrainRejectsLaterCallbacksBeforePositionAndPreservesTheActiveBatch() throws Exception {
         var host = new PdkCapturePort.HostShutdown();
         var delivery = new PdkCapturePort.CdcDelivery();
