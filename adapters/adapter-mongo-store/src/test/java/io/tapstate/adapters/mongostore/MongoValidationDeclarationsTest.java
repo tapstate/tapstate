@@ -42,7 +42,7 @@ class MongoValidationDeclarationsTest {
                 serve: {from: src.orders, sync: [{id: out, source: target,
                   rename: {map: {src.orders: archive}, prefix: live_}}]}
                 """));
-        var collected = collect(resources);
+        var collected = collect(resources, true);
         assertThat(collected.dependencyHashes()).containsOnlyKeys("flow", "src", "other", "target");
         var snapshot = new LinkedHashMap<String, Resource>();
         collected.canonicalResources().forEach((id, body) -> snapshot.put(id, parser.parse(body)));
@@ -50,6 +50,31 @@ class MongoValidationDeclarationsTest {
                 new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC, "out"), ValidationDeclarations.Limits.defaults());
         assertThat(output.destination(output.routes().getFirst(), "orders")).isEqualTo("live_orders");
         assertThat(output.upstreamSourceIds()).containsExactly("src");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "map: {orders: archive}",
+            "map: {other.orders: archive}",
+            "map: {src.items: archive}",
+            "map: {orders: archive, src.orders: alternate}",
+            "map: {src.orders: archive}, literalTables: [src.orders]"})
+    void physicalMappingsDoNotPinAnIndependentViewSource(String mapping) {
+        var parser = new DslParser();
+        var resources = new LinkedHashMap<String, Resource>();
+        for (String id : List.of("src", "other", "target")) resources.put(id, parser.parse(
+                "version: tapstate/v1\nkind: source\nid: " + id + "\nconnector: fixture\ntables: [orders]\n"));
+        resources.put("flow", parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: [src, other]
+                view: {id: sibling, from: other, primary_key: id}
+                serve: {from: src.orders, sync: [{id: out, source: target, rename: {%s}}]}
+                """.formatted(mapping)));
+        var collected = collect(resources, false);
+        assertThat(collected.dependencyHashes()).containsOnlyKeys("flow", "src", "target");
+        assertThat(collected.canonicalResources()).containsOnlyKeys("flow", "src", "target");
     }
 
     @Test
@@ -70,7 +95,7 @@ class MongoValidationDeclarationsTest {
                 serve: {from: joined, sync: [{id: out, source: target,
                   rename: {replace: {from: right.orders, to: summary}}}]}
                 """));
-        var collected = collect(resources);
+        var collected = collect(resources, true);
         assertThat(collected.dependencyHashes()).containsOnlyKeys("flow", "right", "left", "target");
         assertThat(collected.canonicalResources()).containsOnlyKeys("flow", "right", "left", "target");
         var snapshot = new LinkedHashMap<String, Resource>();
@@ -82,7 +107,7 @@ class MongoValidationDeclarationsTest {
 
     }
     @SuppressWarnings("unchecked")
-    private static ValidationTaskStore.DeclarationInputs collect(Map<String, Resource> resources) {
+    private static ValidationTaskStore.DeclarationInputs collect(Map<String, Resource> resources, boolean pinSibling) {
         MongoCollection<Document> collection = mock(MongoCollection.class);
         when(collection.withReadConcern(any())).thenReturn(collection);
         when(collection.withWriteConcern(any())).thenReturn(collection);
@@ -114,7 +139,7 @@ class MongoValidationDeclarationsTest {
         var collected = artifacts.validationDeclarationsInTransaction(session,
                 new ValidationTaskStore.Selection("flow", List.of("out")), 7, UUID.randomUUID());
         for (String sibling : List.of("left", "other")) if (resources.containsKey(sibling))
-            verify(artifacts).versionsInTransaction(session, List.of(sibling));
+            verify(artifacts, pinSibling ? times(1) : never()).versionsInTransaction(session, List.of(sibling));
         return collected;
     }
 }

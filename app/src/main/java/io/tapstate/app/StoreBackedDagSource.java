@@ -2556,17 +2556,12 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered) {
-        return sourceVertices(pipeline, skipUndiscovered, null);
-    }
-
-    /** A non-null failure map is used only by name queries; write and start callers remain fail-fast. */
-    private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered,
-            Map<String, List<TapstateException>> failures) {
-        return sourceVertices(pipeline, skipUndiscovered, failures, null, new LinkedHashSet<>());
+        return sourceVertices(pipeline, skipUndiscovered, null, null, new LinkedHashSet<>(), null);
     }
 
     private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered,
-            Map<String, List<TapstateException>> failures, FromClause editTerminal, Set<String> dotted) {
+            Map<String, List<TapstateException>> failures, FromClause editTerminal, Set<String> dotted,
+            java.util.function.Consumer<TapstateException> catalogProblem) {
         Map<String, SourceVertex> vertices = new LinkedHashMap<>();
         // Reserve literal names across the whole selection, including sources with no discovered vertex.
         for (String binding : pipeline.sourceBindings()) {
@@ -2589,12 +2584,21 @@ final class StoreBackedDagSource implements DagSource {
         // A physical dotted name and a qualified duplicate can otherwise collapse into one stream
         // before any sink's rename rules run. No writer or catalog row can own that identity.
         Set<String> streams = new HashSet<>();
+        Set<String> ambiguous = new HashSet<>();
         for (SourceVertex vertex : vertices.values()) {
-            if (!streams.add(vertex.stream())) {
-                throw new TapstateException(io.tapstate.core.dsl.DslError.COMPOSITION,
+            if (!streams.add(vertex.stream()) && ambiguous.add(vertex.stream())) {
+                var conflict = new TapstateException(io.tapstate.core.dsl.DslError.COMPOSITION,
                         Map.of("path", "serve.sync.rename", "detail",
                                 "Selected tables share stream identity '" + vertex.stream() + "'"), null);
+                if (catalogProblem == null) throw conflict;
+                catalogProblem.accept(conflict);
             }
+        }
+        // A stream collision does not make its entire source unavailable. Keep its
+        // literal spelling reserved even when neither competing vertex can be shown.
+        if (!ambiguous.isEmpty()) {
+            dotted.addAll(ambiguous);
+            vertices.values().removeIf(vertex -> ambiguous.contains(vertex.stream()));
         }
         return vertices;
     }
@@ -6894,7 +6898,8 @@ final class StoreBackedDagSource implements DagSource {
                 FromClause editTerminal, Set<String> qualifiedTables) {
             this.pipeline = pipeline;
             this.unresolved = unresolved;
-            vertices = sourceVertices(pipeline, false, failures, editTerminal, declaredDotted);
+            vertices = sourceVertices(pipeline, false, failures, editTerminal, declaredDotted,
+                    editTerminal == null ? this::record : null);
             if (!qualifiedTables.isEmpty()) {
                 vertices.replaceAll((key, vertex) -> qualifiedTables.contains(vertex.table()) ? vertex.qualified() : vertex);
                 Set<String> streams = new HashSet<>();

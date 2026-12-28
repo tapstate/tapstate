@@ -404,34 +404,64 @@ class StoreBackedDagSourceTargetModelTest {
 
     @Test
     void missingCapturedAssemblyTableKeepsItsDiscoveryDiagnostic() {
-        for (String kind : List.of("nest", "join")) {
+        for (String kind : List.of("filter", "nest", "join")) {
             var store = new InMemoryStorePort();
             store.artifacts().save(new SourceResource("mysql", null, "mysql", Map.of("host", "h"), SourceMode.CDC, List.of(TableRef.regex("old_.*")), null, null));
             store.artifacts().save(new SourceResource("mongo", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
             store.schemas().save(discovered("mysql", "mysql", new SourceTable("old_items", List.of(new SourceField("id", "INT", TapstateType.INT64)), List.of("id"), List.of())));
-            var config = kind.equals("nest") ? Map.<String,Object>of("from", Map.of("o", "mysql.old_orders"), "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
-                    : Map.<String,Object>of("from", Map.of("o", "mysql.old_orders", "c", "mysql.old_items"), "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id");
-            var graph = new PipelineDraft.Graph(List.of(new PipelineDraft.Node("s", "source", "mysql", "/old_.*/", Map.of(), Map.of()),
+            var config = kind.equals("filter") ? Map.<String,Object>of("from", "mysql.old_orders", "expr", "after.id > 0") : kind.equals("nest") ? Map.<String,Object>of("from", Map.of("o", "mysql.old_orders"), "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
+                    : Map.<String,Object>of("from", Map.of("o", "mysql.old_orders", "c", "mysql.old_items"), "engine", "builtin", "sql", "SELECT o.* FROM o LEFT JOIN c ON o.id = c.id");
+            var graph = new PipelineDraft.Graph(List.of(new PipelineDraft.Node("s", "source", "mysql", "/old_.*/", Map.of(), Map.of("sourceSrs", true)),
                     new PipelineDraft.Node("a", kind, null, null, config, Map.of()),
-                    new PipelineDraft.Node("t", "target", "mongo", "live_old_orders", Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_old_orders", List.of("id"))),
+                    new PipelineDraft.Node("t", "target", "mongo", "live_old_orders", Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_old_orders", List.of("external_no"))),
                             Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"))))),
                     List.of(new PipelineDraft.Edge("s-a", "s", "a"), new PipelineDraft.Edge("a-t", "a", "t")), new PipelineDraft.Viewport(0, 0, 1));
             var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
                     java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
-            var service = publicationService(store, draft);
-            for (Runnable action : List.<Runnable>of(() -> service.preview("flow", 1), () -> service.previewCandidate("flow", draft), () -> service.publish("flow", 1, null, "author")))
+            var drafts = org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class);
+            var service = publicationService(store, draft, drafts);
+            for (Runnable action : List.<Runnable>of(() -> service.preview("flow", 1), () -> service.previewCandidate("flow", draft)))
                 assertThatThrownBy(action::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    var diagnostic = failure.getCause() instanceof TapstateException cause ? cause : failure;
-                    assertThat(diagnostic.code()).as("%s; %s; nested=%s", kind, diagnostic.args(), diagnostic.getCause()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED);
-                    assertThat(diagnostic.args()).containsEntry("source", "mysql").containsEntry("table", "old_orders");
+                    assertThat(failure.code()).isEqualTo(io.tapstate.control.core.PipelineDraftError.INVALID);
+                    assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, cause -> {
+                        assertThat(cause.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED);
+                        assertThat(cause.args()).containsEntry("source", "mysql").containsEntry("table", "old_orders");
+                    });
                 });
+            assertThatThrownBy(() -> service.publish("flow", 1, null, "author")).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED);
+                assertThat(failure.args()).containsEntry("source", "mysql").containsEntry("table", "old_orders");
+                assertThat(failure.getCause()).isNull();
+            });
+            org.mockito.Mockito.verify(drafts, org.mockito.Mockito.never()).publishWithGeneration(org.mockito.Mockito.any());
             assertThat(store.artifacts().get("flow")).isEmpty();
             assertThat(service.find("flow")).contains(draft);
+            var fields = List.of(new SourceField("id", "INT", TapstateType.INT64), new SourceField("external_no", "INT", TapstateType.INT64));
+            store.schemas().save(new DiscoveredSourceModel("mysql", "mysql", 2L, new SourceModel(List.of("old_orders", "old_items").stream()
+                    .map(name -> new SourceTable(name, fields, List.of("id"), List.of())).toList())));
+            var source = (SourceResource) store.artifacts().get("mysql").orElseThrow();
+            String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+            store.meta().create(chain, null); store.meta().openEpoch(chain);
+            for (var pipeline : List.of(service.preview("flow", 1), service.previewCandidate("flow", draft), service.publish("flow", 1, null, "author").artifact()))
+                assertThat(((ServeBlock.Inline) pipeline.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(Map.of("live_old_orders", List.of("external_no")));
+            org.mockito.Mockito.verify(drafts).publishWithGeneration(org.mockito.Mockito.any());
+            if (kind.equals("filter")) {
+                var bound = new LinkedHashMap<String, TargetTable>();
+                new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("flow");
+                assertThat(bound.values()).singleElement().satisfies(table -> {
+                    assertThat(table.name()).isEqualTo("live_old_orders");
+                    assertThat(table.writeKey()).containsExactly("external_no");
+                });
+            }
         }
     }
 
     private static io.tapstate.control.core.PipelineDraftService publicationService(InMemoryStorePort store, PipelineDraft draft) {
-        var drafts = org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class);
+        return publicationService(store, draft, org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class));
+    }
+
+    private static io.tapstate.control.core.PipelineDraftService publicationService(InMemoryStorePort store, PipelineDraft draft,
+            io.tapstate.spi.store.PipelineDraftStore drafts) {
         org.mockito.Mockito.when(drafts.get(draft.pipelineId())).thenReturn(java.util.Optional.of(draft));
         org.mockito.Mockito.when(drafts.publishWithGeneration(org.mockito.Mockito.any())).thenAnswer(call -> {
             PipelineDraft.Publication publication = call.getArgument(0);
@@ -2781,7 +2811,8 @@ class StoreBackedDagSourceTargetModelTest {
         store.artifacts().save(pipeline);
         assertRefusedBeforeBinding(store, DslError.COMPOSITION);
         var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
-        assertThat(result.outputs()).isEmpty();
+        assertThat(result.outputs()).extracting(io.tapstate.control.core.PipelineOutputNames.Output::table)
+                .containsExactly("right_orders");
         assertThat(result.unresolved()).anySatisfy(error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION.code()));
     }
 

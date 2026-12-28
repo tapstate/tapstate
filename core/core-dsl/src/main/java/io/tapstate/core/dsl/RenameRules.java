@@ -68,8 +68,14 @@ public final class RenameRules {
     private static Map<String, Step> steps(PipelineResource pipeline, Map<String, Resource> byId) {
         var result = new LinkedHashMap<String, Step>();
         if (pipeline.transforms() == null) return result;
-        for (Step step : pipeline.transforms()) {
+        for (int i = 0; i < pipeline.transforms().size(); i++) {
+            Step step = pipeline.transforms().get(i);
             if (step instanceof Step.Use use && byId.get(use.use()) instanceof TransformResource definition) {
+                boolean aliases = definition.body() instanceof TransformBody.Nest || definition.body() instanceof TransformBody.Join;
+                if (aliases != (use.from() instanceof FromClause.Aliases)) {
+                    throw new DslException(DslError.COMPOSITION, "transforms[" + i + "].from", 0, 0, null,
+                            Map.of("detail", "reusable transform input form does not match its body"));
+                }
                 step = Step.inline(use.id(), use.from(), definition.body(), use.execution(), null);
             }
             result.put(step.id(), step);

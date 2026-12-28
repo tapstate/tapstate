@@ -1735,6 +1735,99 @@ class PipelineOutputNamesTest {
         assertThat(report.items()).isEmpty();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"a.orders, b.orders, c.customers", "a, b, c"})
+    void ambiguousStreamIdentityKeepsIndependentCatalogOutputAndRejectsStart(String selected) {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: a
+                connector: mongodb
+                config: {uri: "mongodb://localhost/a"}
+                tables: [orders, a.orders]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: b
+                connector: mongodb
+                config: {uri: "mongodb://localhost/b"}
+                tables: [orders]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: c
+                connector: mongodb
+                config: {uri: "mongodb://localhost/c"}
+                tables: [customers]
+                """));
+        var fields = List.of(new io.tapstate.spi.store.SourceField("id", "INT"));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("a", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new io.tapstate.spi.store.SourceTable("orders", fields, List.of("id"), List.of()),
+                        new io.tapstate.spi.store.SourceTable("a.orders", fields, List.of("id"), List.of())))));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("b", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new io.tapstate.spi.store.SourceTable("orders", fields, List.of("id"), List.of())))));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("c", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new io.tapstate.spi.store.SourceTable("customers", fields, List.of("id"), List.of())))));
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [a, b, c]
+                serve:
+                  from: [%s]
+                  sync: [{id: sink, source: target, rename: {prefix: out_}}]
+                """.formatted(selected));
+        store.artifacts().save(pipeline);
+        var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
+        assertThat(result.unresolved()).anySatisfy(problem ->
+                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
+        assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactly("out_orders", "out_customers");
+        var resources = store.artifacts().list().stream().collect(java.util.stream.Collectors.toMap(
+                io.tapstate.core.model.Resource::id, value -> value));
+        var details = new StoreBackedDagSource(store).outputNameDetails(pipeline, resources);
+        String ordersIdentity = details.names().outputs().stream()
+                .filter(output -> output.table().equals("out_orders"))
+                .findFirst().orElseThrow().identity();
+        assertThat(details.inputs().get(ordersIdentity))
+                .containsExactly(new PipelineInputs.Input("b", "orders"));
+        var catalog = catalog(store);
+        assertThat(catalog.list()).extracting(row -> row.location().collection())
+                .containsExactly("out_orders", "out_customers");
+        assertThat(catalog.healthTarget("p", "p:" + ordersIdentity)).isPresent()
+                .get().satisfies(target -> assertThat(target.view().location().collection()).isEqualTo("out_orders"));
+        var bound = new java.util.ArrayList<Map<String, io.tapstate.spi.sink.TargetTable>>();
+        var binder = new StoreBackedDagSource.SinkWriterBinder() {
+            @Override
+            public com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter> bind(
+                    String connector, Map<String, Object> config, io.tapstate.spi.sink.WriteMode mode,
+                    io.tapstate.spi.sink.DdlPolicy ddl, io.tapstate.spi.sink.TargetTable target,
+                    io.tapstate.core.model.PipelineNode node) {
+                throw new AssertionError("Expected stream-keyed bindings");
+            }
+
+            @Override
+            public com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter> bind(
+                    String connector, Map<String, Object> config, io.tapstate.spi.sink.WriteMode mode,
+                    io.tapstate.spi.sink.DdlPolicy ddl, Map<String, io.tapstate.spi.sink.TargetTable> targets,
+                    io.tapstate.core.model.PipelineNode node) {
+                bound.add(targets);
+                return () -> null;
+            }
+        };
+        var dag = new StoreBackedDagSource(store, binder);
+        assertThatThrownBy(() -> dag.validateStart("p")).isInstanceOf(TapstateException.class)
+                .hasMessageContaining(io.tapstate.core.dsl.DslError.COMPOSITION.code());
+        assertThat(bound).isEmpty();
+    }
+
     @Test
     void anUnavailableDisjointBranchDoesNotHideAProvenOutputButPossibleCollisionsDo() {
         var store = sources();

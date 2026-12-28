@@ -104,11 +104,33 @@ public final class ValidationDeclarations {
                     }
                 }
             }
-            boolean legacyMappings = sync != null && sync.rename() != null && sync.rename().map() != null
-                    && !sync.rename().map().isEmpty();
-            if (legacyMappings) for (String key : sync.rename().map().keySet()) {
-                inspector.touch();
-                if (key.indexOf('.') > 0) candidates.add(key);
+            boolean legacyMappings = false;
+            if (sync != null && sync.rename() != null && sync.rename().map() != null) {
+                var dynamicBindings = new LinkedHashSet<String>();
+                for (Route route : routes) {
+                    inspector.touch();
+                    if (route.table() == null || !route.steps().isEmpty()) {
+                        dynamicBindings.add(route.binding());
+                    } else {
+                        String key = TableRename.mappingKey(route.table(), route.binding(), sync.rename(), Set.of());
+                        if (!key.equals(route.table())) {
+                            candidates.add(key);
+                            legacyMappings = true;
+                        }
+                    }
+                }
+                // Only a reachable alias can depend on a sibling reserving its dotted spelling.
+                for (String binding : dynamicBindings) {
+                    String prefix = binding + ".";
+                    for (String key : sync.rename().map().keySet()) {
+                        inspector.touch();
+                        if (key.startsWith(prefix) && key.equals(TableRename.mappingKey(
+                                key.substring(prefix.length()), binding, sync.rename(), Set.of()))) {
+                            candidates.add(key);
+                            legacyMappings = true;
+                        }
+                    }
+                }
             }
             var declared = new LinkedHashMap<String, Set<String>>();
             var possible = new LinkedHashMap<String, Set<String>>();

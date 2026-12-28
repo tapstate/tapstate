@@ -36,6 +36,31 @@ import org.junit.jupiter.api.Test;
 class RenameRulesTest {
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "type: nest\nroot: {from: o, key: [id], embed: []}\n",
+            "type: join\nengine: builtin\nsql: SELECT o.id FROM o INNER JOIN i ON o.id = i.owner\n"})
+    void reusableAssemblyRequiresAliasInputs(String body) {
+        String definition = "version: tapstate/v1\nkind: transform\nid: combine\n" + body;
+        String pipeline = """
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: [src_ora]
+                transforms: [{id: assembled, use: combine, from: [src_ora.ORDERS, src_ora.ORDER_ITEMS]}]
+                serve: {from: assembled, sync: [{source: tgt_mg}]}
+                """;
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src_ora\nconnector: oracle\nmode: cdc\ntables: [ORDERS, ORDER_ITEMS]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: tgt_mg\nconnector: mongodb\n"),
+                parser.parse(definition), parser.parse(pipeline));
+        assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(DslError.COMPOSITION);
+            assertThat(failure.path()).isEqualTo("transforms[0].from");
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"other", "src"})
     void qualifiedExceptionCollisionWaitsOnlyForASelectedDottedReservation(String viewed) {
         var resources = new ArrayList<Resource>();

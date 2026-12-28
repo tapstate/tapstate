@@ -2257,7 +2257,11 @@ public final class PipelineDraftCompiler {
                     // Explicit transform references address the captured binding, independent of the canvas selection.
                     if (ref instanceof FromRef.Literal literal && !literal.ref().equals(binding)) {
                         String name = qualified ? literal.ref().substring(binding.length() + 1) : literal.ref();
-                        if (scope.contains(name)) tables.add(new PublishedTable(binding, name));
+                        // A literal is a required address, not a dynamic range to erase when discovery misses it.
+                        boolean absentEverywhere = capturedScope.values().stream().noneMatch(names -> names.contains(name));
+                        if (scope.contains(name) || qualified || absentEverywhere
+                                && sourceSelects(optionalSourceSelections(nodes.get(entry.getKey())), name))
+                            tables.add(new PublishedTable(binding, name));
                     } else {
                         boolean whole = pattern == null || pattern.matcher(binding).matches();
                         for (String name : scope) {

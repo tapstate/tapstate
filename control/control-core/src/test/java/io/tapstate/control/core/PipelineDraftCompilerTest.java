@@ -33,6 +33,43 @@ class PipelineDraftCompilerTest {
     private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
 
     @Test
+    void aBareLiteralDoesNotInventAnExtraOwnerWhenAnotherScopeResolvesIt() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "mysql", "/old_.*/", Map.of(), Map.of()),
+                new PipelineDraft.Node("o", "source", "other", "/old_.*/", Map.of(), Map.of()),
+                new PipelineDraft.Node("f", "filter", null, null, Map.of("from", "old_orders", "expr", "after.id > 0"), Map.of()),
+                new PipelineDraft.Node("t", "target", "mongo", "archive", Map.of("rename", Map.of("prefix", "live_"),
+                        "tableMappings", List.of(Map.of("sourceTable", "mysql.old_orders", "targetTable", "archive")),
+                        "matchFieldsByTable", Map.of("archive", List.of("id"), "live_old_orders", List.of("external_no"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "mysql.old_orders", "targetTable", "archive"),
+                                Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"))))),
+                List.of(new PipelineDraft.Edge("s-f", "s", "f"), new PipelineDraft.Edge("o-f", "o", "f"), new PipelineDraft.Edge("f-t", "f", "t")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        var result = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null, ignored -> null,
+                id -> java.util.Optional.of(java.util.Set.of(id.equals("mysql") ? "old_orders" : "old_items")));
+        assertThat(((ServeBlock.Inline) result.serve()).sync().getFirst().matchFieldsByTable()).containsExactlyEntriesOf(Map.of("archive", List.of("id")));
+    }
+
+    @Test
+    void capturedScopesNarrowPatternsWithoutErasingExplicitLiteralObligations() {
+        for (String from : List.of("mysql.old_orders", "old_orders", "/old_orders/")) {
+            var graph = new PipelineDraft.Graph(List.of(
+                    new PipelineDraft.Node("s", "source", "mysql", "/old_.*/", Map.of(), Map.of()),
+                    new PipelineDraft.Node("f", "filter", null, null, Map.of("from", from, "expr", "after.id > 0"), Map.of()),
+                    new PipelineDraft.Node("t", "target", "mongo", "live_old_orders", Map.of("rename", Map.of("prefix", "live_"),
+                            "matchFieldsByTable", Map.of("live_old_orders", List.of("external_no"))),
+                            Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"))))),
+                    List.of(new PipelineDraft.Edge("s-f", "s", "f"), new PipelineDraft.Edge("f-t", "f", "t")), new PipelineDraft.Viewport(0, 0, 1));
+            var draft = dagDraft(graph);
+            var result = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null, ignored -> null,
+                    ignored -> java.util.Optional.of(java.util.Set.of("old_items")));
+            var keys = ((ServeBlock.Inline) result.serve()).sync().getFirst().matchFieldsByTable();
+            if (from.startsWith("/")) assertThat(keys).isNullOrEmpty();
+            else assertThat(keys).containsExactlyEntriesOf(Map.of("live_old_orders", List.of("external_no")));
+        }
+    }
+
+    @Test
     void retainedDynamicKeysNeedCapturedMatchingEvidence() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "mysql", "/orders/", Map.of("tables", List.of("/orders/")), Map.of()),
