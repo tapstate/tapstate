@@ -366,6 +366,38 @@ class PipelineDraftServiceTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"nest,orders", "nest,mysql.orders", "join,orders", "join,mysql.orders"})
+    void malformedAssemblySourceSelectorKeepsTheDraftAndTypedCause(String kind, String fact) {
+        var body = kind.equals("nest") ? Map.<String, Object>of("from", Map.of("o", fact),
+                "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
+                : Map.<String, Object>of("from", Map.of("o", fact, "c", "crm.customers"), "engine", "builtin",
+                        "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id");
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("input", "source", "mysql", "/[private-value/", Map.of(), Map.of()),
+                new PipelineDraft.Node("dimension", "source", "crm", "customers", Map.of(), Map.of()),
+                new PipelineDraft.Node("assembled", kind, null, null, body, Map.of()),
+                new PipelineDraft.Node("output", "target", "warehouse", "out", Map.of("rename", Map.of("prefix", "live_")), Map.of())),
+                List.of(new PipelineDraft.Edge("a-o", "assembled", "output")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("orders", 1, 3, PipelineDraft.Mode.DAG, "Orders", "", graph, null,
+                null, null, null, NOW, NOW, "alice");
+        store.seed(draft);
+        for (Runnable operation : List.<Runnable>of(() -> service.preview("orders", 3),
+                () -> service.previewCandidate("orders", draft), () -> service.publish("orders", 3, null, "alice"))) {
+            assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
+                assertThat(failure.args()).containsEntry("reason", "source.tables contains an invalid regex");
+                assertThat(failure.getMessage()).doesNotContain("private-", "Unclosed");
+                assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, cause -> {
+                    assertThat(cause.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                    assertThat(cause.getCause()).isInstanceOf(java.util.regex.PatternSyntaxException.class);
+                });
+            });
+            assertThat(store.get("orders")).contains(draft);
+            assertThat(store.lastPublication).isNull();
+        }
+    }
+
     @Test
     void blankTargetDiagnosticRetainsOnlyTheSafeExpectationAndCodedCause() {
         var code = io.tapstate.core.dsl.DslError.ILLEGAL_VALUE;

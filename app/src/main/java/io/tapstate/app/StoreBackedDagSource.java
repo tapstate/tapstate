@@ -999,12 +999,34 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, DraftModelInputs.Materialized> assemblyBase,
             DraftAssemblyRows<NodeModelDerivation.StreamOutput> assemblyRows) {}
 
+    private static Set<String> discoveredQualifications(ModelBranch branch, DraftModelInputs inputs) {
+        if (branch.qualificationSources().isEmpty()) return branch.qualifiedTables();
+        var qualified = new LinkedHashSet<>(branch.qualifiedTables());
+        branch.qualificationSources().forEach((table, candidates) -> {
+            // Static selections are enough on their own. Only uncertain pattern
+            // matches need discovery, from the same snapshot as model derivation.
+            if (qualified.contains(table)) return;
+            Set<String> bindings = new HashSet<>();
+            for (var candidate : candidates) {
+                var ref = candidate.source();
+                if (candidate.confirmed() || inputs.table(ref.binding(), ref.id(), table) != null) {
+                    bindings.add(ref.binding());
+                    if (bindings.size() > 1) {
+                        qualified.add(table);
+                        break;
+                    }
+                }
+            }
+        });
+        return qualified;
+    }
+
     private StreamModelPlans planStreamModels(String node, ModelBranch branch, DraftModelInputs inputs,
             String requestedTable, boolean editor) {
         var pipeline = PipelineInlining.inline(branch.pipeline(), inputs);
         var terminal = new FromClause.Flow(branch.outputs());
         var unresolved = new ArrayList<PipelineOutputNames.Unresolved>();
-        var graph = new PartialOutputStreams(pipeline, unresolved, terminal, branch.qualifiedTables());
+        var graph = new PartialOutputStreams(pipeline, unresolved, terminal, discoveredQualifications(branch, inputs));
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
@@ -2433,10 +2455,10 @@ final class StoreBackedDagSource implements DagSource {
         // Only physical names reserve a spelling. Generated stream IDs and assembly IDs
         // still identify the owning source but must not consume its qualified aliases.
         var physical = new HashSet<String>();
-        var seen = new HashSet<String>();
+        Set<Set<String>> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (SourceVertex vertex : sourceVertices.values()) {
             physical.add(vertex.table());
-            if (seen.add(vertex.sourceId())) physical.addAll(vertex.dottedNames());
+            if (seen.add(vertex.dottedNames())) physical.addAll(vertex.dottedNames());
         }
         PipelinePhysicalTables.forEachExplicitTable(pipeline, physical::add);
         Map<String, List<String>> sources = sourceKeysById(sourceVertices);
@@ -2505,16 +2527,17 @@ final class StoreBackedDagSource implements DagSource {
     /** A non-null failure map is used only by name queries; write and start callers remain fail-fast. */
     private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered,
             Map<String, List<TapstateException>> failures) {
-        return sourceVertices(pipeline, skipUndiscovered, failures, null);
+        return sourceVertices(pipeline, skipUndiscovered, failures, null, new LinkedHashSet<>());
     }
 
     private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered,
-            Map<String, List<TapstateException>> failures, FromClause editTerminal) {
+            Map<String, List<TapstateException>> failures, FromClause editTerminal, Set<String> dotted) {
         Map<String, SourceVertex> vertices = new LinkedHashMap<>();
+        // Reserve literal names across the whole selection, including sources with no discovered vertex.
         for (String binding : pipeline.sourceBindings()) {
             var ref = pipeline.sourceReference(binding);
             try {
-                addSourceVertices(pipeline, ref, skipUndiscovered, vertices, failures, editTerminal);
+                addSourceVertices(pipeline, ref, skipUndiscovered, vertices, failures, editTerminal, dotted);
             } catch (TapstateException unavailable) {
                 // A transient read failure must reach the worker retry loop, not become a
                 // durable model diagnostic for a draft whose inputs have not changed.
@@ -2542,7 +2565,8 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private void addSourceVertices(PipelineResource pipeline, io.tapstate.core.model.SourceRef ref, boolean skipUndiscovered,
-            Map<String, SourceVertex> vertices, Map<String, List<TapstateException>> failures, FromClause editTerminal) {
+            Map<String, SourceVertex> vertices, Map<String, List<TapstateException>> failures, FromClause editTerminal,
+            Set<String> dotted) {
         String sourceId = ref.id();
         if (artifacts().managedDefaultSourceId().filter(sourceId::equals).isPresent())
             throw new TapstateException(ActuationError.VIEW_STORE_IS_A_CAPTURE_SOURCE, Map.of("store", sourceId), null);
@@ -2551,6 +2575,10 @@ final class StoreBackedDagSource implements DagSource {
                 : artifacts().get(sourceId).filter(SourceResource.class::isInstance).map(SourceResource.class::cast)
                         .orElseThrow(() -> new TapstateException(io.tapstate.core.dsl.DslError.MISSING_REFERENCE,
                                 Map.of("path", "sources", "ref", sourceId), null));
+        if (source.tables() != null) for (TableRef selector : source.tables()) {
+            if (selector instanceof TableRef.Literal literal && literal.name().contains(".")) dotted.add(literal.name());
+            if (selector instanceof TableRef.Spec spec && spec.name().contains(".")) dotted.add(spec.name());
+        }
         SourceModel discovered = modelInputs.apply(ref.binding(), source);
         if (skipUndiscovered && discovered == null) return;
         Optional<SourceCaptureResolution> selected;
@@ -2567,11 +2595,6 @@ final class StoreBackedDagSource implements DagSource {
         SourceCaptureResolution resolution = selected.orElseThrow();
         if (editTerminal == null && storePort instanceof ThreeLayerStorePort) resolution = resolution.forNativeScope(pipeline);
         String binding = ref.binding();
-        Set<String> dotted = new LinkedHashSet<>();
-        if (source.tables() != null) for (TableRef selector : source.tables()) {
-            if (selector instanceof TableRef.Literal literal && literal.name().contains(".")) dotted.add(literal.name());
-            if (selector instanceof TableRef.Spec spec && spec.name().contains(".")) dotted.add(spec.name());
-        }
         for (String table : resolution.tables()) {
             String key = resolution.tables().size() == 1 ? binding : binding + "." + table;
             vertices.put(key, new SourceVertex(pipeline.id(), binding, sourceId, table, resolution, table, dotted));
@@ -6615,10 +6638,9 @@ final class StoreBackedDagSource implements DagSource {
                 if (resources != null) {
                     qualifiedTables = qualifiedTables(pipeline, partial);
                     // Even an invalid landing reserves its physical input measurement.
-                    var reservedBindings = new HashSet<String>();
+                    physicalTables.addAll(partial.declaredDotted);
                     for (var vertex : partial.vertices.values()) {
                         physicalTables.add(vertex.table());
-                        if (reservedBindings.add(vertex.sourceId())) physicalTables.addAll(vertex.dottedNames());
                     }
                     PipelinePhysicalTables.forEachExplicitTable(pipeline, physicalTables::add);
                     nestMeasurements = nestMeasurements(pipeline, partial, inputs, outputs, outputStreams);
@@ -6830,11 +6852,13 @@ final class StoreBackedDagSource implements DagSource {
             this(pipeline, unresolved, editTerminal, Set.of());
         }
 
+        private final Set<String> declaredDotted = new LinkedHashSet<>();
+
         private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved,
                 FromClause editTerminal, Set<String> qualifiedTables) {
             this.pipeline = pipeline;
             this.unresolved = unresolved;
-            vertices = sourceVertices(pipeline, false, failures, editTerminal);
+            vertices = sourceVertices(pipeline, false, failures, editTerminal, declaredDotted);
             if (!qualifiedTables.isEmpty()) {
                 vertices.replaceAll((key, vertex) -> qualifiedTables.contains(vertex.table()) ? vertex.qualified() : vertex);
                 Set<String> streams = new HashSet<>();

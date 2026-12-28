@@ -1572,9 +1572,12 @@ public final class PipelineDraftCompiler {
                 ? null : wizardSyncId(output.config());
     }
 
+    /** A routed source that declares a physical table literally or can discover it through a pattern. */
+    public record ModelQualificationSource(SourceRef source, boolean confirmed) {}
+
     /** A selected node's logical output references and optional destination table mapping. */
     public record ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer,
-            Set<String> qualifiedTables) {
+            Set<String> qualifiedTables, Map<String, List<ModelQualificationSource>> qualificationSources) {
         public ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename) {
             this(pipeline, outputs, rename, false);
         }
@@ -1583,9 +1586,17 @@ public final class PipelineDraftCompiler {
             this(pipeline, outputs, rename, producer, Set.of());
         }
 
+        public ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer,
+                Set<String> qualifiedTables) {
+            this(pipeline, outputs, rename, producer, qualifiedTables, Map.of());
+        }
+
         public ModelBranch {
             outputs = List.copyOf(outputs);
             qualifiedTables = Set.copyOf(qualifiedTables);
+            var copied = new LinkedHashMap<String, List<ModelQualificationSource>>();
+            qualificationSources.forEach((table, sources) -> copied.put(table, List.copyOf(sources)));
+            qualificationSources = Map.copyOf(copied);
         }
     }
 
@@ -1623,7 +1634,25 @@ public final class PipelineDraftCompiler {
                 List.copyOf(steps.values()), null, null, null, Map.of());
         return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename,
                 !FIELD_SOURCE.equals(selected.type()) && !NODE_TYPE_TARGET.equals(selected.type()),
-                qualifiedModelTables(graph, steps));
+                qualifiedModelTables(graph, steps), modelQualificationSources(graph, steps));
+    }
+
+    private static Map<String, List<ModelQualificationSource>> modelQualificationSources(GraphInputs graph,
+            Map<String, Step.Inline> steps) {
+        var result = new LinkedHashMap<String, List<ModelQualificationSource>>();
+        for (var step : steps.values()) {
+            if (!(step.body() instanceof TransformBody.Join join)
+                    || !(step.from() instanceof FromClause.Aliases aliases)) continue;
+            var fact = aliases.aliases().get(graphJoinFactAlias(step.id(), join.sql()));
+            if (!(fact instanceof FromRef.Literal literal)) continue;
+            for (var entry : graph.bindings().entrySet()) {
+                var selected = sourceSelectionForRef(graph.nodes().get(entry.getKey()), entry.getValue(), fact,
+                        graph.nodes(), graph.bindings(), steps);
+                if (selected != null) result.put(selected.renameKey(), graphFactSources(selected.renameKey(),
+                        graph.nodes(), graph.inputs(), graph.bindings(), steps));
+            }
+        }
+        return result;
     }
 
     private static Set<String> qualifiedModelTables(GraphInputs graph, Map<String, Step.Inline> steps) {
@@ -1654,13 +1683,13 @@ public final class PipelineDraftCompiler {
                 // Only discovery knows which bindings own a bare table or match a pattern.
                 if (!(input instanceof FromRef.Literal literal)) {
                     checkBranchBindingFailures(graph, stepIds, referenced, true);
-                    return graph.bindings();
+                    return selectedModelBindings(graph);
                 }
                 if (stepIds.contains(literal.ref())) continue;
                 int dot = literal.ref().indexOf('.');
                 if (dot <= 0) {
                     checkBranchBindingFailures(graph, stepIds, referenced, true);
-                    return graph.bindings();
+                    return selectedModelBindings(graph);
                 }
                 referenced.add(literal.ref().substring(0, dot));
             }
@@ -1670,6 +1699,12 @@ public final class PipelineDraftCompiler {
         active.entrySet().removeIf(entry -> !walked.contains(entry.getKey())
                 && !referenced.contains(entry.getValue().binding()));
         return active;
+    }
+
+    private static Map<String, SourceRef> selectedModelBindings(GraphInputs graph) {
+        var selected = new LinkedHashMap<>(graph.bindings());
+        selected.entrySet().removeIf(entry -> optionalSourceSelections(graph.nodes().get(entry.getKey())).isEmpty());
+        return selected;
     }
 
     private static void checkBranchBindingFailures(GraphInputs graph, Set<String> stepIds,
@@ -2086,18 +2121,34 @@ public final class PipelineDraftCompiler {
 
     private static boolean qualifiedGraphFact(FromRef.Literal fact, String table, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps) {
+        var confirmed = new LinkedHashMap<String, Set<String>>();
+        graphFactSources(table, nodes, inputs, bindings, steps).stream().filter(ModelQualificationSource::confirmed)
+                .forEach(source -> confirmed.put(source.source().binding(), Set.of(table)));
+        return TableRename.qualifiedFact(fact, confirmed.keySet(), confirmed);
+    }
+
+    private static List<ModelQualificationSource> graphFactSources(String table, Map<String, PipelineDraft.Node> nodes,
+            Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps) {
         var declarations = new LinkedHashMap<String, Set<String>>();
+        var confirmed = new HashSet<String>();
         bindings.forEach((id, binding) -> {
-            if (graphInputBinding(nodes.get(id)).selectsTable(table)) declarations.put(binding.binding(), Set.of(table));
+            var selections = optionalSourceSelections(nodes.get(id));
+            if (sourceSelects(selections, table)) {
+                declarations.put(binding.binding(), Set.of(table));
+                if (selections.stream().anyMatch(selection -> !selection.regex() && selection.table().equals(table)))
+                    confirmed.add(binding.binding());
+            }
         });
-        if (declarations.size() < 2) return false;
         var clauses = new ArrayList<FromClause>();
         steps.values().forEach(step -> clauses.add(step.from()));
         for (var node : nodes.values()) {
             if (FIELD_SOURCE.equals(node.type())) continue;
             if (isGraphTransform(node) && node.config().containsKey("from")) {
                 var tokens = new LinkedHashSet<String>();
-                addGraphFromTokens(node.config().get("from"), tokens);
+                Object from = node.config().get("from");
+                Collection<?> values = from instanceof Map<?, ?> map ? map.values()
+                        : from instanceof List<?> list ? list : java.util.Collections.singletonList(from);
+                for (Object value : values) if (value instanceof String token && !token.isBlank()) tokens.add(token);
                 var references = new ArrayList<FromRef>();
                 for (String token : tokens) {
                     if (!isRegexReference(token)) {
@@ -2113,17 +2164,22 @@ public final class PipelineDraftCompiler {
                     }
                     references.add(graphFromRef(token));
                 }
-                clauses.add(new FromClause.Flow(references));
+                if (!references.isEmpty()) clauses.add(new FromClause.Flow(references));
                 continue;
             }
             for (String id : inputs.getOrDefault(node.id(), List.of())) {
                 var source = bindings.get(id);
-                if (source != null && graphInputBinding(nodes.get(id)).selectsTable(table))
+                if (source != null && declarations.containsKey(source.binding()))
                     clauses.add(FromClause.list(FromRef.literal(source.binding() + "." + table)));
             }
         }
         var selected = PipelinePhysicalTables.selectedTables(declarations.keySet(), clauses, declarations);
-        return TableRename.qualifiedFact(fact, declarations.keySet(), selected);
+        var result = new LinkedHashMap<String, ModelQualificationSource>();
+        bindings.values().forEach(source -> {
+            if (selected.getOrDefault(source.binding(), Set.of()).contains(table))
+                result.put(source.binding(), new ModelQualificationSource(source, confirmed.contains(source.binding())));
+        });
+        return List.copyOf(result.values());
     }
 
     private static void collectNestOrJoinOutputTables(PipelineDraft.Node node, Map<String, PipelineDraft.Node> nodes,
@@ -2141,6 +2197,15 @@ public final class PipelineDraftCompiler {
         };
         FromRef ref = ((FromClause.Aliases) transform.from()).aliases().get(alias);
         boolean nestOutput = "nest".equals(node.type());
+        if (nestOutput) {
+            for (var candidate : nodes.values()) {
+                if (isGraphTransform(candidate) && !candidate.id().equals(nodeId)
+                        && (FromRef.literal(candidate.id()).equals(ref) || FromRef.literal(graphStepId(candidate)).equals(ref))) {
+                    collectNestRootTables(candidate.id(), nodes, inputs, bindings, steps, visited, tables, candidates);
+                    return;
+                }
+            }
+        }
         List<String> upstreamNodes = List.copyOf(nodes.keySet());
         for (String candidateId : upstreamNodes) {
             PipelineDraft.Node candidate = nodes.get(candidateId);
@@ -2148,9 +2213,13 @@ public final class PipelineDraftCompiler {
             if (binding != null) {
                 SourceTableSelection selection = sourceSelectionForRef(candidate, binding, ref, nodes, bindings, steps);
                 if (selection != null) {
-                    String name = !nestOutput && ref instanceof FromRef.Literal literal
-                            && qualifiedGraphFact(literal, selection.renameKey(), nodes, inputs, bindings, steps)
-                            ? literal.ref() : selection.renameKey();
+                    String name = selection.renameKey();
+                    if (!nestOutput && ref instanceof FromRef.Literal literal
+                            && literal.ref().equals(binding.binding() + "." + name)) {
+                        var sources = graphFactSources(name, nodes, inputs, bindings, steps);
+                        if (sources.stream().filter(ModelQualificationSource::confirmed).count() > 1) name = literal.ref();
+                        else if (sources.size() > 1) tables.add(new PublishedTable(binding.binding(), literal.ref()));
+                    }
                     tables.add(new PublishedTable(binding.binding(), name));
                     return;
                 }
@@ -2195,10 +2264,30 @@ public final class PipelineDraftCompiler {
         tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, root.id()));
     }
 
+    private static List<SourceTableSelection> optionalSourceSelections(PipelineDraft.Node source) {
+        if ((source.table() == null || source.table().isBlank())
+                && (!(source.config().get(FIELD_TABLES) instanceof List<?> list) || list.isEmpty())) return List.of();
+        return sourceTableSelections(source);
+    }
+
+    private static boolean sourceSelects(List<SourceTableSelection> selections, String table) {
+        var patterns = new ArrayList<Pattern>();
+        for (var selection : selections) if (selection.regex())
+            patterns.add(selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables"));
+        return selections.stream().anyMatch(selection -> !selection.regex() && selection.table().equals(table))
+                || patterns.stream().anyMatch(pattern -> pattern.matcher(table).matches());
+    }
+
     private static SourceTableSelection sourceSelectionForRef(PipelineDraft.Node source, SourceRef binding,
             FromRef ref, Map<String, PipelineDraft.Node> nodes, Map<String, SourceRef> bindings,
             Map<String, Step.Inline> steps) {
-        var selections = sourceTableSelections(source);
+        if (ref instanceof FromRef.Literal literal) {
+            boolean qualified = bindings.values().stream().anyMatch(value -> literal.ref().startsWith(value.binding() + "."));
+            if (qualified && !literal.ref().startsWith(binding.binding() + ".")) return null;
+        }
+        var selections = optionalSourceSelections(source);
+        for (var selection : selections) if (selection.regex())
+            selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables");
         if (ref instanceof FromRef.Literal literal) {
             String token = literal.ref();
             boolean qualified = bindings.values().stream().anyMatch(value -> token.startsWith(value.binding() + "."));
@@ -2207,9 +2296,9 @@ public final class PipelineDraftCompiler {
             if (!qualified) {
                 if (bindings.values().stream().anyMatch(value -> token.equals(value.binding()))) return null;
                 long owners = bindings.entrySet().stream().filter(entry ->
-                        graphInputBinding(nodes.get(entry.getKey())).selectsTable(token))
+                        sourceSelects(optionalSourceSelections(nodes.get(entry.getKey())), token))
                         .map(entry -> entry.getValue().binding()).distinct().count();
-                return owners == 1 && graphInputBinding(source).selectsTable(token)
+                return owners == 1 && sourceSelects(selections, token)
                         ? new SourceTableSelection(token, false) : null;
             }
         }
@@ -2317,8 +2406,7 @@ public final class PipelineDraftCompiler {
         for (var ref : graphReferences(step.from())) {
             if (!(ref instanceof FromRef.Literal literal)
                     || graph.bindings().values().stream().anyMatch(source -> source.binding().equals(literal.ref()))) continue;
-            if (graph.stepNodes().containsKey(literal.ref()) && graph.bindings().entrySet().stream()
-                    .noneMatch(entry -> graphInputBinding(graph.nodes().get(entry.getKey())).selectsTable(literal.ref()))) continue;
+            if (graph.stepNodes().containsKey(literal.ref())) continue;
             Set<String> matches = new HashSet<>();
             for (var entry : graph.bindings().entrySet()) {
                 if (sourceSelectionForRef(graph.nodes().get(entry.getKey()), entry.getValue(), ref,

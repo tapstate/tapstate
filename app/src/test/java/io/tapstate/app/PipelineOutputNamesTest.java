@@ -1482,6 +1482,40 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void aMissingBindingReservesItsDeclaredDottedNameBeforeItHasAnyVertices() {
+        for (String inputs : List.of("[src, unknown]", "[unknown, src]")) {
+            var store = mixedSourceStore("[orders]");
+            var pipeline = partialPipeline(store, """
+                    serve:
+                      from: %s
+                      sync: [{id: sink, source: target, rename: {map: {src.orders: special}, prefix: live_}}]
+                    """.formatted(inputs), "orders");
+            store.artifacts().save(new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: source
+                    id: unknown
+                    connector: mongodb
+                    mode: cdc
+                    tables: [src.orders]
+                    """));
+            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 1L,
+                    new io.tapstate.spi.store.SourceModel(List.of())));
+            var dag = new StoreBackedDagSource(store);
+            var before = dag.outputNameResult(pipeline);
+            assertThat(before.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_orders");
+            assertThat(before.unresolved()).anySatisfy(issue -> assertThat(issue.params()).containsEntry("source", "unknown"));
+            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 2L,
+                    new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("src.orders",
+                            List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of())))));
+            var after = dag.outputNameResult(pipeline);
+            assertThat(after.outputs()).containsAll(before.outputs());
+            assertThat(after.outputs()).extracting(PipelineOutputNames.Output::table)
+                    .containsExactlyInAnyOrder("live_orders", "special");
+            assertThat(after.unresolved()).isEmpty();
+        }
+    }
+
+    @Test
     void declaredDottedMeasurementsStayReservedWhileTheSiblingIsMissing() {
         var store = mixedSourceStore("[orders, src.orders]");
         pipeline(store, """

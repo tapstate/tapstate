@@ -126,6 +126,51 @@ class DraftModelPlannerTest {
         });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"nest,orders", "nest,mysql.orders", "join,orders", "join,mysql.orders"})
+    void anUnfinishedSourceDoesNotBlockAnIndependentAssemblyModel(String kind, String fact) {
+        var store = new InMemoryStorePort();
+        seed(store, "mysql", "orders", "customers");
+        var body = kind.equals("nest") ? Map.<String, Object>of("from", Map.of("o", fact),
+                "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
+                : Map.<String, Object>of("from", Map.of("o", fact, "c", "mysql.customers"), "engine", "builtin",
+                        "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id");
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("unready", "source", "unfinished", null, Map.of(), Map.of()),
+                new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("assembled", kind, null, null, body, Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders",
+                        Map.of("rename", Map.of("prefix", "live_")), Map.of())),
+                List.of(new PipelineDraft.Edge("s-a", "source", "assembled"), new PipelineDraft.Edge("a-t", "assembled", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null,
+                null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
+            assertThat(plan.diagnostic()).isNull();
+            assertThat(plan.output().table()).isEqualTo("live_orders");
+            assertThat(plan.deriveJson().get()).contains("\"id\"");
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"orders", "mysql.orders"})
+    void malformedSourcePatternsRemainCodedInAssemblyModels(String fact) {
+        var store = new InMemoryStorePort();
+        seed(store, "mysql", "orders");
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "/[private-/", Map.of(), Map.of()),
+                new PipelineDraft.Node("assembled", "nest", null, null, Map.of("from", Map.of("o", fact),
+                        "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of())), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "out", Map.of("rename", Map.of()), Map.of())),
+                List.of(new PipelineDraft.Edge("a-t", "assembled", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null,
+                null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
+            assertThat(plan.diagnostic()).isEqualTo(io.tapstate.control.core.ControlError.MALFORMED_REQUEST.code());
+            assertThat(plan.deriveJson()).isNull();
+        });
+    }
+
     @Test
     void branchLevelTapstateExceptionAndNestAliasConflictDoNotBlockHealthyBranches() {
         var store = new InMemoryStorePort();
@@ -647,6 +692,44 @@ class DraftModelPlannerTest {
             var result = new java.util.LinkedHashMap<String, Snapshot>();
             for (String id : modelIds) if (snapshots.containsKey(id)) result.put(id, snapshots.get(id));
             return result;
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"order_history", "orders"})
+    void joinModelsUseDiscoveredSiblingsInsteadOfPossiblePatternMatches(String sibling) {
+        var store = new InMemoryStorePort();
+        seed(store, "left", sibling);
+        store.artifacts().save(new SourceResource("left", null, "mysql", Map.of("host", "test"), SourceMode.CDC,
+                List.of(TableRef.regex("ord.*")), null, null));
+        seed(store, "right", "orders", "customers");
+        var expected = sibling.equals("orders") ? "summary" : "orders";
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("left-node", "source", "left", "/ord.*/", Map.of(), Map.of()),
+                new PipelineDraft.Node("right-node", "source", "right", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from", Map.of("o", "right.orders", "c", "right.customers"),
+                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", expected, Map.of(
+                        "rename", Map.of("replace", Map.of("from", "right.orders", "to", "summary")),
+                        "matchFieldsByTable", Map.of(expected, List.of("id"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", expected)))),
+                new PipelineDraft.Node("separate", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("l-v", "left-node", "separate"), new PipelineDraft.Edge("r-j", "right-node", "joined"),
+                        new PipelineDraft.Edge("j-t", "joined", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        for (long revision : List.of(1L, 2L)) {
+            var draft = new PipelineDraft("flow", 1, revision, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                    Instant.EPOCH, Instant.EPOCH, "author");
+            var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(draft);
+            var sync = ((io.tapstate.core.model.ServeBlock.Inline) compiled.serve()).sync().getFirst();
+            assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
+                assertThat(plan.output().table()).isEqualTo(expected);
+                assertThat(plan.diagnostic()).isNull();
+                assertThat(plan.deriveJson().get()).contains("\"id\"");
+            });
+            assertThat(sync.matchFieldsByTable()).containsEntry(expected, List.of("id"));
+            assertThat(new StoreBackedDagSource(store).writeTargets(compiled)).filteredOn(target ->
+                    target.kind() == io.tapstate.control.core.PipelineWriteTargets.WriteTarget.Kind.SYNC)
+                    .extracting(io.tapstate.control.core.PipelineWriteTargets.WriteTarget::table).containsExactly(expected);
         }
     }
 

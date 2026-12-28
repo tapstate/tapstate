@@ -1493,6 +1493,104 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void separateRegexViewsPreserveQualifiedJoinNames() {
+        var fields = Map.of("summary", List.of("id"));
+        var draft = qualificationDraft("orders", "/left[.]orders/", fields);
+        assertThat(compiler.compileGraphModelBranch(draft, "target").qualifiedTables()).contains("orders");
+        var sync = ((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst();
+        assertThat(sync.matchFieldsByTable()).isEqualTo(fields);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"orders", "summary", "both"})
+    void possiblePatternQualificationKeepsEachApplicableRetainedKey(String choice) {
+        Map<String, List<String>> fields = choice.equals("both")
+                ? Map.of("orders", List.of("raw_id"), "summary", List.of("qualified_id"))
+                : Map.of(choice, List.of("id"));
+        var draft = qualificationDraft("/ord.*/", "/left[.]ord.*/", fields);
+        var branch = compiler.compileGraphModelBranch(draft, "target");
+        assertThat(branch.qualifiedTables()).isEmpty();
+        assertThat(branch.qualificationSources().get("orders")).extracting(
+                source -> source.source().binding() + ":" + source.confirmed()).containsExactly("left:false", "right:true");
+        var stored = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+        assertThat(((ServeBlock.Inline) stored.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(fields);
+    }
+
+    @Test
+    void unselectedPatternDeclarationsDoNotQualifyJoinFacts() {
+        var fields = Map.of("orders", List.of("id"));
+        var draft = qualificationDraft("/ord.*/", "/right[.]ord.*/", fields);
+        var branch = compiler.compileGraphModelBranch(draft, "target");
+        assertThat(branch.qualifiedTables()).isEmpty();
+        assertThat(branch.qualificationSources().get("orders")).extracting(
+                source -> source.source().binding() + ":" + source.confirmed()).containsExactly("right:true");
+        assertThat(((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst().matchFieldsByTable())
+                .isEqualTo(fields);
+    }
+
+    private static PipelineDraft qualificationDraft(String leftTable, Object from, Map<String, List<String>> fields) {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("left-node", "source", "left", leftTable, Map.of(), Map.of()),
+                new PipelineDraft.Node("right-node", "source", "right", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("separate-step", "filter", null, null, Map.of("from", from, "expr", "after.id > 0"), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from", Map.of("o", "right.orders", "c", "right.customers"),
+                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "summary",
+                        Map.of("rename", Map.of("replace", Map.of("from", "right.orders", "to", "summary")), "matchFieldsByTable", fields),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "orders"),
+                                Map.of("sourceTable", "right.orders", "targetTable", "summary")))),
+                new PipelineDraft.Node("separate", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("l-f", "left-node", "separate-step"),
+                        new PipelineDraft.Edge("f-v", "separate-step", "separate"), new PipelineDraft.Edge("r-j", "right-node", "joined"),
+                        new PipelineDraft.Edge("j-t", "joined", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        return dagDraft(graph);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"filter,true", "filter,false", "map,true", "map,false"})
+    void aBroadSourcePatternDoesNotReplaceTheNestProducer(String kind, boolean sourceFirst) {
+        var source = new PipelineDraft.Node("source", "source", "mysql", "/.*/", Map.of(), Map.of());
+        var producer = new PipelineDraft.Node("kept", kind, null, null, kind.equals("filter")
+                ? Map.of("from", "mysql.orders", "expr", "after.id > 0")
+                : Map.of("from", "mysql.orders", "fields", Map.of("id", "$id")), Map.of());
+        var nodes = new java.util.ArrayList<>(sourceFirst ? List.of(source, producer) : List.of(producer, source));
+        nodes.add(new PipelineDraft.Node("assembled", "nest", null, null, Map.of("from", Map.of("o", "kept"),
+                "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of())), Map.of()));
+        nodes.add(new PipelineDraft.Node("target", "target", "mongo", "live_orders",
+                Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("id"))),
+                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders")))));
+        var draft = dagDraft(new PipelineDraft.Graph(nodes, List.of(new PipelineDraft.Edge("s-f", "source", "kept"),
+                new PipelineDraft.Edge("f-a", "kept", "assembled"), new PipelineDraft.Edge("a-t", "assembled", "target")),
+                new PipelineDraft.Viewport(0, 0, 1)));
+        assertThat(compiler.compileGraphModelBranch(draft, "target").outputs()).containsExactly(FromRef.literal("assembled"));
+        var sync = ((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst();
+        assertThat(sync.matchFieldsByTable()).containsExactlyEntriesOf(Map.of("live_orders", List.of("id")));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"nest,orders", "nest,mysql.orders", "join,orders", "join,mysql.orders"})
+    void malformedSourceSelectorsKeepTheirTypedCauseForEveryAssemblySpelling(String kind, String fact) {
+        var body = kind.equals("nest") ? Map.<String, Object>of("from", Map.of("o", fact),
+                "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
+                : Map.<String, Object>of("from", Map.of("o", fact, "c", "crm.customers"), "engine", "builtin",
+                        "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id");
+        var draft = dagDraft(new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "/[private-/", Map.of(), Map.of()),
+                new PipelineDraft.Node("dimension", "source", "crm", "customers", Map.of(), Map.of()),
+                new PipelineDraft.Node("assembled", kind, null, null, body, Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "out", Map.of("rename", Map.of("prefix", "live_")), Map.of())),
+                List.of(new PipelineDraft.Edge("a-t", "assembled", "target")), new PipelineDraft.Viewport(0, 0, 1)));
+        for (Runnable operation : List.<Runnable>of(() -> compiler.compileGraphModelBranch(draft, "target"), () -> compiler.compile(draft))) {
+            assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                assertThat(error.args()).containsEntry("reason", "source.tables contains an invalid regex");
+                assertThat(error.getCause()).isInstanceOf(java.util.regex.PatternSyntaxException.class);
+                assertThat(error.getMessage()).doesNotContain("private-", "Unclosed");
+            });
+        }
+    }
+
+    @Test
     void aSeparateViewSelectsTheDuplicateNameWhenTheTargetAppearsFirst() {
         var fields = Map.of("summary", List.of("id"));
         var graph = new PipelineDraft.Graph(List.of(

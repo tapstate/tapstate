@@ -18,6 +18,37 @@ class ValidationDeclarationsTest {
     private static final ValidationDeclarations.Limits LIMITS = ValidationDeclarations.Limits.defaults();
 
     @Test
+    void joinQualificationPinsWholeBindingDeclarationsOutsideTheSelectedOutput() {
+        var resources = definitions();
+        resources.put("right", source("right"));
+        resources.put("left", source("left"));
+        var pipeline = (PipelineResource) parse("""
+                kind: pipeline
+                id: pipeline
+                source: [right, left]
+                transforms: [{id: joined, type: join, from: {o: right.orders, c: right.orders}, engine: builtin,
+                  sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}]
+                view: {id: unrelated, from: left, primary_key: id}
+                serve: {from: joined, sync: [{id: selected, source: target,
+                  rename: {replace: {from: right.orders, to: summary}}}]}
+                """);
+        var inspected = inspect(pipeline, resources, ValidationDeclarations.OutputKind.SYNC, "selected");
+        assertThat(inspected.qualifiedJoinInput(FromRef.literal("right.orders"))).isTrue();
+        assertThat(inspected.requiredResourceIds()).containsExactlyInAnyOrder("pipeline", "right", "left", "target");
+        assertThat(inspected.upstreamSourceIds()).containsExactly("right");
+        var retained = new LinkedHashMap<String, Resource>(resources);
+        retained.keySet().retainAll(inspected.requiredResourceIds());
+        var collected = inspect(pipeline, retained, ValidationDeclarations.OutputKind.SYNC, "selected");
+        assertThat(collected.qualifiedJoinInput(FromRef.literal("right.orders"))).isTrue();
+        var bounded = new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(),
+                pipeline.transforms(), null, pipeline.serve(), pipeline.settings(), pipeline.experimental());
+        assertThatThrownBy(() -> ValidationDeclarations.inspect(bounded, resources,
+                new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC, "selected"),
+                new ValidationDeclarations.Limits(3, 1024, 128, 32, LIMITS.metadataBytes())))
+                .isInstanceOf(TapstateException.class).hasMessageContaining("validation.declarations.resources");
+    }
+
+    @Test
     void separateViewRoutesReservePhysicalNamesForDirectDeclarations() {
         var resources = definitions();
         resources.put("src", parse("kind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/.*/']\n"));

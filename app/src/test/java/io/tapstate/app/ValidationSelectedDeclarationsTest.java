@@ -29,6 +29,67 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 
 class ValidationSelectedDeclarationsTest {
+    @Test void collectedQualificationDependenciesReachPreflightAndSavedMappingValidation() {
+        var resources = new LinkedHashMap<String, Resource>();
+        var parser = new DslParser();
+        for (String id : List.of("right", "left", "target")) resources.put(id, parser.parse(
+                "version: tapstate/v1\nkind: source\nid: " + id + "\nconnector: fixture\nmode: cdc\ntables: [orders]\n"));
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: [right, left]
+                transforms: [{id: joined, type: join, from: {o: right.orders, c: right.orders}, engine: builtin,
+                  sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}]
+                view: {id: unrelated, from: left, primary_key: id}
+                serve: {from: joined, sync: [{id: out, source: target,
+                  rename: {replace: {from: right.orders, to: summary}}}]}
+                """);
+        resources.put("flow", pipeline);
+        var loaded = new LinkedHashMap<String, Resource>();
+        loaded.put(pipeline.id(), pipeline);
+        var lookup = new AbstractMap<String, Resource>() {
+            @Override public Resource get(Object id) {
+                var value = resources.get(id);
+                if (value != null) loaded.put((String) id, value);
+                return value;
+            }
+            @Override public Set<Entry<String, Resource>> entrySet() { throw new UnsupportedOperationException("named lookup only"); }
+        };
+        var inspection = io.tapstate.core.dsl.ValidationDeclarations.inspect(pipeline, lookup,
+                new io.tapstate.core.dsl.ValidationDeclarations.Output(io.tapstate.core.dsl.ValidationDeclarations.OutputKind.SYNC, "out"),
+                io.tapstate.core.dsl.ValidationDeclarations.Limits.defaults());
+        // The collector keeps only the closure after named discovery has finished.
+        loaded.keySet().retainAll(inspection.requiredResourceIds());
+        var canonical = new TreeMap<String, String>();
+        var hashes = new TreeMap<String, String>();
+        loaded.forEach((id, value) -> { canonical.put(id, new CanonicalWriter().write(value)); hashes.put(id, CanonicalHash.of(value)); });
+        assertThat(canonical).containsKey("flow");
+        assertThat(hashes).containsKey("flow");
+        var collected = new ValidationTaskStore.DeclarationInputs(new ValidationTaskStore.Selection("flow", List.of("out")),
+                7, hashes, canonical, UUID.randomUUID());
+        var selected = ValidationSelectedDeclarations.preflight(collected,
+                List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "right", "orders")));
+        var mapping = selected.operatorMappings().getFirst();
+        assertThat(mapping.target().table()).isEqualTo("summary");
+        assertThat(collected.dependencyHashes()).containsOnlyKeys("flow", "right", "left", "target");
+        var side = new io.tapstate.core.validation.ValidationOperatorBinding.Side(
+                io.tapstate.core.validation.ValidationOperatorBinding.Strategy.NATIVE_COUNT, List.of(), "a".repeat(64), "b".repeat(64));
+        var operator = new io.tapstate.core.validation.ValidationOperatorBinding(side, side, List.of(), List.of(),
+                List.of(new io.tapstate.core.validation.ValidationOperatorBinding.Rule("joined", "join", "1", "c".repeat(64))));
+        var savedMapping = new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                mapping.source(), mapping.target(), null, operator);
+        var spec = new ValidationTaskSpec("flow", hashes, 1, ValidationTaskCompiler.RULES_VERSION, List.of(savedMapping));
+        var saved = savedCount(selected, spec);
+        assertThat(ValidationDirectMappings.declare(saved)).singleElement().satisfies(declaration ->
+                assertThat(declaration.mapping().target().table()).isEqualTo("summary"));
+        var wrong = new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                mapping.source(), new ValidationTaskSpec.Table("out", "target", null, null, "orders", null, null), null, operator);
+        var stale = savedCount(selected, new ValidationTaskSpec("flow", hashes, 1, ValidationTaskCompiler.RULES_VERSION, List.of(wrong)));
+        assertThatThrownBy(() -> ValidationDirectMappings.declare(stale)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.args()).containsEntry("field", "direct.targetTableScope"));
+    }
+
     @Test void partiallyKnownBindingsStillQualifyJoinFactsForPreflightAndSavedMappings() {
         for (String viewed : List.of("left.orders", "/left[.]orders/")) {
             var original = inputs("serve: {from: input.orders, sync: [{id: out, source: target}]}", false);
