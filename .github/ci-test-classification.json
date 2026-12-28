@@ -2290,6 +2290,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.AnOverwrittenHotRingRunIsNotReloadedRecordByRecordIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A durable SRS reader draining a hot ring that appends overwrite loads no record back through the ring's store and continues without a gap or a repeat."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.AnUnknownApiRouteIsMissingBeforeRuntimeAdmissionIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. missingRoutesAreJson404WhileKnownRuntimeOperationsRemainUnavailable"
