@@ -222,9 +222,13 @@ COMPILER
       "$TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY" "$WORK/snapshots-used.json"
     cmp "$TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK" "$WORK/snapshots-used.json"
   fi
-  bold "building image $IMAGE (docker build -f $DOCKERFILE)…"
+  build_image=(docker build)
+  if [[ -n ${TAPSTATE_IMAGE_SMOKE_BUILDER:-} ]]; then
+    build_image=(docker buildx build --builder "$TAPSTATE_IMAGE_SMOKE_BUILDER" --load)
+  fi
+  bold "building image $IMAGE"
   FILES_SHA256="$(sed -n 's/^files.sha256=//p' "$REPO_ROOT/app/target/generated-resources/tapstate-web/META-INF/tapstate-web.properties")"
-  ( cd "$REPO_ROOT" && docker build -f "$DOCKERFILE" -t "$IMAGE" \
+  ( cd "$REPO_ROOT" && "${build_image[@]}" -f "$DOCKERFILE" -t "$IMAGE" \
       --build-arg "TAPSTATE_RELEASE_VERSION=$RELEASE_VERSION" \
       --build-arg "TAPSTATE_REVISION=$TAPSTATE_REVISION" \
       --build-arg "TAPSTATE_WEB_REVISION=$WEB_REVISION" \

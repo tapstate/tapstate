@@ -1304,6 +1304,7 @@ jobs:
       - name: image smoke (builds the boot jar + image, then runs the black-box checks)
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
+          IMAGE_ARCH: ${{ matrix.arch }}
           TAPSTATE_TEST_CLOUD_RELEASE_DIR: ${{ runner.temp }}/image-test-release
           TAPSTATE_IMAGE_SMOKE_MAVEN_CACHE_HIT: ${{ needs.snapshot-lock.outputs.seed-hit }}
           TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS: ${{ runner.temp }}/connector-maven/mirror-settings.xml
@@ -1311,4 +1312,29 @@ jobs:
           TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK: ${{ runner.temp }}/connector-maven/run/snapshots.json
         run: |
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
+          if [[ "$IMAGE_ARCH" == amd64 ]]; then
+            uname -r
+            docker version
+            docker info --format 'Storage={{.Driver}} DriverStatus={{json .DriverStatus}}'
+            docker buildx version
+            docker buildx inspect
+            if command -v containerd >/dev/null; then
+              containerd --version
+            fi
+            for store in / /var/lib/docker /var/lib/containerd; do
+              if [[ -d "$store" ]]; then
+                df -h "$store"
+                df -i "$store"
+              fi
+            done
+
+            # The preceding expected failed solve retains the default builder.
+            # Build the runtime image with a separate BuildKit state directory.
+            builder="image-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$"
+            docker buildx create --name "$builder" --driver docker-container \
+              --driver-opt image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+            trap 'docker buildx rm "$builder"' EXIT
+            docker buildx inspect "$builder" --bootstrap
+            export TAPSTATE_IMAGE_SMOKE_BUILDER="$builder"
+          fi
           bash deploy/docker/image-smoke.sh --build
