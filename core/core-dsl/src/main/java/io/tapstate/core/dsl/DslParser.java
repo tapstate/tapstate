@@ -1016,7 +1016,19 @@ public final class DslParser {
                 r.string("prefix"),
                 r.string("suffix"),
                 replacement(r.mapping("replace")),
-                r.stringList("literalTables"));
+                literalTables(r));
+    }
+
+    private List<String> literalTables(YamlMap r) {
+        List<String> tables = r.stringList("literalTables");
+        if (tables != null) for (int index = 0; index < tables.size(); index++) {
+            if (tables.get(index).isBlank()) {
+                throw YamlMap.error(DslError.ILLEGAL_VALUE, r.childPath("literalTables") + "[" + index + "]",
+                        r.seq("literalTables").get(index),
+                        Map.of(VALUE_TOKEN, "blank table name", EXPECTED_TOKEN, "a non-blank table name"));
+            }
+        }
+        return tables;
     }
 
     private RenameSpec.Replacement replacement(YamlMap rule) {

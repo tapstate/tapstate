@@ -1,6 +1,7 @@
 package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.logging.SecretRedactor;
 import io.tapstate.core.model.PipelineResource;
@@ -125,6 +126,14 @@ public final class StartCheckEvaluator {
         try {
             plan = planner.plan(definition, prior, intent, original);
         } catch (TapstateException coded) {
+            // A known invalid destination cannot be resolved by retrying a target probe.
+            if ((coded.code() == DslError.COMPOSITION || coded.code() == DslError.ILLEGAL_VALUE)
+                    && "serve.sync.rename".equals(coded.args().get("path"))
+                    && selectedChecks.stream().anyMatch(check -> TargetNotEmptyCheck.ID.equals(check.id()))) {
+                var finding = unavailable(TargetNotEmptyCheck.ID, pipelineId, StartFinding.Behavior.BLOCK,
+                        describe(coded), coded.code().code());
+                return new StartEvaluation(pipelineId, intent, contentHash, started, null, List.of(finding));
+            }
             planUnavailable = coded;
         }
         ExecutorService probes = Executors.newVirtualThreadPerTaskExecutor();
@@ -179,17 +188,20 @@ public final class StartCheckEvaluator {
     }
 
     private StartFinding unavailable(StartCheck check, StartCheckContext context, String reason, String reasonCode) {
+        return unavailable(check.id(), context.pipelineId(), check.whenUnavailable(), reason, reasonCode);
+    }
+
+    private static StartFinding unavailable(String check, String pipelineId, StartFinding.Behavior behavior,
+            String reason, String reasonCode) {
         Map<String, Object> params = new LinkedHashMap<>();
-        params.put("check", check.id());
+        params.put("check", check);
         params.put("reason", reason);
         if (reasonCode != null) {
             params.put("reasonCode", reasonCode);
         }
-        return new StartFinding(check.id(),
-                new StartFinding.Subject(StartFinding.Subject.PIPELINE, context.pipelineId(), null,
-                        "pipeline " + context.pipelineId()),
-                check.whenUnavailable(), StartFinding.Evaluation.UNAVAILABLE, StartCheckCode.UNAVAILABLE,
-                params, List.of());
+        return new StartFinding(check,
+                new StartFinding.Subject(StartFinding.Subject.PIPELINE, pipelineId, null, "pipeline " + pipelineId),
+                behavior, StartFinding.Evaluation.UNAVAILABLE, StartCheckCode.UNAVAILABLE, params, List.of());
     }
 
     /** A coded failure as a person reads it, for a finding's {@code reason}. */

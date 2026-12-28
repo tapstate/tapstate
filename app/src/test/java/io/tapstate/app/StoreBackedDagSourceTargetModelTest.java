@@ -654,7 +654,7 @@ class StoreBackedDagSourceTargetModelTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"filter, order_history, 1", "map, order_history, 1",
             "direct, /ord.*/, 1", "filter, /ord.*/, 1", "direct, multiple, 1", "direct, /ord.*/, 0", "direct, /ord.*/, 2",
-            "forward, order_history, 1", "rule, order_history, -1", "rule, order_history, 0", "rule, order_history, 2"})
+            "forward, order_history, 1", "js, order_history, 1", "rule, order_history, -1", "rule, order_history, 0", "rule, order_history, 2"})
     void legacyNestUsesOneCapturedRoot(String via, String canvas, int matches) {
         var store = new InMemoryStorePort();
         var source = new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
@@ -672,7 +672,8 @@ class StoreBackedDagSourceTargetModelTest {
         boolean multi = canvas.equals("multiple");
         nodes.add(new PipelineDraft.Node("s", "source", "src", multi ? "/orders/" : canvas,
                 multi ? Map.of("tables", List.of("/orders/", "/order_history/")) : Map.of(), Map.of("sourceSrs", true)));
-        boolean withRule = via.equals("forward") || via.equals("rule");
+        boolean forwarded = via.equals("forward") || via.equals("js");
+        boolean withRule = forwarded || via.equals("rule");
         boolean direct = via.equals("direct") || withRule;
         if (!direct) {
             nodes.add(new PipelineDraft.Node("f", via, null, null, via.equals("filter")
@@ -682,12 +683,13 @@ class StoreBackedDagSourceTargetModelTest {
         }
         nodes.add(new PipelineDraft.Node("nested", "nest", null, null, Map.of("from", Map.of("r", direct ? "src" : "f"),
                 "root", Map.of("from", "r", "key", List.of("id"), "embed", List.of())), Map.of()));
-        if (via.equals("forward")) nodes.add(new PipelineDraft.Node("forward", "filter", null, null,
-                Map.of("from", "nested", "expr", "after.id > 0"), Map.of()));
+        if (forwarded) nodes.add(new PipelineDraft.Node("forward", via.equals("js") ? "js" : "filter", null, null,
+                via.equals("js") ? Map.of("from", "nested", "script", "function process(record, ctx) { return record; }")
+                        : Map.of("from", "nested", "expr", "after.id > 0"), Map.of()));
         nodes.add(new PipelineDraft.Node("t", "target", "mongo", "live_orders", withRule
                 ? Map.of("rename", Map.of("replace", Map.of("from", "ord", "to", "live_ord"))) : Map.of(), Map.of()));
         edges.add(new PipelineDraft.Edge("in", direct ? "s" : "f", "nested"));
-        edges.add(new PipelineDraft.Edge("out", via.equals("forward") ? "forward" : "nested", "t"));
+        edges.add(new PipelineDraft.Edge("out", forwarded ? "forward" : "nested", "t"));
         var graph = new PipelineDraft.Graph(nodes, edges, new PipelineDraft.Viewport(0, 0, 1));
         var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
                 java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
@@ -3373,6 +3375,26 @@ class StoreBackedDagSourceTargetModelTest {
         dag.dagFor("p");
         assertThat(bound.get("old_orders").name()).isEqualTo("orders");
         assertThat(bound.get("orders").name()).isEqualTo("archive");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void plainDynamicSyncsSurviveWorkspaceAndWriterBinding(boolean reversed) {
+        var first = new SyncElement("first", "orders_dest", null, null, null);
+        var second = new SyncElement("second", "orders_dest", null, null, null);
+        var syncs = reversed ? List.of(second, first) : List.of(first, second);
+        var store = discoveredCopy(List.of("orders"), first, second);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.spec("orders_src", true)), null, null,
+                new ServeBlock.Inline(null, FromRef.literal("orders_src.orders"), syncs, null, null), null, null);
+        io.tapstate.core.dsl.Workspace.of(List.of(store.artifacts().get("orders_src").orElseThrow(),
+                store.artifacts().get("orders_dest").orElseThrow(), pipeline));
+        store.artifacts().save(pipeline);
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var dag = new StoreBackedDagSource(store, mapCapturingBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound).hasSize(2).allSatisfy(tables ->
+                assertThat(tables.values()).extracting(TargetTable::name).containsExactly("orders"));
     }
 
     @Test

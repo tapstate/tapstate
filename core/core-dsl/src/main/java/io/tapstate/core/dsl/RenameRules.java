@@ -177,17 +177,19 @@ public final class RenameRules {
             checkBlankMapEntries(rule, "serve.sync[" + i + "].rename.map");
             for (var input : tables) {
                 var bindings = owners.computeIfAbsent(input, table -> possibleOwners(table, pipeline, byId));
+                boolean dynamic = input.source() != null && input.physical() != null
+                        && !declared.contains(new Upstream(input.source(), input.physical()));
                 for (String binding : bindings) {
                     String key = TableRename.mappingKey(input.table(), binding, rule, physical);
                     boolean generated = input.physical() != null && !input.table().equals(input.physical())
                             && !input.table().equals(input.source());
-                    var normal = new Claim(input, element, i, key, generated);
+                    var normal = new Claim(input, element, i, key, generated, dynamic);
                     var reserved = !key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId)
-                            ? new Claim(input, element, i, input.table(), generated) : normal;
+                            ? new Claim(input, element, i, input.table(), generated, dynamic) : normal;
                     var qualified = normal;
                     if (input.qualificationUnknown()) {
                         String name = binding + "." + input.physical();
-                        qualified = new Claim(input, element, i, TableRename.mappingKey(name, binding, rule, physical), true);
+                        qualified = new Claim(input, element, i, TableRename.mappingKey(name, binding, rule, physical), true, dynamic);
                     }
                     // Even an invariant name can lose the right to share if it becomes generated.
                     // Never let a provisional claim mask the other writers of that destination.
@@ -307,11 +309,11 @@ public final class RenameRules {
     private record Destination(String connection, String table) {}
 
     private record Claim(PublishedTable input, SyncElement sync, int index, String key,
-            Destination destination, boolean explicit) {
-        Claim(PublishedTable input, SyncElement sync, int index, String key, boolean generated) {
+            Destination destination, boolean explicit, boolean dynamic) {
+        Claim(PublishedTable input, SyncElement sync, int index, String key, boolean generated, boolean dynamic) {
             this(input, sync, index, key,
                     new Destination(sync.source(), TableRename.apply(key, sync.rename(), generated)),
-                    TableRename.usesMapping(key, sync.rename(), generated));
+                    TableRename.usesMapping(key, sync.rename(), generated), dynamic);
         }
 
         String owner() { return sync.id() == null ? String.valueOf(index) : sync.id(); }
@@ -319,7 +321,9 @@ public final class RenameRules {
         boolean available(Claim previous, boolean union, Set<PublishedTable> selected) {
             if (destination.table() == null || destination.table().isBlank()) return false;
             if (previous == null) return true;
-            if (previous.index() != index) return false;
+            if (previous.index() != index) return dynamic && previous.dynamic()
+                    && input.sameStream(previous.input())
+                    && !TableRename.active(sync.rename()) && !TableRename.active(previous.sync().rename());
             if (input.sameStream(previous.input())) return true;
             if (!TableRename.active(sync.rename()) && previous.key().equals(key)) return true;
             if (union) return selected.contains(input) && selected.contains(previous.input());
@@ -445,6 +449,8 @@ public final class RenameRules {
                             // Only a direct Nest binding keeps the binding as its authored landing.
                             // A Filter or Map in between already lands on the physical table.
                             boolean direct = root.equals(published) && bindings.contains(literal.ref());
+                            if (direct && physical.isEmpty())
+                                selected.add(new PublishedTable(literal.ref(), literal.ref(), assembly, null));
                             physical.forEach(input -> selected.add(new PublishedTable(input.source(),
                                     direct ? literal.ref() : input.table(), assembly, input.table())));
                         }

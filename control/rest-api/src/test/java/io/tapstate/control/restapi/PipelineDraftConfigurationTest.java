@@ -40,6 +40,7 @@ class PipelineDraftConfigurationTest {
     private final PipelineApiTest.FakeArtifactStore artifacts = new PipelineApiTest.FakeArtifactStore();
     private final PipelineApiTest.FakePipelineDraftStore drafts = new PipelineApiTest.FakePipelineDraftStore(artifacts);
     private PipelineDraftController controller;
+    private final Map<String, io.tapstate.spi.store.DiscoveredSourceModel> sourceModels = new LinkedHashMap<>();
 
     @BeforeEach
     void setUp() {
@@ -63,7 +64,10 @@ class PipelineDraftConfigurationTest {
                   "preImage":{"type":"boolean"},"callbackToken":{"type":"string","writeOnly":true}
                 }}}}
                 """);
-        var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, new EmptySchemaStore(),
+        var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, new io.tapstate.spi.store.SchemaStore() {
+                    public void save(io.tapstate.spi.store.DiscoveredSourceModel model) { throw new AssertionError("read only schema fixture"); }
+                    public java.util.Optional<io.tapstate.spi.store.DiscoveredSourceModel> get(String id) { return java.util.Optional.ofNullable(sourceModels.get(id)); }
+                },
                 PlanAdvisories.none(), SchemaDerivation.none(), null, ResourceAttributionPolicy.onPrem(),
                 StateDatabasePolicy.ON_PREM, DeploymentProfile.ON_PREM, id -> new ConnectorDetail(id, id, "", "database",
                         List.of(), "", false, false, "", List.of(), spec, true));
@@ -79,6 +83,85 @@ class PipelineDraftConfigurationTest {
     @AfterEach
     void clearCaller() {
         SecurityContextHolder.clearContext();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"src", "old_orders"})
+    void configurationHttpChecksUseTheSameCapturedNestRootAsPreviewAndPublication(String removed) throws Exception {
+        artifacts.seed("""
+                version: tapstate/v1
+                kind: source
+                id: src
+                connector: mysql
+                mode: cdc
+                tables: [old_orders, /old_.*/]
+                """);
+        var nodes = List.of(
+                Map.of("id", "input", "type", "source", "sourceId", "src", "table", "/old_.*/", "metadata", Map.of("sourceSrs", true)),
+                Map.of("id", "nested", "type", "nest", "config", Map.of("from", Map.of("root", "src"),
+                        "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of()))),
+                Map.of("id", "output", "type", "target", "sourceId", "warehouse", "table", "old_orders", "config",
+                        Map.of("rename", Map.of("replace", Map.of("from", removed, "to", "")))));
+        var candidate = Map.of("pipelineId", FLOW, "mode", "dag", "graph", Map.of("nodes", nodes, "edges", List.of(
+                Map.of("id", "i-n", "source", "input", "target", "nested"),
+                Map.of("id", "n-o", "source", "nested", "target", "output")), "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+        controller.create(FLOW, candidate);
+        var saved = drafts.get(FLOW).orElseThrow();
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
+                .setCustomHandlerMapping(() -> {
+                    var mapping = new org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping();
+                    mapping.setPathPrefixes(Map.of("/api", org.springframework.web.method.HandlerTypePredicate.forAnnotation(org.springframework.web.bind.annotation.RestController.class)));
+                    return mapping;
+                }).setControllerAdvice(new ApiExceptionHandler(MessageCatalog.bundled())).build();
+        var mapper = new ObjectMapper();
+        String endpoint = "/api/pipelines/" + FLOW + "/draft:preview";
+        for (boolean transientCandidate : List.of(false, true)) {
+            var request = new LinkedHashMap<String, Object>();
+            request.put("revision", 1); request.put("configurationCheck", true);
+            if (transientCandidate) request.put("candidate", candidate);
+            var offline = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(request))).andReturn().getResponse();
+            assertThat(offline.getStatus()).as("offline configuration candidate=%s", transientCandidate).isEqualTo(removed.equals("src") ? 400 : 200);
+        }
+        sourceModels.put("src", new io.tapstate.spi.store.DiscoveredSourceModel("src", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("old_orders", List.of(
+                        new io.tapstate.spi.store.SourceField("id", "int", io.tapstate.core.common.TapstateType.INT64)), List.of("id"), List.of())))));
+        int expected = removed.equals("src") ? 200 : 400;
+        for (boolean transientCandidate : List.of(false, true)) {
+            var request = new LinkedHashMap<String, Object>(); request.put("revision", 1);
+            if (transientCandidate) request.put("candidate", candidate);
+            var preview = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(request))).andReturn();
+            assertThat(preview.getResponse().getStatus()).as("normal preview candidate=%s", transientCandidate).isEqualTo(expected);
+            request.put("configurationCheck", true);
+            var checked = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(request))).andReturn();
+            assertThat(checked.getResponse().getStatus()).as("configuration check candidate=%s", transientCandidate).isEqualTo(expected);
+            var body = mapper.readValue(checked.getResponse().getContentAsString(), Map.class);
+            if (expected == 200) {
+                assertThat(body).containsEntry("findings", List.of());
+                assertThat(mapper.readValue(preview.getResponse().getContentAsString(), Map.class).get("dsl").toString()).contains("src.old_orders");
+            } else {
+                assertThat(body).containsEntry("code", PipelineDraftError.INVALID.code());
+                assertThat(checked.getResolvedException()).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
+                    assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, cause ->
+                            assertThat(cause.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE));
+                });
+            }
+            assertThat(drafts.get(FLOW)).contains(saved);
+            assertThat(artifacts.get(FLOW)).isEmpty();
+        }
+        var publication = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(
+                "/api/pipelines/" + FLOW + "/draft:publish").contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .content(mapper.writeValueAsString(Map.of("revision", 1)))).andReturn().getResponse();
+        assertThat(publication.getStatus()).isEqualTo(expected);
+        if (expected == 200) assertThat(new io.tapstate.core.model.canonical.CanonicalWriter().write(artifacts.get(FLOW).orElseThrow())).contains("src.old_orders");
+        else {
+            assertThat(mapper.readValue(publication.getContentAsString(), Map.class)).containsEntry("code", io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
+            assertThat(artifacts.get(FLOW)).isEmpty();
+            assertThat(drafts.get(FLOW)).contains(saved);
+        }
     }
 
     @Test

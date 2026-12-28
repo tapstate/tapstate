@@ -27,6 +27,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -43,6 +44,44 @@ class AnUnwindTargetConflictBlocksStartTest {
 
     @BeforeAll
     static void connector() { connector = IdentityConnectorFixture.ref(directory); }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false, false", "true, false", "true, true"})
+    void renamedOverlapCannotCreateStartIntentOrAudit(boolean renamedFirst, boolean blank) {
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: dest
+                connector: mongodb
+                config: {exists: false}
+                """));
+        String plain = "{id: first, source: dest}, {id: second, source: dest}";
+        String renamed = blank ? "{id: third, source: dest, rename: {replace: {from: orders, to: ''}}}"
+                : "{id: third, source: dest, rename: {prefix: live_}}";
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: src
+                serve: {from: '/.*/', sync: [%s]}
+                """.formatted(renamedFirst ? renamed + ", " + plain : plain + ", " + renamed));
+        store.artifacts().save(pipeline);
+        store.artifacts().save(new io.tapstate.core.model.SourceResource("src", null, "mongodb", Map.of(),
+                io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.regex(".*")), null, null));
+        var tables = List.of("orders", "live_orders").stream().map(name -> new SourceTable(name, List.of(
+                new SourceField("_id", "string", TapstateType.STRING)), List.of("_id"), List.of())).toList();
+        store.schemas().save(new DiscoveredSourceModel("src", "mongodb", 2L, new SourceModel(tables)));
+        withStart(pipeline, true, service -> {
+            var refusal = catchThrowableOfType(StartRefusal.class, () -> service.start("alice", "p", List.of(), null));
+            assertThat(refusal).isNotNull();
+            assertThat(refusal.report().outcome()).isEqualTo(StartCheckReport.Outcome.BLOCKED);
+            var error = blank ? io.tapstate.core.dsl.DslError.ILLEGAL_VALUE : io.tapstate.core.dsl.DslError.COMPOSITION;
+            assertThat(refusal.report().findings()).singleElement().satisfies(finding ->
+                    assertThat(finding.params()).containsEntry("reasonCode", error.code()).containsEntry("reason", error.code()));
+            assertThat(store.desired().pipelineIds()).isEmpty();
+            assertThat(audit).isEmpty();
+        });
+    }
 
     @Test
     void twoStreamsInOneSinkReturnARefusalBeforeAnyDesiredOrAuditWrite() {
@@ -113,13 +152,19 @@ class AnUnwindTargetConflictBlocksStartTest {
     }
 
     private void withStart(PipelineResource pipeline, java.util.function.Consumer<PipelineStartService> assertion) {
+        withStart(pipeline, false, assertion);
+    }
+
+    private void withStart(PipelineResource pipeline, boolean registered, java.util.function.Consumer<PipelineStartService> assertion) {
         var identities = new StoreBackedTargetIdentities(store, id -> connector);
         var dag = new StoreBackedDagSource(store);
         var clock = Clock.systemUTC();
         var lifecycle = new PipelineLifecycleService(new ArtifactQueryService(store.artifacts()), store.desired(),
                 new AuditGate(audit::add, clock), store.state()::read);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var evaluator = new StartCheckEvaluator(List.of(new UnwindTargetIdentityCheck(identities)),
+            var evaluator = new StartCheckEvaluator(registered
+                    ? io.tapstate.control.core.StartChecks.registered(identities)
+                    : List.of(new UnwindTargetIdentityCheck(identities)),
                     new StartPlanner(id -> List.of(), store.meta(), dag::writeTargets),
                     (connection, table) -> TargetProbe.TargetRows.EMPTY, (code, params) -> code.code(),
                     executor, clock, Duration.ofSeconds(10), Duration.ofSeconds(2));

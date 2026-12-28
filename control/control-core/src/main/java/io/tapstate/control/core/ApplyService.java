@@ -936,9 +936,25 @@ public final class ApplyService {
 
     /** Uses the authored dependency slice without deriving schemas or requesting runtime proof. */
     DraftDefinitionCheck checkDraftDefinition(PipelineResource pipeline, PipelineResource previous) {
-        var inventory = store.draftPublicationInventory(pipeline);
+        return checkDraftDefinition(pipeline, previous, null);
+    }
+
+    DraftDefinitionCheck checkDraftDefinition(PipelineResource authored, PipelineResource previous, PipelineDraft draft) {
+        var inventory = store.draftPublicationInventory(authored);
         var dependencies = inventory.map(ArtifactStore.ReadableInventory::resources)
-                .orElseGet(() -> readDraftDependencies(pipeline));
+                .orElseGet(() -> readDraftDependencies(authored));
+        var managedSource = store.managedDefaultSourceId();
+        PipelineResource resolved;
+        try {
+            resolved = draft == null ? authored : resolveRetainedKeys(authored, draft,
+                    new PublicationReads(inventory.orElseGet(() -> new ArtifactStore.ReadableInventory(
+                            dependencies, Optional.empty(), managedSource)), previous, managedSource, new LinkedHashMap<>()), true);
+        } catch (UncapturedDraftScope unavailable) {
+            resolved = authored;
+        } catch (TapstateException refusal) {
+            throw PipelineDraftService.invalidDefinition(authored.id(), refusal);
+        }
+        final PipelineResource pipeline = resolved;
         List<Resource> candidate = new ArrayList<>();
         candidate.add(pipeline);
         dependencies.stream().filter(resource -> !resource.id().equals(pipeline.id()))
@@ -958,7 +974,7 @@ public final class ApplyService {
                 SourceNodeConfigRules.validate(sources.get(ref.id()), ref.nodeConfig(), connectorDetail);
             }
         }
-        validateManagedInputs(List.of(pipeline), store.managedDefaultSourceId());
+        validateManagedInputs(List.of(pipeline), managedSource);
         stateDatabasePolicy.validate(inputs);
         var liveCatalog = inventory.flatMap(ArtifactStore.ReadableInventory::connectorCatalog).orElseGet(catalog);
         try {
@@ -998,24 +1014,36 @@ public final class ApplyService {
     }
 
     private PipelineResource resolveRetainedKeys(PipelineResource pipeline, PipelineDraft draft, PublicationReads reads) {
+        return resolveRetainedKeys(pipeline, draft, reads, false);
+    }
+
+    /** Internal fallback when an offline check cannot capture the scope requested by the compiler. */
+    private static final class UncapturedDraftScope extends RuntimeException {}
+
+    private PipelineResource resolveRetainedKeys(PipelineResource pipeline, PipelineDraft draft, PublicationReads reads,
+            boolean availableOnly) {
         var names = new LinkedHashMap<String, Optional<Set<String>>>();
         return PipelineDraftCompiler.resolveRetainedKeys(draft, pipeline,
                 reads.previous() instanceof PipelineResource previous ? previous : null,
                 id -> reads.inventory().resources().stream().filter(resource -> resource instanceof SourceResource
                         && resource.id().equals(id)).map(SourceResource.class::cast).findFirst().orElse(null),
-                id -> names.computeIfAbsent(id, key -> {
-                    for (var resource : reads.inventory().resources()) {
-                        if (!(resource instanceof SourceResource source) || !source.id().equals(key)) continue;
-                        return reads.models().computeIfAbsent(key, schemas::get)
-                                .filter(model -> model.connectorId().equals(source.connector()))
-                                .map(model -> {
-                                    validateSourceTableSelectors(source);
-                                    return SourceTableScope.select(source, model.model().tables()).stream()
-                                            .map(SourceTable::name).collect(java.util.stream.Collectors.toSet());
-                                });
-                    }
-                    return Optional.empty();
-                }));
+                id -> {
+                    var captured = names.computeIfAbsent(id, key -> {
+                        for (var resource : reads.inventory().resources()) {
+                            if (!(resource instanceof SourceResource source) || !source.id().equals(key)) continue;
+                            return reads.models().computeIfAbsent(key, schemas::get)
+                                    .filter(model -> model.connectorId().equals(source.connector()))
+                                    .map(model -> {
+                                        validateSourceTableSelectors(source);
+                                        return SourceTableScope.select(source, model.model().tables()).stream()
+                                                .map(SourceTable::name).collect(java.util.stream.Collectors.toSet());
+                                    });
+                        }
+                        return Optional.empty();
+                    });
+                    if (availableOnly && captured.isEmpty()) throw new UncapturedDraftScope();
+                    return captured;
+                });
     }
 
     private static void validateSourceTableSelectors(SourceResource source) {

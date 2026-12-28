@@ -349,7 +349,7 @@ public final class PipelineDraftService {
             throw new TapstateException(PipelineDraftError.INVALID,
                     Map.of("id", pipelineId, REASON, "configuration check unavailable"), null);
         }
-        var checked = validation.checkDraftDefinition(definition, previous);
+        var checked = validation.checkDraftDefinition(definition, previous, draft);
         var findings = checked.findings().stream()
                 .map(diagnostic -> authoringFinding(draft, previous, diagnostic)).toList();
         return new ConfigurationCheck(checked.dependencyVersions(), findings, draft.settings());

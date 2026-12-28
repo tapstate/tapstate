@@ -45,6 +45,23 @@ class PipelineRepresentationTest {
     private final PipelineRepresentation representation = new PipelineRepresentation();
 
     @Test
+    void dottedLiteralRenameSurvivesYamlAndStructuredEditing() {
+        var model = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: src
+                serve: {from: '/.*/', sync: [{id: sink, source: dest,
+                  rename: {map: {src.orders: archive}, literalTables: [src.orders]}}]}
+                """);
+        var view = representation.toView(model, "d".repeat(64), List.of(new PipelineSourceSummary("src", null, "mysql")));
+        var roundTrip = representation.toModel(new PipelineInput(view.id(), view.metadata(), new ArrayList<Object>(view.sources()),
+                view.transforms(), view.view(), view.serve(), view.settings(), view.experimental()), null);
+        assertThat(roundTrip).isEqualTo(model);
+        assertThat(((ServeBlock.Inline) roundTrip.serve()).sync().getFirst().rename().literalTables()).containsExactly("src.orders");
+    }
+
+    @Test
     void typedEditsPreserveAnOmittedOverrideAndClearAnExplicitEmptyMap() {
         Map<String, Object> view = Map.of("from", "orders", "primaryKey", "id");
         PipelineInput configured = new PipelineInput("p1", null,

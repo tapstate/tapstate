@@ -531,6 +531,76 @@ class RenameRulesTest {
         else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"src", "old_"})
+    void aDynamicDirectNestChecksItsKnownBindingNameWithoutInventingPhysicalRows(String find) {
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/old_.*/']\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: src
+                        transforms: [{id: nested, type: nest, from: {r: src}, root: {from: r, key: [id], embed: []}}]
+                        serve: {from: nested, sync: [{id: sink, source: dst, rename: {replace: {from: %s, to: ''}}}]}
+                        """.formatted(find)));
+        if (find.equals("src")) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+            assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+            assertThat(error.path()).isEqualTo("serve.sync[0].rename");
+            assertThat(error.args()).containsEntry("value", "src").containsEntry("expected", "a non-blank target table name");
+        });
+        else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void plainDynamicSyncsRemainCompatibleWithoutDroppingTheirClaims(boolean reversed) {
+        var parser = new DslParser();
+        for (String third : List.of("none", "safe", "overlap", "static")) {
+            var resources = new ArrayList<Resource>();
+            resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: "
+                    + (third.equals("static") ? "[orders]" : "['/.*/']") + "\n"));
+            resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"));
+            String ordinary = reversed ? "{id: second, source: dst}, {id: first, source: dst}"
+                    : "{id: first, source: dst}, {id: second, source: dst}";
+            boolean renamed = third.equals("safe") || third.equals("overlap");
+            String extra = "{id: renamed, source: dst, rename: {prefix: " + (third.equals("overlap") ? "live_" : "out_") + "}}";
+            String sync = !renamed ? ordinary : reversed ? extra + ", " + ordinary : ordinary + ", " + extra;
+            resources.add(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\nserve: {from: "
+                    + (renamed ? "[src.orders, src.live_orders]" : "src.orders") + ", sync: [" + sync + "]}\n"));
+            if (third.equals("overlap") || third.equals("static")) assertThatThrownBy(() -> Workspace.of(resources))
+                    .isInstanceOfSatisfying(DslException.class, error -> {
+                        assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+                        assertThat(error.path()).isEqualTo(third.equals("static") || reversed ? "serve.sync[1]" : "serve.sync[2].rename");
+                    });
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"''", "'   '"})
+    void literalTablesRejectsBlankMembersAtTheirScalarLocation(String token) {
+        var parser = new DslParser();
+        for (boolean inline : List.of(true, false)) {
+            String header = inline ? "version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\nserve:\n  from: src\n  "
+                    : "version: tapstate/v1\nkind: serve\nid: reusable\n";
+            String document = header + "sync: [{source: dst, rename: {literalTables: [src.orders, " + token + "]}}]\n";
+            assertThatThrownBy(() -> parser.parse(document)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                assertThat(error.path()).isEqualTo((inline ? "serve." : "") + "sync[0].rename.literalTables[1]");
+                assertThat(error.line()).isEqualTo(inline ? 7 : 4);
+                assertThat(error.column()).isEqualTo(document.lines().toList().getLast().indexOf(token) + 1);
+                assertThat(error.args()).containsEntry("value", "blank table name").containsEntry("expected", "a non-blank table name");
+                assertThat(error.getMessage()).doesNotContain("src.orders");
+            });
+        }
+        var valid = parser.parse("version: tapstate/v1\nkind: serve\nid: reusable\nsync: [{source: dst, rename: {map: {src.orders: archive}, literalTables: [src.orders]}}]\n");
+        var writer = new CanonicalWriter();
+        assertThat(writer.write(parser.parse(writer.write(valid)))).isEqualTo(writer.write(valid));
+    }
+
     @Test
     void forwardingNestsShareTheDirectStreamWhileAssemblingNestsKeepTheirOwnIdentity() {
         for (boolean assembling : List.of(false, true)) {

@@ -2184,7 +2184,9 @@ public final class PipelineDraftCompiler {
                             || !(producer.from() instanceof FromClause.Flow flow) || flow.refs().size() != 1) break;
                     ref = flow.refs().getFirst();
                 }
-            } else if (step.body() instanceof TransformBody.Filter || step.body() instanceof TransformBody.MapProjection) {
+            } else if (!(step.body() instanceof TransformBody.Join || step.body() instanceof TransformBody.Aggregate)) {
+                // As in collectOutputTables, downstream flow steps carry their input names.
+                // Only the walk upstream of the Nest root requires row preservation.
                 var configured = graph.nodes().get(node);
                 pending.addAll(configured.config().containsKey("from")
                         ? explicitProducers(configured, step.from(), graph)
