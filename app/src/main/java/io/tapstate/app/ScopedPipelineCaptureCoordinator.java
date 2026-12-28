@@ -70,6 +70,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private NativeSrsReplicaCoordinator replicas;
     private final AtomicReference<SavedSources> savedSources = new AtomicReference<>();
     private long nextSourceReconcile;
+    private Set<String> retrySources = Set.of();
     private long nextStoppedPrune;
     private String stoppedPruneCursor;
     private final SnapshotBuffer buffer;
@@ -3033,13 +3034,18 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private void reconcileSavedSources() {
         var configured = savedSources.get();
         long now = System.nanoTime();
-        if (configured == null || closed.get() || nextSourceReconcile != 0 && now - nextSourceReconcile < 0) return;
-        nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
+        // A full pass every 10 s; on every tick between them, a retry pass for the Sources not admitted yet.
+        boolean full = nextSourceReconcile == 0 || now - nextSourceReconcile >= 0;
+        if (configured == null || closed.get() || !full && retrySources.isEmpty()) return;
+        if (full) nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
+        var unadmitted = new HashSet<String>();
+        boolean listed = false;
         try {
             active();
             var enabled = configured.artifacts().list().stream().filter(SourceResource.class::isInstance)
                     .map(SourceResource.class::cast).filter(ScopedPipelineCaptureCoordinator::ownsSharedLog).toList();
             var enabledIds = enabled.stream().map(SourceResource::id).collect(java.util.stream.Collectors.toSet());
+            listed = true;
             sourceLogFailures.keySet().removeIf(id -> !enabledIds.contains(id));
             synchronized (this) {
                 for (var owner : owners.values()) {
@@ -3049,11 +3055,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 }
             }
             for (var source : enabled) {
+                if (!full && !retrySources.contains(source.id())) continue;
                 try {
                     var schema = SourceDiscovery.matched(configured.schemas().get(source.id()), source);
                     if (schema == null && source.tables() == null) continue;
-                    admitSourceLog(source, SourceCaptureResolution.of(source, schema));
+                    if (!admitSourceLog(source, SourceCaptureResolution.of(source, schema))) unadmitted.add(source.id());
                 } catch (RuntimeException unavailable) {
+                    unadmitted.add(source.id());
                     LOG.debug("Could not reconcile shared logging for Source {}", source.id(), unavailable);
                 }
             }
@@ -3061,6 +3069,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         } catch (RuntimeException unavailable) {
             LOG.debug("Could not read enabled SRS Sources", unavailable);
         }
+        // Right after a start the capture permit is denied until this member is admitted: its membership is
+        // committed and its data plane, which the cluster library recomputes on its heartbeat, agrees. Such a
+        // Source is retried on every maintenance tick, once a second, until it is admitted. A failed listing
+        // keeps the retry set, so the next tick tries again.
+        if (!listed) return;
+        if (!unadmitted.equals(retrySources)) LOG.info("Shared SRS Sources not admitted yet: {}", unadmitted);
+        retrySources = unadmitted;
     }
 
     private static boolean ownsSharedLog(SourceResource source) {
@@ -3068,8 +3083,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || source.mode() == null && source.srs() != null && Boolean.TRUE.equals(source.srs().enabled()));
     }
 
-    private synchronized void admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
-        if (closed.get()) return;
+    /** Admits the Source's shared log; false when the capture permit was denied while admission is still pending. */
+    private synchronized boolean admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
+        if (closed.get()) return true;
         var artifact = connectors.resolveCaptureStartup(source.connector());
         var sourceHash = CanonicalHash.of(source);
         var request = stores.configuration().issueForSource(stores.scope(), source.id(), sourceHash,
@@ -3080,8 +3096,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var original = prepared.preparation();
         var owner = owners.get(original.captureId());
         if (owner == null) {
+            boolean pending = execution.ownership().admissionPending();
             var permit = execution.ownership().acquireInitial(new CaptureId(original.captureId()));
-            if (!permit.acquired() || permit.fence() == null) return;
+            // Denied while this member's admission is still settling: retry soon. Denied otherwise: another
+            // owner holds the capture, which the full pass keeps checking.
+            if (!permit.acquired() || permit.fence() == null) {
+                if (pending || execution.ownership().admissionPending()) return false;
+                LOG.debug("Capture {} of Source {} is held by another owner", original.captureId(), source.id());
+                return true;
+            }
             owner = newOwner(original, permit);
             var opened = owner;
             try {
@@ -3103,7 +3126,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 throw failed;
             }
         }
-        if (owner.ended.get() || owner.stopping || !original.equals(owner.prepared)) return;
+        if (owner.ended.get() || owner.stopping || !original.equals(owner.prepared)) return true;
         for (var other : owners.values()) {
             if (other != owner && other.sourceDemand.remove(source.id()) != null) other.sourceDemandRemoved();
         }
@@ -3118,6 +3141,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             owner.demandRevision++;
             owner.demand.set(true);
         }
+        return true;
     }
 
     private void pruneStoppedLogs(long now) {

@@ -73,6 +73,14 @@ final class CaptureOwnership {
         this.fenced = true;
     }
 
+    /**
+     * Whether this member is not admitted to business work right now: no committed membership, or
+     * {@code businessEligible()} false. A refusal while this holds need not mean another owner has the capture.
+     */
+    boolean admissionPending() {
+        return fenced && (membership.committed() == null || !membership.businessEligible());
+    }
+
     Permit acquire(CaptureId captureId) { return acquire(captureId,false); }
     Permit acquireInitial(CaptureId captureId) { return acquire(captureId,true); }
     private Permit acquire(CaptureId captureId,boolean initial) {
