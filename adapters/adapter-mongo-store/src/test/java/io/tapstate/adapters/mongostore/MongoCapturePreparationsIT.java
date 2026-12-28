@@ -934,6 +934,33 @@ class MongoCapturePreparationsIT {
             assertThat(f.controls().countDocuments()).isEqualTo(1);
         });
     }
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void normalizedSharedKeyConflictRequiresAValidReservation(boolean previousCache) {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var source = (SourceResource) f.configuration.artifacts().get("input").orElseThrow();
+            var other = new SourceResource(source.id(), null, source.connector(), Map.of("host", "server-b", "preImage", true),
+                    source.mode(), source.tables(), new Srs("asserted-key", null, null, null, true), null);
+            f.configuration.artifacts().save(other);
+            f.pipeline("right", CapturePreparation.Mode.SHARED_SRS, Set.of("orders"), Map.of("preImage", true));
+            var pipeline = (PipelineResource) f.configuration.artifacts().get("right").orElseThrow();
+            var chain = PipelineSourceConfig.chain(pipeline, other);
+            var scope = previousCache ? new CacheBusinessScope(f.scope.clusterId(), f.scope.bindingVersion(), "previous") : f.scope;
+            var original = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, chain,
+                    SourceCaptureIdentity.sharedCapture(chain), SourceCaptureIdentity.physical(source.connector(), source.config()),
+                    UUID.randomUUID().toString());
+            var row = MongoCapturePreparationFacts.row(original);
+            f.controls().insertOne(row);
+            var captures = f.configuration.capturePreparations();
+            Runnable inspect = () -> captures.inspectSharedOrigin(f.scope, other.id(), CanonicalHash.of(other),
+                    pipeline.id(), CanonicalHash.of(pipeline));
+            assertCode(() -> captures.inspectSharedOrigin(f.scope, other.id(), CanonicalHash.of(other)), IoError.PIPELINE_INTENT_FENCED);
+            assertCode(inspect, IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+            assertThat(f.controls().find().first()).isEqualTo(row);
+            f.controls().updateOne(new Document(), new Document("$set", new Document("sourceIdentityHash", "invalid")));
+            assertCode(inspect, IoError.DOCUMENT_UNREADABLE);
+        });
+    }
+
     @Test void twoPhysicalSourcesCannotShareTheSameExplicitCaptureKey() {
         withFixture(CapturePreparation.Mode.SHARED_SRS,f -> {
             var source=(SourceResource)f.configuration.artifacts().get("input").orElseThrow();

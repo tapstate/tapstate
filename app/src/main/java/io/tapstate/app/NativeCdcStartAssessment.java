@@ -94,7 +94,9 @@ final class NativeCdcStartAssessment {
         if (pinned == null) {
             var retained = store.startRetainedArtifact(scope, selected, canonical,
                     pipeline.sourceReference(canonical.sourceId()), local);
-            if (retained.isPresent()) return retained;
+            // A direct handoff resumes from the target-confirmed direct position, not the dormant shared ACK.
+            if (retained.isPresent()) return store.startRetainsDirectRoute(scope, canonical.sourceId())
+                    ? Optional.empty() : retained;
         }
         String hash = pinned != null && pinned.chainId() != null ? pinned.sha256() : local.resolve(connector).contentHash();
         return store.startReadsSameCapture(scope, selected, canonical, hash)

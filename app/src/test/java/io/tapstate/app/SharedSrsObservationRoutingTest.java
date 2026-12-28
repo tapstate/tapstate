@@ -312,6 +312,9 @@ class SharedSrsObservationRoutingTest {
         var input = new StoreBackedDagSource.CdcStartInput(required, "orders", selection, saved);
         var assessment = new NativeCdcStartAssessment(port, flow, scope, () -> {}, local, () -> List.of(input));
         var clock = java.time.Clock.systemUTC();
+        var shared = new PipelinePreparationInputs("a".repeat(64), Map.of("input", "b".repeat(64)),
+                Map.of("input", Set.of("orders")), List.of());
+        when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(shared);
         assertThat(assessment.evaluate(clock, clock.instant().plusSeconds(3), false)).singleElement().satisfies(finding -> {
             assertThat(finding.behavior()).isEqualTo(io.tapstate.control.core.StartFinding.Behavior.BLOCK);
             assertThat(finding.params()).containsEntry("first", 10L);
@@ -350,6 +353,15 @@ class SharedSrsObservationRoutingTest {
             when(consumers.forPipeline(scope)).thenReturn(List.of(member));
             when(consumers.findMembership(second.context().key())).thenReturn(Optional.empty());
         }
+        var direct = DirectChannelPreparation.of(scope, saved, SourceRef.spec("input", false),
+                ReadMode.SNAPSHOT_AND_CDC, null, Set.of("orders"));
+        when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(new PipelinePreparationInputs(
+                shared.pipelineHash(), shared.sourceHashes(), shared.selectedTables(), List.of(direct)));
+        assertThat(assessment.evaluate(clock, clock.instant().plusSeconds(3), false)).singleElement().satisfies(finding -> {
+            assertThat(finding.behavior()).isEqualTo(io.tapstate.control.core.StartFinding.Behavior.WARN);
+            assertThat(finding.params()).doesNotContainKey("first");
+        });
+        when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(shared);
         var pending = log.cdcCapabilityRanges(ring, 10, 10);
         when(log.cdcCapabilityRanges(ring, 10, 10)).thenAnswer(call -> {
             when(consumers.findMembership(key)).thenReturn(Optional.empty());

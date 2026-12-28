@@ -365,6 +365,12 @@ final class ThreeLayerStorePort implements StorePort {
 
     record StartArtifact(String hash, LegacySharedCapture.Retained retained) {}
 
+    boolean startRetainsDirectRoute(PipelineIntentScope scope, String binding) {
+        active();
+        return bound.cache().retainedSourceRoutes(scope, this::active).directChannels().stream()
+                .anyMatch(channel -> binding.equals(channel.context().sourceId()));
+    }
+
     Optional<StartArtifact> startRetainedArtifact(PipelineIntentScope scope, SourceCaptureResolution selected,
             SourceCaptureResolution canonical, io.tapstate.core.model.SourceRef reference,
             io.tapstate.adapters.pdk.LocalConnectorArtifacts local) {

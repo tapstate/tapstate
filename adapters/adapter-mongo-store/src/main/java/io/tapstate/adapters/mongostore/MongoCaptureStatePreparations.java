@@ -95,18 +95,29 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             String capture=SourceCaptureIdentity.sharedCapture(chain);
             var preparations=SystemCollections.CAPTURE_PREPARATIONS.on(database);
             var current=preparations.find(session,new Document("_id",MongoCapturePreparationFacts.id(scope,capture))).first();
-            if(current!=null) {
-                var original=MongoCapturePreparationFacts.available(current);
-                if(original.mode()!=CapturePreparation.Mode.SHARED_SRS || !original.canonicalChainId().equals(chain)
-                        || !original.sourceIdentityHash().equals(SourceCaptureIdentity.physical(source.connector(),settings)))throw fenced();
-            }
+            var identity = SourceCaptureIdentity.physical(source.connector(), settings);
+            if (current != null) requireSharedIdentity(MongoCapturePreparationFacts.available(current),
+                    chain, identity, source, reference, pipelineId);
             var prior=preparations.find(session,new Document("_id.clusterId",scope.clusterId())
                     .append("_id.bindingVersion",scope.bindingVersion()).append("_id.capture",OperatorStateText.encode(capture))).first();
-            if(prior!=null){var original=MongoCapturePreparationFacts.decode(prior);if(original.mode()!=CapturePreparation.Mode.SHARED_SRS || !original.canonicalChainId().equals(chain)
-                    || !original.sourceIdentityHash().equals(SourceCaptureIdentity.physical(source.connector(),settings)))throw fenced();}
+            if (prior != null) requireSharedIdentity(MongoCapturePreparationFacts.decode(prior),
+                    chain, identity, source, reference, pipelineId);
             return artifacts.configurationNotes().inspectSharedOrigin(session,new RequiredNoteOwner(scope.bindingVersion(),"pdk.chain."+chain,RequiredNoteOwner.Kind.CHAIN,chain,0),prior!=null);
         });
     }
+
+    private static void requireSharedIdentity(CapturePreparation original, String chain, String identity,
+            SourceResource source, SourceRef reference, String pipelineId) {
+        if (original.mode() != CapturePreparation.Mode.SHARED_SRS || !original.canonicalChainId().equals(chain)) throw fenced();
+        if (original.sourceIdentityHash().equals(identity)) return;
+        // Only a normalized subscription now consults the Source's keyed reservation instead of its own.
+        if (pipelineId != null && source.srs() != null && source.srs().key() != null
+                && PipelineSourceConfig.sharedReference(reference, source) != reference)
+            throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
+                    "capture", original.captureId(), "pipelines", pipelineId), null);
+        throw fenced();
+    }
+
     @Override public CaptureSharedHistory inspectSharedHistory(CapturePreparation original, String sourceId, String sourceHash) {
         return inspectSharedHistory(original,sourceId,sourceHash,null,null);
     }
