@@ -1615,7 +1615,7 @@ public final class PipelineDraftCompiler {
             RenameSpec rename, Map<String, Set<String>> capturedScope) {
         if (rename == null || rename.map() == null || rename.map().keySet().stream().noneMatch(key -> key.contains(".")))
             return PhysicalReservations.NONE;
-        var known = graphPhysicalTables(graph, steps);
+        var known = graphPhysicalTables(graph, steps, true);
         var candidates = new LinkedHashMap<String, List<ModelQualificationSource>>();
         for (String name : rename.map().keySet()) {
             if (name.contains(".") && !known.contains(name)) {
@@ -1629,7 +1629,13 @@ public final class PipelineDraftCompiler {
     /** A selected node's logical output references and optional destination table mapping. */
     public record ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer,
             Set<String> qualifiedTables, Map<String, List<ModelQualificationSource>> qualificationSources,
-            PhysicalReservations reservations) {
+            PhysicalReservations reservations, String legacyTable) {
+        public ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer,
+                Set<String> qualifiedTables, Map<String, List<ModelQualificationSource>> qualificationSources,
+                PhysicalReservations reservations) {
+            this(pipeline, outputs, rename, producer, qualifiedTables, qualificationSources, reservations, null);
+        }
+
         public ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer,
                 Set<String> qualifiedTables, Map<String, List<ModelQualificationSource>> qualificationSources) {
             this(pipeline, outputs, rename, producer, qualifiedTables, qualificationSources, PhysicalReservations.NONE);
@@ -1692,7 +1698,8 @@ public final class PipelineDraftCompiler {
         return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename,
                 !FIELD_SOURCE.equals(selected.type()) && !NODE_TYPE_TARGET.equals(selected.type()),
                 qualifiedModelTables(graph, steps), modelQualificationSources(graph, steps),
-                physicalReservations(graph, steps, rename));
+                physicalReservations(graph, steps, rename),
+                legacySingleTarget(selected) && !wholeNestBindings(pipeline).isEmpty() ? selected.table() : null);
     }
 
     private static FromRef modelJoinFact(FromClause.Aliases aliases, String sql) {
@@ -1945,7 +1952,7 @@ public final class PipelineDraftCompiler {
                     physical.stream().distinct().sorted().toList());
         }
         Set<String> detached = retained instanceof List<?>
-                ? detachedTargets(retained, active, rename, outputs, graphPhysicalTables(graph, steps)) : Set.of();
+                ? detachedTargets(retained, active, rename, outputs, graphPhysicalTables(graph, steps, false)) : Set.of();
         return new GraphTargetNames(rename, detached);
     }
 
@@ -1958,10 +1965,13 @@ public final class PipelineDraftCompiler {
                 || serve.sync() == null || serve.sync().size() != 1) return candidate;
         var target = draft.graph().nodes().stream().filter(node -> NODE_TYPE_TARGET.equals(node.type()))
                 .findFirst().orElse(null);
-        if (target == null || !target.config().containsKey("rename")) return candidate;
+        if (target == null) return candidate;
+        var roots = legacySingleTarget(target) ? wholeNestBindings(candidate) : Set.<String>of();
+        boolean legacy = !roots.isEmpty();
+        if (!legacy && !target.config().containsKey("rename")) return candidate;
         var retained = target.metadata().get("retainedTableNames") instanceof List<?> names ? names : List.of();
         boolean literals = target.metadata().get("retainedLiteralTables") instanceof List<?> names && !names.isEmpty();
-        if (retained.isEmpty() && !literals) return candidate;
+        if (!legacy && retained.isEmpty() && !literals) return candidate;
         var graph = graphInputs(draft, true, previous);
         var steps = new LinkedHashMap<String, Step.Inline>();
         if (candidate.transforms() != null) for (var step : candidate.transforms()) {
@@ -1976,9 +1986,21 @@ public final class PipelineDraftCompiler {
         var capturedScope = new LinkedHashMap<String, Set<String>>();
         var configuredNodes = graph.nodes();
         graph.bindings().forEach((node, binding) -> {
-            if (!optionalSourceSelections(configuredNodes.get(node)).isEmpty())
+            if (legacy && !roots.contains(binding.binding())) return;
+            if (legacy || !optionalSourceSelections(configuredNodes.get(node)).isEmpty())
                 discovered.apply(binding.id()).ifPresent(names -> capturedScope.put(node, names));
         });
+        if (legacy) {
+            // A whole-binding Nest reads the captured Source, even if its canvas hint is stale.
+            var names = graphOutputTables(target, graph, steps, capturedScope);
+            if (outputNames(names).size() != 1 || graph.bindings().entrySet().stream().anyMatch(entry ->
+                    roots.contains(entry.getValue().binding()) && !capturedScope.containsKey(entry.getKey())))
+                throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                        Map.of(FIELD_REASON, "target table requires exactly one upstream source table"), null);
+            var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), legacyRename(target, names),
+                    target.config(), Set.of());
+            return withSelectedSync(candidate, serve, selected);
+        }
         resolved |= !capturedScope.isEmpty();
         if (!resolved && steps.values().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return candidate;
         var outputs = graphOutputTables(target, graph, steps, capturedScope);
@@ -2016,15 +2038,23 @@ public final class PipelineDraftCompiler {
         // Keep the original keys when discovery is unavailable so the normal proof cannot be skipped.
         var detached = unresolved.isEmpty() ? detachedTargets(retained, active, rename, outputs, physical) : Set.<String>of();
         var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), rename, target.config(), detached);
+        return withSelectedSync(candidate, serve, selected);
+    }
+
+    private static PipelineResource withSelectedSync(PipelineResource candidate, ServeBlock.Inline serve, SyncElement selected) {
         var narrowed = new ServeBlock.Inline(serve.id(), serve.from(), List.of(selected), serve.query(), serve.push());
         return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(), candidate.transforms(),
                 candidate.view(), narrowed, candidate.settings(), candidate.experimental());
     }
 
-    private static Set<String> graphPhysicalTables(GraphInputs graph, Map<String, Step.Inline> steps) {
+    private static Set<String> graphPhysicalTables(GraphInputs graph, Map<String, Step.Inline> steps,
+            boolean resolving) {
         Set<String> physical = new LinkedHashSet<>();
         for (var nodeId : graph.bindings().keySet()) {
-            physical.addAll(graphInputBinding(graph.nodes().get(nodeId)).literalTables());
+            // The initial compiler has only the canvas. Model and publication resolution
+            // also read actual Source declarations and effective whole-binding routes.
+            if (!resolving || usesCanvasSelection(nodeId, graph.nodes(), graph.inputs()))
+                physical.addAll(graphInputBinding(graph.nodes().get(nodeId)).literalTables());
         }
         Set<String> bindings = graph.bindings().values().stream().map(SourceRef::binding)
                 .collect(java.util.stream.Collectors.toSet());
@@ -2123,6 +2153,23 @@ public final class PipelineDraftCompiler {
         return tables;
     }
 
+    private static Set<String> wholeNestBindings(PipelineResource pipeline) {
+        if (pipeline.transforms() == null) return Set.of();
+        var bindings = new HashSet<String>();
+        for (var step : pipeline.transforms()) {
+            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest
+                    && inline.from() instanceof FromClause.Aliases aliases
+                    && aliases.aliases().get(nest.root().from()) instanceof FromRef.Literal root
+                    && pipeline.sourceBindings().contains(root.ref())) bindings.add(root.ref());
+        }
+        return bindings;
+    }
+
+    private static boolean legacySingleTarget(PipelineDraft.Node target) {
+        return NODE_TYPE_TARGET.equals(target.type()) && target.table() != null && !target.table().isBlank()
+                && !target.config().containsKey("rename") && graphTargetMappings(target).isEmpty();
+    }
+
     private static RenameSpec legacyTargetRename(PipelineDraft.Node target, Map<String, String> tableMappings,
             GraphInputs graph, Map<String, Step.Inline> steps) {
         if (!tableMappings.isEmpty()) {
@@ -2131,7 +2178,10 @@ public final class PipelineDraftCompiler {
         if (target.table() == null || target.table().isBlank()) {
             return null;
         }
-        var outputs = graphOutputTables(target, graph, steps);
+        return legacyRename(target, graphOutputTables(target, graph, steps));
+    }
+
+    private static RenameSpec legacyRename(PipelineDraft.Node target, Set<PublishedTable> outputs) {
         Set<String> inputTables = outputNames(outputs.stream().filter(output -> !output.alternative())
                 .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new)));
         if (inputTables.size() != 1) {
@@ -2326,6 +2376,12 @@ public final class PipelineDraftCompiler {
     }
 
 
+    private static boolean usesCanvasSelection(String source, Map<String, PipelineDraft.Node> nodes,
+            Map<String, List<String>> inputs) {
+        return inputs.entrySet().stream().anyMatch(entry -> entry.getValue().contains(source)
+                && (!isGraphTransform(nodes.get(entry.getKey())) || !nodes.get(entry.getKey()).config().containsKey("from")));
+    }
+
     private static boolean qualifiedGraphFact(FromRef.Literal fact, String table, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps) {
         var confirmed = new LinkedHashMap<String, Set<String>>();
@@ -2388,9 +2444,17 @@ public final class PipelineDraftCompiler {
         }
         var selected = PipelinePhysicalTables.selectedTables(declarations.keySet(), clauses, declarations);
         var result = new LinkedHashMap<String, ModelQualificationSource>();
-        bindings.values().forEach(source -> {
-            if (selected.getOrDefault(source.binding(), Set.of()).contains(table))
-                result.put(source.binding(), new ModelQualificationSource(source, confirmed.contains(source.binding())));
+        bindings.forEach((id, source) -> {
+            String binding = source.binding();
+            if (!selected.getOrDefault(binding, Set.of()).contains(table)) return;
+            // A whole-binding route does not assert that the canvas table is present.
+            // Qualified and canvas table routes retain their static declarations.
+            boolean whole = clauses.stream().flatMap(clause -> graphReferences(clause).stream())
+                    .anyMatch(ref -> ref instanceof FromRef.Literal literal ? literal.ref().equals(binding)
+                            : selectorPattern(((FromRef.Regex) ref).pattern(), "transforms.from").matcher(binding).matches());
+            boolean certain = capturedScope.containsKey(id) ? capturedScope.get(id).contains(table)
+                    : confirmed.contains(binding) && (!whole || usesCanvasSelection(id, nodes, inputs));
+            result.put(binding, new ModelQualificationSource(source, certain));
         });
         return List.copyOf(result.values());
     }

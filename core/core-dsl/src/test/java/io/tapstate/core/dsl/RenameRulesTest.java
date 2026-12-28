@@ -579,6 +579,43 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aJoinAndItsDirectFactShareOneReservationAssignment(boolean reversed) {
+        var parser = new DslParser();
+        for (String selector : List.of("/orders|right[.]orders/", "/right[.]orders/", "/orders/", "/history/")) {
+            var resources = List.of(
+                    parser.parse("version: tapstate/v1\nkind: source\nid: right\nconnector: mysql\nmode: cdc\ntables: [orders, customers]\n"),
+                    parser.parse("version: tapstate/v1\nkind: source\nid: left\nconnector: mysql\nmode: cdc\ntables: ['" + selector + "']\n"),
+                    parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                    parser.parse("""
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: p
+                            source: [right, left]
+                            transforms:
+                              - {id: joined, type: join, from: {o: right.orders, c: right.customers}, engine: builtin,
+                                 sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                            view: {id: separate, from: left, primary_key: id}
+                            serve: {from: [%s], sync: [{id: sink, source: dst,
+                              rename: {map: {right.orders: archive}, replace: {from: old_, to: ''}}}]}
+                            """.formatted(reversed ? "joined, right.orders" : "right.orders, joined")));
+            assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+                assertThat(error.path()).isEqualTo("serve.sync[0].rename");
+            });
+            var pipeline = (PipelineResource) resources.getLast();
+            var serve = (ServeBlock.Inline) pipeline.serve();
+            var legacy = new ArrayList<Resource>(resources);
+            legacy.set(legacy.size() - 1, new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(),
+                    pipeline.transforms(), pipeline.view(), new ServeBlock.Inline(serve.id(), serve.from(),
+                            List.of(new SyncElement("sink", "dst", null,
+                                    rename(Map.of("right.orders", "archive"), null, null, null), null)),
+                            serve.query(), serve.push()), pipeline.settings(), pipeline.experimental()));
+            assertThatCode(() -> Workspace.of(legacy)).doesNotThrowAnyException();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"literal", "shared", "blocked", "viable"})
     void onlyAppliedOverridesAllowLegacySharingAndAllJoinCandidatesMustBeChecked(String mode) {
         var parser = new DslParser();
@@ -848,6 +885,31 @@ class RenameRulesTest {
                     .isInstanceOfSatisfying(DslException.class,
                             error -> assertThat(error.path()).contains("rename.replace"));
         }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void duplicateSyncListsCannotHideAnEarlierRule(boolean inline) {
+        var parser = new DslParser();
+        String header = inline
+                ? "version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\nserve:\n  from: src\n"
+                : "version: tapstate/v1\nkind: serve\nid: reusable\n";
+        String indent = inline ? "  " : "";
+        for (String from : List.of("''", "private-first")) {
+            String document = header + indent + "sync: [{source: dst, rename: {replace: {from: " + from + ", to: private-target}}}]\n"
+                    + indent + "sync: [{source: dst}]\n";
+            assertThatThrownBy(() -> parser.parse(document)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                assertThat(error.path()).isEqualTo(inline ? "serve.sync" : "sync");
+                assertThat(error.line()).isEqualTo(inline ? 8 : 5);
+                assertThat(error.column()).isEqualTo(inline ? 3 : 1);
+                assertThat(error.args()).containsEntry("value", "duplicate key")
+                        .containsEntry("expected", "one occurrence per key");
+                assertThat(error.getMessage()).doesNotContain("private-");
+            });
+        }
+        String valid = header + indent + "sync: [{source: dst, rename: {replace: {from: old_, to: next_}}}]\n";
+        assertThatCode(() -> parser.parse(valid)).doesNotThrowAnyException();
     }
 
     @Test

@@ -1069,7 +1069,8 @@ final class StoreBackedDagSource implements DagSource {
         var ctx = new StreamPlanContext(pipeline, branch, inputs, editor, graph, edit, stepSignatures);
         var result = new ArrayList<StreamModelPlan>();
         for (String arriving : streams) {
-            var table = TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners).name();
+            var table = branch.legacyTable() != null && streams.size() == 1 ? branch.legacyTable()
+                    : TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners).name();
             if (requestedTable != null && !requestedTable.equals(table)) continue;
             var output = new Output(node, table, arriving);
             result.add(planArrivingStream(ctx, output, landedBy.get(arriving), lineage));

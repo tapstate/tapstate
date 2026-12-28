@@ -193,7 +193,7 @@ public final class RenameRules {
                     if (bindings.size() == 1 && normal.equals(reserved) && normal.equals(qualified)) {
                         checkClaim(normal, claimed.putIfAbsent(normal.destination(), normal), union, selected);
                     } else {
-                        var decision = new Decision(input.source(), input.table(), input.qualificationUnknown());
+                        var decision = new Decision(input.source(), input.table());
                         uncertain.computeIfAbsent(decision, ignored -> new LinkedHashMap<>())
                                 .computeIfAbsent(binding, ignored -> new java.util.ArrayList<>())
                                 .add(new Outcomes(normal, reserved, qualified));
@@ -221,7 +221,9 @@ public final class RenameRules {
         return bindings;
     }
 
-    private record Decision(String source, String table, boolean qualificationUnknown) {}
+    // Direct and assembled outputs of one fact share its discovery reservation,
+    // while their Claims retain separate writer identities.
+    private record Decision(String source, String table) {}
     private record Outcomes(Claim normal, Claim reserved, Claim qualified) {}
 
     private static final class Choice {

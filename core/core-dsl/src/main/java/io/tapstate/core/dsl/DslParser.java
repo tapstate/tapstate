@@ -961,6 +961,7 @@ public final class DslParser {
             return new ServeBlock.Use(null, sc.getValue(), naturalFrom(prevId, n));
         }
         YamlMap s = m.mapping(SERVE_TOKEN);
+        s.requireUniqueKeys();
         if (s.has("use")) {
             s.requireOnly(SERVE_USE_KEYS);
             return new ServeBlock.Use(idOf(s), s.string("use"), serveFrom(s, prevId, n));
@@ -1148,6 +1149,7 @@ public final class DslParser {
 
     /** A reusable publish-surface definition (§8, X19): sync / query / push, no wiring. */
     private ServeResource serveDefinition(YamlMap m) {
+        m.requireUniqueKeys();
         forbidFrom(m);
         m.requireOnly(SERVE_DEF_KEYS);
         m.requirePresent(REQUIRED_DEFINITION_KEYS);

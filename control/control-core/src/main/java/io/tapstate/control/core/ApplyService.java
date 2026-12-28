@@ -30,6 +30,7 @@ import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
+import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.TransformResource;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.ViewResource;
@@ -59,6 +60,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * The resource-type-agnostic apply pipeline. {@link #plan} is the front half — validate -> canonical
@@ -1005,11 +1008,27 @@ public final class ApplyService {
                         if (!(resource instanceof SourceResource source) || !source.id().equals(key)) continue;
                         return reads.models().computeIfAbsent(key, schemas::get)
                                 .filter(model -> model.connectorId().equals(source.connector()))
-                                .map(model -> SourceTableScope.select(source, model.model().tables()).stream()
-                                        .map(SourceTable::name).collect(java.util.stream.Collectors.toSet()));
+                                .map(model -> {
+                                    validateSourceTableSelectors(source);
+                                    return SourceTableScope.select(source, model.model().tables()).stream()
+                                            .map(SourceTable::name).collect(java.util.stream.Collectors.toSet());
+                                });
                     }
                     return Optional.empty();
                 }));
+    }
+
+    private static void validateSourceTableSelectors(SourceResource source) {
+        if (source.tables() == null) return;
+        for (var selector : source.tables()) {
+            if (!(selector instanceof TableRef.Regex regex)) continue;
+            try {
+                Pattern.compile(regex.pattern());
+            } catch (PatternSyntaxException invalid) {
+                throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                        Map.of(REASON, "source.tables contains an invalid regex"), invalid);
+            }
+        }
     }
 
     /** Validates and materializes one typed resource against the stored workspace without writing it. */

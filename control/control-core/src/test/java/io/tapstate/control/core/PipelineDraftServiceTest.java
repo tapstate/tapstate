@@ -336,6 +336,74 @@ class PipelineDraftServiceTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"[private-value", "customers"})
+    void storedSourceRegexCannotBecomeEmptyDiscoveryBeforeRetainedKeyValidation(String selector) {
+        var source = new io.tapstate.core.model.SourceResource("src", null, "mysql", Map.of("host", "h"),
+                io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.regex(selector)), null, null);
+        var target = new io.tapstate.core.model.SourceResource("warehouse", null, "mongodb", Map.of("uri", "u"), null, null, null, null);
+        var resources = new LinkedHashMap<String, Resource>(Map.of(source.id(), source, target.id(), target));
+        var artifactWrites = new java.util.concurrent.atomic.AtomicInteger();
+        var artifacts = new io.tapstate.spi.store.ArtifactStore() {
+            @Override public void saveAll(List<Resource> values) { artifactWrites.incrementAndGet(); }
+            @Override public Optional<Resource> get(String id) { return Optional.ofNullable(resources.get(id)); }
+            @Override public List<Resource> list() { return List.copyOf(resources.values()); }
+        };
+        var discovered = new io.tapstate.spi.store.DiscoveredSourceModel("src", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders", List.of(
+                        new io.tapstate.spi.store.SourceField("id", "int", io.tapstate.core.common.TapstateType.INT64),
+                        new io.tapstate.spi.store.SourceField("external_no", "int", io.tapstate.core.common.TapstateType.INT64)), List.of("id"), List.of()))));
+        var schemas = new io.tapstate.spi.store.SchemaStore() {
+            @Override public void save(io.tapstate.spi.store.DiscoveredSourceModel model) { throw new AssertionError("read-only schema fixture"); }
+            @Override public Optional<io.tapstate.spi.store.DiscoveredSourceModel> get(String id) { return "src".equals(id) ? Optional.of(discovered) : Optional.empty(); }
+        };
+        var auditWrites = new java.util.concurrent.atomic.AtomicInteger();
+        var audit = new AuditGate(record -> auditWrites.incrementAndGet(), Clock.fixed(NOW, ZoneOffset.UTC));
+        var apply = new ApplyService(io.tapstate.core.catalog.TapstateCatalog::load, artifacts, audit, schemas,
+                PlanAdvisories.none(), SchemaDerivation.none());
+        var checked = new PipelineDraftService(store, audit, apply);
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("input", "source", "src", "/orders/", Map.of(), Map.of("sourceSrs", true)),
+                new PipelineDraft.Node("output", "target", "warehouse", "live_orders", Map.of("rename", Map.of("prefix", "live_"),
+                        "matchFieldsByTable", Map.of("live_orders", List.of("external_no"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_orders"))))),
+                List.of(new PipelineDraft.Edge("i-o", "input", "output")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("orders", 1, 3, PipelineDraft.Mode.DAG, "Orders", "", graph, null,
+                null, null, null, NOW, NOW, "alice");
+        store.seed(draft);
+        if (selector.startsWith("[")) {
+            int operationIndex = 0;
+            for (Runnable operation : List.<Runnable>of(() -> checked.preview("orders", 3),
+                    () -> checked.previewCandidate("orders", draft), () -> checked.publish("orders", 3, null, "alice"))) {
+                boolean preview = operationIndex++ < 2;
+                assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    TapstateException diagnostic = failure;
+                    if (preview) {
+                        assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
+                        assertThat(failure.getMessage()).doesNotContain("private-value", "Unclosed");
+                        assertThat(failure.getCause()).isInstanceOf(TapstateException.class);
+                        diagnostic = (TapstateException) failure.getCause();
+                    }
+                    assertThat(diagnostic.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                    assertThat(diagnostic.args()).containsExactlyEntriesOf(Map.of("reason", "source.tables contains an invalid regex"));
+                    assertThat(diagnostic.getMessage()).doesNotContain("private-value", "Unclosed");
+                    assertThat(diagnostic.getCause()).isInstanceOf(java.util.regex.PatternSyntaxException.class);
+                });
+                assertThat(store.get("orders")).contains(draft);
+                assertThat(store.lastPublication).isNull();
+                assertThat(artifactWrites).hasValue(0);
+                assertThat(auditWrites).hasValue(preview ? 0 : 1);
+                assertThat(artifacts.get("orders")).isEmpty();
+            }
+        } else {
+            for (var preview : List.of(checked.preview("orders", 3), checked.previewCandidate("orders", draft)))
+                assertThat(((io.tapstate.core.model.ServeBlock.Inline) preview.serve()).sync().getFirst().matchFieldsByTable()).isNullOrEmpty();
+            assertThat(checked.publish("orders", 3, null, "alice").mutation()).isEqualTo(PipelineDraftMutation.PUBLISHED);
+            assertThat(store.lastPublication).isNotNull();
+            assertThat(artifactWrites).hasValue(0);
+        }
+    }
+
     @Test
     void malformedFromSelectorKeepsTheDraftAndTheCodedCauseWithoutPublishing() {
         var graph = new PipelineDraft.Graph(List.of(
