@@ -1370,6 +1370,37 @@ class StoreBackedDagSourceTest {
         assertThat(planned.members()).containsExactly("node-a", "node-b"); assertThat(reads.get()).isOne();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"src.orders", "unrelated"})
+    void discoveredDottedReservationsDecideQualifiedCollisionBeforeBinding(String discoveredTable) {
+        var store = new FakeStorePort();
+        store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.literal("orders"), TableRef.literal("items")), null, null));
+        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.regex("src[.]orders|unrelated")), null, null));
+        store.artifacts().save(connectionSupplier("dest"));
+        store.artifacts().save(connectionSupplier(ViewTargetResolver.STATE_STORE_SOURCE_ID));
+        var rule = new RenameSpec(Map.of("src.orders", "live_items"), null, "live_", null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src"), SourceRef.bare("other")), null,
+                new ViewBlock.Inline("separate", FromRef.literal("other"), "id", null),
+                serve(FromRef.literal("src"), new SyncElement("sink", "dest", null, rule, null)), null, null);
+        store.artifacts().save(pipeline);
+        discovered(store, "src", "orders", "items");
+        discovered(store, "other", discoveredTable);
+        var binder = org.mockito.Mockito.mock(StoreBackedDagSource.SinkWriterBinder.class);
+        var source = new StoreBackedDagSource(store, binder);
+        if (discoveredTable.equals("src.orders")) {
+            assertThat(source.writeTargets(pipeline)).filteredOn(target -> target.kind()
+                    == io.tapstate.control.core.PipelineWriteTargets.WriteTarget.Kind.SYNC)
+                    .extracting(io.tapstate.control.core.PipelineWriteTargets.WriteTarget::table)
+                    .containsExactlyInAnyOrder("live_orders", "live_items");
+        } else {
+            assertThatThrownBy(() -> source.dagFor("p")).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION));
+        }
+        org.mockito.Mockito.verifyNoInteractions(binder);
+    }
+
     // ---- fixtures ----------------------------------------------------------------------
 
     private static SourceResource cdcSource(String id, String table) {

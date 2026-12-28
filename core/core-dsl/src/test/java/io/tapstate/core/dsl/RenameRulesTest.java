@@ -35,6 +35,21 @@ import org.junit.jupiter.api.Test;
  */
 class RenameRulesTest {
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"other", "src"})
+    void qualifiedExceptionCollisionWaitsOnlyForASelectedDottedReservation(String viewed) {
+        var resources = new ArrayList<Resource>();
+        var parser = new DslParser();
+        resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items]\n"));
+        resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: ['/src[.]orders/']\n"));
+        resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\nmode: cdc\ntables: [out]\n"));
+        resources.add(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\nview: {id: separate, from: "
+                + viewed + ", primary_key: id}\nserve: {from: src, sync: [{source: dst, rename: {prefix: live_, map: {src.orders: live_items}}}]}\n"));
+        if (viewed.equals("other")) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
     @Test
     void repeatedRenameIsLocatedBeforeAnEarlierRuleCanBeDiscarded() {
         for (boolean inline : List.of(true, false)) {

@@ -998,6 +998,8 @@ public final class ApplyService {
         var names = new LinkedHashMap<String, Optional<Set<String>>>();
         return PipelineDraftCompiler.resolveRetainedKeys(draft, pipeline,
                 reads.previous() instanceof PipelineResource previous ? previous : null,
+                id -> reads.inventory().resources().stream().filter(resource -> resource instanceof SourceResource
+                        && resource.id().equals(id)).map(SourceResource.class::cast).findFirst().orElse(null),
                 id -> names.computeIfAbsent(id, key -> {
                     for (var resource : reads.inventory().resources()) {
                         if (!(resource instanceof SourceResource source) || !source.id().equals(key)) continue;

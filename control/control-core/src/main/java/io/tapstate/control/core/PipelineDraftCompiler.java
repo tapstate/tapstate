@@ -18,6 +18,8 @@ import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.RollupField;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRename;
@@ -1575,9 +1577,54 @@ public final class PipelineDraftCompiler {
     /** A routed source that declares a physical table literally or can discover it through a pattern. */
     public record ModelQualificationSource(SourceRef source, boolean confirmed) {}
 
+    /** Physical spellings can be reserved outside a scoped model's executable inputs. */
+    public record PhysicalReservations(Set<String> known, Set<String> sources,
+            Map<String, List<ModelQualificationSource>> candidates) {
+        private static final PhysicalReservations NONE = new PhysicalReservations(Set.of(), Set.of(), Map.of());
+
+        public Set<String> resolve(java.util.function.Function<String, SourceResource> lookup,
+                java.util.function.BiPredicate<SourceRef, String> exposed) {
+            var physical = new LinkedHashSet<>(known);
+            for (String id : sources) {
+                SourceResource source = lookup.apply(id);
+                if (source == null || source.tables() == null) continue;
+                for (var selector : source.tables()) {
+                    if (selector instanceof TableRef.Literal literal && literal.name().contains(".")) physical.add(literal.name());
+                    if (selector instanceof TableRef.Spec spec && spec.name().contains(".")) physical.add(spec.name());
+                }
+            }
+            candidates.forEach((name, potential) -> {
+                if (!physical.contains(name) && potential.stream().anyMatch(candidate ->
+                        candidate.confirmed() || exposed.test(candidate.source(), name))) physical.add(name);
+            });
+            return physical;
+        }
+    }
+
+    private static PhysicalReservations physicalReservations(GraphInputs graph, Map<String, Step.Inline> steps,
+            RenameSpec rename) {
+        if (rename == null || rename.map() == null || rename.map().keySet().stream().noneMatch(key -> key.contains(".")))
+            return PhysicalReservations.NONE;
+        var known = graphPhysicalTables(graph, steps);
+        var candidates = new LinkedHashMap<String, List<ModelQualificationSource>>();
+        for (String name : rename.map().keySet()) {
+            if (name.contains(".") && !known.contains(name)) {
+                candidates.put(name, graphFactSources(name, graph.nodes(), graph.inputs(), graph.bindings(), steps));
+            }
+        }
+        var ids = graph.bindings().values().stream().map(SourceRef::id).collect(java.util.stream.Collectors.toSet());
+        return new PhysicalReservations(Set.copyOf(known), Set.copyOf(ids), Map.copyOf(candidates));
+    }
+
     /** A selected node's logical output references and optional destination table mapping. */
     public record ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer,
-            Set<String> qualifiedTables, Map<String, List<ModelQualificationSource>> qualificationSources) {
+            Set<String> qualifiedTables, Map<String, List<ModelQualificationSource>> qualificationSources,
+            PhysicalReservations reservations) {
+        public ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer,
+                Set<String> qualifiedTables, Map<String, List<ModelQualificationSource>> qualificationSources) {
+            this(pipeline, outputs, rename, producer, qualifiedTables, qualificationSources, PhysicalReservations.NONE);
+        }
+
         public ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename) {
             this(pipeline, outputs, rename, false);
         }
@@ -1634,7 +1681,8 @@ public final class PipelineDraftCompiler {
                 List.copyOf(steps.values()), null, null, null, Map.of());
         return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename,
                 !FIELD_SOURCE.equals(selected.type()) && !NODE_TYPE_TARGET.equals(selected.type()),
-                qualifiedModelTables(graph, steps), modelQualificationSources(graph, steps));
+                qualifiedModelTables(graph, steps), modelQualificationSources(graph, steps),
+                physicalReservations(graph, steps, rename));
     }
 
     private static FromRef modelJoinFact(FromClause.Aliases aliases, String sql) {
@@ -1888,22 +1936,30 @@ public final class PipelineDraftCompiler {
 
     /** Narrow only draft-retained keys. Explicit unknown overrides must still reach writer validation. */
     static PipelineResource resolveRetainedKeys(PipelineDraft draft, PipelineResource candidate,
-            PipelineResource previous, java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
+            PipelineResource previous, java.util.function.Function<String, SourceResource> declarations,
+            java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
         if (draft == null || draft.mode() != PipelineDraft.Mode.DAG
                 || !(candidate.serve() instanceof ServeBlock.Inline serve)
-                || serve.sync() == null || serve.sync().size() != 1
-                || serve.sync().getFirst().matchFieldsByTable() == null
-                || candidate.transforms() == null || candidate.transforms().isEmpty()) return candidate;
+                || serve.sync() == null || serve.sync().size() != 1) return candidate;
         var target = draft.graph().nodes().stream().filter(node -> NODE_TYPE_TARGET.equals(node.type()))
                 .findFirst().orElse(null);
         if (target == null || !(target.metadata().get("retainedTableNames") instanceof List<?> retained)
-                || retained.isEmpty() || !target.config().containsKey("rename")) return candidate;
-        var steps = new LinkedHashMap<String, Step.Inline>();
-        for (var step : candidate.transforms()) if (step instanceof Step.Inline inline) steps.put(step.id(), inline);
-        if (steps.values().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return candidate;
+                || retained.isEmpty() || !target.config().containsKey("rename")
+                || PipelineRepresentation.targetOption(target.config(), "matchFieldsByTable", "match_fields_by_table") == null)
+            return candidate;
         var graph = graphInputs(draft, true, previous);
+        var steps = new LinkedHashMap<String, Step.Inline>();
+        if (candidate.transforms() != null) for (var step : candidate.transforms()) {
+            if (step instanceof Step.Inline inline) {
+                String node = graph.stepNodes().get(step.id());
+                if (node != null) steps.put(node, inline);
+            }
+        }
+        var sync = serve.sync().getFirst();
+        var reservations = physicalReservations(graph, steps, sync.rename());
+        boolean resolved = reservations != PhysicalReservations.NONE;
+        if (!resolved && steps.values().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return candidate;
         var outputs = graphOutputTables(target, graph, steps);
-        boolean resolved = false;
         for (var alternate : List.copyOf(outputs)) {
             if (!alternate.alternative()) continue;
             String table = alternate.name().substring(alternate.binding().length() + 1);
@@ -1925,9 +1981,10 @@ public final class PipelineDraftCompiler {
             resolved = true;
         }
         if (!resolved) return candidate;
-        var sync = serve.sync().getFirst();
+        var physical = reservations.resolve(declarations,
+                (ref, name) -> discovered.apply(ref.id()).map(names -> names.contains(name)).orElse(false));
         var active = selectedOutputs(outputNames(outputs), graphTargetMappings(target).keySet(), retained);
-        var detached = detachedTargets(retained, active, sync.rename(), outputs, graphPhysicalTables(graph, steps));
+        var detached = detachedTargets(retained, active, sync.rename(), outputs, physical);
         var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), sync.rename(), target.config(), detached);
         var narrowed = new ServeBlock.Inline(serve.id(), serve.from(), List.of(selected), serve.query(), serve.push());
         return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(), candidate.transforms(),

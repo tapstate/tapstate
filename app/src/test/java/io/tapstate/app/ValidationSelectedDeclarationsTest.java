@@ -29,6 +29,44 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 
 class ValidationSelectedDeclarationsTest {
+    @Test void physicalChoicesRejectDifferentAliasDestinationsInEitherOrder() {
+        for (String from : List.of("[left.orders, right.orders]", "[right.orders, left.orders]")) {
+            for (String east : List.of("east_orders", "west_orders")) {
+                var original = inputs("serve: {from: input.orders, sync: [{id: out, source: target}]}", false);
+                var canonical = new TreeMap<>(original.canonicalResources());
+                canonical.put("flow", """
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: flow
+                        source: [{id: input, as: left}, {id: input, as: right}]
+                        serve: {from: %s, sync: [{id: out, source: target,
+                          rename: {map: {left.orders: west_orders, right.orders: %s}}}]}
+                        """.formatted(from, east));
+                var hashes = new TreeMap<String, String>();
+                canonical.forEach((id, body) -> hashes.put(id, CanonicalHash.of(new DslParser().parse(body))));
+                var input = new ValidationTaskStore.DeclarationInputs(original.selection(), 5, hashes, canonical, original.parentGeneration());
+                var choice = List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "input", "orders"));
+                if (east.equals("east_orders")) {
+                    assertThatThrownBy(() -> ValidationSelectedDeclarations.preflight(input, choice))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                            assertThat(failure.args()).containsEntry("field", "rename");
+                            assertThat(failure.args().toString()).doesNotContain("source-secret");
+                        });
+                    var saved = new ValidationTaskSpec.Mapping("mapping", ValidationTaskSpec.OutputKind.SYNC, "out",
+                            new ValidationTaskSpec.Table("input", "input", "source_db", "source_schema", "orders", null, null),
+                            new ValidationTaskSpec.Table("out", "target", "target_db", null, "west_orders", null, null), null);
+                    assertThatThrownBy(() -> ValidationDirectMappings.declare(savedQualification(input, saved)))
+                            .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                                assertThat(failure.args()).containsEntry("field", "rename");
+                            });
+                } else assertThat(ValidationSelectedDeclarations.preflight(input, choice).mappings()).singleElement()
+                        .satisfies(mapping -> assertThat(mapping.mapping().target().table()).isEqualTo("west_orders"));
+            }
+        }
+    }
+
     @Test void siblingDottedNameReachesPreflightAndSavedMappingChecks() {
         var original = inputs("serve: {from: input.orders, sync: [{id: out, source: target}]}", false);
         var canonical = new TreeMap<>(original.canonicalResources());
@@ -61,10 +99,10 @@ class ValidationSelectedDeclarationsTest {
     }
 
     @Test void dynamicSiblingQualificationRefusesOnlyDifferentDestinations() {
-        for (String selector : List.of("'/ord.*/'", "orders", "order_history")) {
+        for (String selector : List.of("'/ord.*/'", "missing", "orders", "order_history")) {
             var original = qualificationInputs(selector, "{replace: {from: right.orders, to: summary}}");
             var choice = List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "right", "orders"));
-            if (selector.startsWith("'")) {
+            if (selector.startsWith("'") || selector.equals("missing")) {
                 assertThatThrownBy(() -> ValidationSelectedDeclarations.preflight(original, choice))
                         .isInstanceOfSatisfying(TapstateException.class, failure -> {
                             assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
@@ -103,6 +141,21 @@ class ValidationSelectedDeclarationsTest {
                 .singleElement().satisfies(mapping -> assertThat(mapping.target().table()).isEqualTo("archive"));
     }
 
+    @Test void wrongKindSiblingCannotAuthorizeAComparisonAddress() {
+        var original = qualificationInputs("orders", "{replace: {from: right.orders, to: summary}}");
+        var canonical = new TreeMap<>(original.canonicalResources());
+        canonical.put("left", "version: tapstate/v1\nkind: view\nid: left\nprimary_key: id\n");
+        var hashes = new TreeMap<String, String>();
+        canonical.forEach((id, body) -> hashes.put(id, CanonicalHash.of(new DslParser().parse(body))));
+        var input = new ValidationTaskStore.DeclarationInputs(original.selection(), 5, hashes, canonical, original.parentGeneration());
+        assertThatThrownBy(() -> ValidationSelectedDeclarations.preflight(input,
+                List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "right", "orders"))))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.MISSING_REFERENCE);
+                    assertThat(failure.args()).containsEntry("ref", "left");
+                });
+    }
+
     private static ValidationSavedDeclarations savedQualification(ValidationTaskStore.DeclarationInputs original, ValidationTaskSpec.Mapping mapping) {
         var comparison = new ValidationTaskSpec("flow", original.dependencyHashes(), 1, ValidationTaskCompiler.RULES_VERSION, List.of(mapping));
         var task = new ValidationReportAdmission.Task("cluster", "flow", "task", UUID.randomUUID());
@@ -130,6 +183,7 @@ class ValidationSelectedDeclarationsTest {
                 view: {id: sibling, from: left, primary_key: id}
                 serve: {from: joined, sync: [{id: out, source: target, rename: %s}]}
                 """.formatted(rename));
+        if (leftTables.equals("missing")) canonical.remove("left");
         var hashes = new TreeMap<String, String>();
         canonical.forEach((id, body) -> hashes.put(id, CanonicalHash.of(new DslParser().parse(body))));
         return new ValidationTaskStore.DeclarationInputs(original.selection(), 5, hashes, canonical, original.parentGeneration());

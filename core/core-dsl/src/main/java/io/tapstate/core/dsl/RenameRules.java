@@ -176,6 +176,9 @@ public final class RenameRules {
                     continue; // Only discovery can decide if this binding-specific exception applies.
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
                 String target = TableRename.apply(key, element.rename());
+                if (!key.equals(input.table()) && !java.util.Objects.equals(target, TableRename.apply(input.table(), element.rename()))
+                        && possiblePhysicalReservation(key, pipeline, byId)) continue;
+
                 if (input.qualificationUnknown()) {
                     String qualified = TableRename.destination(input.source() + "." + input.physical(),
                             input.source(), element.rename(), physical);
@@ -192,6 +195,19 @@ public final class RenameRules {
                 claim(target, input.table(), element, i, claimed);
             }
         }
+    }
+
+    private static boolean possiblePhysicalReservation(String name, PipelineResource pipeline, Map<String, Resource> byId) {
+        var candidates = new LinkedHashMap<String, Set<String>>();
+        for (var reference : pipeline.sources()) {
+            if (!(byId.get(reference.id()) instanceof SourceResource source)) continue;
+            if (source.tables() == null || source.tables().isEmpty()
+                    || source.tables().stream().anyMatch(selector -> maySelect(selector, name)))
+                candidates.put(reference.binding(), Set.of(name));
+        }
+        if (candidates.isEmpty()) return false;
+        return PipelinePhysicalTables.selectedTables(pipeline, candidates).entrySet().stream()
+                .anyMatch(entry -> candidates.containsKey(entry.getKey()) && entry.getValue().contains(name));
     }
 
     private static String aggregateOwner(Step step, Set<String> bindings, Set<Upstream> declared,

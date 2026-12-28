@@ -786,12 +786,12 @@ class DraftModelPlannerTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"order_history", "orders"})
-    void joinModelsUseDiscoveredSiblingsInsteadOfPossiblePatternMatches(String sibling) {
+    @org.junit.jupiter.params.provider.CsvSource({"orders,false", "order_history,false", "orders,true", "order_history,true"})
+    void joinModelsUseDiscoveredSiblingsInsteadOfPossiblePatternMatches(String sibling, boolean restrictSource) {
         var store = new InMemoryStorePort();
-        seed(store, "left", sibling);
+        seed(store, "left", restrictSource ? new String[] {"order_history", "orders"} : new String[] {sibling});
         store.artifacts().save(new SourceResource("left", null, "mysql", Map.of("host", "test"), SourceMode.CDC,
-                List.of(TableRef.regex("ord.*")), null, null));
+                List.of(restrictSource ? TableRef.literal(sibling) : TableRef.regex("ord.*")), null, null));
         seed(store, "right", "orders", "customers");
         var expected = sibling.equals("orders") ? "summary" : "orders";
         var graph = new PipelineDraft.Graph(List.of(
@@ -820,6 +820,35 @@ class DraftModelPlannerTest {
             assertThat(new StoreBackedDagSource(store).writeTargets(compiled)).filteredOn(target ->
                     target.kind() == io.tapstate.control.core.PipelineWriteTargets.WriteTarget.Kind.SYNC)
                     .extracting(io.tapstate.control.core.PipelineWriteTargets.WriteTarget::table).containsExactly(expected);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"src.orders", "other_table"})
+    void scopedTargetsHonorDottedNamesReservedByASeparateView(String sibling) {
+        var store = new InMemoryStorePort();
+        seed(store, "src", "orders");
+        seed(store, "other", sibling);
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "src", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("o", "source", "other", sibling, Map.of(), Map.of()),
+                new PipelineDraft.Node("v", "view", null, null, Map.of("primaryKey", "id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of(
+                        "rename", Map.of("prefix", "live_"), "tableMappings", List.of(
+                                Map.of("sourceTable", "src.orders", "targetTable", "archive"))), Map.of())),
+                List.of(new PipelineDraft.Edge("o-v", "o", "v"), new PipelineDraft.Edge("s-t", "s", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        for (long revision : List.of(1L, 2L)) {
+            var draft = new PipelineDraft("flow", 1, revision, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                    Instant.EPOCH, Instant.EPOCH, "author");
+            var expected = sibling.equals("src.orders") ? "live_orders" : "archive";
+            assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
+                assertThat(plan.diagnostic()).isNull();
+                assertThat(plan.output().table()).isEqualTo(expected);
+            });
+            var pipeline = new io.tapstate.control.core.PipelineDraftCompiler().compile(draft);
+            assertThat(new StoreBackedDagSource(store).writeTargets(pipeline)).anySatisfy(output ->
+                    assertThat(output.table()).isEqualTo(expected));
         }
     }
 

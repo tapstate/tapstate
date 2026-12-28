@@ -999,6 +999,12 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, DraftModelInputs.Materialized> assemblyBase,
             DraftAssemblyRows<NodeModelDerivation.StreamOutput> assemblyRows) {}
 
+    private static boolean exposedTable(DraftModelInputs inputs, io.tapstate.core.model.SourceRef ref, String table) {
+        return inputs.get(ref.id()).orElse(null) instanceof SourceResource source
+                && SourceTableSelection.selectsTableName(source, table)
+                && inputs.table(ref.binding(), ref.id(), table) != null;
+    }
+
     private static Set<String> discoveredQualifications(ModelBranch branch, DraftModelInputs inputs) {
         if (branch.qualificationSources().isEmpty()) return branch.qualifiedTables();
         var qualified = new LinkedHashSet<>(branch.qualifiedTables());
@@ -1009,7 +1015,7 @@ final class StoreBackedDagSource implements DagSource {
             Set<String> bindings = new HashSet<>();
             for (var candidate : candidates) {
                 var ref = candidate.source();
-                if (candidate.confirmed() || inputs.table(ref.binding(), ref.id(), table) != null) {
+                if (candidate.confirmed() || exposedTable(inputs, ref, table)) {
                     bindings.add(ref.binding());
                     if (bindings.size() > 1) {
                         qualified.add(table);
@@ -1032,6 +1038,9 @@ final class StoreBackedDagSource implements DagSource {
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
         var landedBy = new LinkedHashMap<String, List<String>>();
         streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams, landedBy));
+        graph.declaredDotted.addAll(branch.reservations().resolve(
+                id -> inputs.get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElse(null),
+                (ref, name) -> exposedTable(inputs, ref, name)));
         var owners = sourceIdByTable(pipeline, graph.vertices, graph.assemblies);
         var sources = capturedSources(graph.vertices, ignored -> null);
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, Set.copyOf(pipeline.sourceBindings()));

@@ -114,12 +114,12 @@ public final class ValidationDeclarations {
             var possible = new LinkedHashMap<String, Set<String>>();
             for (var ref : inspector.pipeline.sources()) {
                 if (!upstreamSourceIds.contains(ref.id()) && joins.isEmpty() && !legacyMappings) continue;
-                if (!(inspector.snapshot.get(ref.id()) instanceof SourceResource)) continue;
-                var source = inspector.read(ref.id(), SourceResource.class, "source");
+                var resource = inspector.snapshot.get(ref.id());
+                var source = resource == null ? null : inspector.read(ref.id(), SourceResource.class, "source");
                 inspector.charge(256L + 4L * ref.binding().length());
                 var known = new LinkedHashSet<String>();
                 var potential = new LinkedHashSet<String>();
-                if (source.tables() == null) {
+                if (source == null || source.tables() == null) {
                     for (String name : candidates) {
                         inspector.touch();
                         potential.add(name);
@@ -221,7 +221,10 @@ public final class ValidationDeclarations {
             var destinations = new LinkedHashSet<String>();
             for (var route : routes) {
                 if (route.table() == null || !destinations.add(destination(route, route.table()))) return this;
-                if (route.source().equals(source) && route.table().equals(table)) selected = route;
+                if (route.source().equals(source) && route.table().equals(table)) {
+                    if (selected != null) return this;
+                    selected = route;
+                }
             }
             return selected == null ? this : new Inspection(this, selected);
         }
@@ -234,11 +237,16 @@ public final class ValidationDeclarations {
         }
 
         public String destination(String source, String table, String published) {
+            String target = null;
             for (Route route : routes) {
-                if (route.source().equals(source) && (route.table() == null || route.table().equals(table)))
-                    return destination(route, published);
+                if (!route.source().equals(source) || route.table() != null && !route.table().equals(table)) continue;
+                String candidate = destination(route, published);
+                if (target != null && !target.equals(candidate))
+                    throw new TapstateException(ValidationError.RULE_UNSUPPORTED,
+                            Map.of("node", output.id(), "field", "rename", "rule", "validation.destination-binding-ambiguous"), null);
+                target = candidate;
             }
-            return TableRename.apply(published, sync.rename());
+            return target == null ? TableRename.apply(published, sync.rename()) : target;
         }
 
         /** Refuse only when pending discovery can change the comparison address. */
