@@ -20,6 +20,7 @@ import io.tapstate.spi.store.SourceTable;
 import io.tapstate.spi.store.SourceModelComparison;
 import io.tapstate.spi.store.SrsModelKey;
 import io.tapstate.spi.store.SrsModelStore;
+import io.tapstate.spi.store.SrsPublishedModels;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
 import org.bson.Document;
@@ -35,7 +36,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /** Actual structural models are immutable and published under their original cache and capture context. */
-public final class MongoSrsModelStore implements SrsModelStore {
+public final class MongoSrsModelStore implements SrsModelStore, SrsPublishedModels.Provider, SrsPublishedModels.Selection {
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private static final int MAX_INITIAL_PUBLICATION_BATCH = 4;
@@ -156,33 +157,6 @@ public final class MongoSrsModelStore implements SrsModelStore {
             String observedToken = deleted == 0 ? MongoSrsConsumerStore.reclaimToken(chain, protectedKeys) : null;
             return new ReclaimResult(deleted, observedToken);
     }
-    private long retainedModelBytes(ClientSession session, String chain) {
-        long bytes = 0;
-        try (var rows = SystemCollections.SRS_MODELS.on(database).find(session, new Document("_id.chain", chain)
-                .append("cacheIncarnation", scope.cacheIncarnation())).batchSize(64).iterator()) {
-            while (rows.hasNext()) {
-                requireActive.run();
-                bytes += modelBytes(rows.next());
-                if (bytes > RETAINED_MODEL_BUDGET_BYTES) break;
-            }
-        }
-        return bytes;
-    }
-
-    private static int modelBytes(Document row) {
-        return row.toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-    }
-
-    private void requireBudget(ClientSession session, SrsModel proposed, Document captured, Map<String, Long> batchBytes) {
-        String chain = proposed.key().miningChainId();
-        long retained = batchBytes == null ? retainedModelBytes(session, chain)
-                : batchBytes.computeIfAbsent(chain, ignored -> retainedModelBytes(session, chain));
-        long next = retained + modelBytes(captured);
-        if (next > RETAINED_MODEL_BUDGET_BYTES) throw new TapstateException(IoError.SRS_MODEL_CAPACITY,
-                Map.of("chain", chain, "bytes", RETAINED_MODEL_BUDGET_BYTES), null);
-        if (batchBytes != null) batchBytes.put(chain, next);
-    }
-
     @Override public SrsModel publishInitial(SrsModelKey key, String ring, SourceTable actual, WorkloadClaimFence fence) {
         return publishObservedInitial(key, ring, actual, fence, SourceModelComparison.DECLARED_STRUCTURE);
     }
@@ -216,14 +190,23 @@ public final class MongoSrsModelStore implements SrsModelStore {
     }
 
     @Override public Map<SrsModelKey, SrsModel> requireAll(Set<SrsModelKey> keys) {
+        return baselineSelection(keys, Function.identity());
+    }
+
+    @Override public <T> Map<SrsModelKey, T> baselineSelection(Set<SrsModelKey> keys, Function<SrsModel, T> project) {
         var selected = Set.copyOf(keys);
         selected.forEach(this::requireScope);
         if (selected.isEmpty()) return Map.of();
-        if (selected.size() > 64) return SrsModelStore.super.requireAll(selected);
+        if (selected.size() > 64) {
+            var result = new java.util.LinkedHashMap<SrsModelKey, T>();
+            for (var key : selected) result.put(key, project.apply(require(key)));
+            return Map.copyOf(result);
+        }
         return transaction(session -> {
             var facts = new MongoSrsReadFacts(session, database, scope, false);
-            var result = new java.util.LinkedHashMap<SrsModelKey, SrsModel>();
-            for (var key : selected) result.put(key, loadInSession(session, key, facts).orElseThrow(() -> unavailable(key)));
+            var result = new java.util.LinkedHashMap<SrsModelKey, T>();
+            for (var key : selected)
+                result.put(key, project.apply(loadInSession(session, key, facts).orElseThrow(() -> unavailable(key))));
             return Map.copyOf(result);
         });
     }
@@ -249,12 +232,11 @@ public final class MongoSrsModelStore implements SrsModelStore {
                     initialProposal(session, key, observation.ring(), observation.table(), comparison, facts)));
             return Map.copyOf(result);
         });
-        // Proposals are fixed; every retry earns a fresh write proof and capacity budget.
+        // Proposals are fixed; every retry earns a fresh write proof.
         return changingTheModels(() -> transaction(session -> {
             requireBusiness(session);
             var result = new java.util.LinkedHashMap<SrsModelKey, SrsModel>();
-            var batchBytes = new HashMap<String, Long>();
-            proposals.forEach((key, proposal) -> result.put(key, publishInSession(session, proposal, fence, batchBytes)));
+            proposals.forEach((key, proposal) -> result.put(key, publishInSession(session, proposal, fence, true)));
             return Map.copyOf(result);
         }));
     }
@@ -279,9 +261,9 @@ public final class MongoSrsModelStore implements SrsModelStore {
         try { return change.get(); } finally { lease.drop(); }
     }
     SrsModel publishInSession(ClientSession session, SrsModel model, WorkloadClaimFence fence) {
-        return publishInSession(session, model, fence, null);
+        return publishInSession(session, model, fence, false);
     }
-    private SrsModel publishInSession(ClientSession session, SrsModel model, WorkloadClaimFence fence, Map<String, Long> batchBytes) {
+    private SrsModel publishInSession(ClientSession session, SrsModel model, WorkloadClaimFence fence, boolean businessProven) {
         lease.drop();
         if (!session.hasActiveTransaction()) throw new IllegalStateException("model publication requires its original CACHE transaction");
         Objects.requireNonNull(model, "model"); Objects.requireNonNull(fence, "captureFence");
@@ -289,7 +271,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         if (fence.key().type() != WorkloadClaimType.CAPTURE || !scope.clusterId().equals(fence.key().clusterId())) throw claimFenced();
         Document captured = document(model);
         if (!decode(captured).equals(model)) throw unavailable(model.key());
-        if (batchBytes == null) requireBusiness(session);
+        if (!businessProven) requireBusiness(session);
         else requireActive.run();
         Document chain = requireChain(session, model.key());
         MongoSrsChainStore.requireCaptureRunning(chain);
@@ -332,7 +314,6 @@ public final class MongoSrsModelStore implements SrsModelStore {
             contexts.insert(session, initial);
             contexts.setHead(session, chain, initial);
         }
-        requireBudget(session, model, captured, batchBytes);
         models.insertOne(session, captured);
         return model;
     }
@@ -470,6 +451,11 @@ public final class MongoSrsModelStore implements SrsModelStore {
     }
 
     @Override public Optional<Map<String, SrsModel>> publishedForNewSnapshot(String chainId, Map<String, String> tableRings) {
+        return snapshotSelection(chainId, tableRings, Function.identity());
+    }
+
+    @Override public <T> Optional<Map<String, T>> snapshotSelection(String chainId, Map<String, String> tableRings,
+            Function<SrsModel, T> select) {
         if (chainId == null || chainId.isBlank()) throw new IllegalArgumentException("blank mining chain");
         var selected = snapshotRings(tableRings);
         return transaction(session -> {
@@ -481,13 +467,13 @@ public final class MongoSrsModelStore implements SrsModelStore {
             }
             return publishedForNewSnapshot(session, chain, selected,
                     MongoSrsChainStore.decode(chain, scope, contexts).checkpoint(),
-                    new MongoSrsReadFacts(session, database, scope, chain, true));
+                    new MongoSrsReadFacts(session, database, scope, chain, true), select);
         });
     }
 
-    Optional<Map<String, SrsModel>> startupModels(ClientSession session, Document chain, Map<String, String> tableRings,
-            SrsCaptureCheckpoint checkpoint, MongoSrsReadFacts facts) {
-        return publishedForNewSnapshot(session, chain, snapshotRings(tableRings), checkpoint, facts);
+    <T> Optional<Map<String, T>> startupModels(ClientSession session, Document chain, Map<String, String> tableRings,
+            SrsCaptureCheckpoint checkpoint, MongoSrsReadFacts facts, Function<SrsModel, T> select) {
+        return publishedForNewSnapshot(session, chain, snapshotRings(tableRings), checkpoint, facts, select);
     }
 
     private static Map<String, String> snapshotRings(Map<String, String> tableRings) {
@@ -497,11 +483,11 @@ public final class MongoSrsModelStore implements SrsModelStore {
         return selected;
     }
 
-    private Optional<Map<String, SrsModel>> publishedForNewSnapshot(ClientSession session, Document chain,
-            Map<String, String> selected, SrsCaptureCheckpoint checkpoint, MongoSrsReadFacts facts) {
+    private <T> Optional<Map<String, T>> publishedForNewSnapshot(ClientSession session, Document chain,
+            Map<String, String> selected, SrsCaptureCheckpoint checkpoint, MongoSrsReadFacts facts, Function<SrsModel, T> select) {
         String chainId = chain.getString("_id");
         prefetchSnapshotHeads(session, chain, selected, facts);
-        var result = new java.util.TreeMap<String, SrsModel>();
+        var result = new java.util.TreeMap<String, T>();
         for (var entry : new java.util.TreeMap<>(selected).entrySet()) {
             String table = entry.getKey(); String ring = entry.getValue();
             Document anchor = contexts.head(chain, table);
@@ -529,13 +515,13 @@ public final class MongoSrsModelStore implements SrsModelStore {
             if (!ring.equals(control.ring()) || control.nextId() != null) throw unavailable(control.key());
             SrsModel model = requirePublishedHead(session, control, facts);
             requireSnapshotBounds(session, model, facts);
-            result.put(table, model);
+            result.put(table, select.apply(model));
         }
         return result.size() == selected.size() ? Optional.of(Map.copyOf(result)) : Optional.empty();
     }
 
     private void prefetchSnapshotHeads(ClientSession session, Document chain, Map<String, String> selected, MongoSrsReadFacts facts) {
-        if (selected.size() < 2 || selected.size() > 64) return;
+        if (selected.size() < 2 || selected.size() > 8) return;
         var ids = new java.util.ArrayList<Document>();
         for (String table : selected.keySet()) {
             var head = contexts.head(chain, table);
@@ -669,6 +655,8 @@ public final class MongoSrsModelStore implements SrsModelStore {
 
     private Optional<Map<SrsModelKey, ModelReference>> loadCurrentReferences(ClientSession session, Document chain,
             Set<SrsModelKey> keys, MongoSrsReadFacts facts, Map<String, SrsLogBounds> collectedBounds) {
+        // Wider proofs walk individual references in the same snapshot.
+        if (keys.size() > 64) return Optional.empty();
         for (var key : keys) {
             requireScope(key); requireChain(chain, key);
             var head = contexts.head(chain, key.table());
@@ -679,10 +667,9 @@ public final class MongoSrsModelStore implements SrsModelStore {
         if (collectedBounds != null && batched == null) return Optional.empty();
         Map<SrsModelKey, SrsModel> selected;
         if (batched == null) {
-            try (var rows = SystemCollections.SRS_MODELS.on(database).find(session, new Document("_id", new Document("$in", ids)))
-                    .batchSize(64).iterator()) {
-                selected = referenceModels(rows, keys, facts);
-            }
+            var rows = MongoSrsReadFacts.modelBatch(session, database, ids, requireActive);
+            if (rows.isEmpty()) return Optional.empty();
+            selected = referenceModels(rows.orElseThrow().iterator(), keys, facts);
         } else {
             selected = referenceModels(batched.models().iterator(), keys, facts);
         }
@@ -1097,20 +1084,45 @@ public final class MongoSrsModelStore implements SrsModelStore {
         if (facts == null) requireBusiness(session);
         else facts.requireBusiness(session, scope, () -> requireBusiness(session));
     }
-    private Document document(SrsModel model) {
+    @Override public SrsPublishedModels openPublishedModels() {
+        return new MongoSrsModelCache();
+    }
+
+    static Document document(SrsModel model) {
         Document table = MongoSchemaStore.tableDocument(model.table());
         Document row = new Document("_id", key(model.key())).append("formatVersion", 1).append("cacheIncarnation", model.key().cacheIncarnation())
                 .append("ringName", model.ringName()).append("ddlSequence", model.ddlSequence()).append("schema", table);
         return row.append("contentHash", CanonicalHash.ofText(row.toJson()));
     }
     SrsModel decode(Document row) {
+        var key = checkedKey(row);
+        requireScope(key);
+        var cached = row.get("contentHash") instanceof String hash ? MongoSrsModelCache.lookup(hash) : null;
+        var model = decodeBody(row, cached, key);
+        if (cached == null) MongoSrsModelCache.refill(row.getString("contentHash"), model);
+        return model;
+    }
+
+    private static SrsModelKey checkedKey(Document row) {
+        if (!row.keySet().equals(Set.of("_id", "formatVersion", "cacheIncarnation", "ringName", "ddlSequence", "schema", "contentHash"))
+                || !Integer.valueOf(1).equals(row.get("formatVersion")) || !(row.get("ddlSequence") instanceof Long)
+                || !(row.get("_id") instanceof Document id)) throw unreadable();
+        return readKey(id);
+    }
+
+    static SrsModel decodeBody(Document row, SrsModel cached) {
+        return decodeBody(row, cached, checkedKey(row));
+    }
+
+    private static SrsModel decodeBody(Document row, SrsModel cached, SrsModelKey key) {
         try {
-            if (!row.keySet().equals(Set.of("_id", "formatVersion", "cacheIncarnation", "ringName", "ddlSequence", "schema", "contentHash"))
-                    || !Integer.valueOf(1).equals(row.get("formatVersion")) || !(row.get("ddlSequence") instanceof Long sequence)) throw unreadable();
-            SrsModelKey key = readKey(row.get("_id", Document.class));
-            requireScope(key);
+            long sequence = row.getLong("ddlSequence");
             Document table = row.get("schema", Document.class);
-            var model = new SrsModel(key, row.getString("ringName"), MongoSchemaStore.toTable(table, "srs-model"), sequence);
+            var model = cached == null
+                    ? new SrsModel(key, row.getString("ringName"), MongoSchemaStore.toTable(table, "srs-model"), sequence)
+                    : cached;
+            if (!key.equals(model.key()) || !model.ringName().equals(row.get("ringName")) || sequence != model.ddlSequence())
+                throw unreadable();
             Document payload = new Document(row); payload.remove("contentHash");
             if (!key.cacheIncarnation().equals(row.get("cacheIncarnation")) || !table.equals(MongoSchemaStore.tableDocument(model.table()))
                     || !CanonicalHash.ofText(payload.toJson()).equals(row.get("contentHash"))) throw unreadable();
