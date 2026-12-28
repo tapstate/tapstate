@@ -401,6 +401,8 @@ with TemporaryDirectory() as tmp:
             (json.dumps({k: v for k, v in plan_data.items() if k != 'cohort_hash'}), invalid),
             (payload(shards=assignments(scoped + [method])), invalid),
             (payload(shards=assignments(scoped + scoped[:1])), invalid),
+            (payload(shards=assignments([dict(scoped[0], method=None), scoped[1]])), invalid),
+            (payload(shards=assignments([dict(scoped[0], example=None), scoped[1]])), invalid),
             (payload(expected=scoped * 2, shards=assignments(scoped * 2)), invalid),
             (payload(shards=[dict(id='one', tests=[test]) for test in scoped]), invalid),
             (payload(shards=[dict(id='one', tests=scoped), dict(id='two', tests=[])]), invalid),
@@ -468,6 +470,7 @@ with TemporaryDirectory() as tmp:
     for fields, mode, accepted in (
         ({}, 'upstream', True),
         ({'nightly_lane': None, 'connector_input_mode': 'upstream'}, 'upstream', True),
+        (dict(expected=[dict(selectors[0], method=None, example=None), selectors[1]]), 'upstream', True),
         ({'nightly_lane': False}, 'upstream', False),
         ({'connector_input_mode': None}, 'upstream', False),
         ({'connector_input_mode': False}, 'upstream', False),

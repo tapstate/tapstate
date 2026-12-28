@@ -539,22 +539,25 @@ jobs:
               def invalid: error("Invalid connector shard plan");
               def populated: type == "array" and length > 0;
               def distinct: length == (unique | length);
-              def identity:
+              def optional_field($name; $legacy):
+                if has($name) then (.[$name] | field or ($legacy and . == null)) else true end;
+              def identity($legacy):
                 if type == "object" and (.module | field) and (.class | field)
-                   and (.example == null or (.example | field)) and (.method == null or (.method | field))
+                   and optional_field("example"; $legacy) and optional_field("method"; $legacy)
                 then [.module, .kind, .class, .example, .method] else invalid end;
               # Only legacy unscoped selector lists lack assignment metadata.
               def legacy: $lane == "" and (has("shards") or has("schema") or has("selection") or has("cohort_hash") | not);
               def consistent:
-                (.expected | map(identity)) as $expected |
+                legacy as $legacy |
+                (.expected | map(identity($legacy))) as $expected |
                 ($expected | distinct) and
-                (if legacy
+                (if $legacy
                  then true
                  else (.shards | populated) and all(.shards[];
                         type == "object" and (.id | field) and (.tests | populated))
                    and (.shards | map(.id) | distinct)
                    and all(.expected[]; .kind | field)
-                   and ($expected | sort) == ([.shards[].tests[] | identity] | sort)
+                   and ($expected | sort) == ([.shards[].tests[] | identity(false)] | sort)
                  end);
               if length != 1 or (.[0] | type) != "object" then invalid else .[0] end |
               (if has("connector_input_mode") then .connector_input_mode else "upstream" end) as $plan_mode |
