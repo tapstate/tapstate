@@ -965,6 +965,40 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void directAndJoinedFactHaveSeparateHealthAndLag() {
+        var store = sources();
+        var parser = new DslParser();
+        for (String id : List.of("left", "right")) {
+            store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
+                    + "\nconnector: mongodb\ntables: [orders]\n"));
+        }
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [left, right]
+                transforms:
+                  - id: shaped
+                    type: join
+                    from: {o: right.orders, c: left.orders}
+                    engine: builtin
+                    sql: SELECT o.id FROM o LEFT JOIN c ON o.id = c.id
+                serve:
+                  from: [right.orders, shaped]
+                  sync: [{id: sink, source: target, rename: {replace: {from: right.orders, to: summary}}}]
+                """));
+        lag(store, Map.of("right.orders", 1L, "left.orders", 900L));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        var rows = query.list();
+        assertThat(rows).extracting(row -> row.id()).hasSize(2).doesNotHaveDuplicates();
+        assertThat(rows).extracting(row -> row.location().collection()).containsExactlyInAnyOrder("orders", "summary");
+        assertThat(rows).allSatisfy(row -> {
+            assertThat(query.healthTarget("p", row.id()).orElseThrow().view().location()).isEqualTo(row.location());
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(row.location().collection().equals("orders") ? 2L : 901L);
+        });
+    }
+
+    @Test
     void qualifiedJoinKeepsItsExistingDefaultWriteAddress() {
         assertQualifiedJoin("", "right.orders");
     }

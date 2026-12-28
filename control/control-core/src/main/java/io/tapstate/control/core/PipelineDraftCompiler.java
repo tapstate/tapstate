@@ -1999,7 +1999,7 @@ public final class PipelineDraftCompiler {
             }
             // Without conclusive evidence leave all candidates for normal match-field validation.
             if (unknown && matches < 2) continue;
-            outputs.remove(matches > 1 ? new PublishedTable(alternate.binding(), table) : alternate);
+            outputs.remove(matches > 1 ? new PublishedTable(alternate.binding(), table, OutputForm.PROVISIONAL) : alternate);
             resolved = true;
         }
         if (!resolved) return candidate;
@@ -2081,10 +2081,16 @@ public final class PipelineDraftCompiler {
         return Set.copyOf(detached);
     }
 
-    private record PublishedTable(String binding, String name, boolean alternative, boolean qualified) {
+    // A provisional fact can coexist with a direct writer for the same source table.
+    private enum OutputForm { PHYSICAL, PROVISIONAL, ALTERNATIVE, QUALIFIED }
+
+    private record PublishedTable(String binding, String name, OutputForm form) {
         private PublishedTable(String binding, String name) {
-            this(binding, name, false, false);
+            this(binding, name, OutputForm.PHYSICAL);
         }
+
+        boolean alternative() { return form == OutputForm.ALTERNATIVE; }
+        boolean qualified() { return form == OutputForm.QUALIFIED || alternative(); }
     }
 
     private static Set<String> outputNames(Set<PublishedTable> outputs) {
@@ -2423,7 +2429,7 @@ public final class PipelineDraftCompiler {
                     // Retain possible whole-binding addresses until discovery supplies the actual Source scope.
                     for (String name : scope == null ? candidates : scope)
                         tables.add(new PublishedTable(binding.binding(), name));
-                    if (scope != null) return;
+                    if (scope != null || optionalSourceSelections(candidate).size() > 1) return;
                 }
                 SourceTableSelection selection = sourceSelectionForRef(candidate, binding, ref, nodes, bindings, steps);
                 if (selection != null) {
@@ -2432,10 +2438,14 @@ public final class PipelineDraftCompiler {
                             && literal.ref().equals(binding.binding() + "." + name)) {
                         var sources = graphFactSources(name, nodes, inputs, bindings, steps, capturedScope);
                         if (sources.stream().filter(ModelQualificationSource::confirmed).count() > 1) {
-                            tables.add(new PublishedTable(binding.binding(), literal.ref(), false, true));
+                            tables.add(new PublishedTable(binding.binding(), literal.ref(), OutputForm.QUALIFIED));
                             return;
                         }
-                        if (sources.size() > 1) tables.add(new PublishedTable(binding.binding(), literal.ref(), true, true));
+                        if (sources.size() > 1) {
+                            tables.add(new PublishedTable(binding.binding(), literal.ref(), OutputForm.ALTERNATIVE));
+                            tables.add(new PublishedTable(binding.binding(), name, OutputForm.PROVISIONAL));
+                            return;
+                        }
                     }
                     tables.add(new PublishedTable(binding.binding(), name));
                     return;

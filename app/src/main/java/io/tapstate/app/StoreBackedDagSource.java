@@ -6862,13 +6862,25 @@ final class StoreBackedDagSource implements DagSource {
                     }
                 });
             }
+            // A Join and its direct fact can share a name but land in different collections.
+            // Keep existing catalog addresses unless one would identify two destinations.
+            Map<String, String> addresses = new LinkedHashMap<>();
+            Map<String, String> destinations = new HashMap<>();
+            Set<String> ambiguous = new HashSet<>();
+            resolved.get(sync).forEach((stream, target) -> {
+                String address = outputIdentity(sync, stream, names, owners, vertices);
+                addresses.put(stream, address);
+                String previous = destinations.putIfAbsent(address, target.name());
+                if (previous != null && !previous.equals(target.name())) ambiguous.add(address);
+            });
             Map<String, String> identities = new LinkedHashMap<>();
             for (var entry : resolved.get(sync).entrySet()) {
                 if (!joined.contains(entry.getValue().name())
                         && conflicts.contains(new TargetModelResolver.Destination(sync.source(), entry.getValue().name()))) continue;
                 String identity = identities.get(entry.getValue().name());
                 if (identity == null) {
-                    identity = syncNodeId(sync) + ":" + outputIdentity(sync, entry.getKey(), names, owners, vertices);
+                    String address = addresses.get(entry.getKey());
+                    identity = syncNodeId(sync) + ":" + (ambiguous.contains(address) ? entry.getKey() : address);
                     identities.put(entry.getValue().name(), identity);
                     outputs.add(new PipelineOutputNames.Output(syncNodeId(sync), kind, sync.source(), entry.getValue().name(), identity));
                 }
