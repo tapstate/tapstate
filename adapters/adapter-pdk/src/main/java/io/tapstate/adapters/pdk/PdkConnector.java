@@ -54,6 +54,7 @@ final class PdkConnector implements AutoCloseable {
         T run() throws Throwable;
     }
 
+    final PdkRuntimeModels runtimeModels = new PdkRuntimeModels();
     private final String connectorId;
     private final ConnectorClassLoader.SharedUse loaderUse;
     private final TapConnector connector;
@@ -723,6 +724,7 @@ final class PdkConnector implements AutoCloseable {
     @Override
     public void close() {
         try {
+            runtimeModels.close();
             closeNotes.run();
             trust.close();
         } finally {

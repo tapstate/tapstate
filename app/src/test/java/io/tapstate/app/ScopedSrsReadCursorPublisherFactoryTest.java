@@ -119,6 +119,47 @@ class ScopedSrsReadCursorPublisherFactoryTest {
         new ScopedSrsReadCursorPublisherFactory(RUN,"orders").modelVerifier(f.member,RING).verify(item(),12);
         verify(f.models).requireEvent(MODEL,RING,12,CAPTURE);verify(f.models,never()).load(any());verify(f.store,never()).advanceReadSequence(any(),anyLong(),anyString(),anyLong(),any());
     }
+    private interface LocalModels extends SrsModelStore, SrsPublishedModels.Provider {}
+    private interface BatchStore extends SrsConsumerStore, SrsPublishedModels.BatchReader {}
+
+    @Test void batchReaderOwnsCopiesOnlyWhileReadingAndReleasesThemOnRefusal() {
+        var store = mock(BatchStore.class);
+        var models = mock(LocalModels.class);
+        var f = new Fixture(store, models);
+        var copies = mock(SrsPublishedModels.class);
+        when(store.supportsReadBatchVerification()).thenReturn(true);
+        when(models.openPublishedModels()).thenReturn(copies);
+        when(store.verifyReadEvents(eq(RUN), eq("orders"), eq(RING), anyList(), same(copies)))
+                .thenReturn(true, false);
+        var factory = new ScopedSrsReadCursorPublisherFactory(RUN, "orders");
+        try (var verifier = (io.tapstate.runtime.srs.SrsEventModelVerifier.ManagedBatch)
+                factory.modelVerifier(f.member, RING)) {
+            verify(models, never()).openPublishedModels();
+            verifier.verify(item(), 12);
+            verify(copies, never()).close();
+            assertThatThrownBy(() -> verifier.verify(item(), 13))
+                    .satisfies(ScopedSrsReadCursorPublisherFactoryTest::refused);
+            verify(copies).close();
+            assertThatThrownBy(() -> verifier.verify(item(), 14))
+                    .satisfies(ScopedSrsReadCursorPublisherFactoryTest::refused);
+        }
+        verify(models).openPublishedModels();
+        verify(copies).close();
+    }
+
+    @Test void legacyBatchReaderNeverAcquiresAnUnusedCache() {
+        var models = mock(LocalModels.class);
+        var f = new Fixture(mock(SrsConsumerStore.class), models);
+        when(f.store.supportsReadBatchVerification()).thenReturn(true);
+        when(f.store.verifyReadEvents(eq(RUN), eq("orders"), eq(RING), anyList())).thenReturn(true);
+        var factory = new ScopedSrsReadCursorPublisherFactory(RUN, "orders");
+        try (var verifier = (io.tapstate.runtime.srs.SrsEventModelVerifier.ManagedBatch)
+                factory.modelVerifier(f.member, RING)) {
+            verifier.verify(item(), 12);
+        }
+        verify(models, never()).openPublishedModels();
+    }
+
     @Test void combinedVerifierUsesTheStoreAndKeepsTheOriginalExecutionGuard() {
         var f = new Fixture();
         when(f.store.supportsReadEventVerification()).thenReturn(true);
@@ -210,11 +251,14 @@ class ScopedSrsReadCursorPublisherFactoryTest {
     private static void refused(Throwable failure) { assertThat(failure).isInstanceOfSatisfying(TapstateException.class,error -> assertThat(error.code()).isEqualTo(EngineError.EXECUTION_NOT_AUTHORIZED)); }
     private static final class Fixture {
         final HazelcastInstance member = mock(HazelcastInstance.class);
-        final SrsConsumerStore store = mock(SrsConsumerStore.class);
-        final SrsModelStore models = mock(SrsModelStore.class);
+        final SrsConsumerStore store;
+        final SrsModelStore models;
         final AtomicReference<SrsConsumerProgress> held = new AtomicReference<>();
         final AtomicBoolean active = new AtomicBoolean(true);
-        Fixture() {
+        Fixture() { this(mock(SrsConsumerStore.class), mock(SrsModelStore.class)); }
+        Fixture(SrsConsumerStore store, SrsModelStore models) {
+            this.store = store;
+            this.models = models;
             var context = new ConcurrentHashMap<String,Object>(); when(member.getUserContext()).thenReturn(context);
             var authorization = mock(ExecutionAuthorization.class);
             when(authorization.require(any())).thenAnswer(call -> {

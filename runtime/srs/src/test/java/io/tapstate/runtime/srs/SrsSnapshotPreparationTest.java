@@ -24,6 +24,96 @@ class SrsSnapshotPreparationTest {
     private static SrsModel model(String table,long version) { return new SrsModel(new SrsModelKey("chain",table,"cache",1,version),"ring-"+table,table(table),0); }
     private static CaptureConfig config() { return new CaptureConfig("connector",Map.of(),List.of("orders","quiet")); }
 
+    @Test void wideSelectionPinsOnlyComparedModelsAndRefusesEvenALastTableMismatch() {
+        wideSelection(false, false);
+    }
+
+    @Test void aSwappedWideSelectionCannotPinAnotherTablesKey() {
+        wideSelection(true, false);
+    }
+
+    @Test void aDifferentSampleCanBePinnedButCannotReplaceThePublishedBody() {
+        wideSelection(false, true);
+    }
+
+    private void wideSelection(boolean swap, boolean sampled) {
+        var fixture = new ProjectedFixture();
+        fixture.swap = swap;
+        var rings = new TreeMap<String, String>();
+        var actual = new TreeMap<String, SourceTable>();
+        var positions = new TreeMap<String, Long>();
+        for (int i = 0; i < 9; ++i) {
+            String table = "table" + i;
+            rings.put(table, "ring-" + table);
+            actual.put(table, table(table));
+            positions.put(table, -1L);
+        }
+        fixture.original = new SrsConsumerProgress(RUN.context(), 4, 4,
+                new ConsumerOffset(RUN.context().key().consumerId(), positions, null, List.of(),
+                        null, 0, Map.of(), ConsumerProgressKind.SRS), null);
+        fixture.forbidHeads = true;
+        SrsStoreViews views = (scope, guard) -> new SrsStores(fixture, fixture, fixture, fixture);
+        try (var owner = new SrsSnapshotPreparation(views, RUN, rings, 7, () -> {})) {
+            owner.beginRead();
+            if (sampled) {
+                actual.put("table8", new SourceTable("table8", List.of(new SourceField("other", "text")),
+                        List.of(), List.of()));
+                owner.prepare(owner.request(), new SourcePosition("sample"), actual, SourceModelComparison.SAMPLED_DOCUMENT);
+                assertThat(owner.accepted().models()).containsEntry("table8", model("table8", 2).key());
+                assertThat(fixture.warmed).hasSize(8).doesNotContain("table8");
+                assertThat(fixture.exactReads).isZero();
+                return;
+            }
+            if (swap) {
+                assertThatThrownBy(() -> owner.prepare(owner.request(), new SourcePosition("sample"), actual))
+                        .satisfies(SrsSnapshotPreparationTest::unavailable);
+                assertThat(fixture.pinCalls).isZero();
+                assertThat(fixture.warmed).isEmpty();
+                return;
+            }
+            owner.prepare(owner.request(), new SourcePosition("sample"), actual);
+            assertThat(fixture.warmed).containsExactlyElementsOf(actual.keySet());
+            assertThat(owner.accepted().models()).hasSize(9)
+                    .containsEntry("table8", model("table8", 2).key());
+        }
+        actual.put("table8", table("different"));
+        try (var owner = new SrsSnapshotPreparation(views, RUN, rings, 7, () -> {})) {
+            owner.beginRead();
+            assertThatThrownBy(() -> owner.prepare(owner.request(), new SourcePosition("sample"), actual))
+                    .satisfies(SrsSnapshotPreparationTest::unavailable);
+        }
+        assertThat(fixture.pinCalls).isOne();
+        assertThat(fixture.exactReads).isZero();
+        assertThat(fixture.warmed).containsExactlyElementsOf(actual.keySet());
+    }
+
+    private static final class ProjectedFixture extends Fixture implements SrsPublishedModels.Selection, SrsPublishedModels.Provider {
+        boolean swap;
+        final List<String> warmed = new ArrayList<>();
+        @Override public SrsPublishedModels openPublishedModels() {
+            return new SrsPublishedModels() {
+                public void remember(SrsModel model) {
+                    assertThat(model).isEqualTo(model(model.key().table(), 2));
+                    warmed.add(model.key().table());
+                }
+                public Optional<SrsModel> find(SrsModelKey key) { return Optional.empty(); }
+                public void close() {}
+            };
+        }
+        @Override public <T> Optional<Map<String, T>> snapshotSelection(String chain, Map<String, String> rings,
+                java.util.function.Function<SrsModel, T> project) {
+            project.apply(model("table0", 1)); // Discard the first transaction attempt.
+            var result = new HashMap<String, T>();
+            for (String table : new TreeSet<>(rings.keySet())) result.put(table, project.apply(model(table, 2)));
+            if (swap) result.put("table8", result.put("table7", result.get("table8")));
+            return Optional.of(result);
+        }
+        @Override public <T> Map<SrsModelKey, T> baselineSelection(Set<SrsModelKey> keys,
+                java.util.function.Function<SrsModel, T> project) {
+            throw new AssertionError("Snapshot preparation cannot change the capture baseline");
+        }
+    }
+
     @Test void actualSessionModelsArePinnedBeforeEitherTableReadsAndTheLoadUsesThatReceipt() {
         var f = new Fixture(); var owner = f.owner(); var port = new Port(f,owner);
         try (var load = SnapshotPhase.openPrepared(port,config(),owner)) {
@@ -811,7 +901,7 @@ class SrsSnapshotPreparationTest {
             };
         }
     }
-    private static final class Fixture implements SrsConsumerStore,SrsModelStore,SrsChainStore,SrsLogStore {
+    private static class Fixture implements SrsConsumerStore,SrsModelStore,SrsChainStore,SrsLogStore {
         final Map<String,SourceTable> actual = new HashMap<>(Map.of("orders",table("orders"),"quiet",table("quiet")));
         final AtomicBoolean active = new AtomicBoolean(true); int pinCalls,progressReads,headReads,exactReads,sourceReads,closedSessions;
         int batchCloseAttempts;

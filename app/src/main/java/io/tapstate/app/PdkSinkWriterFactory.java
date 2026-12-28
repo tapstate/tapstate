@@ -118,7 +118,7 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
         this.copyDeltaKey = copyDeltaKey;
         this.unionAppendTables = Set.copyOf(unionAppendTables);
         this.configured=configured;
-        this.identities=identities==null?null:Map.copyOf(identities);
+
         if (purpose != PipelineNode.Purpose.VIEW && purpose != PipelineNode.Purpose.SYNC) {
             throw new IllegalArgumentException("sink purpose must be view or sync");
         }
@@ -129,8 +129,22 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
         this.settings = settings;
         this.writeMode = writeMode;
         this.ddl = ddl;
-        this.targets = targets == null ? Map.of() : Map.copyOf(targets);
+        if (configured != null && purpose == PipelineNode.Purpose.SYNC) {
+            var frozen = io.tapstate.adapters.pdk.PdkSinkPreparations.FrozenTargets.of(targets, identities);
+            this.targets = frozen.logical();
+            this.identities = frozen.physical();
+        } else {
+            this.targets = targets == null ? Map.of() : Map.copyOf(targets);
+            this.identities = identities == null ? null : Map.copyOf(identities);
+        }
         this.node = node;
+    }
+
+    @java.io.Serial
+    private Object readResolve() {
+        if (configured == null || purpose != PipelineNode.Purpose.SYNC) return this;
+        return new PdkSinkWriterFactory(connectorId, settings, writeMode, ddl, targets, node,
+                onFullLoad, fullLoad, purpose, configured, identities, copyDeltaKey, unionAppendTables);
     }
 
     PdkSinkWriterFactory forUnionAppend() {
