@@ -1454,6 +1454,15 @@ class PipelineConnectorExecutionsTest {
                 .extracting(version -> version.chainId()).containsExactly(recovery.chainId());
         assertThat(peer.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
         assertThat(f.executions.replacementVersions(state(3, List.of(direct, sink), published), ACTIVE)).isEmpty();
+        var partial = state(3, List.of(sink), null);
+        when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(partial));
+        when(f.bindings.loadAll()).thenReturn(Map.of(pipeline.id(), partial));
+        f.directSources = Set.of(node.id());
+        assertThat(usage.forPipeline(pipeline.id())).extracting(version -> version.purpose())
+                .containsExactly(PipelineNode.Purpose.SYNC);
+        assertThat(usage.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isZero();
+        f.directSources = Set.of("other");
+        assertThat(usage.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
         var stopped = f.executions.stopped(new ExecutionFence(SCOPE, CLAIM), List.of(node),
                 Map.of("input", recovery.chainId()), ACTIVE);
         assertThat(stopped.source("input").contentHash()).isEqualTo(OLD_HASH);
@@ -1855,6 +1864,7 @@ class PipelineConnectorExecutionsTest {
         final io.tapstate.spi.store.SrsChainStore chains = mock(io.tapstate.spi.store.SrsChainStore.class);
         final SrsStoreViews srs = mock(SrsStoreViews.class);
         final PipelineConnectorExecutions executions;
+        Set<String> directSources = Set.of();
         io.tapstate.spi.store.SourceBindingIdentity sourceIdentity;
 
         Fixture() {
@@ -1881,7 +1891,8 @@ class PipelineConnectorExecutionsTest {
             when(stores.chains()).thenReturn(chains);
             when(srs.srs(PipelineConnectorExecutions.business(SCOPE), ACTIVE)).thenReturn(stores);
             executions = new PipelineConnectorExecutions(intents, capture, notes, srs, connectors, scope -> recovered,
-                    captureWait, System::nanoTime, null, ignored -> Optional.ofNullable(sourceIdentity));
+                    captureWait, System::nanoTime, null, ignored -> Optional.ofNullable(sourceIdentity),
+                    (scope, guard) -> directSources);
         }
 
         void publishedReplacement(String node, CapturePreparation previous) {

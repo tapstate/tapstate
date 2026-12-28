@@ -1126,7 +1126,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     owner.configuration.requiredNotes(), owner.memberStorage.sourceViews(), connectors, owner::captureRecoveryPinned,
                     cluster.getWorkloadClaimTtl(), System::nanoTime,
                     owner.original.cache().capturePreparations(owner.original.preparation().businessScope(), owner.memberStorage::requireNode),
-                    id -> owner.configuration.retainedCaptureSourceBinding(id).map(io.tapstate.spi.store.SourceBindingSnapshot::identity));
+                    id -> owner.configuration.retainedCaptureSourceBinding(id).map(io.tapstate.spi.store.SourceBindingSnapshot::identity),
+                    (scope, guard) -> owner.original.cache().retainedSourceRoutes(scope, guard).directChannels().stream()
+                            .map(channel -> channel.context().sourceId()).collect(java.util.stream.Collectors.toSet()));
         }
         @Bean(destroyMethod = "close") PipelineCaptureCoordinator pipelineCaptureCoordinator(NativeBusinessContext owner,
                 NodeSessionLease node, ExecutionAuthorization authorization, CaptureOwnership ownership, ClusterProperties cluster,

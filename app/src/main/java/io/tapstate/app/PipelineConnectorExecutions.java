@@ -145,6 +145,7 @@ final class PipelineConnectorExecutions {
     private final ConnectorProvisioner connectors;
     private final java.util.function.Predicate<PipelineIntentScope> recoveryPinned;
     private final java.util.function.Function<String, Optional<SourceBindingIdentity>> sourceIdentity;
+    private final java.util.function.BiFunction<PipelineIntentScope, Runnable, Set<String>> directSources;
     private final long captureWaitNanos;
     private final java.util.function.LongSupplier monotonicClock;
     private final Map<String, OriginWait> originWaits = new ConcurrentHashMap<>();
@@ -218,14 +219,16 @@ final class PipelineConnectorExecutions {
             java.util.function.Predicate<PipelineIntentScope> recoveryPinned, Duration captureWait,
             java.util.function.LongSupplier monotonicClock) {
         this(intents, captures, notes, srs, connectors, recoveryPinned, captureWait, monotonicClock, null,
-                ignored -> Optional.empty());
+                ignored -> Optional.empty(), (scope, guard) -> Set.of());
     }
 
     PipelineConnectorExecutions(PipelineIntentStore intents, CaptureStatePreparations captures,
             RequiredNoteStore notes, SrsStoreViews srs, ConnectorProvisioner connectors,
             java.util.function.Predicate<PipelineIntentScope> recoveryPinned, Duration captureWait,
             java.util.function.LongSupplier monotonicClock, CaptureCachePreparations cache,
-            java.util.function.Function<String, Optional<SourceBindingIdentity>> sourceIdentity) {
+            java.util.function.Function<String, Optional<SourceBindingIdentity>> sourceIdentity,
+            java.util.function.BiFunction<PipelineIntentScope, Runnable, Set<String>> directSources) {
+        this.directSources = directSources;
         this.sourceIdentity = sourceIdentity;
         this.cache = cache;
         this.intents = intents;
@@ -398,6 +401,11 @@ final class PipelineConnectorExecutions {
                             && progress.writerRun() != null).isEmpty()) return;
             replacementVersion(scope, reader, guard).ifPresent(versions::add);
         });
+        // A committed direct route can retain the previous shared reader and its writer.
+        if (!versions.isEmpty()) {
+            var direct = directSources.apply(scope, guard);
+            versions.removeIf(version -> direct.contains(version.nodeId()));
+        }
         return versions;
     }
 
