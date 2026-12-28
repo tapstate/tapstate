@@ -99,6 +99,12 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
     }
 
     @Override
+    public <T> T readBatch(HazelcastInstance member, Supplier<T> reads) {
+        return member.getUserContext().get(ScopedSrsReplicaHealth.CONTEXT) instanceof ScopedSrsReplicaHealth health
+                ? health.readNestBatch(reads) : reads.get();
+    }
+
+    @Override
     public Map<String, NestBinding.RowSource> bindRows(HazelcastInstance member, NestVertex root) {
         var result = new LinkedHashMap<String, NestBinding.RowSource>();
         var readers = new LinkedHashMap<Input, Read>();

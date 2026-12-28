@@ -31,7 +31,7 @@ import org.junit.jupiter.api.Test;
 
 class NestMembershipTest {
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"same", "different", "fenced"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"same", "different", "fenced", "changed-owner"})
     void redrawChecksEachReferenceInItsOwnReplicaScope(String mode) throws Exception {
         var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
                 embed("people", "id", "person", EmbedAs.OBJECT, "by_id", null),
@@ -75,12 +75,26 @@ class NestMembershipTest {
         assertThat(tree.lookups()).hasSize(3);
         var processor = new AssemblerProcessor(tree.assembler(), tree.slots(), assemblies, "doc")
                 .withRelations(new NestRelations(tree, sources)).withReplicaLookups(lookupReaders);
+        if (mode.equals("changed-owner")) {
+            processor.withReplicaLookups(lookupReaders, new NestBinding.ReplicaLookups() {
+                public NestBinding.ReplicaLookup bind(com.hazelcast.core.HazelcastInstance member, NestLookup lookup) {
+                    throw new AssertionError("already bound");
+                }
+
+                public <T> T readBatch(com.hazelcast.core.HazelcastInstance member, java.util.function.Supplier<T> reads) {
+                    reads.get();
+                    assertThat(calls).containsExactlyInAnyOrder("first", "second");
+                    throw new IllegalStateException("owner changed");
+                }
+            });
+        }
         processor.init(output, new TestProcessorContext());
         var event = read("orders", row("physical", 7, "id", 10, "person", 41, "code", "X", "fallback", 99));
         var update = new NestMembership.Update(List.of(10), true, List.of(), refs, true);
         var inbox = new TestInbox(List.of(Tuple2.tuple2(event, update)));
-        if (mode.equals("fenced")) {
-            assertThatThrownBy(() -> processor.process(0, inbox)).hasMessageContaining("fenced");
+        if (mode.equals("fenced") || mode.equals("changed-owner")) {
+            assertThatThrownBy(() -> processor.process(0, inbox))
+                    .hasMessageContaining(mode.equals("fenced") ? "fenced" : "owner changed");
             assertThat(output.queue(0)).isEmpty();
             assertThat(assemblies.data).isEmpty();
             return;

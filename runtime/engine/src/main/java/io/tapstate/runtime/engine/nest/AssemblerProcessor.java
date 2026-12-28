@@ -93,6 +93,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     private final Map<String, NestStore<Map<String, Object>>> referenced;
     private Map<String, NestBinding.ReplicaLookup> replicaLookups = Map.of();
+    private NestBinding.ReplicaLookups replicaBatches = NestBinding.ReplicaLookups.NONE;
     private NestBinding.ReplicaSnapshotRows replicaSnapshotRows;
     private NestRelations relations;
 
@@ -838,6 +839,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     AssemblerProcessor withReplicaLookups(Map<String, NestBinding.ReplicaLookup> lookups) {
+        return withReplicaLookups(lookups, NestBinding.ReplicaLookups.NONE);
+    }
+
+    AssemblerProcessor withReplicaLookups(Map<String, NestBinding.ReplicaLookup> lookups,
+            NestBinding.ReplicaLookups batches) {
+        replicaBatches = batches;
         replicaLookups = Map.copyOf(lookups);
         return this;
     }
@@ -2619,8 +2626,14 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void settleRoots(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
             Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
+        Map<String, Map<Object, Map<String, Object>>> resolved;
         if (relations != null) {
-            if (!loadRowsWithinBudget(touched.values().stream().map(document -> document.assembly).toList())) {
+            resolved = replicaBatches.readBatch(member, () -> {
+                if (!loadRowsWithinBudget(touched.values().stream().map(document -> document.assembly).toList()))
+                    return null;
+                return snapshots == null ? resolveReferences(touched) : snapshots;
+            });
+            if (resolved == null) {
                 if (touched.size() <= 1) throw new TapstateException(
                         io.tapstate.spi.store.IoError.DOCUMENT_TOO_LARGE, Map.of("id", vertex.mapName()), null);
                 var first = new LinkedHashMap<Object, Touched>();
@@ -2631,11 +2644,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 settleRoots(rest, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
                 return;
             }
-        } else if (replicaSnapshotRows != null) {
-            resolveChildren(touched.values().stream().map(document -> document.assembly).toList(), null, false);
+        } else {
+            if (replicaSnapshotRows != null)
+                resolveChildren(touched.values().stream().map(document -> document.assembly).toList(), null, false);
+            resolved = snapshots == null ? resolveReferences(touched) : snapshots;
         }
-        Map<String, Map<Object, Map<String, Object>>> resolved = snapshots == null
-                ? resolveReferences(touched) : snapshots;
         touched.forEach((key, document) -> {
             document.emissionBytes = -1;
             document.snapshotOutput = null;

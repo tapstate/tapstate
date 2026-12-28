@@ -1162,7 +1162,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             member.getUserContext().put(ScopedSrsReplicaHealth.CONTEXT, health);
             member.getUserContext().put(ScopedNestReplicaLookups.STORES, (ScopedNestReplicaLookups.OpenStores) (expected, active) ->
                     new ScopedNestReplicaLookups.Stores(cache.srsReplicaControls(expected, active),
-                            cache.srsReplicaLookup(expected, active), replicas::requireHealthy));
+                            cache.srsReplicaLookup(expected, active), health::requireNestHealthy));
             owner.port.attachSrsReplicas(replicas);
             return replicas;
         }

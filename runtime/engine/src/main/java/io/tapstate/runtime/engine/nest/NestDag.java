@@ -858,7 +858,7 @@ public final class NestDag {
                                 axes, chainsByOrdinal, floor, settings, clock, sending,
                                 bound.forParking(spec), boundDeadLetter, referenced(),
                                 settleMissingReferencesOnComplete, lookupSnapshots).withOutputTargets(outputs)
-                                .withOutputStages(stages).withReplicaLookups(readers).withRelations(relations)
+                                .withOutputStages(stages).withReplicaLookups(readers, replicas).withRelations(relations)
                                 .withLocalKeys(localKeys).withReplicaSnapshotRows(snapshotRows).withRootHandoverTransport(member).withLogicalNode(nodeId)
                                 .withRootDeleteReceipts(receipts, receiptStore)
                         : new ResolverProcessor(spec, bound.forResolver(spec), boundDeadLetter, axes,

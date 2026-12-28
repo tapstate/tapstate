@@ -52,6 +52,9 @@ public record NestBinding(
         ReplicaLookups NONE = (member, lookup) -> null;
         ReplicaLookup bind(HazelcastInstance member, NestLookup lookup);
 
+        /** Finish validation of synchronous assembly reads before publishing or saving any result. */
+        default <T> T readBatch(HazelcastInstance member, Supplier<T> reads) { return reads.get(); }
+
         default Map<String, RowSource> bindRows(HazelcastInstance member, NestVertex root) { return Map.of(); }
 
         default ReplicaSnapshotRows bindSnapshot(HazelcastInstance member, NestVertex root) {
