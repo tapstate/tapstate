@@ -71,12 +71,17 @@ final class LegacySharedCapture {
     // an inherited Source option from a separate authored configuration after membership is proved.
     static boolean inheritedHandoff(String chain, String authored, String subscription, RequiredNoteOrigin origin,
             ConnectorRef artifact, Map<String, Object> settings, Map<String, Object> requested) {
+        return defaultHandoff(chain, authored, subscription, origin, artifact, settings, requested)
+                && ConnectorNoteOrigin.inheritsNodeSettings(origin.connectorId(), artifact, settings, requested)
+                && ConnectorNoteOrigin.sourcePreImageMatches(origin, artifact, settings, requested);
+    }
+
+    static boolean defaultHandoff(String chain, String authored, String subscription, RequiredNoteOrigin origin,
+            ConnectorRef artifact, Map<String, Object> settings, Map<String, Object> requested) {
         return chain.startsWith("mcv-") && authored != null && !authored.equals(subscription)
                 && !matchesBase(chain, authored, origin.artifactHash())
                 && ConnectorNoteOrigin.matches(origin, origin.connectorId(), artifact.contentHash(), settings, Map.of())
-                && !ConnectorNoteOrigin.matches(origin, origin.connectorId(), artifact.contentHash(), settings, requested)
-                && ConnectorNoteOrigin.inheritsNodeSettings(origin.connectorId(), artifact, settings, requested)
-                && ConnectorNoteOrigin.sourcePreImageMatches(origin, artifact, settings, requested);
+                && !ConnectorNoteOrigin.matches(origin, origin.connectorId(), artifact.contentHash(), settings, requested);
     }
 
     static boolean authored(SourceCaptureResolution source, String chain, RequiredNoteOrigin origin,

@@ -1520,7 +1520,48 @@ class PipelineConnectorExecutionsTest {
         prepareEmptySelection(f);
         f.executions.prepare(START, List.of(node), CLAIM, ACTIVE);
         verify(f.bindings).prepare(START, List.of(binding));
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        var previous = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS,
+                binding.chainId(), binding.captureId(), SourceCaptureIdentity.physical(CONNECTOR, settings), UUID.randomUUID().toString());
+        when(f.capture.read(scope, binding.captureId())).thenReturn(Optional.of(previous));
+        var member = f.member(node.id(), binding.chainId());
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
+        var pin = new RequiredNoteScope(node.privateOwner(SCOPE), 1);
+        when(f.notes.origin(pin)).thenReturn(origin);
+        assertThat(f.executions.recoveryBinding(SCOPE, node, "source-hash", "pipeline-hash", ACTIVE)).isEqualTo(binding);
+        when(f.notes.origin(pin)).thenReturn(origin(node, NEW_HASH));
+        assertThatThrownBy(() -> f.executions.recoveryBinding(SCOPE, node, "source-hash", "pipeline-hash", ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
         verify(f.consumers, never()).detach(any(), anyLong(), any());
+        org.mockito.Mockito.verifyNoMoreInteractions(org.mockito.Mockito.ignoreStubs(f.consumers));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void anUnboundVersionedReaderChecksRepeatedSettingsAgainstItsRetainedConnector(boolean proven) {
+        var f = new Fixture();
+        var original = preImageSource(Map.of());
+        var chain = SourceCaptureIdentity.versionedSharedChain(CHAIN, OLD_HASH, proven ? null : "handoff");
+        var binding = shared(original, chain, OLD_HASH);
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        var previous = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS,
+                chain, binding.captureId(), SourceCaptureIdentity.physical(CONNECTOR, original.settings()), UUID.randomUUID().toString());
+        when(f.capture.read(scope, binding.captureId())).thenReturn(Optional.of(previous));
+        var member = f.member(original.id(), chain);
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, ref(OLD_HASH), original.settings(), Map.of());
+        when(f.notes.origin(binding.notes())).thenReturn(origin);
+        when(f.connectors.resolveRetained(f.notes, binding.notes(), origin)).thenReturn(ref(OLD_HASH));
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(preImageRef());
+        var edited = preImageSource(Map.of("preImage", true));
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(edited), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(proven
+                                ? IoError.SHARED_CAPTURE_SETTINGS_CONFLICT : IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+        org.mockito.Mockito.verifyNoMoreInteractions(org.mockito.Mockito.ignoreStubs(f.consumers));
     }
 
     @Test

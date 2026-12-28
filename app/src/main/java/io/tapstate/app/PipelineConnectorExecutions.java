@@ -866,12 +866,11 @@ final class PipelineConnectorExecutions {
     /** Only an attached member can select an older coordinate. Recovery notes identify its exact version. */
     private AttachedCapture retainedCapture(PipelineIntentScope scope, Node node, RequiredNoteOrigin required,
             RequiredNoteStore fixed, Runnable guard) {
-        var legacy = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
-        if (legacy != null) return legacy;
+        var retained = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
         var normalized = node.subscription();
         for (var candidate : normalized == node ? List.of(node) : List.of(node, normalized)) {
             var base = candidate.canonicalSharedChain();
-            var retained = attachedCapture(scope, candidate, base, fixed, guard);
+            if (retained == null) retained = attachedCapture(scope, candidate, base, fixed, guard);
             if (retained == null && required != null) {
                 String chain = SourceCaptureIdentity.versionedSharedChain(base, required.artifactHash(), null);
                 retained = attachedCapture(scope, candidate, chain, fixed, guard);
@@ -910,7 +909,14 @@ final class PipelineConnectorExecutions {
         var token = fixed.open(chainOwner(scope, canonical));
         var origin = fixed.origin(token);
         var artifact = connectors.resolveRetained(fixed, token, origin);
-        if (versionedChain(canonical)) node = node.forHandoff(canonical, origin, artifact);
+        if (node.connectorId().equals(origin.connectorId()) && LegacySharedCapture.defaultHandoff(canonical,
+                node.canonicalSharedChain(), node.subscriptionChain(), origin, artifact, node.settings(), node.nodeConfig())) {
+            var normalized = node.subscription();
+            LegacySharedCapture.requireBase(scope, member, normalized.canonicalSharedChain(), origin.artifactHash(),
+                    () -> sourceIdentity.apply(normalized.sourceResourceId()));
+            requireInheritedSettings(scope, node, normalized, artifact, origin);
+            node = normalized;
+        }
         if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), origin.artifactHash(), node.settings(), node.nodeConfig()))
             throw fenced();
         // A replacement may use the same canonical notes with a different physical chain.
