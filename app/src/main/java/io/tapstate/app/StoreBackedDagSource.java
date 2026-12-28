@@ -2561,14 +2561,13 @@ final class StoreBackedDagSource implements DagSource {
 
     private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered,
             Map<String, List<TapstateException>> failures, FromClause editTerminal, Set<String> dotted,
-            Set<String> qualifiedTables,
-            java.util.function.Consumer<TapstateException> catalogProblem) {
+            Set<String> qualifiedTables, PartialOutputStreams catalog) {
         Map<String, SourceVertex> vertices = new LinkedHashMap<>();
         // Reserve literal names across the whole selection, including sources with no discovered vertex.
         for (String binding : pipeline.sourceBindings()) {
             var ref = pipeline.sourceReference(binding);
             try {
-                addSourceVertices(pipeline, ref, skipUndiscovered, vertices, failures, editTerminal, dotted);
+                addSourceVertices(pipeline, ref, skipUndiscovered, vertices, failures, editTerminal, dotted, catalog);
             } catch (TapstateException unavailable) {
                 // A transient read failure must reach the worker retry loop, not become a
                 // durable model diagnostic for a draft whose inputs have not changed.
@@ -2592,8 +2591,8 @@ final class StoreBackedDagSource implements DagSource {
                 var conflict = new TapstateException(io.tapstate.core.dsl.DslError.COMPOSITION,
                         Map.of("path", "serve.sync.rename", "detail",
                                 "Selected tables share stream identity '" + vertex.stream() + "'"), null);
-                if (catalogProblem == null) throw conflict;
-                catalogProblem.accept(conflict);
+                if (catalog == null) throw conflict;
+                catalog.record(conflict);
             }
         }
         // A stream collision does not make its entire source unavailable. Keep its
@@ -2607,7 +2606,7 @@ final class StoreBackedDagSource implements DagSource {
 
     private void addSourceVertices(PipelineResource pipeline, io.tapstate.core.model.SourceRef ref, boolean skipUndiscovered,
             Map<String, SourceVertex> vertices, Map<String, List<TapstateException>> failures, FromClause editTerminal,
-            Set<String> dotted) {
+            Set<String> dotted, PartialOutputStreams catalog) {
         String sourceId = ref.id();
         if (artifacts().managedDefaultSourceId().filter(sourceId::equals).isPresent())
             throw new TapstateException(ActuationError.VIEW_STORE_IS_A_CAPTURE_SOURCE, Map.of("store", sourceId), null);
@@ -2621,6 +2620,7 @@ final class StoreBackedDagSource implements DagSource {
             if (selector instanceof TableRef.Spec spec && spec.name().contains(".")) dotted.add(spec.name());
         }
         SourceModel discovered = modelInputs.apply(ref.binding(), source);
+        if (catalog != null && discovered != null) catalog.discoveries.put(ref.binding(), discovered);
         if (skipUndiscovered && discovered == null) return;
         Optional<SourceCaptureResolution> selected;
         if (failures == null) {
@@ -2769,11 +2769,7 @@ final class StoreBackedDagSource implements DagSource {
             if (root == null) {
                 continue;
             }
-            TargetTable source = bySourceTable.get(root.name());
-            TargetTable model = source == null ? null : projectedModel(source, root.projections());
-            assembled.put(step.id(), model != null
-                    ? TargetModelResolver.keyedOn(model, nest.root().key())
-                    : new TargetTable(root.name(), List.of()));
+            assembled.put(step.id(), nestTarget(root, nest, bySourceTable));
         }
         // An aggregate step publishes a table of its own, named by the step and keyed by its group names.
         // One whose input cannot be described yet still contributes the name, for the reason a nest does.
@@ -6826,6 +6822,7 @@ final class StoreBackedDagSource implements DagSource {
         Set<String> streams = new LinkedHashSet<>();
         for (FromRef ref : refsOf(serve.from())) partial.collect(ref, streams, new HashSet<>());
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
+        partial.applyLandingKeys(serve.from(), streams, names);
         // Count physical arrivals as the writer does. Retain the routes for Nest measurements.
         var landedBy = new LinkedHashMap<String, List<String>>();
         streams = landing(pipeline.id(), streams, names, partial.forwardedStreams, landedBy, partial::record);
@@ -6905,6 +6902,7 @@ final class StoreBackedDagSource implements DagSource {
         private final Set<String> assemblies = new HashSet<>();
         private final Map<String, Set<String>> forwardedStreams = new HashMap<>();
         private final Map<String, List<String>> resolvedSteps = new LinkedHashMap<>();
+        private final Map<String, SourceModel> discoveries = new HashMap<>();
 
         private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved) {
             this(pipeline, unresolved, null);
@@ -6923,7 +6921,7 @@ final class StoreBackedDagSource implements DagSource {
             this.unresolved = unresolved;
             this.qualifiedTables.addAll(existingQualifications);
             vertices = sourceVertices(pipeline, false, failures, editTerminal, declaredDotted, this.qualifiedTables,
-                    editTerminal == null ? this::record : null);
+                    editTerminal == null ? this : null);
             if (!existingQualifications.isEmpty()) {
                 vertices.replaceAll((key, vertex) -> existingQualifications.contains(vertex.table()) ? vertex.qualified() : vertex);
                 Set<String> streams = new HashSet<>();
@@ -7003,6 +7001,47 @@ final class StoreBackedDagSource implements DagSource {
             } else {
                 for (FromRef upstream : refsOf(step.from())) collect(upstream, streams, visiting);
             }
+        }
+
+        // A name alone cannot distinguish two routes that match the same rows on different keys.
+        // Use the discovery already read for selection, and derive columns only for shared arrivals.
+        private void applyLandingKeys(FromClause from, Set<String> streams, Map<String, TargetTable> names) {
+            if (forwardedStreams.isEmpty() || discoveries.isEmpty()) return;
+            Set<String> seen = new HashSet<>();
+            Set<String> shared = new HashSet<>();
+            for (String stream : streams) {
+                for (String arriving : arrivingStreams(stream)) {
+                    if (!seen.add(arriving)) shared.add(arriving);
+                }
+            }
+            if (shared.isEmpty()) return;
+            var bySource = new HashMap<String, Map<String, SourceTable>>();
+            Map<String, SourceTable> inputs = new HashMap<>();
+            for (var vertex : vertices.values()) {
+                if (!shared.contains(vertex.stream())) continue;
+                var source = bySource.computeIfAbsent(vertex.sourceId(),
+                        binding -> TargetModelResolver.tablesByName(discoveries.get(binding))).get(vertex.table());
+                if (source != null) {
+                    inputs.put(vertex.stream(), source);
+                    names.put(vertex.stream(), TargetModelResolver.toTargetTable(source));
+                }
+            }
+            var tables = sourceTablesByName(vertices);
+            var aliases = nestTableNamesByAlias(pipeline, tables);
+            var routes = new LinkedHashSet<String>();
+            for (String stream : streams) {
+                if (java.util.Collections.disjoint(arrivingStreams(stream), shared)) continue;
+                routes.add(stream);
+                if (stepOf(pipeline, stream) instanceof Step.Inline inline
+                        && inline.body() instanceof TransformBody.Nest nest) {
+                    var root = assembledRootTable(pipeline, nest, aliases, tables);
+                    if (root != null) names.put(stream, nestTarget(root, nest, names));
+                }
+            }
+            names.putAll(publishedTargets(pipeline, from, routes, names, assemblies, vertices, vertex -> {
+                var source = inputs.get(vertex.stream());
+                return source == null ? null : NodeColumns.known(SourceSchemaCopy.columnsOf(source));
+            }));
         }
 
         private Set<String> arrivingStreams(String stream) {
@@ -7308,7 +7347,8 @@ final class StoreBackedDagSource implements DagSource {
                 }
                 projections = new ArrayList<>(projections);
                 java.util.Collections.reverse(projections);
-                return new RowPreservingSource(streamOf(literal.ref(), sourceTables), List.copyOf(projections));
+                String stream = streamOf(pipeline, literal.ref(), sourceTables);
+                return stream == null ? null : new RowPreservingSource(stream, List.copyOf(projections));
             }
             if (!seen.add(literal.ref()) || !(step instanceof Step.Inline inline)
                     || !(inline.body() instanceof TransformBody.MapProjection
@@ -7328,14 +7368,20 @@ final class StoreBackedDagSource implements DagSource {
     private record RowPreservingSource(String stream, List<Map<String, FieldRule>> projections) { }
 
     /** A reference as the stream it reads: a stream or table name as written, a one-table source's id as that table's stream. */
-    private static String streamOf(String ref, Map<String, SourceVertex> sourceTables) {
-        if (sourceTables.containsKey(ref)) {
-            return ref;
-        }
+    private static String streamOf(PipelineResource pipeline, String ref, Map<String, SourceVertex> sourceTables) {
         Set<String> streams = new LinkedHashSet<>();
         sourceTables.values().stream().filter(vertex -> vertex.sourceId().equals(ref))
                 .forEach(vertex -> streams.add(vertex.stream()));
+        // Bindings precede bare physical names, including names owned by a different source.
+        if (pipeline.sourceBindings().contains(ref)) return streams.size() == 1 ? streams.iterator().next() : null;
+        if (sourceTables.containsKey(ref)) return ref;
         return streams.size() == 1 ? streams.iterator().next() : ref;
+    }
+
+    private static TargetTable nestTarget(RootTable root, TransformBody.Nest nest, Map<String, TargetTable> sources) {
+        TargetTable source = sources.get(root.name());
+        return source == null ? new TargetTable(root.name(), List.of())
+                : TargetModelResolver.keyedOn(projectedModel(source, root.projections()), nest.root().key());
     }
 
     /**

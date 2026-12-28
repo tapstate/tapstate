@@ -106,6 +106,11 @@ final class ValidationSelectedDeclarations {
     static String syncTable(ValidationDeclarations.Inspection output, String source, String physicalTable) {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
+        var nestRoute = nestRoute(output);
+        int nestStart = nestStart(nestRoute);
+        if (nestStart >= 0 && nestRoute.size() > nestStart + 1
+                && nestRoute.get(nestStart + 1).body() instanceof TransformBody.Nest)
+            published = nestRoute.get(nestStart).id();
         if (step != null && step.body() instanceof TransformBody.Join join
                 && step.from() instanceof FromClause.Aliases aliases) {
             try {

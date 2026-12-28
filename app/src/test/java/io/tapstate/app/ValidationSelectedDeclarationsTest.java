@@ -371,6 +371,71 @@ class ValidationSelectedDeclarationsTest {
                 });
     }
 
+    @Test void aSingleNestRootUsesItsPhysicalNameForSavedSyncRename() {
+        String definition = """
+                transforms:
+                  - id: old_summary
+                    type: nest
+                    from: {o: input.old_orders, c: input.orders}
+                    root:
+                      from: o
+                      key: [id]
+                      embed: [{from: c, on: {id: id}, as: array, path: orders, arrayKey: [id]}]
+                serve:
+                  from: old_summary
+                  sync: [{id: out, source: target, rename: {replace: {from: old_, to: ''}}}]
+                """;
+        var tables = List.<TableRef>of(TableRef.literal("old_orders"), TableRef.literal("orders"));
+        var choices = List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "input", "old_orders"));
+        var selected = ValidationSelectedDeclarations.preflight(inputs(definition, false, tables), choices);
+        assertThat(selected.operatorMappings()).singleElement()
+                .satisfies(mapping -> assertThat(mapping.target().table()).isEqualTo("orders"));
+        var draft = selected.operatorMappings().getFirst();
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(ValidationMethod.COUNT);
+        var sourceFields = List.of(new io.tapstate.spi.store.SourceField("id", "BIGINT",
+                io.tapstate.core.common.TapstateType.INT64));
+        var sourceModel = new io.tapstate.spi.store.SourceTable("old_orders", sourceFields, List.of("id"), List.of());
+        var observed = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(sourceModel,
+                new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+        org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(
+                new NativeValidationMetadata.Side(observed, null, "a".repeat(64)));
+        var primary = new ValidationEvaluation.Index(List.of("id"), true);
+        var source = new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "old_orders",
+                "a".repeat(64), true, true, true, true, false, true, List.of(primary), "ORDERED_SCAN");
+        var target = new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
+                "b".repeat(64), true, true, true, true, true, true, List.of(), "NATIVE_COUNT");
+        org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, target));
+        var compiled = ValidationOperatorCompiler.compile(scope, Map.of(), null, List.of(draft.mappingId()));
+        assertThat(compiled).isNotNull();
+        var saved = compiled.comparison().mappings().getFirst();
+        assertThat(saved.operator().relations()).isEmpty();
+        assertThat(ValidationDirectMappings.declare(selected.artifacts(), List.of(saved),
+                ignored -> selected.mapping("mapping"))).singleElement()
+                .satisfies(declaration -> assertThat(declaration.mapping().target().table()).isEqualTo("orders"));
+        var both = ValidationSelectedDeclarations.preflight(inputs(
+                definition.replace("from: old_summary", "from: [old_summary, input.orders]"), false, tables), choices);
+        assertThatThrownBy(() -> ValidationDirectMappings.declare(both.artifacts(), List.of(saved),
+                ignored -> both.mapping("mapping"))).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                    assertThat(failure.args()).containsEntry("rule", "direct.target-fan-in");
+                });
+    }
+
+    @Test void chainedPassthroughNestsKeepTheFirstRootPublishedName() {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms:
+                  - {id: old_summary, type: nest, from: {o: input.orders}, root: {from: o, key: [id]}}
+                  - {id: final, type: nest, from: {previous: old_summary}, root: {from: previous, key: [id]}}
+                serve:
+                  from: final
+                  sync: [{id: out, source: target, rename: {replace: {from: old_, to: ''}}}]
+                """, false), List.of(choice("orders")));
+        assertThat(selected.operatorMappings()).singleElement()
+                .satisfies(mapping -> assertThat(mapping.target().table()).isEqualTo("summary"));
+    }
+
     @Test void qualifiedJoinValidationUsesThePublishedFactName() {
         for (String rename : List.of("", ", rename: {replace: {from: right.orders, to: summary}}",
                 ", rename: {map: {right.orders: archive}}",
@@ -1074,8 +1139,8 @@ class ValidationSelectedDeclarationsTest {
         var declaration = inputs("""
                 transforms: [{id: assembled, from: {o: input.orders, i: input.items}, type: join, engine: builtin,
                               sql: 'SELECT o.id FROM o %s JOIN i ON o.id = i.order_id'}]
-                serve: {from: assembled, sync: [{id: out, source: target}]}
-                """.formatted(kind), false);
+                serve: {from: assembled, sync: [{id: out, source: target%s}]}
+                """.formatted(kind, nativeSource ? "" : ", rename: {replace: {from: items, to: orders}}"), false);
         var choice = choice("orders");
         var selected = ValidationSelectedDeclarations.preflight(declaration, List.of(choice));
         var draft = selected.operatorMappings().getFirst();
@@ -1119,6 +1184,12 @@ class ValidationSelectedDeclarationsTest {
             if (!nativeSource) {
                 var binding = evaluated.comparison().orElseThrow().mappings().getFirst().operator();
                 assertThat(binding.relations()).isEmpty();
+                if (kind.equals("LEFT")) {
+                    assertThat(ValidationDirectMappings.declare(selected.artifacts(),
+                            evaluated.comparison().orElseThrow().mappings(), ignored -> selected.mapping(draft.mappingId())))
+                            .singleElement().satisfies(direct ->
+                                    assertThat(direct.mapping().operator().relations()).isEmpty());
+                }
                 verifyOrderedRootCount(selected, evaluated.comparison().orElseThrow(), scope.join(draft.mappingId()));
                 var inner = Step.inline(step.id(), step.from(), new TransformBody.Join(JoinEngine.BUILTIN,
                         "SELECT o.id FROM o INNER JOIN i ON o.id = i.order_id"), null);

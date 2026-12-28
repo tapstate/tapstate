@@ -1838,6 +1838,29 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void incompatibleLandingKeysExcludeOnlyTheSharedTable() {
+        var store = sources();
+        var fields = List.of(new io.tapstate.spi.store.SourceField("id", "long"),
+                new io.tapstate.spi.store.SourceField("cust_no", "long"));
+        var tables = List.of("orders", "customers").stream()
+                .map(table -> new io.tapstate.spi.store.SourceTable(table, fields, List.of("id"), List.of())).toList();
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(tables)));
+        var pipeline = pipeline(store, """
+                transforms:
+                  - {id: forwarded, type: nest, from: {input: customers}, root: {from: input, key: [cust_no]}}
+                serve:
+                  from: [forwarded, customers, orders]
+                  sync: [{id: sink, source: target, rename: {prefix: live_}}]
+                """);
+        var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
+        assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_orders");
+        assertThat(result.unresolved()).anySatisfy(problem ->
+                assertThat(problem.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS.code()));
+        assertThat(catalog(store).list()).extracting(row -> row.location().collection()).containsExactly("live_orders");
+    }
+
+    @Test
     void conflictingPassthroughLandingDoesNotHideIndependentCatalogOutput() {
         var store = sources();
         var pipeline = pipeline(store, """

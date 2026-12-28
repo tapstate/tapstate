@@ -100,10 +100,10 @@ final class ValidationDirectMappings {
                 throw invalid("nodeBinding");
             if (!ValidationSelectedDeclarations.syncTable(selected, source.id(), mapping.source().table()).equals(mapping.target().table()))
                 throw invalid("targetTableScope");
-            // Lookup inputs feed the Join, not a second writer. Keep any independent
-            // route from the same table in scope, including during native enumeration.
+            // Operator dependencies do not independently publish rows. Match their saved
+            // transform steps because a parent COUNT can omit the relation list.
             var published = selected.routes().stream()
-                    .filter(route -> !joinLookup(mapping, route)).toList();
+                    .filter(route -> !operatorDependency(mapping, route)).toList();
             var declaration = new Declared(mapping, source, target, selected.sync(),
                     published.stream().filter(route -> route.source().equals(source.id())).toList(), selected);
             // The output scope includes routes omitted from the user's comparison selection.
@@ -135,14 +135,12 @@ final class ValidationDirectMappings {
         return List.copyOf(declarations);
     }
 
-    private static boolean joinLookup(ValidationTaskSpec.Mapping mapping, ValidationDeclarations.Route route) {
-        if (mapping.operator() == null || route.table() == null
-                || route.steps().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return false;
+    private static boolean operatorDependency(ValidationTaskSpec.Mapping mapping, ValidationDeclarations.Route route) {
+        if (mapping.operator() == null || route.table() == null) return false;
         if (route.source().equals(mapping.source().sourceId()) && route.table().equals(mapping.source().table())) return false;
-        return mapping.operator().relations().stream().anyMatch(relation ->
-                relation.shape() == ValidationOperatorBinding.Shape.JOIN
-                        && relation.source().sourceId().equals(route.source())
-                        && relation.source().table().equals(route.table()));
+        return route.steps().stream().anyMatch(step ->
+                (step.body() instanceof TransformBody.Join || step.body() instanceof TransformBody.Nest)
+                        && mapping.operator().rules().stream().anyMatch(rule -> rule.stepId().equals(step.id())));
     }
 
     private static void requireUniqueTarget(java.util.Set<List<Object>> targets,ValidationTaskSpec.Mapping mapping,SourceResource target){

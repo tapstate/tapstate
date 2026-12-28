@@ -120,6 +120,26 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
     }
 
     @Test
+    void aSecondNestWritesTheFirstStepsNameWhileOneNestWritesThePhysicalRoot() {
+        var first = rootOnly("old_summary", "id");
+        var second = Step.inline("final", FromClause.aliases(Map.of("previous", FromRef.literal("old_summary"))),
+                new TransformBody.Nest(null, null, new NestRoot("previous", List.of("id"), null, null, List.of())), null);
+        var rename = new io.tapstate.core.model.RenameSpec(null, null, null, null,
+                new io.tapstate.core.model.RenameSpec.Replacement("old_", ""));
+        for (List<Step> steps : List.of(List.of(first), List.of(first, second))) {
+            var store = seedStore(steps, FromClause.list(FromRef.literal(steps.getLast().id())), List.of("id"), rename);
+            io.tapstate.core.dsl.Workspace.of(store.artifacts().list());
+            var bound = new AtomicReference<Map<String, TargetTable>>();
+            new StoreBackedDagSource(store, capturing(bound)).plannedDagFor(PIPELINE, null);
+            String expected = steps.size() == 1 ? TABLE : "summary";
+            assertThat(bound.get().values()).extracting(TargetTable::name).containsExactly(expected);
+            var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+            assertThat(new StoreBackedPipelineOutputNames(store, false).resolve(pipeline).outputs())
+                    .extracting(output -> output.table()).containsExactly(expected);
+        }
+    }
+
+    @Test
     void renamedDirectAndForwardedRoutesShareOnePhysicalWriterOnlyWithCompatibleKeys() {
         var from = FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP));
         var prefix = new io.tapstate.core.model.RenameSpec(null, null, "live_", null);
@@ -130,7 +150,14 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
         assertThat(planned.shape().sinkTargetsOf(SINK)).containsEntry(TABLE, new SinkTarget("live_customers", List.of("id")));
         assertThat(bound.get()).containsOnlyKeys(TABLE);
         assertThat(bound.get().get(TABLE).name()).isEqualTo("live_customers");
-        assertRefused(seedStore(List.of(rootOnly(STEP, "cust_no")), from, List.of("id"), prefix), STEP, TABLE);
+        var incompatible = seedStore(List.of(rootOnly(STEP, "cust_no")), from, List.of("id"), prefix);
+        var pipeline = (PipelineResource) incompatible.artifacts().get(PIPELINE).orElseThrow();
+        var catalog = new StoreBackedPipelineOutputNames(incompatible, false);
+        var names = catalog.resolve(pipeline);
+        assertThat(names.outputs()).isEmpty();
+        assertThat(names.unresolved()).anySatisfy(problem ->
+                assertThat(problem.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS.code()));
+        assertRefused(incompatible, STEP, TABLE);
     }
 
     @Test
