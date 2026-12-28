@@ -106,6 +106,18 @@ final class ValidationSelectedDeclarations {
     static String syncTable(ValidationDeclarations.Inspection output, String source, String physicalTable) {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
+        if (step != null && step.body() instanceof TransformBody.Join join
+                && step.from() instanceof FromClause.Aliases aliases) {
+            try {
+                String alias = io.tapstate.core.sql.SqlFrontEnd.factSource(join.sql()).declared();
+                FromRef fact = aliases.aliases().get(alias);
+                var bindings = output.routes().stream().map(ValidationDeclarations.Route::binding).toList();
+                if (fact instanceof FromRef.Literal literal && TableRename.qualifiedFact(fact, step.from(), bindings))
+                    published = literal.ref();
+            } catch (io.tapstate.core.sql.SqlFrontEndException unresolved) {
+                // The Join preflight retains the specific SQL refusal.
+            }
+        }
         return output.destination(source, physicalTable, published);
     }
 

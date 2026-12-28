@@ -81,6 +81,32 @@ class PipelineViewServiceTest {
     }
 
     @Test
+    void bareSelectionsKeepTheirUniqueSourceForQualifiedExceptions() {
+        var store = new ReadOnlyArtifactStore();
+        var parser = new io.tapstate.core.dsl.DslParser();
+        for (String[] source : List.of(new String[]{"east", "old_orders"}, new String[]{"west", "old_items"}))
+            store.seed(parser.parse("version: tapstate/v1\nkind: source\nid: " + source[0]
+                    + "\nconnector: mysql\nmode: cdc\ntables: [" + source[1] + "]\n"));
+        store.seed(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [east, west]
+                serve:
+                  from: [old_orders, old_items]
+                  sync:
+                    - id: sink
+                      source: target
+                      rename:
+                        map: {east.old_orders: archive}
+                        replace: {from: old_, to: ''}
+                """));
+        var service = new PipelineViewService(new ArtifactQueryService(store), new PipelineRepresentation());
+        assertThat(service.get("p").dag().nodes()).filteredOn(node -> "target".equals(node.type()))
+                .singleElement().satisfies(node -> assertThat(node.tableRefs()).containsExactly("archive", "items"));
+    }
+
+    @Test
     void viewCatalogReportsTheSyncRenamedCollection() {
         ReadOnlyArtifactStore store = new ReadOnlyArtifactStore();
         var parser = new io.tapstate.core.dsl.DslParser();

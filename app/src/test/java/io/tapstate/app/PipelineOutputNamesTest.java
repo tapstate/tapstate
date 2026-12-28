@@ -796,6 +796,36 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void explicitDottedRoutesReservePhysicalNamesBeforeDiscovery() {
+        var store = mixedSourceStore("[orders, \"/src[.]orders/\"]");
+        var pipeline = pipeline(store, """
+                serve:
+                  from: [src.orders, src.src.orders]
+                  sync: [{id: sink, source: target, rename: {map: {src.orders: special}, prefix: live_}}]
+                """);
+        var dag = new StoreBackedDagSource(store);
+        var partial = dag.outputNameResult(pipeline);
+        assertThat(partial.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_orders");
+        assertThat(partial.unresolved()).anySatisfy(problem -> {
+            assertThat(problem.code()).isEqualTo("TS0360004");
+            assertThat(problem.params()).containsEntry("source", "src");
+        });
+        assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code().code()).isEqualTo("TS0360004"));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 2L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new io.tapstate.spi.store.SourceTable("orders", List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of()),
+                        new io.tapstate.spi.store.SourceTable("src.orders", List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of())))));
+        var complete = dag.outputNameResult(pipeline);
+        assertThat(complete.outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactly("live_orders", "special");
+        assertThat(complete.unresolved()).isEmpty();
+        assertThat(new StoreBackedPipelineWriteTargets(store).of(pipeline))
+                .extracting(PipelineWriteTargets.WriteTarget::table).containsExactly("live_orders", "special");
+    }
+
+    @Test
     void partialRegexDoesNotClaimCompletenessOrSuppressExplicitKnownOutput() {
         var store = sources();
         var pipeline = partialPipeline(store, """
@@ -912,7 +942,9 @@ class PipelineOutputNamesTest {
 
     @Test
     void qualifiedJoinReplacementReachesTheCatalogAndWriter() {
-        assertQualifiedJoin(", rename: {replace: {from: right.orders, to: summary}}", "summary");
+        var target = assertQualifiedJoin(", rename: {replace: {from: right.orders, to: summary}},"
+                + " match_fields_by_table: {summary: [id]}", "summary");
+        assertThat(target.matchFields()).containsExactly("id");
     }
 
     @Test
@@ -933,8 +965,8 @@ class PipelineOutputNamesTest {
                 """, ", rename: {map: {left.orders: wrong, right.orders: correct}}", "correct");
     }
 
-    private static void assertQualifiedJoin(String rename, String expected) {
-        assertQualifiedOutput("""
+    private static io.tapstate.spi.sink.TargetTable assertQualifiedJoin(String rename, String expected) {
+        return assertQualifiedOutput("""
                   - id: shaped
                     type: join
                     from: {o: right.orders, c: left.orders}
@@ -943,7 +975,7 @@ class PipelineOutputNamesTest {
                 """, rename, expected);
     }
 
-    private static void assertQualifiedOutput(String transform, String rename, String expected) {
+    private static io.tapstate.spi.sink.TargetTable assertQualifiedOutput(String transform, String rename, String expected) {
         var store = sources();
         var parser = new DslParser();
         for (String id : List.of("left", "right")) {
@@ -994,6 +1026,7 @@ class PipelineOutputNamesTest {
         new StoreBackedDagSource(store, binder).dagFor("joined");
         assertThat(bound).containsOnlyKeys("shaped");
         assertThat(bound.get("shaped").name()).isEqualTo(expected);
+        return bound.get("shaped");
     }
 
     @Test

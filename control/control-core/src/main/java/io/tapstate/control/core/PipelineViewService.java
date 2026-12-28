@@ -137,8 +137,9 @@ public final class PipelineViewService {
             java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputs) {
         PipelineResource pipeline = pipeline(stored.resource());
         var physical = new LinkedHashSet<String>();
-        var summaries = sourceSummaries(pipeline, sources, physical);
-        var view = representation.toView(pipeline, stored.contentHash(), summaries, status, physical);
+        var declarations = new LinkedHashMap<String, Set<String>>();
+        var summaries = sourceSummaries(pipeline, sources, physical, declarations);
+        var view = representation.toView(pipeline, stored.contentHash(), summaries, status, physical, declarations);
         return outputs == null ? view : view.withOutputTargets(outputs.apply(pipeline));
     }
 
@@ -209,17 +210,19 @@ public final class PipelineViewService {
     }
 
     private List<PipelineSourceSummary> sourceSummaries(PipelineResource pipeline,
-            java.util.function.Function<String, StoredResource> sources, Set<String> physical) {
+            java.util.function.Function<String, StoredResource> sources, Set<String> physical, Map<String, Set<String>> declarations) {
         List<PipelineSourceSummary> summaries = new ArrayList<>(pipeline.sources().size());
         for (SourceRef sourceRef : pipeline.sources()) {
             String sourceId = sourceRef.id();
             var stored = sources.apply(sourceId);
             summaries.add(sourceSummary(sourceId, stored));
             if (stored != null && stored.resource() instanceof SourceResource source && source.tables() != null) {
+                var names = new LinkedHashSet<String>();
                 for (var table : source.tables()) {
-                    if (table instanceof TableRef.Literal literal) physical.add(literal.name());
-                    if (table instanceof TableRef.Spec spec) physical.add(spec.name());
+                    if (table instanceof TableRef.Literal literal) { physical.add(literal.name()); names.add(literal.name()); }
+                    if (table instanceof TableRef.Spec spec) { physical.add(spec.name()); names.add(spec.name()); }
                 }
+                declarations.put(sourceRef.binding(), Set.copyOf(names));
             }
         }
         return List.copyOf(summaries);

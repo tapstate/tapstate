@@ -225,6 +225,14 @@ public final class RenameRules {
                 if (view != null) pending.add(view);
                 else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
                     selected.add(new Upstream(aggregateOwner(step, bindings, declared, steps, selectors), name));
+                } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest) {
+                    for (var root : publishedInputs(inline)) {
+                        FromRef published = nestRootTable(root, steps);
+                        if (published instanceof FromRef.Literal literal && steps.containsKey(literal.ref())) {
+                            selected.add(new Upstream(aggregateOwner(steps.get(literal.ref()), bindings, declared, steps, selectors),
+                                    literal.ref()));
+                        } else pending.add(published);
+                    }
                 } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
                     for (var fact : publishedInputs(inline)) {
                         if (fact instanceof FromRef.Literal literal && TableRename.qualifiedFact(fact, step.from(), bindings)) {
@@ -237,6 +245,20 @@ public final class RenameRules {
             }
         }
         return selected;
+    }
+
+    private static FromRef nestRootTable(FromRef root, Map<String, Step> steps) {
+        FromRef current = root;
+        var seen = new LinkedHashSet<String>();
+        while (current instanceof FromRef.Literal literal) {
+            Step step = steps.get(literal.ref());
+            if (step == null) return current;
+            if (!seen.add(literal.ref()) || !(step instanceof Step.Inline inline)
+                    || !(inline.body() instanceof TransformBody.MapProjection || inline.body() instanceof TransformBody.Filter)
+                    || !(inline.from() instanceof FromClause.Flow flow) || flow.refs().size() != 1) return root;
+            current = flow.refs().getFirst();
+        }
+        return root;
     }
 
     private static void selectLiteral(String name, Set<String> bindings, Set<Upstream> declared, Set<Upstream> selected,

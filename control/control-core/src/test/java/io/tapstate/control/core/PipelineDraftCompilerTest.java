@@ -1405,6 +1405,66 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void qualifiedJoinRetainsTheMatchKeyForItsPublishedFactName() {
+        var fields = Map.of("summary", List.of("tenant_id", "id"));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("left-node", "source", "left", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("right-node", "source", "right", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from",
+                        Map.of("o", "right.orders", "c", "left.orders"), "engine", "builtin",
+                        "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "summary", Map.of(
+                        "rename", Map.of("replace", Map.of("from", "right.orders", "to", "summary")),
+                        "matchFieldsByTable", fields), Map.of("retainedTableNames", List.of(
+                                Map.of("sourceTable", "right.orders", "targetTable", "summary"))))),
+                List.of(new PipelineDraft.Edge("l-j", "left-node", "joined"),
+                        new PipelineDraft.Edge("r-j", "right-node", "joined"),
+                        new PipelineDraft.Edge("j-t", "joined", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(dagDraft(graph))));
+        assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(fields);
+    }
+
+    @Test
+    void narrowedFilterOmitsDetachedMatchKeysFromUnselectedSiblingTables() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src", "source", "mysql", "orders", Map.of("tables",
+                        List.of(Map.of("table", "orders"), Map.of("table", "items"))), Map.of()),
+                new PipelineDraft.Node("kept", "filter", null, null,
+                        Map.of("from", "mysql.orders", "expr", "after.id > 0"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of(
+                        "rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of(
+                                "live_orders", List.of("id"), "live_items", List.of("item_id"))),
+                        Map.of("retainedTableNames", List.of(
+                                Map.of("sourceTable", "orders", "targetTable", "live_orders"),
+                                Map.of("sourceTable", "items", "targetTable", "live_items"))))),
+                List.of(new PipelineDraft.Edge("s-f", "src", "kept"),
+                        new PipelineDraft.Edge("f-t", "kept", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(dagDraft(graph))));
+        assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFieldsByTable())
+                .containsExactlyEntriesOf(Map.of("live_orders", List.of("id")));
+    }
+
+    @Test
+    void anExplicitFilterInputCannotSelectAnotherBindingsRegex() {
+        var tables = Map.<String, Object>of("tables", List.of(Map.of("table", ".*", "tableKind", "regex")));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src", "source", "mysql", "/.*/", tables, Map.of()),
+                new PipelineDraft.Node("other", "source", "other", "/.*/", tables, Map.of()),
+                new PipelineDraft.Node("kept", "filter", null, null,
+                        Map.of("from", "mysql.orders", "expr", "after.id > 0"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of(
+                        "rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of(
+                                "live_orders", List.of("id"), "live_mysql.orders", List.of("other_id"))),
+                        Map.of("retainedTableNames", List.of(
+                                Map.of("sourceTable", "orders", "targetTable", "live_orders"),
+                                Map.of("sourceTable", "mysql.orders", "targetTable", "live_mysql.orders"))))),
+                List.of(new PipelineDraft.Edge("s-f", "src", "kept"), new PipelineDraft.Edge("o-f", "other", "kept"),
+                        new PipelineDraft.Edge("f-t", "kept", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var sync = ((ServeBlock.Inline) compiler.compile(dagDraft(graph)).serve()).sync().getFirst();
+        assertThat(sync.matchFieldsByTable()).containsExactlyEntriesOf(Map.of("live_orders", List.of("id")));
+    }
+
+    @Test
     void qualifiedExceptionReclaimsItsRetainedPhysicalKey() {
         var fields = Map.of("archive", List.of("id"));
         var draft = renameDraft(Map.of("rename", Map.of(), "tableMappings", List.of(

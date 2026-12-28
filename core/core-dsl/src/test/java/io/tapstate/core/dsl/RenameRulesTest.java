@@ -234,6 +234,28 @@ class RenameRulesTest {
     }
 
     @Test
+    void nestThroughAScriptValidatesThePublishedStepName() {
+        for (String find : List.of("old_", "orders")) {
+            var resources = batch(List.of("orders"), List.of(), List.of("tgt"));
+            resources.removeLast();
+            var root = new io.tapstate.core.model.NestRoot("r", List.of("id"), null, null, List.of());
+            List<Step> steps = List.of(
+                    Step.inline("old_", FromClause.list(FromRef.literal("src.orders")),
+                            new TransformBody.Js("return event;"), null),
+                    Step.inline("nested", FromClause.aliases(Map.of("r", FromRef.literal("old_"))),
+                            new TransformBody.Nest(null, null, null, null, root), null));
+            var sink = new SyncElement("sink", "tgt", null,
+                    new RenameSpec(null, null, null, null, new RenameSpec.Replacement(find, "")), null);
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), steps, null,
+                    new ServeBlock.Inline(null, FromRef.literal("nested"), List.of(sink), null, null), null, null));
+            if ("old_".equals(find)) assertThatThrownBy(() -> Workspace.of(resources))
+                    .isInstanceOfSatisfying(DslException.class,
+                            error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
     void qualifiedJoinReplacementUsesThePublishedFactName() {
         for (String replacement : List.of("summary", "")) {
             var resources = batch(List.of("orders"), List.of(), List.of("tgt"));

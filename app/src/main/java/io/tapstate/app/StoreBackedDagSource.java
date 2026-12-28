@@ -2432,6 +2432,18 @@ final class StoreBackedDagSource implements DagSource {
             physical.add(vertex.table());
             if (seen.add(vertex.sourceId())) physical.addAll(vertex.dottedNames());
         }
+        var routeInputs = new ArrayList<FromRef>();
+        if (pipeline.transforms() != null) pipeline.transforms().forEach(step -> routeInputs.addAll(refsOf(step.from())));
+        if (pipeline.view() instanceof ViewBlock.Inline view) routeInputs.add(view.from());
+        if (pipeline.view() instanceof ViewBlock.Use view) routeInputs.add(view.from());
+        if (pipeline.serve() instanceof ServeBlock.Inline serve) routeInputs.addAll(refsOf(serve.from()));
+        if (pipeline.serve() instanceof ServeBlock.Use serve) routeInputs.addAll(refsOf(serve.from()));
+        for (var input : routeInputs) {
+            if (!(input instanceof FromRef.Literal literal)) continue;
+            int dot = literal.ref().indexOf('.');
+            if (dot > 0 && pipeline.sourceBindings().contains(literal.ref().substring(0, dot)))
+                physical.add(literal.ref().substring(dot + 1));
+        }
         Map<String, List<String>> sources = sourceKeysById(sourceVertices);
         Map<String, String> keys = new LinkedHashMap<>();
         sourceVertices.forEach((key, vertex) -> keys.putIfAbsent(vertex.table(), key));

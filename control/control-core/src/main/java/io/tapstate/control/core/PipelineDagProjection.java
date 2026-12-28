@@ -24,7 +24,7 @@ import java.util.Set;
 final class PipelineDagProjection {
 
     PipelineDag project(PipelineResource pipeline, List<PipelineSourceSummary> sourceSummaries,
-            Set<String> declared) {
+            Set<String> declared, Map<String, Set<String>> declarations) {
         Objects.requireNonNull(pipeline, "pipeline");
         Objects.requireNonNull(sourceSummaries, "sourceSummaries");
         List<Step> transforms = pipeline.transforms() == null ? List.of() : pipeline.transforms();
@@ -53,7 +53,7 @@ final class PipelineDagProjection {
                     sourceNodes, edges, usedEdgeIds, edgeCounts);
         }
         if (pipeline.serve() instanceof ServeBlock.Inline serve) {
-            addServeTerminals(serve, stepsById, upstreamNodes, sourceSummaries, declared, sourceNodes, targetNodes,
+            addServeTerminals(serve, stepsById, upstreamNodes, sourceSummaries, declared, declarations, sourceNodes, targetNodes,
                     edges, usedEdgeIds, edgeCounts);
         }
 
@@ -181,6 +181,7 @@ final class PipelineDagProjection {
             Map<String, String> upstreamNodes,
             List<PipelineSourceSummary> sourceSummaries,
             Set<String> declared,
+            Map<String, Set<String>> declarations,
             Map<String, PipelineDagNode> sourceNodes,
             Map<String, PipelineDagNode> targetNodes,
             List<PipelineDagEdge> edges,
@@ -189,7 +190,7 @@ final class PipelineDagProjection {
         if (serve.sync() != null) {
             for (SyncElement sync : serve.sync()) {
                 var sourceTables = new LinkedHashSet<PublishedTable>();
-                collectTablesForClause(serve.from(), stepsById, new LinkedHashSet<>(), sourceTables, sourceSummaries);
+                collectTablesForClause(serve.from(), stepsById, new LinkedHashSet<>(), sourceTables, sourceSummaries, declarations);
                 var physical = new LinkedHashSet<>(declared);
                 sourceTables.forEach(table -> physical.add(table.name()));
                 List<String> targetTables = sourceTables.stream()
@@ -275,56 +276,56 @@ final class PipelineDagProjection {
 
     private record PublishedTable(String binding, String name) {}
 
-    private static PublishedTable publishedTable(FromRef ref, List<PipelineSourceSummary> sources) {
-        var resolved = resolveSourceTable(ref, sources);
+    private static PublishedTable publishedTable(FromRef ref, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations) {
+        var resolved = resolveSourceTable(ref, sources, declarations);
         return resolved == null ? new PublishedTable(null, referenceLabel(ref))
                 : new PublishedTable(resolved.source().binding(), resolved.table());
     }
 
     private static void collectTablesForClause(FromClause from, Map<String, Step> stepsById,
-            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources) {
+            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations) {
         List<FromRef> refs = switch (from) {
             case FromClause.Flow flow -> flow.refs();
             case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
         };
         for (FromRef reference : refs) {
-            collectTablesForRef(reference, stepsById, visiting, tables, sources);
+            collectTablesForRef(reference, stepsById, visiting, tables, sources, declarations);
         }
     }
 
     private static void collectTablesForRef(FromRef reference, Map<String, Step> stepsById,
-            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources) {
+            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations) {
         if (!(reference instanceof FromRef.Literal literal)) {
-            tables.add(publishedTable(reference, sources));
+            tables.add(publishedTable(reference, sources, declarations));
             return;
         }
         String name = literal.ref();
         Step step = stepsById.get(name);
         if (!(step instanceof Step.Inline inline) || !visiting.add(name)) {
-            tables.add(publishedTable(reference, sources));
+            tables.add(publishedTable(reference, sources, declarations));
             return;
         }
         try {
             switch (inline.body()) {
                 case TransformBody.Aggregate ignored -> {
                     var upstream = new LinkedHashSet<PublishedTable>();
-                    collectTablesForClause(inline.from(), stepsById, visiting, upstream, sources);
+                    collectTablesForClause(inline.from(), stepsById, visiting, upstream, sources, declarations);
                     tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, name));
                 }
                 case TransformBody.Nest nest -> {
                     FromRef root = aliasRef(inline.from(), nest.root().from());
-                    tables.add(root == null ? new PublishedTable(null, name) : publishedTable(nestRootTable(root, stepsById), sources));
+                    tables.add(root == null ? new PublishedTable(null, name) : publishedTable(nestRootTable(root, stepsById), sources, declarations));
                 }
                 case TransformBody.Join join -> {
                     FromRef fact = joinFactRef(inline.from(), join.sql());
                     if (fact instanceof FromRef.Literal factName && TableRename.qualifiedFact(fact, inline.from(),
                             sources.stream().map(PipelineSourceSummary::binding).toList())) {
-                        tables.add(new PublishedTable(publishedTable(fact, sources).binding(), factName.ref()));
+                        tables.add(new PublishedTable(publishedTable(fact, sources, declarations).binding(), factName.ref()));
                     } else {
-                        tables.add(fact == null ? new PublishedTable(null, name) : publishedTable(fact, sources));
+                        tables.add(fact == null ? new PublishedTable(null, name) : publishedTable(fact, sources, declarations));
                     }
                 }
-                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables, sources);
+                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables, sources, declarations);
             }
         } finally {
             visiting.remove(name);
@@ -363,6 +364,11 @@ final class PipelineDagProjection {
     }
 
     private static SourceTable resolveSourceTable(FromRef reference, List<PipelineSourceSummary> sourceSummaries) {
+        return resolveSourceTable(reference, sourceSummaries, Map.of());
+    }
+
+    private static SourceTable resolveSourceTable(FromRef reference, List<PipelineSourceSummary> sourceSummaries,
+            Map<String, Set<String>> declarations) {
         if (reference instanceof FromRef.Literal literal) {
             String value = literal.ref();
             int separator = value.indexOf('.');
@@ -374,7 +380,9 @@ final class PipelineDagProjection {
             if (sourceSummaries.size() == 1) {
                 return new SourceTable(sourceSummaries.getFirst(), value);
             }
-            return null;
+            var owners = sourceSummaries.stream().filter(source ->
+                    declarations.getOrDefault(source.binding(), Set.of()).contains(value)).toList();
+            return owners.size() == 1 ? new SourceTable(owners.getFirst(), value) : null;
         }
         var regex = (FromRef.Regex) reference;
         for (var source : sourceSummaries) {

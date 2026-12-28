@@ -29,6 +29,54 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 
 class ValidationSelectedDeclarationsTest {
+    @Test void qualifiedJoinValidationUsesThePublishedFactName() {
+        for (String rename : List.of("", ", rename: {replace: {from: right.orders, to: summary}}",
+                ", rename: {map: {right.orders: archive}}")) {
+            var original = inputs("serve: {from: input.orders, sync: [{id: out, source: target}]}", false);
+            var resources = new LinkedHashMap<String, String>();
+            original.canonicalResources().forEach((id, value) -> { if (id.equals("target")) resources.put(id, value); });
+            for (String id : List.of("left", "right")) resources.put(id, "version: tapstate/v1\nkind: source\nid: "
+                    + id + "\nconnector: fixture\ntables: [orders]\n");
+            resources.put("flow", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [left, right]
+                    transforms: [{id: joined, from: {o: right.orders, c: left.orders}, type: join,
+                      engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}]
+                    serve: {from: joined, sync: [{id: out, source: target%s}]}
+                    """.formatted(rename));
+            var hashes = new TreeMap<String, String>();
+            resources.forEach((id, value) -> hashes.put(id, CanonicalHash.of(new DslParser().parse(value))));
+            var inputs = new ValidationTaskStore.DeclarationInputs(original.selection(), 5, hashes, resources,
+                    original.parentGeneration());
+            var selected = ValidationSelectedDeclarations.preflight(inputs,
+                    List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "right", "orders")));
+            String expected = rename.isEmpty() ? "right.orders" : rename.contains("replace") ? "summary" : "archive";
+            assertThat(selected.operatorMappings()).singleElement().satisfies(mapping ->
+                    assertThat(mapping.target().table()).isEqualTo(expected));
+            assertThat(ValidationSelectedDeclarations.syncTable(selected.mapping("mapping"), "right", "orders"))
+                    .isEqualTo(expected);
+            var mapping = selected.operatorMappings().getFirst();
+            var side = new io.tapstate.core.validation.ValidationOperatorBinding.Side(
+                    io.tapstate.core.validation.ValidationOperatorBinding.Strategy.NATIVE_COUNT,
+                    List.of(), "a".repeat(64), "b".repeat(64));
+            var operator = new io.tapstate.core.validation.ValidationOperatorBinding(side, side, List.of(), List.of(),
+                    List.of(new io.tapstate.core.validation.ValidationOperatorBinding.Rule("joined", "join", "1", "c".repeat(64))));
+            var saved = new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                    mapping.source(), mapping.target(), null, operator);
+            assertThat(ValidationDirectMappings.declare(selected.artifacts(), List.of(saved),
+                    ignored -> selected.mapping("mapping"))).singleElement().satisfies(declaration ->
+                            assertThat(declaration.mapping().target().table()).isEqualTo(expected));
+            var wrong = new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                    mapping.source(), new ValidationTaskSpec.Table("out", "target", "target_db", null, "wrong", null, null),
+                    null, operator);
+            assertThatThrownBy(() -> ValidationDirectMappings.declare(selected.artifacts(), List.of(wrong),
+                    ignored -> selected.mapping("mapping"))).isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("field", "direct.targetTableScope"));
+        }
+    }
+
     @Test void explicitRoutesReserveDottedPhysicalNamesBeforeDiscovery() {
         var selected = ValidationSelectedDeclarations.preflight(inputs("""
                 serve:

@@ -1939,9 +1939,7 @@ public final class PipelineDraftCompiler {
             var upstream = new LinkedHashSet<PublishedTable>();
             var path = new HashSet<String>();
             path.add(nodeId);
-            for (String input : inputs.getOrDefault(nodeId, List.of())) {
-                collectOutputTables(input, nodes, inputs, bindings, steps, path, upstream);
-            }
+            collectTransformInputTables(nodeId, nodes, inputs, bindings, steps, path, upstream);
             tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, graphStepId(node)));
             return;
         }
@@ -1949,8 +1947,48 @@ public final class PipelineDraftCompiler {
             collectNestOrJoinOutputTables(node, nodes, inputs, bindings, steps, visited, tables);
             return;
         }
-        for (String input : inputs.getOrDefault(nodeId, List.of())) {
-            collectOutputTables(input, nodes, inputs, bindings, steps, visited, tables);
+        collectTransformInputTables(nodeId, nodes, inputs, bindings, steps, visited, tables);
+    }
+
+    private static void collectTransformInputTables(String nodeId, Map<String, PipelineDraft.Node> nodes,
+            Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
+            Set<String> visited, Set<PublishedTable> tables) {
+        Step.Inline transform = steps.get(nodeId);
+        if (transform == null || !nodes.get(nodeId).config().containsKey("from")) {
+            for (String input : inputs.getOrDefault(nodeId, List.of())) {
+                collectOutputTables(input, nodes, inputs, bindings, steps, visited, tables);
+            }
+            return;
+        }
+        for (FromRef ref : graphReferences(transform.from())) {
+            if (ref instanceof FromRef.Literal literal) {
+                var producer = steps.entrySet().stream().filter(entry -> entry.getValue().id().equals(literal.ref()))
+                        .map(Map.Entry::getKey).findFirst();
+                if (producer.isPresent()) {
+                    collectOutputTables(producer.orElseThrow(), nodes, inputs, bindings, steps, visited, tables);
+                    continue;
+                }
+            }
+            for (var entry : bindings.entrySet()) {
+                String binding = entry.getValue().binding();
+                for (SourceTableSelection selection : sourceTableSelections(nodes.get(entry.getKey()))) {
+                    String reference = selection.reference(binding);
+                    if (graphFromRef(reference).equals(ref) || graphFromRef(selection.renameKey()).equals(ref)) {
+                        tables.add(new PublishedTable(binding, selection.renameKey()));
+                    } else if (ref instanceof FromRef.Literal literal && selection.regex()) {
+                        boolean qualified = bindings.values().stream()
+                                .anyMatch(source -> literal.ref().startsWith(source.binding() + "."));
+                        if (qualified && !literal.ref().startsWith(binding + ".")) continue;
+                        String physical = qualified ? literal.ref().substring(binding.length() + 1) : literal.ref();
+                        if (Pattern.matches(SourceTableSelection.scopedTablePattern(selection.table()), physical))
+                            tables.add(new PublishedTable(binding, physical));
+                    } else if (ref instanceof FromRef.Regex regex && !selection.regex()
+                            && (Pattern.matches(regex.pattern(), reference)
+                                    || Pattern.matches(regex.pattern(), selection.renameKey()))) {
+                        tables.add(new PublishedTable(binding, selection.renameKey()));
+                    }
+                }
+            }
         }
     }
 
@@ -1976,7 +2014,11 @@ public final class PipelineDraftCompiler {
             if (binding != null) {
                 SourceTableSelection selection = sourceSelectionForRef(candidate, binding, ref);
                 if (selection != null) {
-                    tables.add(new PublishedTable(binding.binding(), selection.renameKey()));
+                    String name = !nestOutput && ref instanceof FromRef.Literal literal
+                            && TableRename.qualifiedFact(ref, transform.from(),
+                                    bindings.values().stream().map(SourceRef::binding).toList())
+                            ? literal.ref() : selection.renameKey();
+                    tables.add(new PublishedTable(binding.binding(), name));
                     return;
                 }
                 continue;
