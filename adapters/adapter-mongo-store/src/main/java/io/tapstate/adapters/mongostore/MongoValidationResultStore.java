@@ -919,7 +919,11 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                     facts==null||!facts.containsKey(FAILURE)?null:failure(facts.get(FAILURE,Document.class)),rootCount,retained,counts,failures,
                     terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
                     generatedRootIds(terminal, specification), drainedAt(terminal), confirmation(terminal), monitorWindow(terminal), totals);
-        }catch(RuntimeException bad){throw unreadable("report-snapshot");}
+        } catch (RuntimeException bad) {
+            if (bad instanceof TapstateException error && error.code() == IoError.DOCUMENT_UNREADABLE) throw error;
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", "validation", ERROR_FIELD, "report-snapshot"), bad);
+        }
     }
 
     private static java.util.Set<String> failureMappings(List<ValidationTableFailure> failures) {

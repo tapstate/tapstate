@@ -388,14 +388,20 @@ class MongoValidationReportsIT {
             assertCorruptAggregate(() -> results.publishAggregate(write));
             assertCorruptAggregate(() -> results.publish(root));
             assertCorruptAggregate(() -> results.publishTableFailure(failure));
+            var reports = access.reports();
+            var ref = reference(run.reservation().start());
+            var task = create.task();
+            org.junit.jupiter.api.Assertions.assertAll(
+                    () -> assertCorruptAggregate(() -> reports.find(ref)),
+                    () -> assertCorruptAggregate(() -> reports.recentFull(task, 12, ValidationReports.Snapshot::reference)));
             assertThat(collection.find(id).first()).isEqualTo(corrupted);
             collection.replaceOne(id, saved);
             assertThat(results.publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
         }
     }
 
-    private static void assertCorruptAggregate(org.assertj.core.api.ThrowableAssert.ThrowingCallable publish) {
-        assertThatExceptionOfType(TapstateException.class).isThrownBy(publish).satisfies(error -> {
+    private static void assertCorruptAggregate(org.assertj.core.api.ThrowableAssert.ThrowingCallable operation) {
+        assertThatExceptionOfType(TapstateException.class).isThrownBy(operation).satisfies(error -> {
             assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
             assertThat(error.args()).containsEntry("field", "aggregate-counts");
             assertThat(error.getCause()).isInstanceOfSatisfying(TapstateException.class, cause -> {
