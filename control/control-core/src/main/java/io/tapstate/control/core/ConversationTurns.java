@@ -15,6 +15,7 @@ import static io.tapstate.spi.store.AiConversationStore.*;
 /** Admission and explicit user actions. Dispatch is separate and only follows a committed admission. */
 public final class ConversationTurns {
     static final long LEASE_MS = 90_000;
+    static final int MAX_PARTS = 2049; // Includes the terminal event.
     static final long ALLOWANCE = 1024L * 1024;
     private final ConversationAccess access;
 

@@ -322,6 +322,13 @@ final class MongoAiConversationStore implements AiConversationStore {
         // Include malformed cleanup flags in the existing retirement index range.
         var deleted = heads.find(session, new Document(DELETED, true).append(CLEANED, new Document("$ne", true)))
                 .sort(new Document(CLEANED, 1).append(ACTIVITY, 1)).first();
+        // A flipped live header lacks the cleanup flag and sorts ahead of queued deletions.
+        // Prefer one real pending deletion before reporting the damaged header via expiry or the next pass.
+        if (deleted != null && deleted.containsKey(DATA) && !deleted.containsKey(CLEANED)) {
+            var pending = heads.find(session, new Document(DELETED, true).append(CLEANED, false))
+                    .sort(new Document(ACTIVITY, 1)).first();
+            if (pending != null) deleted = pending;
+        }
         var aged = new Document(DELETED, true).append(CLEANED, true)
                 .append(ACTIVITY, new Document("$lt", now - TOMBSTONE_RETENTION_MILLIS));
         Document obsolete = heads.find(session, aged).first();

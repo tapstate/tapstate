@@ -32,11 +32,13 @@ public final class ConversationRecovery {
         long end = run.through() + 1;
         String terminal = json.writeValueAsString(Map.of("type", "finish", "state", "interrupted"));
         var result = new Run(run.basis(), "interrupted", end, run.dependencies(), null, null, run.bytes());
-        long retained = run.bytes() + ConversationTurns.bytes(terminal) + ConversationTurns.bytes(json.writeValueAsString(result));
+        String encoded = json.writeValueAsString(result);
+        long retained = run.bytes() + ConversationTurns.bytes(terminal) + ConversationTurns.bytes(encoded);
+        if (retained > ConversationTurns.ALLOWANCE) throw ConversationCodec.unreadable(old.turn() + "/" + old.id(), null);
         var next = head.progress(head.lastSeq(), head.path(), new Generation(old.turn(), old.id(), "interrupted"),
                 run.dependencies(), head.bytes() + retained);
         return new Interruption(new Header(h.id(), h.createKey(), h.version() + 1, now, json.writeValueAsString(next)),
-                new Attempt(old.turn(), old.id(), 0, json.writeValueAsString(result)),
+                new Attempt(old.turn(), old.id(), 0, encoded),
                 new Part(old.turn(), old.id(), end, terminal),
                 ConversationTurns.ALLOWANCE - retained);
     }

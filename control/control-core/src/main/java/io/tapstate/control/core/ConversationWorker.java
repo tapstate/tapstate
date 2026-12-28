@@ -399,7 +399,7 @@ public final class ConversationWorker {
         } else if (!Set.of("text-start", "text-end", "text-delta", "data-progress").contains(type)) throw invalid();
         String encoded = a.encode(data);
         long bytes = run.bytes() + encoded.getBytes(StandardCharsets.UTF_8).length;
-        if (bytes > ConversationTurns.ALLOWANCE || seq > 2048)
+        if (bytes > ConversationTurns.ALLOWANCE || seq >= ConversationTurns.MAX_PARTS)
             throw AiProviderService.error(ControlError.AI_ATTEMPT_STORAGE_LIMIT);
         db.append(id, new Part(current.turn(), current.id(), seq, encoded));
         var updated = new Run(run.basis(), "running", seq, sources, outcome, null, bytes);

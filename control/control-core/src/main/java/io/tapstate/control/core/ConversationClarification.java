@@ -20,7 +20,7 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
         var original = a.question(db.turn(id, turn).orElseThrow(ConversationState::missing));
         var run = a.run(db, id, turn, original.selected());
         if (!visible.test(run.dependencies()) || !"completed".equals(run.state())
-                || !"input_required".equals(run.outcome()) || run.through() < 2 || run.through() > 2049) throw changed();
+                || !"input_required".equals(run.outcome()) || run.through() < 2 || run.through() > ConversationTurns.MAX_PARTS) throw changed();
         dependencies.addAll(run.dependencies());
         var prompt = readPrompt(a, db, id, turn, original.selected(), run.through());
         var feedback = prompt.feedback();
@@ -48,7 +48,7 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
         var question = new StringBuilder();
         Map<String,Object> feedback = Map.of();
         long sequence = 0;
-        for (var part : db.parts(id, turn, attempt, 0, through, 2049)) {
+        for (var part : db.parts(id, turn, attempt, 0, through, ConversationTurns.MAX_PARTS)) {
             if (part.seq() != ++sequence || !turn.equals(part.turn()) || !attempt.equals(part.attempt()))
                 throw changed();
             var frame = a.json().readPart(part);

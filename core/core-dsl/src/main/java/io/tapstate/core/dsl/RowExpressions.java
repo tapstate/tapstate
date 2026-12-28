@@ -704,17 +704,28 @@ public final class RowExpressions {
         return directObjectProjection(checked(result).getExpr(), field, nullable);
     }
 
-    /** Safety and recognized nullable output shape from one checked value expression. */
+    /** Safety and nullable output from one checked value, independent of exact field evidence. */
     public record ValueMemberReads(boolean unsafe, boolean nullableProjection) {}
 
     public static ValueMemberReads valueMemberReads(
             String expression, Set<String> arrays, Set<String> optional, Set<String> nullable) {
         var ast = valueAst(expression);
         boolean unsafe = unsafeMemberRead(ast, arrays, optional, nullable);
-        boolean projected = !unsafe && (optional.stream()
-                .anyMatch(field -> directObjectProjection(ast.getExpr(), field, false).isPresent())
-                || nullable.stream().anyMatch(field -> directObjectProjection(ast.getExpr(), field, true).isPresent()));
-        return new ValueMemberReads(unsafe, projected);
+        return new ValueMemberReads(unsafe, !unsafe && nullableOutput(ast.getExpr(), nullable));
+    }
+
+    // Nullability describes the whole output, not its field names or field expressions.
+    // A null inside a map or list does not make that container itself null.
+    private static boolean nullableOutput(CelExpr expr, Set<String> nullable) {
+        if (nullLiteral(expr)) return true;
+        String field = directAfterColumn(expr);
+        if (field != null) return nullable.contains(field);
+        if (expr.getKind() != CelExpr.ExprKind.Kind.CALL || expr.call().target().isPresent()) return false;
+        var call = expr.call();
+        if ("dyn".equals(call.function()) && call.args().size() == 1)
+            return nullableOutput(call.args().getFirst(), nullable);
+        return Operator.CONDITIONAL.getFunction().equals(call.function()) && call.args().size() == 3
+                && (nullableOutput(call.args().get(1), nullable) || nullableOutput(call.args().get(2), nullable));
     }
 
     private static Optional<List<String>> directObjectProjection(CelExpr root, String field, boolean nullable) {

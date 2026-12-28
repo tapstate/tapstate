@@ -25,6 +25,40 @@ import static org.assertj.core.api.Assertions.*;
 
 class OpenAiCompatibleClientTest {
     @SuppressWarnings("unchecked")
+    @Test void budgetedTransportFailuresKeepTheirCauseOutOfPublicDetails() {
+        var settings = new AiProviderSettings("openai", "https://api.openai.com/v1", "gpt-4o-2024-08-06", "test-secret");
+        var invalidRequest = new IllegalArgumentException("private-input");
+        var malformed = new OpenAiCompatibleClient(ignored -> { throw invalidRequest; });
+        assertThatThrownBy(() -> malformed.proposeBudgeted(settings, List.of(), "Orders", Map.of(), delta -> {}))
+                .isInstanceOfSatisfying(TapstateException.class, ex -> {
+                    assertThat(ex.code()).isEqualTo(ControlError.AI_INVALID_PROPOSAL);
+                    assertThat(ex.args()).isEmpty();
+                    assertThat(ex.getCause()).isSameAs(invalidRequest);
+                    assertThat(ex.getMessage()).doesNotContain("private-input");
+                });
+
+        var client = new OpenAiCompatibleClient(ignored -> URI.create("http://127.0.0.1:0/chat/completions"));
+        try {
+            Thread.currentThread().interrupt();
+            assertThatThrownBy(() -> client.proposeBudgeted(settings, List.of(), "Orders", Map.of(), delta -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, ex -> {
+                        assertThat(ex.code()).isEqualTo(ControlError.AI_PROVIDER_FAILED);
+                        assertThat(ex.args()).isEmpty();
+                        assertThat(ex.getCause()).isInstanceOf(InterruptedException.class);
+                    });
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+        assertThatThrownBy(() -> client.proposeBudgeted(settings, List.of(), "Orders", Map.of(), delta -> {}))
+                .isInstanceOfSatisfying(TapstateException.class, ex -> {
+                    assertThat(ex.code()).isEqualTo(ControlError.AI_PROVIDER_FAILED);
+                    assertThat(ex.args()).isEmpty();
+                    assertThat(ex.getCause()).isInstanceOf(java.io.IOException.class);
+                    assertThat(ex.getMessage()).doesNotContain("127.0.0.1", "test-secret");
+                });
+    }
+
     @Test void outputModelGuidanceGuardsAnUnmatchedNestedObject() throws Exception {
         var captured = new AtomicReference<Map<String, Object>>();
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

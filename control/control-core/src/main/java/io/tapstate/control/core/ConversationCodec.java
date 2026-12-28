@@ -43,7 +43,10 @@ public interface ConversationCodec {
 
     default Run readRun(Attempt attempt) {
         return stored(attempt.turn() + "/" + attempt.id(), attempt.data(), Run.class,
-                run -> run.state() != null && run.basis() != null && run.dependencies() != null);
+                run -> run.state() != null && run.basis() != null && run.dependencies() != null
+                        && run.bytes() >= 0 && run.bytes() < ConversationTurns.ALLOWANCE
+                        && run.through() >= 0 && run.through() <= ConversationTurns.MAX_PARTS
+                        && (attempt.leaseUntil() == 0 || run.through() < ConversationTurns.MAX_PARTS));
     }
 
     @SuppressWarnings("unchecked")

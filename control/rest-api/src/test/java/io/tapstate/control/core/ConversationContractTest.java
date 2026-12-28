@@ -818,6 +818,23 @@ class ConversationContractTest {
         assertThat(f.scoped.head(f.header).generation().state()).isEqualTo("failed");
     }
 
+    @Test void invalidAttemptCountersCannotSettleAnExpiredReservation() {
+        var head = Head.empty(null, "digest").progress(1, Path.empty().advance("turn", "main", null),
+                new Generation("turn", "1", "running"), Set.of(), 80);
+        var header = new Header("chat", "create", 4, 1, access.encode(head));
+        for (var counters : List.of(new long[]{-1, 0}, new long[]{2049, 120}, new long[]{Long.MAX_VALUE, 120},
+                new long[]{1, -1}, new long[]{1, ConversationTurns.ALLOWANCE - 1},
+                new long[]{1, ConversationTurns.ALLOWANCE}, new long[]{1, Long.MAX_VALUE})) {
+            var run = new Run(new Basis("one", "none"), "running", counters[0], Set.of(), "answer", null, counters[1]);
+            var attempt = new Attempt("turn", "1", 90, access.encode(run));
+            assertThatThrownBy(() -> ConversationRecovery.interrupt(access.json(), new Expired(header, attempt), 90))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(error.args()).containsEntry("field", "data").containsEntry("id", "turn/1");
+                    });
+        }
+    }
+
     @Test void expiredFailureCannotReplaceTheInterruptionBeforeMaintenanceRuns() {
         var db = mock(Write.class);
         var store = mock(AiConversationStore.class);
@@ -928,6 +945,45 @@ class ConversationContractTest {
         assertThat(safe.accept("Select the cust", false)).isEqualTo("Select the ");
         assertThat(safe.accept("omer name and phone.", false)).isEqualTo("customer name and ");
         assertThat(safe.accept("", true)).isEqualTo("phone.");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"choices", "companionTables", "unresolvedTables", "diagnostics"})
+    void damagedClarificationCannotBecomeFollowupContext(String field) {
+        var db = mock(Read.class);
+        var asked = new Question("One record per order", "digest", null, "1", Path.empty(), 1, null, List.of(), null, null);
+        var run = new Run(new Basis("1", ""), "completed", 2, Set.of("source"), "input_required", null, 100);
+        when(db.turn("c", "ask")).thenReturn(Optional.of(new Turn("ask", 1, "key", access.encode(asked))));
+        when(db.attempt("c", "ask", "1")).thenReturn(Optional.of(new Attempt("ask", "1", 0, access.encode(run))));
+        Map<String,Object> damaged = field.equals("diagnostics")
+                ? Map.of("code", ControlError.AI_INVALID_PROPOSAL.code(), "params", Map.of(), "privateField", "private-payload")
+                : Map.of("sourceId", "source", "table", "orders", "privateField", "private-payload");
+        var feedback = Map.of("state", "needs-input", "reason", "ambiguous-table", field, List.of(damaged));
+        when(db.parts("c", "ask", "1", 0, 2, 2049)).thenReturn(List.of(
+                new Part("ask", "1", 1, access.encode(Map.of("type", "data-status", "data", feedback))),
+                new Part("ask", "1", 2, access.encode(Map.of("type", "finish", "state", "completed")))));
+        assertThatThrownBy(() -> ConversationClarification.read(access, db, "c", "ask", Set.of("source")::containsAll,
+                new java.util.HashSet<>())).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsEntry("id", "ask/1/1").containsEntry("field", "data");
+                    assertThat(failure.args().toString()).doesNotContain("private-payload", "privateField");
+                });
+    }
+
+    @Test void clarificationRetainsOnlyStructuredReferencesAndCatalogDiagnosticFields() {
+        var reference = new Reference("source", "sales.orders");
+        var diagnostic = Map.<String,Object>of("code", ControlError.AI_INVALID_PROPOSAL.code(), "params", Map.of("path", "wizard.transforms"),
+                "path", "wizard.transforms", "reasonId", "input-shape", "message", "The candidate is invalid.",
+                "solution", "Review the selected fields.");
+        var feedback = Map.of("state", "needs-input", "status", "needs-input", "originTurnId", "ask",
+                "reason", "ambiguous-table", "choices", List.of(reference), "companionTables", List.of(reference),
+                "unresolvedTables", List.of(reference), "diagnostics", List.of(diagnostic));
+        var frame = Map.of("type", "data-status", "data", feedback);
+        assertThat(access.json().readPart(new Part("ask", "1", 1, access.encode(frame))))
+                .containsEntry("data", access.fields(access.encode(feedback)));
+        assertThat(access.json().readPart(new Part("ask", "1", 2, access.encode(Map.of("type", "data-status", "data",
+                Map.of("state", "needs-input", "reason", "select-tables", "originTurnId", "ask"))))))
+                .containsEntry("type", "data-status");
     }
 
     @Test void longClarificationTextDoesNotBlockAnAuthorizedAnswerFromHistory() {

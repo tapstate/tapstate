@@ -401,6 +401,9 @@ public final class ConversationHistory {
                         || !turn.equals(p.turn()) || !attempt.equals(p.attempt())) throw unreadableSequence(ref);
                 var entry = access.json().readPart(p);
                 if (entry.get("code") instanceof String code) {
+                    // A conflict belongs to the authorized draft, even for older events stored with only a code.
+                    if (PipelineDraftError.REVISION_CONFLICT.code().equals(code))
+                        entry.put("params", Map.of("id", access.scope().pipelineId()));
                     entry.putAll(access.assistant().localizedFailure(code,
                             ConversationCodec.object(entry.get("params")), access.locale()));
                 }

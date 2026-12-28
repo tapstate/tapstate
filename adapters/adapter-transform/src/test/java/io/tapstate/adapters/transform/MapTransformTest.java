@@ -196,6 +196,31 @@ class MapTransformTest {
         assertThat(guarded.transform(matched).getFirst().after()).containsEntry("clientName", "Ada");
     }
 
+    @Test
+    void renamedProjectionKeysRetainTheRuntimeNullability() {
+        var project = map(fields("client", FieldRule.computed(
+                "has(after.customer) ? {'label': after.customer.name} : dyn(null)")));
+        var unmatched = project.transform(Envelope.insert(1L, "orders", Map.of("id", 10086), null)).getFirst();
+        assertThat(unmatched.after()).containsEntry("client", null);
+        var read = map(fields("clientName", FieldRule.computed("after.client.label")));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> read.transform(unmatched))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED);
+                    assertThat(failure.getCause()).isNotNull();
+                });
+        var guarded = map(fields("clientName", FieldRule.computed(
+                "after.client != null ? after.client.label : ''")));
+        assertThat(guarded.transform(unmatched).getFirst().after()).containsEntry("clientName", "");
+        var matched = project.transform(Envelope.insert(2L, "orders",
+                Map.of("id", 10086, "customer", Map.of("name", "Ada")), null)).getFirst();
+        assertThat(guarded.transform(matched).getFirst().after()).containsEntry("clientName", "Ada");
+        var evidence = io.tapstate.core.dsl.RowExpressions.valueMemberReads(
+                "has(after.customer) ? {'label': after.customer.name} : dyn(null)",
+                Set.of(), Set.of("customer"), Set.of());
+        assertThat(evidence.unsafe()).isFalse();
+        assertThat(evidence.nullableProjection()).isTrue();
+    }
+
     private static TransformPort map(LinkedHashMap<String, FieldRule> fields) {
         return StatelessTransforms.map(MapSpec.from(new TransformBody.MapProjection(fields)));
     }

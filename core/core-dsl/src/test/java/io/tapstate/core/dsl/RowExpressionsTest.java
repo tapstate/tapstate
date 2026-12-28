@@ -98,6 +98,27 @@ class RowExpressionsTest {
     }
 
     @Test
+    void nullableOutputDoesNotDependOnExactFieldEvidence() {
+        for (String expression : java.util.List.of(
+                "has(after.customer) ? {'label': after.customer.name} : dyn(null)",
+                "has(after.customer) ? {'label': string(after.customer.name)} : dyn(null)",
+                "!has(after.customer) ? dyn(null) : {'label': after.customer.name}",
+                "dyn(has(after.customer) ? {'label': after.customer.name} : dyn(null))",
+                "has(after.customer) ? dyn(null) : {'label': 'unknown'}")) {
+            var reads = RowExpressions.valueMemberReads(expression, Set.of(), Set.of("customer"), Set.of());
+            assertThat(reads.unsafe()).as(expression).isFalse();
+            assertThat(reads.nullableProjection()).as(expression).isTrue();
+            assertThat(RowExpressions.directObjectProjection(expression, "customer", false)).as(expression).isEmpty();
+        }
+        assertThat(RowExpressions.valueMemberReads("dyn(null)", Set.of(), Set.of(), Set.of())
+                .nullableProjection()).isTrue();
+        assertThat(RowExpressions.valueMemberReads("dyn(after.client)", Set.of(), Set.of(), Set.of("client"))
+                .nullableProjection()).isTrue();
+        assertThat(RowExpressions.valueMemberReads("{'label': dyn(null)}", Set.of(), Set.of(), Set.of())
+                .nullableProjection()).isFalse();
+    }
+
+    @Test
     void onlyNecessarySnapshotConditionsEstablishObjectPresenceForLaterSteps() {
         var children = Set.of("customer", "address");
         var read = RowExpressions.filterMemberReads(

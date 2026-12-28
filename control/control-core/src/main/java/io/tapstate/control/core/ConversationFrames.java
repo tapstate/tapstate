@@ -9,6 +9,9 @@ final class ConversationFrames {
     private static final Set<String> DATA = Set.of("type", "data");
     private static final Set<String> STATUS = Set.of("state", "status", "reason", "originTurnId",
             "choices", "companionTables", "unresolvedTables", "diagnostics");
+    private static final Set<String> REFERENCE = Set.of("sourceId", "table");
+    private static final Set<String> DIAGNOSTIC = Set.of("code", "params", "path", "reasonId", "message", "solution");
+    private static final Set<String> PARAMETERS = Set.of("path", "field", "ref", "source", "table", "reason");
     private static final Set<String> PROPOSAL = Set.of("valid", "candidateWizard", "validation", "diff",
             "modelQuery", "comparisonBase", "outputFields", "baseRevision");
 
@@ -40,12 +43,38 @@ final class ConversationFrames {
     private static boolean status(Map<?,?> data) {
         if (!"needs-input".equals(data.get("state")) || !STATUS.containsAll(data.keySet())) return false;
         for (var key : List.of("choices", "companionTables", "unresolvedTables", "diagnostics")) {
-            if (data.containsKey(key) && !(data.get(key) instanceof List<?>)) return false;
+            if (!data.containsKey(key)) continue;
+            if (!(data.get(key) instanceof List<?> entries)) return false;
+            for (Object entry : entries) {
+                if ("diagnostics".equals(key) ? !diagnostic(entry) : !reference(entry)) return false;
+            }
         }
         return (!data.containsKey("originTurnId") || text(data, "originTurnId"))
                 && (!data.containsKey("status") || "needs-input".equals(data.get("status")))
                 && (data.containsKey("reason") ? oneOf(data.get("reason"), "select-tables", "ambiguous-table")
                                               : data.containsKey("diagnostics"));
+    }
+
+    private static boolean reference(Object raw) {
+        if (!(raw instanceof Map<?,?> fields) || !fields.keySet().equals(REFERENCE)
+                || !(fields.get("sourceId") instanceof String source) || !(fields.get("table") instanceof String table)) return false;
+        try {
+            new ConversationState.Reference(source, table);
+            return true;
+        } catch (io.tapstate.core.common.TapstateException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean diagnostic(Object raw) {
+        if (!(raw instanceof Map<?,?> fields) || !DIAGNOSTIC.containsAll(fields.keySet())
+                || !(fields.get("code") instanceof String code) || !code.matches("TS[0-9]{7}")
+                || !(fields.get("params") instanceof Map<?,?> params) || !PARAMETERS.containsAll(params.keySet())) return false;
+        for (Object key : params.keySet()) if (!text(params, (String) key)) return false;
+        for (String key : List.of("path", "reasonId", "message", "solution")) {
+            if (fields.containsKey(key) && !text(fields, key)) return false;
+        }
+        return true;
     }
 
     private static boolean proposal(Map<?,?> frame) {

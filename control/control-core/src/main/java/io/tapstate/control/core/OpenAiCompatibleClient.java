@@ -301,13 +301,11 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             long deadline = System.nanoTime() + responseTimeout.toNanos();
             var response = http.send(request(settings, selected.body()), HttpResponse.BodyHandlers.ofInputStream());
             return safe.finish(readStreamResponse(response, safe, enabled, responses(settings), null, false, deadline));
-        } catch (InterruptedException failure) {
-            Thread.currentThread().interrupt();
-            throw failed();
-        } catch (java.io.IOException | RetryableStreamException failure) {
-            throw failed();
+        } catch (InterruptedException | java.io.IOException | RetryableStreamException failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw new TapstateException(ControlError.AI_PROVIDER_FAILED, Map.of(), failure);
         } catch (IllegalArgumentException | ClassCastException failure) {
-            throw invalid();
+            throw new TapstateException(ControlError.AI_INVALID_PROPOSAL, Map.of(), failure);
         } finally {
             if (signer != null) managedConcurrency.release();
         }

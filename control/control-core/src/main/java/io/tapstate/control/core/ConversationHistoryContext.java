@@ -45,7 +45,7 @@ final class ConversationHistoryContext {
             if (batch.isEmpty()) break;
             var runs = access.runs(db, batch.stream().map(ConversationHistory.Row::ref).toList());
             var selected = preload(batch, runs);
-            var parts = db.initialParts(selected, 2049);
+            var parts = db.initialParts(selected, ConversationTurns.MAX_PARTS);
             more = appendPage(batch, runs, selected, parts);
         }
         Collections.reverse(groups);

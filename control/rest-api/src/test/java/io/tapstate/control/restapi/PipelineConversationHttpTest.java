@@ -390,6 +390,16 @@ class PipelineConversationHttpTest {
             "{\"type\":\"data-unknown\",\"data\":\"private-payload\"}",
             "{\"type\":\"text-start\",\"id\":false}", "{\"type\":\"text-end\",\"id\":{}}",
             "{\"type\":\"data-status\",\"data\":\"private-payload\"}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"reason\":\"ambiguous-table\",\"choices\":[{\"sourceId\":\"src\",\"table\":\"orders\",\"privateField\":\"private-payload\"}]}}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"reason\":\"ambiguous-table\",\"companionTables\":[{\"sourceId\":\"src\",\"table\":\"orders\",\"privateField\":\"private-payload\"}]}}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"reason\":\"ambiguous-table\",\"unresolvedTables\":[{\"sourceId\":\"src\",\"table\":\"orders\",\"privateField\":\"private-payload\"}]}}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"reason\":\"ambiguous-table\",\"choices\":[{\"sourceId\":\"src\",\"table\":{\"privateField\":\"private-payload\"}}]}}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"reason\":\"ambiguous-table\",\"choices\":[\"private-payload\"]}}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"diagnostics\":[{\"code\":\"TS0210012\",\"params\":{},\"privateField\":\"private-payload\"}]}}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"diagnostics\":[{\"code\":\"TS0210012\",\"params\":{\"privateField\":\"private-payload\"}}]}}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"diagnostics\":[{\"code\":\"TS0210012\",\"params\":{\"path\":{\"privateField\":\"private-payload\"}}}]}}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"diagnostics\":[{\"code\":\"TS0210012\",\"params\":{},\"message\":{\"privateField\":\"private-payload\"}}]}}",
+            "{\"type\":\"data-status\",\"data\":{\"state\":\"needs-input\",\"diagnostics\":[\"private-payload\"]}}",
             "{\"type\":\"data-proposal\",\"data\":[],\"proposalId\":\"p\"}",
             "{\"type\":\"data-progress\",\"data\":{\"stage\":\"design\",\"state\":\"started\",\"extra\":\"private-payload\"}}",
             "{\"type\":\"data-decision\",\"data\":{\"action\":\"withdraw\"}}",
@@ -1168,6 +1178,34 @@ class PipelineConversationHttpTest {
         edit.put("editedTurnId", turn.get("turnId"));
         assertThat(send(reopened, path, edit)).contains("select-tables").doesNotContain("data-proposal");
         assertThat(inventory).hasSize(2);
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @Test void draftChangedDuringGenerationExplainsTheConflictOnDeliveryAndReopen() throws Exception {
+        enableModel();
+        var replacement = new PipelineDraft("orders", 1, 2, PipelineDraft.Mode.WIZARD, "Orders", null, null,
+                draft.wizard(), null, null, null, draft.createdAt(), draft.updatedAt(), "author");
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            when(drafts.get("orders")).thenReturn(Optional.of(replacement));
+            return Optional.of(candidate());
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var submitted = request(first, body(post(path + "/turns"), submission(head, "concurrent-save")), 202);
+        String turn = path + "/turns/" + submitted.get("turnId");
+        var code = PipelineDraftError.REVISION_CONFLICT.code();
+        var catalog = io.tapstate.messages.MessageCatalog.bundled();
+        var params = Map.<String,Object>of("id", "orders");
+        var english = catalog.render(code, params, Locale.ENGLISH);
+        assertThat(stream(first, turn, null)).contains("failed", code, english.message(), english.solution())
+                .doesNotContain("data-proposal", "{id}");
+        var chinese = catalog.render(code, params, Locale.SIMPLIFIED_CHINESE);
+        for (var endpoint : List.of(turn + "/attempts/1", path + "/messages")) {
+            var reply = request(client(), get(endpoint).header("Accept-Language", "zh-CN"), 200);
+            assertThat(reply.toString()).contains("failed", code, chinese.message(), chinese.solution())
+                    .doesNotContain("data-proposal", "{id}");
+        }
         verify(fixture.db, never()).replaceDraft(any());
     }
 
