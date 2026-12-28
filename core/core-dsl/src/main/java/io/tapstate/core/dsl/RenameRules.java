@@ -388,6 +388,29 @@ public final class RenameRules {
         }
         var declarations = new LinkedHashMap<String, Set<String>>();
         declared.forEach(input -> declarations.computeIfAbsent(input.source(), ignored -> new LinkedHashSet<>()).add(input.table()));
+        var clauses = new java.util.ArrayList<FromClause>();
+        steps.values().forEach(step -> clauses.add(step.from()));
+        if (pipeline.view() instanceof ViewBlock.Inline view) clauses.add(FromClause.list(view.from()));
+        if (pipeline.view() instanceof ViewBlock.Use view) clauses.add(FromClause.list(view.from()));
+        clauses.add(serveInputs(pipeline));
+        for (var clause : clauses) {
+            var refs = clause instanceof FromClause.Flow inputs ? inputs.refs()
+                    : ((FromClause.Aliases) clause).aliases().values();
+            for (var ref : refs) {
+                if (!(ref instanceof FromRef.Literal literal)) continue;
+                String name = literal.ref();
+                int dot = name.indexOf('.');
+                if (bindings.contains(name) || steps.containsKey(name) || viewInput(pipeline, name) != null
+                        || dot > 0 && bindings.contains(name.substring(0, dot))) continue;
+                var candidates = bindings.stream().filter(binding ->
+                        declarations.getOrDefault(binding, Set.of()).contains(name)
+                                || !selectors.containsKey(binding) || selectors.get(binding).isEmpty()
+                                || selectors.get(binding).stream().anyMatch(selector -> maySelect(selector, name))).toList();
+                // A bare route requires the name, but only a unique eligible binding owns that requirement.
+                if (candidates.size() == 1)
+                    declarations.computeIfAbsent(candidates.getFirst(), ignored -> new LinkedHashSet<>()).add(name);
+            }
+        }
         var selectedByBinding = PipelinePhysicalTables.selectedTables(pipeline, declarations);
         // Explicit routes establish physical inputs even when Source declarations are dynamic.
         var established = new LinkedHashSet<>(declared);

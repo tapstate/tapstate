@@ -2418,12 +2418,12 @@ public final class PipelineDraftCompiler {
             PipelineDraft.Node candidate = nodes.get(candidateId);
             SourceRef binding = bindings.get(candidateId);
             if (binding != null) {
-                if (nestOutput && ref instanceof FromRef.Literal literal && literal.ref().equals(binding.binding())
-                        && capturedScope.containsKey(candidateId)) {
-                    // An explicit binding reads the captured Source scope rather than the canvas selector.
-                    for (String name : capturedScope.get(candidateId))
+                if (nestOutput && ref instanceof FromRef.Literal literal && literal.ref().equals(binding.binding())) {
+                    var scope = capturedScope.get(candidateId);
+                    // Retain possible whole-binding addresses until discovery supplies the actual Source scope.
+                    for (String name : scope == null ? candidates : scope)
                         tables.add(new PublishedTable(binding.binding(), name));
-                    return;
+                    if (scope != null) return;
                 }
                 SourceTableSelection selection = sourceSelectionForRef(candidate, binding, ref, nodes, bindings, steps);
                 if (selection != null) {

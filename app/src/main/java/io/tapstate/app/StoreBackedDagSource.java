@@ -6673,6 +6673,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, Set<String>> outputStreams = new LinkedHashMap<>();
         Map<String, PipelineOutputNames.NestMeasurement> nestMeasurements = Map.of();
         Set<String> qualifiedTables = Set.of();
+        Set<String> duplicateTables = Set.of();
         Set<String> physicalTables = new HashSet<>();
         try {
             if (pipeline.view() instanceof ViewBlock.Inline view) {
@@ -6696,6 +6697,8 @@ final class StoreBackedDagSource implements DagSource {
                 if (sync) outputs.addAll(syncOutputNames(pipeline, partial, resources != null, inputs, outputStreams));
                 if (resources != null) {
                     qualifiedTables = qualifiedTables(pipeline, partial);
+                    // Source selection qualifies duplicates before invalid landings are omitted.
+                    duplicateTables = partial.qualifiedTables;
                     // Even an invalid landing reserves its physical input measurement.
                     physicalTables.addAll(partial.dottedMeasurements);
                     for (var vertex : partial.vertices.values()) {
@@ -6709,7 +6712,7 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         return new PipelineOutputNames.Description(
-                new PipelineOutputNames.Result(outputs, unresolved), inputs, qualifiedTables, nestMeasurements, physicalTables);
+                new PipelineOutputNames.Result(outputs, unresolved), inputs, qualifiedTables, nestMeasurements, physicalTables, duplicateTables);
     }
 
     private Map<String, PipelineOutputNames.NestMeasurement> nestMeasurements(PipelineResource pipeline, PartialOutputStreams partial,
@@ -7156,6 +7159,8 @@ final class StoreBackedDagSource implements DagSource {
                         possibleKeys, possibleSources, possible, steps);
                 Map<String, TargetTable> models = outputModelsWithoutColumns(pipeline, possible, streams);
                 Map<String, String> owners = sourceIdByTable(pipeline, possible, streams);
+                Set<String> direct = possible.values().stream().map(SourceVertex::stream)
+                        .collect(java.util.stream.Collectors.toSet());
                 for (String stream : streams) {
                     // A blank name has no destination. The actual catalog pass reports its diagnostic.
                     try {
@@ -7166,6 +7171,9 @@ final class StoreBackedDagSource implements DagSource {
                                 && "serve.sync.rename".equals(invalid.args().get("path"))) continue;
                         throw invalid;
                     }
+                    // Resolved dotted streams must not be parsed again as authored references.
+                    if (stream.equals(missingStream)) return true;
+                    if (direct.contains(stream)) continue;
                     Set<String> roots = new LinkedHashSet<>();
                     if (!collectStreams(pipeline, FromRef.literal(stream), possibleKeys, possibleSources,
                             possible, steps, roots, new HashSet<>(), StreamWalk.OUTPUT_ROOTS, ignored -> true)) return true;

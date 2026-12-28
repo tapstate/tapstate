@@ -36,7 +36,11 @@ public interface PipelineOutputNames {
 
     /** Request-local lineage is kept separate from the output-name wire projection. */
     record Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
-            Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables) {
+            Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables, Set<String> duplicateTables) {
+        public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
+                Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables) {
+            this(names, inputs, qualifiedTables, nestMeasurements, physicalTables, Set.of());
+        }
         public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
                 Map<String, NestMeasurement> nestMeasurements) {
             this(names, inputs, qualifiedTables, nestMeasurements, Set.of());
@@ -52,6 +56,7 @@ public interface PipelineOutputNames {
             qualifiedTables = Set.copyOf(qualifiedTables);
             nestMeasurements = Map.copyOf(nestMeasurements);
             physicalTables = Set.copyOf(physicalTables);
+            duplicateTables = Set.copyOf(duplicateTables);
         }
     }
 

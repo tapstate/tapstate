@@ -617,8 +617,8 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"/ord.*/", "/order_history/"})
-    void dynamicNestRootBindingsRetainKeysFromTheCapturedPhysicalSelection(String canvas) {
+    @org.junit.jupiter.params.provider.CsvSource({"/ord.*/, false", "/order_history/, false", "/ord.*/, true", "/order_history/, true"})
+    void dynamicNestRootBindingsRetainKeysFromTheCapturedPhysicalSelection(String canvas, boolean dotted) {
         for (boolean filtered : List.of(false, true)) {
             for (boolean aliased : List.of(false, true)) {
                 var store = new InMemoryStorePort();
@@ -638,26 +638,41 @@ class StoreBackedDagSourceTargetModelTest {
                 nodes.add(new PipelineDraft.Node("nested", "nest", null, null,
                         Map.of("from", Map.of("root", filtered ? "f" : binding),
                                 "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of())), Map.of()));
-                nodes.add(new PipelineDraft.Node("t", "target", "mongo", "live_orders",
-                        Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("external_no"))),
-                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_orders")))));
+                String physical = dotted ? "orders.region" : "orders";
+                String expected = dotted ? "custom_lines" : "live_orders";
+                var config = new LinkedHashMap<String, Object>();
+                config.put("rename", Map.of("prefix", "live_"));
+                config.put("matchFieldsByTable", Map.of(expected, List.of("external_no")));
+                var targetMetadata = new LinkedHashMap<String, Object>();
+                targetMetadata.put("retainedTableNames", List.of(Map.of("sourceTable", dotted ? physical : "old_orders", "targetTable", expected)));
+                if (dotted) {
+                    config.put("tableMappings", List.of(Map.of("sourceTable", physical, "targetTable", expected)));
+                    targetMetadata.put("retainedLiteralTables", List.of(physical));
+                }
+                nodes.add(new PipelineDraft.Node("t", "target", "mongo", expected, config, targetMetadata));
                 var edges = filtered ? List.of(new PipelineDraft.Edge("s-f", "s", "f"), new PipelineDraft.Edge("f-n", "f", "nested"), new PipelineDraft.Edge("n-t", "nested", "t"))
                         : List.of(new PipelineDraft.Edge("s-n", "s", "nested"), new PipelineDraft.Edge("n-t", "nested", "t"));
                 var graph = new PipelineDraft.Graph(nodes, edges, new PipelineDraft.Viewport(0, 0, 1));
                 var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
                         java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
                 store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1L, new SourceModel(List.of(
-                        new SourceTable("orders", fields, List.of("id"), List.of()),
+                        new SourceTable(physical, fields, List.of("id"), List.of()),
                         new SourceTable("customers", fields, List.of("id"), List.of())))));
                 String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
                 store.meta().create(chain, null); store.meta().openEpoch(chain);
-                for (var pipeline : previewAndPublish(store, draft))
-                    assertThat(((ServeBlock.Inline) pipeline.serve()).sync().getFirst().matchFieldsByTable())
-                            .as("canvas=%s filtered=%s aliased=%s", canvas, filtered, aliased).isEqualTo(Map.of("live_orders", List.of("external_no")));
+                for (var pipeline : previewAndPublish(store, draft)) {
+                    var sync = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst();
+                    assertThat(sync.matchFieldsByTable())
+                            .as("canvas=%s dotted=%s filtered=%s aliased=%s", canvas, dotted, filtered, aliased).isEqualTo(Map.of(expected, List.of("external_no")));
+                    if (dotted) {
+                        assertThat(sync.rename().map()).containsEntry(physical, expected);
+                        assertThat(sync.rename().literalTables()).contains(physical);
+                    }
+                }
                 var bound = new LinkedHashMap<String, TargetTable>();
                 new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("flow");
                 assertThat(bound.values()).singleElement().satisfies(table -> {
-                    assertThat(table.name()).isEqualTo("live_orders");
+                    assertThat(table.name()).isEqualTo(expected);
                     assertThat(table.writeKey()).containsExactly("external_no");
                 });
             }

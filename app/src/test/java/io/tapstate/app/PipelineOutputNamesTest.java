@@ -1767,7 +1767,34 @@ class PipelineOutputNamesTest {
     }
 
     @Test
-    void qualifiedDottedInputsHaveIndependentMeasurements() {
+    void missingPhysicalNamesAreNotReinterpretedAsQualifiedReferences() {
+        var store = mixedSourceStore("[/orders/, src.orders]");
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        lag(store, Map.of("orders", 7L));
+        for (String replacement : List.of("archive_", "")) {
+            pipeline(store, """
+                    serve:
+                      from: src
+                      sync: [{id: sink, source: target, rename: {replace: {from: 'src.', to: '%s'}}}]
+                    """.formatted(replacement));
+            var report = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+            assertThat(report.unresolved()).singleElement().satisfies(problem -> {
+                assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
+                assertThat(problem.params()).containsEntry("table", "src.orders");
+            });
+            assertThat(report.items()).singleElement().satisfies(row -> {
+                assertThat(row.location().collection()).isEqualTo("orders");
+                if (replacement.isEmpty()) assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                else assertThat(row.status().eventAgeSeconds()).isEqualTo(8L);
+            });
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void qualifiedDottedInputsHaveIndependentMeasurements(boolean blankSiblings) {
         var store = sources();
         var parser = new DslParser();
         for (String source : List.of("src", "peer")) {
@@ -1777,7 +1804,7 @@ class PipelineOutputNamesTest {
                     id: %s
                     connector: mongodb
                     mode: cdc
-                    tables: [orders, src.orders]
+                    tables: ["/.*/"]
                     """.formatted(source)));
             store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(source, "mongodb", 0L,
                     new io.tapstate.spi.store.SourceModel(List.of("orders", "src.orders").stream()
@@ -1796,21 +1823,28 @@ class PipelineOutputNamesTest {
                     - id: sink
                       source: target
                       rename:
-                        map: {peer.orders: peer_orders, src.src.orders: literal, peer.src.orders: peer_literal}
-                """));
+                        %s
+                """.formatted(blankSiblings
+                        ? "map: {peer.orders: peer_orders}\n        replace: {from: src.orders, to: ''}"
+                        : "map: {peer.orders: peer_orders, src.src.orders: literal, peer.src.orders: peer_literal}")));
         var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
         var ages = Map.of("src.orders", 7L, "peer.orders", 16L, "src.src.orders", 24L, "peer.src.orders", 31L);
         var expected = Map.of("orders", 8L, "peer_orders", 17L, "literal", 25L, "peer_literal", 32L);
         lag(store, ages);
-        assertThat(query.catalog().unresolved()).isEmpty();
-        assertThat(query.list()).hasSize(4).allSatisfy(row ->
+        if (blankSiblings) assertThat(query.catalog().unresolved()).isNotEmpty().allSatisfy(problem -> {
+            assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
+            assertThat(problem.params()).containsEntry("value", "src.orders");
+        });
+        else assertThat(query.catalog().unresolved()).isEmpty();
+        int size = blankSiblings ? 2 : 4;
+        assertThat(query.list()).hasSize(size).allSatisfy(row ->
                 assertThat(row.status().eventAgeSeconds()).isEqualTo(expected.get(row.location().collection())));
         lag(store, ages, Map.of("src.orders", new TableSnapshot(2, 4L, 50, false),
                 "peer.orders", new TableSnapshot(1, 4L, 25, false),
                 "src.src.orders", new TableSnapshot(3, 4L, 75, false),
                 "peer.src.orders", new TableSnapshot(1, 5L, 20, false)));
         var progress = Map.of("orders", 50, "peer_orders", 25, "literal", 75, "peer_literal", 20);
-        assertThat(query.list()).hasSize(4).allSatisfy(row -> {
+        assertThat(query.list()).hasSize(size).allSatisfy(row -> {
             assertThat(row.status().reason()).isEqualTo("snapshot-loading");
             assertThat(row.status().percent()).isEqualTo(progress.get(row.location().collection()));
         });

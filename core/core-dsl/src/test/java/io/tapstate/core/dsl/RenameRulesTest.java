@@ -1050,8 +1050,10 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"src,false", "src,true", "/old_.*/,false", "/old_.*/,true"})
-    void requiredDynamicInputsParticipateInWholeBindingAndRegexRenameChecks(String served, boolean collision) {
+    @org.junit.jupiter.params.provider.CsvSource({
+            "src,false,true", "src,true,true", "/old_.*/,false,true", "/old_.*/,true,true",
+            "src,false,false", "src,true,false", "/old_.*/,false,false", "/old_.*/,true,false"})
+    void requiredDynamicInputsParticipateInWholeBindingAndRegexRenameChecks(String served, boolean collision, boolean qualified) {
         var parser = new DslParser();
         var resources = List.of(
                 parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/.*/']\n"),
@@ -1062,9 +1064,9 @@ class RenameRulesTest {
                         id: p
                         source: src
                         transforms: [{id: separate, from: src.old_orders, type: filter, expr: 'after.id > 0'}]
-                        view: {id: visible, from: src.%s, primary_key: id}
+                        view: {id: visible, from: %s, primary_key: id}
                         serve: {from: %s, sync: [{source: dst, rename: {%s}}]}
-                        """.formatted(collision ? "old_items" : "old_", served,
+                        """.formatted((qualified ? "src." : "") + (collision ? "old_items" : "old_"), served,
                                 collision ? "replace: {from: old_, to: ''}, map: {old_items: orders}"
                                         : "replace: {from: old_, to: ''}")));
         assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
@@ -1073,6 +1075,28 @@ class RenameRulesTest {
             if (!collision) assertThat(error.args()).containsEntry("value", "old_")
                     .containsEntry("expected", "a non-blank target table name");
         });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"step", "view", "binding", "peer", "ambiguous"})
+    void bareRequiredNamesRespectProducerIdentityAndSourceScope(String mode) {
+        var parser = new DslParser();
+        var resources = new ArrayList<Resource>();
+        resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['"
+                + (mode.equals("peer") ? "/customers/" : "/old_.*/") + "']\n"));
+        resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: peer\nconnector: mysql\nmode: cdc\ntables: ['/old_.*/']\n"));
+        resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"));
+        String graph = switch (mode) {
+            case "step" -> "transforms: [{id: old_, type: filter, from: src.old_orders, expr: 'after.id > 0'}]\nview: {id: visible, from: old_, primary_key: id}\n";
+            case "view" -> "view: {id: old_, from: src.old_orders, primary_key: id}\ntransforms: [{id: forwarded, type: filter, from: old_, expr: 'after.id > 0'}]\n";
+            case "binding" -> "view: {id: visible, from: old_, primary_key: id}\n";
+            default -> "view: {id: visible, from: old_, primary_key: id}\n";
+        };
+        resources.add(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: "
+                + (mode.equals("binding") ? "[{id: src, as: old_}]" : mode.equals("peer") || mode.equals("ambiguous") ? "[src, peer]" : "src")
+                + "\n" + graph + "serve: {from: " + (mode.equals("binding") ? "old_" : "src")
+                + ", sync: [{source: dst, rename: {replace: {from: old_, to: ''}}}]}\n"));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
     }
 
     @org.junit.jupiter.params.ParameterizedTest

@@ -206,17 +206,9 @@ public final class ViewCatalogService {
                     .filter(table -> !description.qualifiedTables().contains(table))
                     .collect(java.util.stream.Collectors.toCollection(java.util.HashSet::new));
             physical.addAll(description.physicalTables());
-            // Two proven owners both use qualified stream keys. A single owner can also be
-            // provisionally qualified during partial discovery, so keep its spelling reserved.
-            var owners = new HashMap<String, String>();
-            for (var inputs : description.inputs().values()) {
-                for (var input : inputs) {
-                    String table = input.table();
-                    if (table == null || !description.qualifiedTables().contains(table)) continue;
-                    String first = owners.putIfAbsent(table, input.source());
-                    if (first != null && !first.equals(input.source())) physical.remove(table);
-                }
-            }
+            // Only actual duplicate inputs always have qualified streams. Incomplete
+            // discovery can require qualification provisionally without freeing a raw key.
+            physical.removeAll(description.duplicateTables());
             return new MeasurementKeys(description.qualifiedTables(), physical);
         }
 
