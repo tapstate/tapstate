@@ -10,16 +10,20 @@ import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.ringbuffer.Ringbuffer;
 import com.hazelcast.splitbrainprotection.SplitBrainProtectionException;
 import com.hazelcast.splitbrainprotection.SplitBrainProtectionOn;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.capture.SourcePosition;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * The per-table change ring over a single embedded Hazelcast member. Each test uses its own ring name
@@ -138,6 +142,10 @@ class SrsRingbufferTest {
                     .as("the append reports through its future, and is unwrapped to the same answer")
                     .isInstanceOf(RingWriteRefusedException.class)
                     .hasCauseInstanceOf(SplitBrainProtectionException.class);
+            assertThatThrownBy(() -> ring.readMany(0, 1))
+                    .as("a run read reports through its future too, and is unwrapped to the same answer")
+                    .isInstanceOf(RingWriteRefusedException.class)
+                    .hasCauseInstanceOf(SplitBrainProtectionException.class);
         } finally {
             refusing.shutdown();
         }
@@ -223,6 +231,33 @@ class SrsRingbufferTest {
         long b = buffer.append(insert("b"));
         assertThat(buffer.readOne(a)).isEqualTo(insert("a"));
         assertThat(buffer.readOne(b)).isEqualTo(insert("b"));
+    }
+
+    @Test
+    void aRunReadParkedPastTheTailGivesWayToAnInterrupt() {
+        SrsRingbuffer buffer = new SrsRingbuffer(hz.getRingbuffer("srs.chain-1.parked-run"));
+        buffer.append(insert("a"));
+        // A read starting just past the tail parks until a change arrives, and the ring sets no call timeout
+        // of its own on it, so an interrupt is the only way a cancelled reader gets its thread back.
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            Thread.currentThread().interrupt();
+            assertThatThrownBy(() -> buffer.readMany(1, 2))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasCauseInstanceOf(InterruptedException.class);
+            assertThat(Thread.interrupted()).as("the interrupt is restored").isTrue();
+        });
+        buffer.append(insert("b"));
+    }
+
+    @Test
+    void aRunReadThatDoesNotAnswerInTimeFailsWithItsOwnCode() {
+        SrsRingbuffer buffer = new SrsRingbuffer(hz.getRingbuffer("srs.chain-1.unanswered-run"));
+        buffer.append(insert("a"));
+        TapstateException late = catchThrowableOfType(
+                () -> buffer.readMany(1, 2, Duration.ofMillis(200)), TapstateException.class);
+        assertThat(late.code()).isEqualTo(CaptureError.SRS_RING_READ_TIMEOUT);
+        assertThat(late.args()).containsEntry("ring", "srs.chain-1.unanswered-run");
+        buffer.append(insert("b"));
     }
 
     @Test
