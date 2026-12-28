@@ -725,6 +725,8 @@ final class TargetModelResolver {
 
     static TargetTable renameForStream(String stream, TargetTable target, RenameSpec rename,
             Map<String, String> sourceIdByTable) {
+        if (rename == null) return target;
+        if (rename.map() == null) return rename(target, rename);
         String key = mappingKey(stream, target.name(), rename, sourceIdByTable);
         return key.equals(target.name()) ? rename(target, rename) : renamedTable(target, rename.map().get(key));
     }
