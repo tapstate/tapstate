@@ -138,6 +138,14 @@ class ValidationRootCheckTest {
         assertThat(result.targetPresence()).isEqualTo(TargetPresence.NOT_READ);
         assertThat(result.reads()).hasSize(1);
         assertThat(result.observedAgreement()).isFalse();
+        var counter = new ValidationAggregate.Counter();
+        counter.accept(result);
+        var totals = counter.finish("mapping", "output");
+        assertThat(totals.unsettledRoots()).isOne();
+        assertThat(totals.expectedRoots()).isZero();
+        assertThat(totals.missingRoots()).isZero();
+        assertThat(totals.extraRoots()).isZero();
+        assertThat(totals.clean()).isFalse();
     }
 
     @Test void unknownParticipationCannotClaimTargetDifferenceOrCompleteParticipation() {
