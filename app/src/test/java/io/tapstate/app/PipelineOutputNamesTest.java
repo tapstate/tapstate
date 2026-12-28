@@ -1919,6 +1919,75 @@ class PipelineOutputNamesTest {
                 });
     }
 
+    @ParameterizedTest
+    @CsvSource({"direct,matching", "direct,disjoint", "direct,missing", "filtered,matching", "filtered,disjoint", "filtered,missing"})
+    void displayedDagUsesResolvedPhysicalReservations(String route, String discovery) {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: ['/src[.]orders|unrelated/']\n"));
+        String transforms = route.equals("filtered") ? "transforms: [{id: kept, type: filter, from: src.orders, expr: 'after.id > 0'}]\n" : "";
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
+                + transforms + "view: {id: managed, from: other, primary_key: id}\nserve: {from: "
+                + (route.equals("filtered") ? "kept" : "src.orders") + ", sync: [{id: sink, source: target, rename: {prefix: live_, map: {src.orders: archive}}}]}\n"));
+        if (!discovery.equals("missing")) store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("other", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable(
+                        discovery.equals("matching") ? "src.orders" : "unrelated",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        var resolver = new StoreBackedPipelineOutputNames(store, false);
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null, resolver);
+        for (var projected : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            var targets = projected.dag().nodes().stream().filter(node -> node.type().equals("target") && "target".equals(node.detail())).toList();
+            if (discovery.equals("missing")) {
+                assertThat(targets).isEmpty();
+                assertThat(projected.dag().nodes()).extracting(PipelineDagNode::id)
+                        .contains("source:src:orders");
+                assertThat(projected.outputTargets().unresolved()).anySatisfy(problem -> {
+                    assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code());
+                    assertThat(problem.params()).containsEntry("source", "other");
+                });
+            } else {
+                String expected = discovery.equals("matching") ? "live_orders" : "archive";
+                assertThat(targets).singleElement().satisfies(node -> {
+                    assertThat(node.label()).isEqualTo(expected);
+                    assertThat(node.id()).isEqualTo("target:target:" + expected);
+                });
+                assertThat(projected.dag().edges()).anySatisfy(edge -> {
+                    assertThat(edge.target()).isEqualTo(targets.getFirst().id());
+                    assertThat(edge.id()).contains(targets.getFirst().id());
+                    if (route.equals("filtered")) assertThat(edge.source()).isEqualTo("transform:kept");
+                });
+            }
+            var ids = projected.dag().nodes().stream().map(PipelineDagNode::id).collect(java.util.stream.Collectors.toSet());
+            assertThat(projected.dag().edges()).allSatisfy(edge -> {
+                assertThat(ids).contains(edge.source(), edge.target());
+            });
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void displayedDagRetainsUnexpandedSelectorsBesideHealthyResolvedOutputs(boolean healthy) {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: broken\nconnector: mongodb\ntables: ['/unavailable.*/']\n"));
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, broken]\nserve: {from: "
+                + (healthy ? "[src.orders, broken]" : "broken") + ", sync: [{id: sink, source: target, rename: {prefix: out_}}]}\n"));
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        var view = service.get("p");
+        assertThat(view.outputTargets().unresolved()).anySatisfy(problem ->
+                assertThat(problem.params()).containsEntry("source", "broken"));
+        assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
+            if (healthy) {
+                assertThat(node.label()).isEqualTo("out_orders");
+                assertThat(node.tableRefs()).contains("out_orders", "broken");
+            } else {
+                assertThat(node.label()).isEqualTo("broken");
+                assertThat(node.id()).isEqualTo("target:target:broken");
+            }
+        });
+    }
+
     private static final Instant LAG_AT = Instant.parse("2026-10-29T00:00:00Z");
     private static void lag(InMemoryStorePort store, Map<String, Long> tables) {
         lag(store, tables, Map.of());

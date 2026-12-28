@@ -1958,11 +1958,13 @@ public final class PipelineDraftCompiler {
         var sync = serve.sync().getFirst();
         var reservations = physicalReservations(graph, steps, sync.rename());
         boolean resolved = reservations != PhysicalReservations.NONE;
+        var capturedScope = new LinkedHashMap<String, Set<String>>();
+        graph.bindings().forEach((node, binding) -> discovered.apply(binding.id()).ifPresent(names -> capturedScope.put(node, names)));
         var captured = capturedGraphSelections(graph, discovered);
-        resolved |= captured != graph;
+        resolved |= captured != graph || !capturedScope.isEmpty();
         graph = captured;
         if (!resolved && steps.values().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return candidate;
-        var outputs = graphOutputTables(target, graph, steps);
+        var outputs = graphOutputTables(target, graph, steps, capturedScope);
         for (var alternate : List.copyOf(outputs)) {
             if (!alternate.alternative()) continue;
             String table = alternate.name().substring(alternate.binding().length() + 1);
@@ -2087,6 +2089,11 @@ public final class PipelineDraftCompiler {
 
     private static Set<PublishedTable> graphOutputTables(PipelineDraft.Node target, GraphInputs graph,
             Map<String, Step.Inline> steps) {
+        return graphOutputTables(target, graph, steps, Map.of());
+    }
+
+    private static Set<PublishedTable> graphOutputTables(PipelineDraft.Node target, GraphInputs graph,
+            Map<String, Step.Inline> steps, Map<String, Set<String>> capturedScope) {
         Set<String> candidates = new LinkedHashSet<>(graphTargetMappings(target).keySet());
         Object retained = target.metadata().get("retainedTableNames");
         if (retained instanceof List<?> entries) {
@@ -2099,7 +2106,7 @@ public final class PipelineDraftCompiler {
         }
         Set<PublishedTable> tables = new LinkedHashSet<>();
         for (String input : graph.inputs().getOrDefault(target.id(), List.of())) {
-            collectOutputTables(input, graph.nodes(), graph.inputs(), graph.bindings(), steps, new HashSet<>(), tables, candidates);
+            collectOutputTables(input, graph.nodes(), graph.inputs(), graph.bindings(), steps, new HashSet<>(), tables, candidates, capturedScope);
         }
         return tables;
     }
@@ -2171,7 +2178,7 @@ public final class PipelineDraftCompiler {
 
     private static void collectOutputTables(String nodeId, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
-            Set<String> visited, Set<PublishedTable> tables, Set<String> candidates) {
+            Set<String> visited, Set<PublishedTable> tables, Set<String> candidates, Map<String, Set<String>> capturedScope) {
         if (!visited.add(nodeId)) {
             return;
         }
@@ -2186,24 +2193,24 @@ public final class PipelineDraftCompiler {
             var upstream = new LinkedHashSet<PublishedTable>();
             var path = new HashSet<String>();
             path.add(nodeId);
-            collectTransformInputTables(nodeId, nodes, inputs, bindings, steps, path, upstream, candidates);
+            collectTransformInputTables(nodeId, nodes, inputs, bindings, steps, path, upstream, candidates, capturedScope);
             tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, graphStepId(node)));
             return;
         }
         if ("nest".equals(node.type()) || "join".equals(node.type())) {
-            collectNestOrJoinOutputTables(node, nodes, inputs, bindings, steps, visited, tables, candidates);
+            collectNestOrJoinOutputTables(node, nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
             return;
         }
-        collectTransformInputTables(nodeId, nodes, inputs, bindings, steps, visited, tables, candidates);
+        collectTransformInputTables(nodeId, nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
     }
 
     private static void collectTransformInputTables(String nodeId, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
-            Set<String> visited, Set<PublishedTable> tables, Set<String> candidates) {
+            Set<String> visited, Set<PublishedTable> tables, Set<String> candidates, Map<String, Set<String>> capturedScope) {
         Step.Inline transform = steps.get(nodeId);
         if (transform == null || !nodes.get(nodeId).config().containsKey("from")) {
             for (String input : inputs.getOrDefault(nodeId, List.of())) {
-                collectOutputTables(input, nodes, inputs, bindings, steps, visited, tables, candidates);
+                collectOutputTables(input, nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
             }
             return;
         }
@@ -2212,7 +2219,7 @@ public final class PipelineDraftCompiler {
                 var producer = steps.entrySet().stream().filter(entry -> entry.getValue().id().equals(literal.ref()))
                         .map(Map.Entry::getKey).findFirst();
                 if (producer.isPresent()) {
-                    collectOutputTables(producer.orElseThrow(), nodes, inputs, bindings, steps, visited, tables, candidates);
+                    collectOutputTables(producer.orElseThrow(), nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
                     continue;
                 }
             }
@@ -2222,13 +2229,28 @@ public final class PipelineDraftCompiler {
             if (pattern != null) {
                 for (var producer : steps.entrySet()) {
                     if (pattern.matcher(producer.getValue().id()).matches())
-                        collectOutputTables(producer.getKey(), nodes, inputs, bindings, steps, visited, tables, candidates);
+                        collectOutputTables(producer.getKey(), nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
                 }
             }
             for (var entry : bindings.entrySet()) {
                 SourceRef source = entry.getValue();
                 String binding = source.binding();
                 if (qualified && ref instanceof FromRef.Literal literal && !literal.ref().startsWith(binding + ".")) continue;
+                var scope = capturedScope.get(entry.getKey());
+                if (scope != null) {
+                    // Explicit transform references address the captured binding, independent of the canvas selection.
+                    if (ref instanceof FromRef.Literal literal && !literal.ref().equals(binding)) {
+                        String name = qualified ? literal.ref().substring(binding.length() + 1) : literal.ref();
+                        if (scope.contains(name)) tables.add(new PublishedTable(binding, name));
+                    } else {
+                        boolean whole = pattern == null || pattern.matcher(binding).matches();
+                        for (String name : scope) {
+                            if (whole || pattern.matcher(name).matches() || pattern.matcher(binding + "." + name).matches())
+                                tables.add(new PublishedTable(binding, name));
+                        }
+                    }
+                    continue;
+                }
                 for (SourceTableSelection selection : optionalSourceSelections(nodes.get(entry.getKey()))) {
                     Pattern selected = selection.regex()
                             ? selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables") : null;
@@ -2332,7 +2354,7 @@ public final class PipelineDraftCompiler {
 
     private static void collectNestOrJoinOutputTables(PipelineDraft.Node node, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
-            Set<String> visited, Set<PublishedTable> tables, Set<String> candidates) {
+            Set<String> visited, Set<PublishedTable> tables, Set<String> candidates, Map<String, Set<String>> capturedScope) {
         String nodeId = node.id();
         Step.Inline transform = steps.get(nodeId);
         if (transform == null) {
@@ -2349,7 +2371,7 @@ public final class PipelineDraftCompiler {
             for (var candidate : nodes.values()) {
                 if (isGraphTransform(candidate) && !candidate.id().equals(nodeId)
                         && FromRef.literal(graphStepId(candidate)).equals(ref)) {
-                    collectNestRootTables(candidate.id(), nodes, inputs, bindings, steps, visited, tables, candidates);
+                    collectNestRootTables(candidate.id(), nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
                     return;
                 }
             }
@@ -2378,7 +2400,7 @@ public final class PipelineDraftCompiler {
             }
             if (nestOutput && isGraphTransform(candidate) && !candidateId.equals(nodeId)
                     && FromRef.literal(graphStepId(candidate)).equals(ref)) {
-                collectNestRootTables(candidateId, nodes, inputs, bindings, steps, visited, tables, candidates);
+                collectNestRootTables(candidateId, nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
                 return;
             }
         }
@@ -2388,10 +2410,10 @@ public final class PipelineDraftCompiler {
 
     private static void collectNestRootTables(String nodeId, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
-            Set<String> visited, Set<PublishedTable> tables, Set<String> candidates) {
+            Set<String> visited, Set<PublishedTable> tables, Set<String> candidates, Map<String, Set<String>> capturedScope) {
         Step.Inline root = steps.get(nodeId);
         if (root == null) {
-            collectOutputTables(nodeId, nodes, inputs, bindings, steps, visited, tables, candidates);
+            collectOutputTables(nodeId, nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
             return;
         }
         String current = nodeId;
@@ -2404,13 +2426,13 @@ public final class PipelineDraftCompiler {
             var producer = steps.entrySet().stream().filter(entry -> entry.getValue().id().equals(literal.ref()))
                     .map(Map.Entry::getKey).findFirst();
             if (producer.isEmpty()) {
-                collectTransformInputTables(current, nodes, inputs, bindings, steps, visited, tables, candidates);
+                collectTransformInputTables(current, nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
                 return;
             }
             current = producer.orElseThrow();
         }
         var upstream = new LinkedHashSet<PublishedTable>();
-        collectTransformInputTables(nodeId, nodes, inputs, bindings, steps, new HashSet<>(), upstream, candidates);
+        collectTransformInputTables(nodeId, nodes, inputs, bindings, steps, new HashSet<>(), upstream, candidates, capturedScope);
         tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, root.id()));
     }
 

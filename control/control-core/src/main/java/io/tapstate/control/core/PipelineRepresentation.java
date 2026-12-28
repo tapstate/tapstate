@@ -81,6 +81,12 @@ public final class PipelineRepresentation {
 
     PipelineView toView(PipelineResource pipeline, String contentHash, List<PipelineSourceSummary> sourceSummaries,
             PipelineStatus status, java.util.Set<String> physical, Map<String, java.util.Set<String>> declarations) {
+        return toView(pipeline, contentHash, sourceSummaries, status, physical, declarations, null);
+    }
+
+    PipelineView toView(PipelineResource pipeline, String contentHash, List<PipelineSourceSummary> sourceSummaries,
+            PipelineStatus status, java.util.Set<String> physical, Map<String, java.util.Set<String>> declarations,
+            PipelineOutputNames.Result resolved) {
         Objects.requireNonNull(pipeline, "pipeline");
         Objects.requireNonNull(contentHash, "contentHash");
         Objects.requireNonNull(sourceSummaries, "sourceSummaries");
@@ -104,7 +110,7 @@ public final class PipelineRepresentation {
                 serveValue(pipeline.serve()),
                 settingsValue(pipeline.settings()),
                 pipeline.experimental(),
-                dagProjection.project(pipeline, summaries, physical, declarations),
+                dagProjection.project(pipeline, summaries, physical, declarations, resolved),
                 contentHash,
                 status);
     }

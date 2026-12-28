@@ -84,7 +84,7 @@ public final class PipelineViewService {
 
     private List<PipelineView> renderPage(List<StoredResource> page, Map<String, PipelineStatus> statuses,
             java.util.function.Function<String, StoredResource> sources,
-            java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputs) {
+            java.util.function.Function<PipelineResource, PipelineOutputNames.Description> outputs) {
         return page.stream().map(stored -> view(stored, statuses.get(stored.resource().id()), sources, outputs)).toList();
     }
 
@@ -115,10 +115,10 @@ public final class PipelineViewService {
         return view(stored, status, sourceLookup(Map.of()), pointOutputResolver());
     }
 
-    private java.util.function.Function<PipelineResource, PipelineOutputNames.Result> pointOutputResolver() {
+    private java.util.function.Function<PipelineResource, PipelineOutputNames.Description> pointOutputResolver() {
         if (outputNames == null) return null;
         var outputResources = new HashMap<String, Optional<Resource>>();
-        return outputNames.forArtifactPage(id -> outputResources
+        return outputNames.forArtifactPageDescriptions(id -> outputResources
                 .computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource)));
     }
 
@@ -134,19 +134,22 @@ public final class PipelineViewService {
 
     private PipelineView view(StoredResource stored, PipelineStatus status,
             java.util.function.Function<String, StoredResource> sources,
-            java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputs) {
+            java.util.function.Function<PipelineResource, PipelineOutputNames.Description> outputs) {
         PipelineResource pipeline = pipeline(stored.resource());
         var physical = new LinkedHashSet<String>();
         var declarations = new LinkedHashMap<String, Set<String>>();
         var summaries = sourceSummaries(pipeline, sources, physical, declarations);
-        var view = representation.toView(pipeline, stored.contentHash(), summaries, status, physical, declarations);
-        return outputs == null ? view : view.withOutputTargets(outputs.apply(pipeline));
+        var description = outputs == null ? null : outputs.apply(pipeline);
+        if (description != null) physical.addAll(description.physicalTables());
+        var resolved = description == null ? null : description.names();
+        var view = representation.toView(pipeline, stored.contentHash(), summaries, status, physical, declarations, resolved);
+        return resolved == null ? view : view.withOutputTargets(resolved);
     }
 
-    private java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputResolver(PrefetchedPage prefetched) {
+    private java.util.function.Function<PipelineResource, PipelineOutputNames.Description> outputResolver(PrefetchedPage prefetched) {
         if (outputNames == null) return null;
         var fallback = new HashMap<String, Optional<Resource>>();
-        return outputNames.forArtifactPage(id -> {
+        return outputNames.forArtifactPageDescriptions(id -> {
             if (prefetched.exactLookupIds().contains(id)) return Optional.of(prefetched.byId().get(id).resource());
             return fallback.computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource));
         }, prefetched.schemaSourceIds());

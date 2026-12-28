@@ -163,7 +163,7 @@ public final class RenameRules {
                 tables.add(new PublishedTable(input.source(), input.table(), null, input.table()));
         });
         var claimed = new LinkedHashMap<Destination, Claim>();
-        var uncertain = new java.util.ArrayList<List<Claim>>();
+        var uncertain = new LinkedHashMap<Decision, List<Outcomes>>();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
             var rule = element.rename();
@@ -174,30 +174,45 @@ public final class RenameRules {
                     continue; // Only discovery can decide if this binding-specific exception applies.
                 String key = TableRename.mappingKey(input.table(), input.source(), rule, physical);
                 boolean generated = input.physical() != null && !input.table().equals(input.physical());
-                var choices = new LinkedHashSet<Claim>();
-                choices.add(new Claim(input, element, i, key, generated));
-                if (!key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId))
-                    choices.add(new Claim(input, element, i, input.table(), generated));
+                var normal = new Claim(input, element, i, key, generated);
+                var reserved = !key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId)
+                        ? new Claim(input, element, i, input.table(), generated) : normal;
+                var qualified = normal;
                 if (input.qualificationUnknown()) {
                     String name = input.source() + "." + input.physical();
-                    choices.add(new Claim(input, element, i, TableRename.mappingKey(name, input.source(), rule, physical), true));
+                    qualified = new Claim(input, element, i, TableRename.mappingKey(name, input.source(), rule, physical), true);
                 }
-                var first = choices.getFirst();
-                // Even the same destination may be explicit in one outcome and generated in another.
-                if (choices.stream().anyMatch(choice -> !choice.destination().equals(first.destination())
-                        || choice.explicit() != first.explicit())) {
-                    uncertain.add(List.copyOf(choices));
+                if (normal.sameLanding(reserved) && normal.sameLanding(qualified)) {
+                    checkClaim(normal, claimed.putIfAbsent(normal.destination(), normal), union, selected);
                 } else {
-                    checkClaim(first, claimed, union, selected);
-                    claimed.putIfAbsent(first.destination(), first);
+                    var decision = new Decision(input.source(), input.table(), input.qualificationUnknown());
+                    uncertain.computeIfAbsent(decision, ignored -> new java.util.ArrayList<>())
+                            .add(new Outcomes(normal, reserved, qualified));
                 }
             }
         }
-        // Evaluate alternatives after all definite claims, independent of declaration order.
-        for (var choices : uncertain) {
-            if (choices.stream().noneMatch(choice -> choice.available(claimed, union, selected)))
-                checkClaim(choices.getFirst(), claimed, union, selected);
+        // All syncs see the same discovery snapshot. Defer only if a single outcome works for the group.
+        for (var group : uncertain.values()) {
+            if (viable(group, Outcomes::normal, claimed, union, selected, false)) continue;
+            if (viable(group, Outcomes::reserved, claimed, union, selected, false)) continue;
+            viable(group, Outcomes::qualified, claimed, union, selected, true);
         }
+    }
+
+    private record Decision(String source, String table, boolean qualificationUnknown) {}
+    private record Outcomes(Claim normal, Claim reserved, Claim qualified) {}
+
+    private static boolean viable(List<Outcomes> group, java.util.function.Function<Outcomes, Claim> outcome,
+            Map<Destination, Claim> claimed, boolean union, Set<PublishedTable> selected, boolean last) {
+        var local = new LinkedHashMap<Destination, Claim>();
+        for (var choices : group) {
+            var claim = outcome.apply(choices);
+            var previous = claimed.get(claim.destination());
+            if (previous == null) previous = local.putIfAbsent(claim.destination(), claim);
+            if (last) checkClaim(claim, previous, union, selected);
+            else if (!claim.available(previous, union, selected)) return false;
+        }
+        return true;
     }
 
     private record Destination(String connection, String table) {}
@@ -212,9 +227,12 @@ public final class RenameRules {
 
         String owner() { return sync.id() == null ? String.valueOf(index) : sync.id(); }
 
-        boolean available(Map<Destination, Claim> claimed, boolean union, Set<PublishedTable> selected) {
+        boolean sameLanding(Claim other) {
+            return destination.equals(other.destination()) && explicit == other.explicit;
+        }
+
+        boolean available(Claim previous, boolean union, Set<PublishedTable> selected) {
             if (destination.table() == null || destination.table().isBlank()) return false;
-            var previous = claimed.get(destination);
             if (previous == null) return true;
             if (previous.index() != index) return false;
             if (input.sameStream(previous.input())) return true;
@@ -423,15 +441,15 @@ public final class RenameRules {
         }
     }
 
-    private static void checkClaim(Claim claim, Map<Destination, Claim> claimed,
+    private static void checkClaim(Claim claim, Claim previous,
             boolean union, Set<PublishedTable> selected) {
-        if (claim.available(claimed, union, selected)) return;
+        if (claim.available(previous, union, selected)) return;
         String path = "serve.sync[" + claim.index() + "]" + (claim.sync().rename() == null ? "" : ".rename");
         String target = claim.destination().table();
         if (target == null || target.isBlank()) throw illegalValue(path, claim.input().table());
         throw new DslException(DslError.COMPOSITION, path, 0, 0, null, Map.of("detail",
                 "sync '" + claim.owner() + "' writes target table '" + target + "' to '" + claim.sync().source()
-                        + "', which sync '" + claimed.get(claim.destination()).owner() + "' already writes"));
+                        + "', which sync '" + previous.owner() + "' already writes"));
     }
 
     private static DslException illegalValue(String path, String value) {

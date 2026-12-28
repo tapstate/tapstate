@@ -906,13 +906,18 @@ class DraftModelPlannerTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"missing", "src.orders", "other_table"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"absent", "wrongKind", "missing", "src.orders", "other_table"})
     void scopedDottedReservationsDistinguishUnavailableSiblingDiscovery(String sibling) {
         var store = new InMemoryStorePort();
         seed(store, "src", "orders");
-        if (!sibling.equals("missing")) seed(store, "other", sibling);
-        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "test"), SourceMode.CDC,
-                List.of(TableRef.regex("src[.]orders|other_table")), null, null));
+        boolean unavailable = sibling.equals("absent") || sibling.equals("wrongKind");
+        if (sibling.equals("wrongKind")) store.artifacts().save(new io.tapstate.core.dsl.DslParser().parse(
+                "version: tapstate/v1\nkind: pipeline\nid: other\nsource: src\nserve: {from: src.orders, sync: [{source: dst}]}\n"));
+        if (!unavailable) {
+            if (!sibling.equals("missing")) seed(store, "other", sibling);
+            store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "test"), SourceMode.CDC,
+                    List.of(TableRef.regex("src[.]orders|other_table")), null, null));
+        }
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("s", "source", "src", "orders", Map.of(), Map.of()),
                 new PipelineDraft.Node("o", "source", "other", "/src[.]orders|other_table/", Map.of(), Map.of()),
@@ -925,11 +930,20 @@ class DraftModelPlannerTest {
         for (long revision : List.of(1L, 2L)) {
             var draft = new PipelineDraft("flow", 1, revision, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
                     Instant.EPOCH, Instant.EPOCH, "author");
-            if (sibling.equals("missing")) {
+            if (unavailable || sibling.equals("missing")) {
+                var error = unavailable ? io.tapstate.core.dsl.DslError.MISSING_REFERENCE : ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED;
                 assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
-                    assertThat(plan.diagnostic()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code());
+                    assertThat(plan.diagnostic()).isEqualTo(error.code());
                     assertThat(plan.deriveJson()).isNull();
                 });
+                var branch = new io.tapstate.control.core.PipelineDraftCompiler().compileGraphModelBranch(draft, "target");
+                var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+                assertThatThrownBy(() -> new StoreBackedDagSource(store).forDraftModels(inputs)
+                        .draftModelOutputs("target", branch, inputs, null)).isInstanceOfSatisfying(TapstateException.class,
+                                failure -> {
+                                    assertThat(failure.code()).isEqualTo(error);
+                                    assertThat(failure.args()).containsEntry(unavailable ? "ref" : "source", "other");
+                                });
                 continue;
             }
             var expected = sibling.equals("src.orders") ? "live_orders" : "archive";

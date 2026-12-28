@@ -80,6 +80,18 @@ public interface PipelineOutputNames {
         return forArtifactPage(lookup);
     }
 
+    /** Keeps request-local projection evidence on the same page snapshot as resolved names. */
+    default Function<PipelineResource, Description> forArtifactPageDescriptions(Function<String, Optional<Resource>> lookup) {
+        var names = forArtifactPage(lookup);
+        return pipeline -> new Description(names.apply(pipeline), Map.of());
+    }
+
+    default Function<PipelineResource, Description> forArtifactPageDescriptions(Function<String, Optional<Resource>> lookup,
+            Set<String> referencedSourceIds) {
+        var names = forArtifactPage(lookup, referencedSourceIds);
+        return pipeline -> new Description(names.apply(pipeline), Map.of());
+    }
+
     default Result resolve(PipelineResource pipeline) {
         try {
             return new Result(of(pipeline), List.of());

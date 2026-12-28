@@ -25,6 +25,11 @@ final class PipelineDagProjection {
 
     PipelineDag project(PipelineResource pipeline, List<PipelineSourceSummary> sourceSummaries,
             Set<String> declared, Map<String, Set<String>> declarations) {
+        return project(pipeline, sourceSummaries, declared, declarations, null);
+    }
+
+    PipelineDag project(PipelineResource pipeline, List<PipelineSourceSummary> sourceSummaries,
+            Set<String> declared, Map<String, Set<String>> declarations, PipelineOutputNames.Result resolved) {
         Objects.requireNonNull(pipeline, "pipeline");
         Objects.requireNonNull(sourceSummaries, "sourceSummaries");
         List<Step> transforms = pipeline.transforms() == null ? List.of() : pipeline.transforms();
@@ -53,7 +58,7 @@ final class PipelineDagProjection {
                     sourceNodes, edges, usedEdgeIds, edgeCounts);
         }
         if (pipeline.serve() instanceof ServeBlock.Inline serve) {
-            addServeTerminals(pipeline, serve, pipeline.view(), stepsById, upstreamNodes, sourceSummaries, declared, declarations, sourceNodes, targetNodes,
+            addServeTerminals(pipeline, serve, pipeline.view(), stepsById, upstreamNodes, sourceSummaries, declared, declarations, resolved, sourceNodes, targetNodes,
                     edges, usedEdgeIds, edgeCounts);
         }
 
@@ -184,6 +189,7 @@ final class PipelineDagProjection {
             List<PipelineSourceSummary> sourceSummaries,
             Set<String> declared,
             Map<String, Set<String>> declarations,
+            PipelineOutputNames.Result resolved,
             Map<String, PipelineDagNode> sourceNodes,
             Map<String, PipelineDagNode> targetNodes,
             List<PipelineDagEdge> edges,
@@ -204,6 +210,24 @@ final class PipelineDagProjection {
                                 : TableRename.destination(table.name(), table.binding(), sync.rename(), physical,
                                         table.kind() == NameKind.QUALIFIED))
                         .distinct().toList();
+                if (resolved != null && TableRename.active(sync.rename())) {
+                    String element = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
+                    var discovered = resolved.outputs().stream().filter(output -> output.element().equals(element)
+                            && output.connection().equals(sync.source())).map(PipelineOutputNames.Output::table).distinct().toList();
+                    if (!discovered.isEmpty()) {
+                        var displayed = new LinkedHashSet<>(discovered);
+                        if (!resolved.unresolved().isEmpty()) sourceTables.stream()
+                                .filter(table -> table.kind() == NameKind.SELECTOR).map(PublishedTable::name).forEach(displayed::add);
+                        targetTables = List.copyOf(displayed);
+                    }
+                    else if (!resolved.unresolved().isEmpty()
+                            && sourceTables.stream().noneMatch(table -> table.kind() == NameKind.SELECTOR)) {
+                        var references = serve.from() instanceof FromClause.Flow flow ? flow.refs()
+                                : ((FromClause.Aliases) serve.from()).aliases().values();
+                        references.forEach(reference -> nodeFor(reference, upstreamNodes, sourceSummaries, sourceNodes));
+                        continue;
+                    }
+                }
                 String targetTable = targetTables.getFirst();
                 String targetNodeId = targetNodeId(sync.source(), targetTable);
                 targetNodes.putIfAbsent(targetNodeId,

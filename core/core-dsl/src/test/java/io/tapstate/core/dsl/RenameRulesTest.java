@@ -51,6 +51,35 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"same", "distinctMap", "distinctPrefix", "alternatingPairs"})
+    void aDottedReservationIsOneDecisionAcrossAllSyncs(String mode) {
+        var parser = new DslParser();
+        var batch = new ArrayList<Resource>();
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders]\n"));
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: ['/src[.]orders|unrelated/']\n"));
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"));
+        batch.add(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, other]
+                view: {id: separate, from: other, primary_key: id}
+                serve:
+                  from: src.orders
+                  sync:
+                    - {id: a, source: dst, rename: {map: {src.orders: archive}, prefix: live_}}
+                    - {id: b, source: dst, rename: {map: {src.orders: %s}, prefix: %s}}
+                    %s
+                """.formatted(mode.equals("distinctMap") ? "backup" : "archive",
+                        mode.equals("same") || mode.equals("distinctMap") ? "live_" : "other_",
+                        mode.equals("alternatingPairs")
+                                ? "- {id: c, source: dst, rename: {map: {src.orders: backup}, prefix: other_}}" : "")));
+        if (mode.equals("same") || mode.equals("alternatingPairs")) assertThatThrownBy(() -> Workspace.of(batch)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+        else assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
     void rejectsAQualifiedCollisionWhenEveryReservationOutcomeConflicts(boolean certain) {
         var parser = new DslParser();

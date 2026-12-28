@@ -1000,8 +1000,10 @@ final class StoreBackedDagSource implements DagSource {
             DraftAssemblyRows<NodeModelDerivation.StreamOutput> assemblyRows) {}
 
     private static boolean exposedTable(DraftModelInputs inputs, io.tapstate.core.model.SourceRef ref, String table) {
-        if (!(inputs.get(ref.id()).orElse(null) instanceof SourceResource source)
-                || !SourceTableSelection.selectsTableName(source, table)) return false;
+        if (!(inputs.get(ref.id()).orElse(null) instanceof SourceResource source))
+            throw new TapstateException(io.tapstate.core.dsl.DslError.MISSING_REFERENCE,
+                    Map.of("path", "sources", "ref", ref.id()), null);
+        if (!SourceTableSelection.selectsTableName(source, table)) return false;
         if (inputs.model(ref.binding(), source) == null)
             throw new TapstateException(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED,
                     Map.of("source", source.id()), null);
