@@ -181,45 +181,62 @@ public final class RenameRules {
                     tables.add(new PublishedTable(input.source(), input.table(), null, input.table()));
             });
         }
+        var selectedClaims = new LinkedHashSet<>(selected);
         var claimed = new LinkedHashMap<Destination, Claim>();
         var uncertain = new LinkedHashMap<Decision, Map<String, List<Outcomes>>>();
-        var owners = new LinkedHashMap<PublishedTable, List<String>>();
+        var inputs = new java.util.ArrayList<InputChoice>();
+        for (var input : tables) {
+            var bindings = new LinkedHashMap<String, Set<PublishedTable>>();
+            possibleOwners(input, pipeline, byId).forEach(binding -> bindings.put(binding, Set.of(input)));
+            inputs.add(new InputChoice(new Decision(input.source(), input.table()), bindings, false));
+        }
+        selection.required().forEach((name, alternatives) -> {
+            var decision = new Decision(null, name);
+            inputs.add(new InputChoice(decision, alternatives, true));
+            var choices = uncertain.computeIfAbsent(decision, ignored -> new LinkedHashMap<>());
+            alternatives.keySet().forEach(binding -> choices.put(binding, new java.util.ArrayList<>()));
+            alternatives.values().forEach(outputs -> {
+                selectedClaims.addAll(outputs);
+                outputs.forEach(input -> { if (input.physical() != null) physical.add(input.physical()); });
+            });
+        });
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
             var rule = element.rename();
             checkBlankMapEntries(rule, "serve.sync[" + i + "].rename.map");
-            for (var input : tables) {
-                var bindings = owners.computeIfAbsent(input, table -> possibleOwners(table, pipeline, byId));
-                for (String binding : bindings) {
-                    boolean dynamic = binding != null && (openSelection
-                            || input.physical() != null && !declared.contains(new Upstream(binding, input.physical())));
-                    String key = TableRename.mappingKey(input.table(), binding, rule, physical);
-                    boolean generated = input.physical() != null && !input.table().equals(input.physical())
-                            && !input.table().equals(input.source());
-                    var normal = new Claim(input, element, i, key, generated, dynamic);
-                    var reserved = !key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId)
-                            ? new Claim(input, element, i, input.table(), generated, dynamic) : normal;
-                    var qualified = normal;
-                    if (input.qualificationUnknown()) {
-                        String name = binding + "." + input.physical();
-                        qualified = new Claim(input, element, i, TableRename.mappingKey(name, binding, rule, physical), true, dynamic);
-                    }
-                    // Even an invariant name can lose the right to share if it becomes generated.
-                    // Never let a provisional claim mask the other writers of that destination.
-                    if (bindings.size() == 1 && normal.equals(reserved) && normal.equals(qualified)) {
-                        checkClaim(normal, claimed.putIfAbsent(normal.destination(), normal), union, selected);
-                    } else {
-                        var decision = new Decision(input.source(), input.table());
-                        uncertain.computeIfAbsent(decision, ignored -> new LinkedHashMap<>())
-                                .computeIfAbsent(binding, ignored -> new java.util.ArrayList<>())
-                                .add(new Outcomes(normal, reserved, qualified));
+            for (var choice : inputs) {
+                for (var owner : choice.owners().entrySet()) {
+                    String binding = owner.getKey();
+                    for (var input : owner.getValue()) {
+                        boolean dynamic = binding != null && (openSelection
+                                || input.physical() != null && !declared.contains(new Upstream(binding, input.physical())));
+                        String key = TableRename.mappingKey(input.table(), binding, rule, physical);
+                        boolean generated = input.physical() != null && !input.table().equals(input.physical())
+                                && !input.table().equals(input.source());
+                        var normal = new Claim(input, element, i, key, generated, dynamic);
+                        var reserved = !key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId)
+                                ? new Claim(input, element, i, input.table(), generated, dynamic) : normal;
+                        var qualified = normal;
+                        if (input.qualificationUnknown()) {
+                            String name = binding + "." + input.physical();
+                            qualified = new Claim(input, element, i, TableRename.mappingKey(name, binding, rule, physical), true, dynamic);
+                        }
+                        // Even an invariant name can lose the right to share if it becomes generated.
+                        // Never let a provisional claim mask the other writers of that destination.
+                        if (!choice.required() && choice.owners().size() == 1 && normal.equals(reserved) && normal.equals(qualified)) {
+                            checkClaim(normal, claimed.putIfAbsent(normal.destination(), normal), union, selectedClaims);
+                        } else {
+                            uncertain.computeIfAbsent(choice.decision(), ignored -> new LinkedHashMap<>())
+                                    .computeIfAbsent(binding, ignored -> new java.util.ArrayList<>())
+                                    .add(new Outcomes(normal, reserved, qualified));
+                        }
                     }
                 }
             }
         }
         // All syncs see one discovery snapshot. Choose a consistent outcome across inputs too:
         // a destination free for each input in isolation may be needed by two of them.
-        checkAssignments(uncertain.values(), claimed, union, selected);
+        checkAssignments(uncertain.values(), claimed, union, selectedClaims);
     }
 
     private static List<String> possibleOwners(PublishedTable input, PipelineResource pipeline,
@@ -240,6 +257,7 @@ public final class RenameRules {
     // Direct and assembled outputs of one fact share its discovery reservation,
     // while their Claims retain separate writer identities.
     private record Decision(String source, String table) {}
+    private record InputChoice(Decision decision, Map<String, Set<PublishedTable>> owners, boolean required) {}
     private record Outcomes(Claim normal, Claim reserved, Claim qualified) {}
 
     private static final class Choice {
@@ -390,15 +408,21 @@ public final class RenameRules {
         }
     }
 
-    private record TableSelection(Set<PublishedTable> published, Map<String, Set<String>> routed) {}
+    private record TableSelection(Set<PublishedTable> published, Map<String, Set<String>> routed,
+            Map<String, Map<String, Set<PublishedTable>>> required) {}
 
     /** Assembly stream identity survives even when its output keeps the fact's physical name. */
     private static TableSelection selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps,
             Map<String, Resource> byId) {
+        return selectedTables(pipeline, declared, steps, byId, true);
+    }
+
+    private static TableSelection selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps,
+            Map<String, Resource> byId, boolean requirements) {
         var selected = new LinkedHashSet<PublishedTable>();
         if (!(serveInputs(pipeline) instanceof FromClause.Flow flow)) {
             declared.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), null, input.table())));
-            return new TableSelection(selected, Map.of());
+            return new TableSelection(selected, Map.of(), Map.of());
         }
         var pending = new java.util.ArrayDeque<>(flow.refs());
         var visited = new LinkedHashSet<FromRef>();
@@ -410,6 +434,7 @@ public final class RenameRules {
         }
         var declarations = new LinkedHashMap<String, Set<String>>();
         declared.forEach(input -> declarations.computeIfAbsent(input.source(), ignored -> new LinkedHashSet<>()).add(input.table()));
+        var ambiguous = new LinkedHashMap<String, List<String>>();
         var clauses = new java.util.ArrayList<FromClause>();
         steps.values().forEach(step -> clauses.add(step.from()));
         if (pipeline.view() instanceof ViewBlock.Inline view) clauses.add(FromClause.list(view.from()));
@@ -428,9 +453,11 @@ public final class RenameRules {
                         declarations.getOrDefault(binding, Set.of()).contains(name)
                                 || !selectors.containsKey(binding) || selectors.get(binding).isEmpty()
                                 || selectors.get(binding).stream().anyMatch(selector -> maySelect(selector, name))).toList();
-                // A bare route requires the name, but only a unique eligible binding owns that requirement.
                 if (candidates.size() == 1)
                     declarations.computeIfAbsent(candidates.getFirst(), ignored -> new LinkedHashSet<>()).add(name);
+                else if (requirements && candidates.size() > 1
+                        && declared.stream().noneMatch(input -> input.table().equals(name)))
+                    ambiguous.put(name, candidates);
             }
         }
         var selectedByBinding = PipelinePhysicalTables.selectedTables(pipeline, declarations);
@@ -489,7 +516,23 @@ public final class RenameRules {
                 }
             }
         }
-        return new TableSelection(selected, selectedByBinding);
+        var required = new LinkedHashMap<String, Map<String, Set<PublishedTable>>>();
+        ambiguous.forEach((name, candidates) -> {
+            var alternatives = new LinkedHashMap<String, Set<PublishedTable>>();
+            for (String binding : candidates) {
+                var assigned = new LinkedHashSet<>(declared);
+                assigned.add(new Upstream(binding, name));
+                var resolved = selectedTables(pipeline, assigned, steps, byId, false);
+                var outputs = new LinkedHashSet<PublishedTable>();
+                resolved.published().stream().filter(input -> binding.equals(input.source()) && name.equals(input.physical()))
+                        .filter(input -> !selected.contains(input)).forEach(outputs::add);
+                alternatives.put(binding, outputs);
+            }
+            required.put(name, alternatives);
+        });
+        // The owner's alternative replaces the unresolved bare publication, not its sibling streams.
+        selected.removeIf(input -> input.source() == null && required.containsKey(input.physical()));
+        return new TableSelection(selected, selectedByBinding, required);
     }
 
     /** Discovery can still qualify a fact when another selected source uses dynamic table selectors. */

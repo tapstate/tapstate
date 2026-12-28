@@ -184,6 +184,7 @@ class PipelineDraftConfigurationTest {
                 IoError.STORE_UNAVAILABLE, Map.of("detail", "offline"),
                 IoError.SCHEMA_READ_CONTENTION, Map.of("connectionId", "src"),
                 IoError.STORE_UNAUTHORIZED, Map.of(),
+                IoError.CACHE_BUSINESS_FENCED, Map.of(),
                 IoError.DOCUMENT_UNREADABLE, Map.of("id", "src", "field", "tables"));
         for (var code : failures.keySet()) {
             var params = failures.get(code);

@@ -1443,32 +1443,11 @@ public final class PipelineDraftCompiler {
     private static InputBinding graphInputBinding(PipelineDraft.Node node) {
         Set<String> literals = new LinkedHashSet<>();
         List<Pattern> regexes = new ArrayList<>();
-        boolean hasSelections = false;
-        if (node.config().get(FIELD_TABLES) instanceof List<?> values) {
-            for (Object value : values) {
-                hasSelections |= collectTableSelection(value, literals, regexes);
-            }
-        }
-        if (!hasSelections && node.table() != null && !node.table().isBlank()) {
-            addTableSelection(node.table(), isRegexSelection(node.table(), node.config()), literals, regexes);
+        for (var selection : sourceEvidenceSelections(node)) {
+            addTableSelection(selection.table(), selection.regex(), literals, regexes);
         }
         Boolean srs = node.metadata().get("sourceSrs") instanceof Boolean mode ? mode : null;
         return new InputBinding(node.sourceId(), graphSourceTableHint(node), Set.copyOf(literals), List.copyOf(regexes), srs);
-    }
-
-    private static boolean collectTableSelection(Object value, Set<String> literals, List<Pattern> regexes) {
-        if (value instanceof String table && !table.isBlank()) {
-            addTableSelection(table, isRegexReference(table), literals, regexes);
-            return true;
-        }
-        if (value instanceof Map<?, ?> tableValue) {
-            String table = mapText(tableValue, FIELD_TABLE);
-            if (table != null) {
-                addTableSelection(table, isRegexSelection(table, tableValue), literals, regexes);
-                return true;
-            }
-        }
-        return false;
     }
 
     private static void addTableSelection(String table, boolean regex, Set<String> literals, List<Pattern> regexes) {
@@ -1782,7 +1761,7 @@ public final class PipelineDraftCompiler {
 
     private static Map<String, SourceRef> selectedModelBindings(GraphInputs graph) {
         var selected = new LinkedHashMap<>(graph.bindings());
-        selected.entrySet().removeIf(entry -> optionalSourceSelections(graph.nodes().get(entry.getKey())).isEmpty());
+        selected.entrySet().removeIf(entry -> sourceEvidenceSelections(graph.nodes().get(entry.getKey())).isEmpty());
         return selected;
     }
 
@@ -2396,8 +2375,7 @@ public final class PipelineDraftCompiler {
                         String name = qualified ? literal.ref().substring(binding.length() + 1) : literal.ref();
                         // A literal is a required address, not a dynamic range to erase when discovery misses it.
                         boolean absentEverywhere = capturedScope.values().stream().noneMatch(names -> names.contains(name));
-                        if (scope.contains(name) || qualified || absentEverywhere
-                                && graphInputBinding(nodes.get(entry.getKey())).selectsTable(name))
+                        if (scope.contains(name) || qualified || absentEverywhere)
                             tables.add(new PublishedTable(binding, name));
                     } else {
                         boolean whole = pattern == null || pattern.matcher(binding).matches();
@@ -2416,7 +2394,11 @@ public final class PipelineDraftCompiler {
                             : pattern.matcher(binding).matches() || pattern.matcher(name).matches() || pattern.matcher(binding + "." + name).matches();
                     if (possible) tables.add(new PublishedTable(binding, name));
                 }
-                for (SourceTableSelection selection : optionalSourceSelections(nodes.get(entry.getKey()))) {
+                var sourceNode = nodes.get(entry.getKey());
+                boolean selectedOwner = ref instanceof FromRef.Literal literal
+                        && (wholeBinding || qualified || graphInputBinding(sourceNode).selectsTable(literal.ref()));
+                var selections = selectedOwner ? optionalSourceSelections(sourceNode) : sourceEvidenceSelections(sourceNode);
+                for (SourceTableSelection selection : selections) {
                     Pattern selected = selection.regex()
                             ? selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables") : null;
                     if (ref instanceof FromRef.Literal literal) {
@@ -2479,7 +2461,7 @@ public final class PipelineDraftCompiler {
         var declarations = new LinkedHashMap<String, Set<String>>();
         var confirmed = new HashSet<String>();
         bindings.forEach((id, binding) -> {
-            var selections = optionalSourceSelections(nodes.get(id));
+            var selections = sourceEvidenceSelections(nodes.get(id));
             if (selections.isEmpty() && !capturedScope.containsKey(id)) return;
             declarations.put(binding.binding(), Set.of(table));
             if (selections.stream().anyMatch(selection -> !selection.regex() && selection.table().equals(table)))
@@ -2649,6 +2631,28 @@ public final class PipelineDraftCompiler {
         return sourceTableSelections(source);
     }
 
+    /** Incomplete sibling declarations provide no qualification evidence. Selected branches use the strict parser. */
+    private static List<SourceTableSelection> sourceEvidenceSelections(PipelineDraft.Node source) {
+        final List<SourceTableSelection> selections;
+        try {
+            selections = optionalSourceSelections(source);
+        } catch (IllegalArgumentException incomplete) {
+            return List.of();
+        }
+        var evidence = new ArrayList<SourceTableSelection>();
+        for (var selection : selections) {
+            if (selection.regex()) {
+                try {
+                    Pattern.compile(SourceTableSelection.scopedTablePattern(selection.table()));
+                } catch (java.util.regex.PatternSyntaxException incomplete) {
+                    continue;
+                }
+            }
+            evidence.add(selection);
+        }
+        return List.copyOf(evidence);
+    }
+
     private static boolean sourceSelects(List<SourceTableSelection> selections, String table) {
         var patterns = new ArrayList<Pattern>();
         for (var selection : selections) if (selection.regex())
@@ -2664,7 +2668,7 @@ public final class PipelineDraftCompiler {
             boolean qualified = bindings.values().stream().anyMatch(value -> literal.ref().startsWith(value.binding() + "."));
             if (qualified && !literal.ref().startsWith(binding.binding() + ".")) return null;
         }
-        var selections = optionalSourceSelections(source);
+        var selections = sourceEvidenceSelections(source);
         boolean bare = false;
         if (ref instanceof FromRef.Literal literal) {
             String token = literal.ref();
@@ -2678,7 +2682,7 @@ public final class PipelineDraftCompiler {
                         .map(entry -> entry.getValue().binding()).distinct().count();
                 if (owners == 0) {
                     // Without an identifiable owner, keep the original malformed-selector refusal.
-                    for (var selection : selections) if (selection.regex())
+                    for (var selection : optionalSourceSelections(source)) if (selection.regex())
                         selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables");
                     return null;
                 }
@@ -2687,6 +2691,7 @@ public final class PipelineDraftCompiler {
             }
         }
         // Validate only after the reference has selected this binding.
+        selections = optionalSourceSelections(source);
         for (var selection : selections) if (selection.regex())
             selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables");
         if (ref instanceof FromRef.Literal literal) {

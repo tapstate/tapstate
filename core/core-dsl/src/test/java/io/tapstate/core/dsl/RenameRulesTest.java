@@ -1384,6 +1384,68 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void requiredBareDynamicInputsKeepAllFeasibleOwnerAssignments(boolean reversed, boolean serveBoth) {
+        var parser = new DslParser();
+        for (boolean qualifiedOverride : List.of(false, true)) {
+            var resources = List.of(
+                    parser.parse("version: tapstate/v1\nkind: source\nid: a\nconnector: mysql\nmode: cdc\ntables: ['/old_.*/']\n"),
+                    parser.parse("version: tapstate/v1\nkind: source\nid: b\nconnector: mysql\nmode: cdc\ntables: ['/old_.*/']\n"),
+                    parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                    parser.parse("""
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: p
+                            source: [%s]
+                            view: {id: separate, from: old_, primary_key: id}
+                            serve: {from: %s, sync: [{source: dst, rename: {%sreplace: {from: old_, to: ''}}}]}
+                            """.formatted(reversed ? "b, a" : "a, b", serveBoth ? reversed ? "[b, a]" : "[a, b]" : "a",
+                                    qualifiedOverride ? "map: {a.old_: archive}, " : "")));
+            if (serveBoth && !qualifiedOverride) assertThatThrownBy(() -> Workspace.of(resources))
+                    .isInstanceOfSatisfying(DslException.class, error -> {
+                        assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                        assertThat(error.path()).isEqualTo("serve.sync[0].rename");
+                        assertThat(error.args()).containsEntry("value", "old_")
+                                .containsEntry("expected", "a non-blank target table name");
+                    });
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void ambiguousRequirementsUseOneOwnerAcrossSyncsAndRespectExistingDestinations(boolean reversed) {
+        var parser = new DslParser();
+        for (String mode : List.of("safe", "inconsistent", "collision")) {
+            boolean collision = mode.equals("collision");
+            var resources = new ArrayList<Resource>();
+            for (String id : List.of("a", "b")) resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
+                    + "\nconnector: mysql\nmode: cdc\ntables: ['/old_.*|orders/']\n"));
+            for (String id : List.of("dst", "second")) resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: " + id + "\nconnector: mongodb\n"));
+            String first = "{source: dst, rename: {map: {a.old_: archive}, replace: {from: old_, to: ''}}}";
+            String second = "{source: second, rename: {map: {b.old_: archive}, replace: {from: old_, to: ''}}}";
+            String syncs = mode.equals("inconsistent") ? reversed ? second + ", " + first : first + ", " + second : first;
+            if (collision) syncs = "{source: dst, rename: {map: {old_items: orders}, replace: {from: old_, to: ''}}}";
+            resources.add(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [%s]
+                    %s
+                    view: {id: separate, from: %s, primary_key: id}
+                    serve: {from: [a, b], sync: [%s]}
+                    """.formatted(reversed ? "b, a" : "a, b",
+                            collision ? "transforms: [{id: known, type: filter, from: a.orders, expr: 'after.id > 0'}]" : "",
+                            collision ? "old_items" : "old_", syncs)));
+            if (mode.equals("safe")) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).isEqualTo(collision ? DslError.COMPOSITION : DslError.ILLEGAL_VALUE);
+                assertThat(error.path()).startsWith("serve.sync[").endsWith(".rename");
+            });
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"src", "/old_.*/"})
     void unknownDynamicReplacementRemainsADiscoveryCheck(String served) {
         var parser = new DslParser();

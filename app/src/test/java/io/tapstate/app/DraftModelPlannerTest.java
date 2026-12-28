@@ -30,7 +30,9 @@ class DraftModelPlannerTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"filter,join,true", "filter,join,false", "source,join,true", "source,join,false",
-            "filter,nest,true", "filter,nest,false", "source,nest,true", "source,nest,false"})
+            "filter,nest,true", "filter,nest,false", "source,nest,true", "source,nest,false",
+            "structure,join,true", "structure,join,false", "structure,nest,true", "structure,nest,false",
+            "structure,nest-filter,true", "structure,nest-filter,false"})
     void malformedUnrelatedFilterDoesNotBlockSavedOrCandidateJoinModels(String failureKind, String assemblyKind, boolean qualified) {
         var store = new InMemoryStorePort();
         seed(store, "mysql", "orders", "customers");
@@ -39,17 +41,24 @@ class DraftModelPlannerTest {
         String dimension = qualified ? "mysql.customers" : "customers";
         var body = assemblyKind.equals("join") ? Map.<String, Object>of("from", Map.of("o", fact, "c", dimension),
                 "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id")
-                : Map.<String, Object>of("from", Map.of("o", fact), "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()));
-        var graph = new PipelineDraft.Graph(List.of(
+                : Map.<String, Object>of("from", Map.of("o", assemblyKind.equals("nest-filter") ? "kept" : fact), "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()));
+        var nodes = new java.util.ArrayList<>(List.of(
                 new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
-                new PipelineDraft.Node("scratch", "source", "scratch", failureKind.equals("source") ? "/[private-/" : "events", Map.of(), Map.of()),
-                new PipelineDraft.Node("joined", assemblyKind, null, null, body, Map.of()),
+                new PipelineDraft.Node("scratch", "source", "scratch", failureKind.equals("source") ? "/[private-/" : failureKind.equals("structure") ? "orders" : "events",
+                        failureKind.equals("structure") ? Map.of("tables", List.of(Map.of())) : Map.of(), Map.of()),
+                new PipelineDraft.Node("joined", assemblyKind.equals("nest-filter") ? "nest" : assemblyKind, null, null, body, Map.of()),
                 new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of("rename", Map.of("prefix", "live_")), Map.of()),
                 failureKind.equals("filter")
                         ? new PipelineDraft.Node("broken", "filter", null, null, Map.of("from", "/[private-/", "expr", "after.id > 0"), Map.of())
-                        : new PipelineDraft.Node("broken", "target", "mongo", "bad_events", Map.of("rename", Map.of("prefix", "bad_")), Map.of())),
-                List.of(new PipelineDraft.Edge("s-j", "source", "joined"), new PipelineDraft.Edge("j-t", "joined", "target"),
-                        new PipelineDraft.Edge("s-b", "scratch", "broken")), new PipelineDraft.Viewport(0, 0, 1));
+                        : new PipelineDraft.Node("broken", "target", "mongo", "bad_events", Map.of("rename", Map.of("prefix", "bad_")), Map.of())));
+        var edges = new java.util.ArrayList<>(List.of(new PipelineDraft.Edge("s-j", "source", "joined"),
+                new PipelineDraft.Edge("j-t", "joined", "target"), new PipelineDraft.Edge("s-b", "scratch", "broken")));
+        if (assemblyKind.equals("nest-filter")) {
+            nodes.add(new PipelineDraft.Node("kept", "filter", null, null, Map.of("from", fact, "expr", "after.id > 0"), Map.of()));
+            edges.add(new PipelineDraft.Edge("s-k", "source", "kept"));
+            edges.add(new PipelineDraft.Edge("k-j", "kept", "joined"));
+        }
+        var graph = new PipelineDraft.Graph(nodes, edges, new PipelineDraft.Viewport(0, 0, 1));
         var draft = new PipelineDraft("isolated_join", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null,
                 null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
         var planner = new DraftModelPlanner(store);
@@ -68,10 +77,17 @@ class DraftModelPlannerTest {
             });
             assertThat(answer.outputs()).filteredOn(item -> item.nodeId().equals("broken")).singleElement().satisfies(item -> {
                 assertThat(item.phase()).isEqualTo(io.tapstate.spi.store.DraftModelStore.Phase.BLOCKED);
-                assertThat(item.diagnostic()).isEqualTo(io.tapstate.control.core.ControlError.MALFORMED_REQUEST.code());
+                assertThat(item.diagnostic()).isEqualTo(failureKind.equals("structure") ? "incomplete-draft-node"
+                        : io.tapstate.control.core.ControlError.MALFORMED_REQUEST.code());
                 assertThat(item.model()).isNull();
                 assertThat(item.toString()).doesNotContain("private-", "Unclosed");
             });
+        }
+        if (failureKind.equals("structure")) {
+            assertThatThrownBy(() -> new io.tapstate.control.core.PipelineDraftCompiler().compileGraphModelBranch(draft, "broken"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("source tables require a non-blank table")
+                    .hasMessageNotContaining("private-");
+            return;
         }
         assertThatThrownBy(() -> new io.tapstate.control.core.PipelineDraftCompiler().compileGraphModelBranch(draft, "broken"))
                 .isInstanceOfSatisfying(TapstateException.class, refusal -> {

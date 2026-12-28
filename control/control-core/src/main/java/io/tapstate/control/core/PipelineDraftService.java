@@ -648,10 +648,7 @@ public final class PipelineDraftService {
             return validation.prepareDraft(candidate, draft);
         } catch (TapstateException error) {
             // A failed schema read says nothing about the validity of the submitted draft.
-            if (error.code() == IoError.STORE_UNAVAILABLE || error.code() == IoError.STORE_UNAUTHORIZED
-                    || error.code() == IoError.SCHEMA_READ_CONTENTION || error.code() == IoError.DOCUMENT_UNREADABLE) {
-                throw error;
-            }
+            if (error.code() instanceof IoError) throw error;
             throw invalidDefinition(draft.pipelineId(), error);
         }
     }

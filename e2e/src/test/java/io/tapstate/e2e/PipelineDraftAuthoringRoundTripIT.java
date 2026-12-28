@@ -128,6 +128,65 @@ class PipelineDraftAuthoringRoundTripIT {
     }
 
     @Test
+    void explicitFilterRequiresItsNamedTableEvenOutsideTheCanvasPattern(@TempDir Path directory) throws Exception {
+        Path input = Files.createDirectories(directory.resolve("input"));
+        Path output = Files.createDirectories(directory.resolve("output"));
+        FileEndpoints.replaceTable(input.resolve("orders.csv"), "id,seq\n1,1\n");
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            control.apply(Map.of("input.tap.yml", Workspaces.cdcSourceYaml("input", input, List.of("orders", "customers"), Map.of()),
+                    "output.tap.yml", Workspaces.targetYaml("output", output)));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            assertThat(control.connectionSchemaTables("input")).containsExactly("orders");
+            String id = "explicit_filter";
+            var keys = Map.of("live_customers", List.of("seq"));
+            var target = Map.of("id", "target", "type", "target", "sourceId", "output", "table", "live_customers",
+                    "config", Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", keys),
+                    "metadata", Map.of("retainedTableNames", List.of(Map.of(
+                            "sourceTable", "customers", "targetTable", "live_customers"))));
+            var graph = Map.of("nodes", List.of(Map.of("id", "source", "type", "source", "sourceId", "input",
+                            "table", "/ord.*/", "config", Map.of("tables", List.of("/ord.*/"))),
+                    Map.of("id", "kept", "type", "filter", "config", Map.of("from", "customers", "expr", "after.id != ''")), target),
+                    "edges", List.of(Map.of("id", "s-f", "source", "source", "target", "kept"),
+                            Map.of("id", "f-t", "source", "kept", "target", "target")),
+                    "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+            var candidate = Map.<String, Object>of("pipelineId", id, "mode", "dag", "graph", graph);
+            var saved = control.createPipelineDraft(id, candidate);
+            String url = "/api/pipelines/" + id + "/draft:";
+            var savedPreview = control.sourceResponse("POST", url + "preview", Map.of("revision", 1), null);
+            var pendingPreview = control.sourceResponse("POST", url + "preview", Map.of("revision", 1, "candidate", candidate), null);
+            var refused = control.sourceResponse("POST", url + "publish", Map.of("revision", 1), null);
+            String missing = io.tapstate.core.common.ActuationErrorDefinitions.SOURCE_TABLE_NOT_DISCOVERED.code();
+            for (var result : List.of(savedPreview, pendingPreview)) {
+                assertThat(result.statusCode()).as(result.body()).isEqualTo(400);
+                var error = new HashMap<Object, Object>((Map<?, ?>) JsonReader.parse(result.body()));
+                assertThat(error).containsEntry("code", PipelineDraftError.INVALID.code())
+                        .containsEntry("params", Map.of("id", id, "reason", missing));
+            }
+            // Publication returns the original discovery error instead of a draft wrapper.
+            assertThat(refused.statusCode()).as(refused.body()).isEqualTo(500);
+            var failure = new HashMap<Object, Object>((Map<?, ?>) JsonReader.parse(refused.body()));
+            assertThat(failure).containsEntry("code", missing)
+                    .containsEntry("params", Map.of("source", "input", "table", "customers"));
+            assertThat(failure.get("message").toString()).contains("input", "customers");
+            assertThat(control.artifact(id)).isEmpty();
+            assertThat(control.pipelineDraft(id)).contains(saved);
+            FileEndpoints.replaceTable(input.resolve("customers.csv"), "id,seq\n1,2\n");
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            for (var request : List.of(Map.of("revision", 1), Map.of("revision", 1, "candidate", candidate))) {
+                var preview = control.sourceRequest("POST", url + "preview", request, null, 200);
+                var resolved = (PipelineResource) new DslParser().parse((String) ((Map<?, ?>) JsonReader.parse(preview.body())).get("dsl"));
+                assertThat(((ServeBlock.Inline) resolved.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(keys);
+            }
+            control.sourceRequest("POST", url + "publish", Map.of("revision", 1), null, 200);
+            var published = (PipelineResource) new DslParser().parse(control.artifact(id).orElseThrow().canonicalForm());
+            assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(keys);
+        }
+    }
+
+    @Test
     void publishingExplicitSelectorsKeepsOnlySelectedMatchKeys(@TempDir Path directory) throws Exception {
         Path input = Files.createDirectories(directory.resolve("input"));
         Path output = Files.createDirectories(directory.resolve("output"));
