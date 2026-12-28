@@ -25,11 +25,14 @@ class ValidationDirectOrderedScanTest {
                         assertThat(rows.sourceSample().orElseThrow().readId()).isEqualTo(rows.sourceRead().readId());
                     });
                 });
+        var totals = new ArrayList<ValidationAggregate>();
         var scan=new ValidationFullScan(f.identity,f.spec,List.of(mapping),()->{},result->{
             borrowed.get().state();published.incrementAndGet();
             if(result.counts().containsKey(Kind.TARGET_EXTRA))extras.incrementAndGet();
-        });
-        scan.run();assertThat(scan.complete()).isTrue();assertThat(opens).hasValue(2);
+        }, (id, failure) -> { throw failure; }, () -> assertThat(source.closed && target.closed).isTrue(), totals::add);
+        scan.run();
+        assertThat(totals).containsExactly(new ValidationAggregate("mapping", "out", 25001, 25001, 25001, 1, 0, 0, 0, 0, 0));
+        assertThat(scan.complete()).isTrue();assertThat(opens).hasValue(2);
         assertThat(content).hasValue(25001);assertThat(published).hasValue(25002);assertThat(extras).hasValue(1);
         assertThat(source.nextCalls).isEqualTo(25002);assertThat(target.nextCalls).isEqualTo(25003);
         assertThat(source.rowsClosed).isEqualTo(25001);assertThat(target.rowsClosed).isEqualTo(25002);
@@ -44,7 +47,13 @@ class ValidationDirectOrderedScanTest {
             var mapping=ValidationFullScan.Mapping.paired("mapping",guard->new ValidationOrderedMerge(groups(source,"source"),groups(target,"target")),
                     (observation,pair,guard)->ValidationRootReader.readOrderedDirect(observation,method,pair,RESULT,guard,
                             (rows,result)->{throw new AssertionError("duplicated source must never choose content");}));
-            var scan=new ValidationFullScan(f.identity,f.spec,List.of(mapping),()->{},results::add);scan.run();
+            var totals = new ArrayList<ValidationAggregate>();
+            var scan=new ValidationFullScan(f.identity,f.spec,List.of(mapping),()->{},results::add,
+                    (id, failure) -> { throw failure; }, () -> {}, totals::add);
+            scan.run();
+            if (method == ValidationMethod.UNIQUE_KEY) assertThat(totals).isEmpty();
+            else assertThat(totals).containsExactly(new ValidationAggregate("mapping", "out", 1, targetCount == 0 ? 0 : 1,
+                    0, 0, targetCount > 1 ? 1 : 0, 0, 1, targetCount == 0 ? 0 : 1, 0));
             assertThat(scan.complete()).isTrue();assertThat(source.delivered).isEqualTo(30000);assertThat(target.delivered).isEqualTo(targetCount);
             assertThat(source.rowsClosed).isEqualTo(30000);assertThat(target.rowsClosed).isEqualTo(targetCount);
             assertThat(results).singleElement().satisfies(result->{
@@ -60,6 +69,29 @@ class ValidationDirectOrderedScanTest {
                     assertThat(finding.multiplicity()).contains(new Multiplicity(30000,true));
                 });
             });
+        }
+    }
+
+    @Test void lateFailureOrLostAuthorityAtEofCannotSignAnAggregate() {
+        for (boolean lost : List.of(true, false)) {
+            var f = new Fixture();
+            var active = new AtomicBoolean(true);
+            var failure = new TapstateException(ValidationError.READ_FAILED, Map.of("table", "source"), null);
+            var mapping = ValidationFullScan.Mapping.paired("mapping", guard -> merge(new Rows(1), new Rows(1)),
+                    (observation, pair, guard) -> ValidationRootReader.readOrderedDirect(observation,
+                            ValidationMethod.FULL_COLUMN, pair, RESULT, guard, (rows, root) -> {}));
+            var rejected = new ArrayList<String>();
+            var scan = new ValidationFullScan(f.identity, f.spec, List.of(mapping), () -> {
+                if (!active.get()) throw failure;
+            }, check -> {}, (id, diagnosis) -> rejected.add(id), () -> {
+                if (lost) active.set(false);
+                else throw new ValidationPairException(ValidationTableFailure.Side.SOURCE, failure);
+            }, value -> fail("A failed mapping must not publish totals"));
+            if (lost) assertThat(catchThrowable(scan::run)).isSameAs(failure);
+            else {
+                scan.run();
+                assertThat(rejected).containsExactly("mapping");
+            }
         }
     }
 

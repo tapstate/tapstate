@@ -15,6 +15,30 @@ import static org.assertj.core.api.Assertions.*;
 class ValidationRootCheckTest {
     private static final Limits LIMITS = new Limits(1024 * 1024, 32, 32, 32, 2);
 
+    @Test void aggregationCountsRootsOnceEvenWithMultipleDifferencesAndNoRetainedSamples() {
+        var counter = new ValidationAggregate.Counter();
+        assertThat(counter.finish("mapping", "output").expectedRoots()).isZero();
+        var clean = basic(SHOULD_EXIST, TargetPresence.PRESENT);
+        complete(clean);
+        var agreement = clean.finish();
+        // Model the ordered stream as one occurrence per distinct key.
+        for (int i = 0; i < 99998; i++) counter.accept(agreement);
+        var wrong = basic(SHOULD_EXIST, TargetPresence.PRESENT);
+        complete(wrong);
+        wrong.finding(new Finding(Kind.TARGET_VALUE, location(root(), "balance")));
+        wrong.finding(new Finding(Kind.TARGET_TYPE, location(root(), "currency")));
+        counter.accept(wrong.finish());
+        var missing = basic(SHOULD_EXIST, TargetPresence.ABSENT);
+        missing.read(Side.SOURCE, boundary("s")).read(Side.TARGET, boundary("t"))
+                .finding(new Finding(Kind.TARGET_MISSING, new Location(root(), List.of())))
+                .checked(Check.IDENTITY).checked(Check.PARTICIPATION).notApplicable(Check.STRUCTURE).notApplicable(Check.VALUES);
+        counter.accept(missing.finish());
+        var result = counter.finish("mapping", "output");
+        assertThat(result).isEqualTo(new ValidationAggregate("mapping", "output", 100000, 99999, 99998, 0, 0, 1, 0, 0, 0));
+        assertThat(result.missingRoots()).isOne();
+        assertThat(result.clean()).isFalse();
+    }
+
     @Test void completedAgreementKeepsOriginalIdentityAndReadFactsWithoutConfirmation() {
         var observation = observation(ValidationMode.FULL, 7);
         var builder = builder(observation, ValidationMethod.FULL_COLUMN, SHOULD_EXIST, TargetPresence.PRESENT, LIMITS);

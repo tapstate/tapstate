@@ -288,6 +288,76 @@ class ValidationReportServiceTest {
                 END, END, READ, null, roots, 1, List.of(), List.of(), null, Set.of(), null, proof, monitor);
     }
 
+    @Test void currentWindowExpiresWithoutDiscardingOriginalEvidence() {
+        var reports = new Reports();
+        reports.row = reportWithProof(0, null, null);
+        var definitions = new Definitions(reports.row, ValidationTaskStore.Phase.CLOSED);
+        var view = catalogView("target", "checked_orders");
+        var boundary = END.plus(Duration.ofDays(7));
+        for (var now : List.of(END.minusMillis(1), END, boundary, boundary.plusMillis(1))) {
+            var target = new ViewCatalogService.HealthTarget(view, "out", List.of(), now);
+            var row = ViewHealth.read(target, definitions, reports, null).history().getFirst();
+            assertThat(row.stale()).isEqualTo(now.isBefore(END) || now.isAfter(boundary));
+            assertThat(row.reference()).isEqualTo(ID);
+            assertThat(row.window().finishedAt()).isEqualTo(END.toString());
+        }
+    }
+
+    @Test void completedRunKeepsSuccessfulOutputSeparateFromFailedSibling() {
+        var base = directComparison().task();
+        var first = base.mappings().getFirst();
+        var second = new ValidationTaskSpec.Mapping("customers", ValidationTaskSpec.OutputKind.SYNC, "other",
+                new ValidationTaskSpec.Table("source", "source", null, null, "customers", null, null),
+                new ValidationTaskSpec.Table("other", "target", null, null, "other_customers", null, null), first.keys());
+        var spec = new ValidationRunSpec(new ValidationTaskSpec("flow", base.dependencyHashes(), 1,
+                base.comparisonRulesVersion(), List.of(second, first)), ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+        var reports = new Reports();
+        var totals = new ValidationAggregate("orders", "out", 6, 5, 4, 1, 0, 1, 0, 0, 0);
+        var failure = new ValidationTableFailure("customers", ValidationTableFailure.Side.SOURCE,
+                ValidationError.READ_FAILED.code(), "Read failed");
+        reports.row = new ValidationReports.Snapshot(snapshot(spec).admission(), spec, true, ValidationRunState.COMPLETED,
+                END, END, READ, null, 8, 4096, List.of(), List.of(failure), null, Set.of(), null, null, null, List.of(totals));
+        var tasks = new Definitions(reports.row, ValidationTaskStore.Phase.CLOSED);
+        var good = ViewHealth.read(new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out"),
+                tasks, reports, null).history().getFirst();
+        assertThat(good.aggregates().matchedExpectedRoots()).isEqualTo("4");
+        assertThat(good.retainedObservations()).isNull();
+        var failed = ViewHealth.read(new ViewCatalogService.HealthTarget(catalogView("target", "other_customers"), "other"),
+                tasks, reports, null).history().getFirst();
+        assertThat(failed.measurementReason()).isEqualTo("MAPPING_FAILED");
+        assertThat(failed.aggregates()).isNull();
+    }
+
+    @Test void healthUsesOnlyTheOriginalOutputTotalsAndDoesNotInferProofFromPerfectRatios() {
+        var reports = new Reports();
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");
+        var original = reportWithProof(0, null, null);
+        var definitions = new Definitions(original, ValidationTaskStore.Phase.CLOSED);
+        reports.row = original;
+        assertThat(ViewHealth.read(target, definitions, reports, null).history().getFirst().measurementReason())
+                .isEqualTo("AGGREGATE_ABSENT");
+        var samples = List.of(new ValidationAggregate("orders", "out", 100000, 99999, 99998, 0, 0, 1, 0, 0, 0),
+                new ValidationAggregate("orders", "out", 10, 10, 10, 1, 0, 0, 0, 0, 0),
+                new ValidationAggregate("orders", "out", 0, 0, 0, 1, 0, 0, 0, 0, 0),
+                new ValidationAggregate("orders", "out", 2, 2, 1, 0, 1, 0, 0, 1, 0));
+        for (var totals : samples) {
+            reports.row = new ValidationReports.Snapshot(original.admission(), original.specification(), true,
+                    ValidationRunState.COMPLETED, END, END, READ, null, totals.checkedRoots() - totals.matchedExpectedRoots(),
+                    4096, List.of(), List.of(), null, Set.of(), null, null, null, List.of(totals));
+            var result = ViewHealth.read(target, definitions, reports, null).history().getFirst();
+            assertThat(result.confirmation()).isNull();
+            assertThat(result.monitorWindow()).isNull();
+            assertThat(result.aggregates().extraRoots()).isEqualTo(Long.toString(totals.extraRoots()));
+            if (totals.expectedRoots() == 0) assertThat(result.measurementReason()).isEqualTo("EMPTY_SCOPE");
+            else if (totals.duplicateTargetRoots() > 0) assertThat(result.measurementReason()).isEqualTo("INCOMPLETE_COMPARISON");
+            else assertThat(result.measurementReason()).isNull();
+            if (totals.expectedRoots() == 100000) assertThat(result.aggregates()).isEqualTo(
+                    new ViewHealth.Aggregates("100000", "99999", "99998", "1", "0", "0", "1", "0", "0", "0"));
+        }
+        assertThat(reports.reads).isEqualTo(5);
+        assertThat(reports.writes).isZero();
+    }
+
     @Test void matchingWindowAndDirectDifferenceRemainDistinctAtTheReadBoundary() {
         var reports = new Reports();
         var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");

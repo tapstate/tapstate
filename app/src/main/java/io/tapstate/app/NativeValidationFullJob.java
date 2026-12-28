@@ -150,7 +150,7 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
                     require();counts.run();
                 }else{
                     scan=new ValidationFullScan(identity,spec,plan.mappings(),this::require,this::publishRoot,
-                            this::publishTableFailure, () -> plan.finishMapping(this::require));
+                            this::publishTableFailure, () -> plan.finishMapping(this::require), this::publishAggregate);
                     var observation = runs.monitor == null ? null : runs.monitor.open(original, this::require, monitorReads);
                     require();scan.run();
                     if (observation != null && scan.complete() && failedMappings.isEmpty() && !differences) {
@@ -166,6 +166,14 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
         void require(){
             throwFailure();if(cancelled.get())throw new NativeValidationCancellation(identity.owner().nodeId());
             original.requireReserved();
+        }
+        private void publishAggregate(ValidationAggregate aggregate) {
+            require();
+            var report = new ValidationResultStore.Report(identity, original.request.startSequence());
+            var result = original.access().results().publishAggregate(new ValidationResultStore.AggregateWrite(report, spec, aggregate));
+            require();
+            if (result != ValidationResultStore.Publication.APPLIED && result != ValidationResultStore.Publication.DUPLICATE)
+                throw invalid("aggregatePublicationClosed");
         }
         private void publishTableFailure(String mapping, ValidationPairException failure) {
             require();

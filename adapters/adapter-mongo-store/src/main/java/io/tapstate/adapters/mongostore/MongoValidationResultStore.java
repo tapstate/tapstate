@@ -464,13 +464,16 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                     return Publication.DUPLICATE;
                 }
             }
+            if (report.containsKey(AGGREGATES) && aggregates(report, MongoValidationTaskCodec.run(comparison), List.of())
+                    .stream().anyMatch(a -> a.mappingId().equals(write.check().observation().root().mappingId())))
+                throw invalid("report.mappingFinalized");
             long oldCount = number(report, "rootCount"), used = number(report, "resultBytes"), version = number(report, "publicationRevision");
             if (used < oldBytes || oldCount > MAX_STORED_ROOTS || used > MAX_REPORT_BYTES || previous != null && oldCount == 0)
                 throw unreadable("report-accounting");
             long count = oldCount + (previous == null ? 1 : 0), total = used - oldBytes + bytes;
             // Keep the existing total bound, including fixed report metadata and its bounded final summary.
             var fixed=new Document(report);fixed.remove("observationMetadata");fixed.remove("terminalMetadata");
-            if (count > MAX_STORED_ROOTS || total + encoded(fixed).length - tableFailureBytes(report) + 80L * 1024 > MAX_REPORT_BYTES || version == Long.MAX_VALUE)
+            if (count > MAX_STORED_ROOTS || total + encoded(fixed).length - tableFailureBytes(report) + terminalReserve(report) > MAX_REPORT_BYTES || version == Long.MAX_VALUE)
                 throw MongoValidationObservationCodec.limit();
             var filter = original(write.report(), report).append("closed", false).append("publicationRevision", version);
             if (reports.updateOne(session, filter, new Document("$set", new Document("rootCount", count).append("resultBytes", total)
@@ -558,6 +561,89 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         });
     }
 
+    private static final String AGGREGATES = "aggregateSummaries";
+    private static final String AGGREGATE_BYTES = "aggregateSummaryBytes";
+
+    @Override public Publication publishAggregate(AggregateWrite write) {
+        requireCluster(write.report());
+        admission.checkActive();
+        if (admission.closing()) return Publication.CLOSED_OR_EXPIRED;
+        var spec = write.snapshot();
+        var value = write.aggregate();
+        return admission.transaction(session -> {
+            var report = report(session, write.report());
+            if (report == null || report.getBoolean("closed")) return Publication.CLOSED_OR_EXPIRED;
+            var start = MongoValidationAdmissionStore.decodeIdentity(report.get("admission", Document.class));
+            if (!admission.bornInTransaction(session, start)) return Publication.CLOSED_OR_EXPIRED;
+            MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId(), database);
+            admission.fenceCountWrite(session, start);
+            if (!MongoValidationTaskCodec.run(spec).equals(report.get("specSnapshot"))) throw invalid("report.aggregateSnapshot");
+            var failures = tableFailures(report, spec);
+            if (failures.stream().anyMatch(f -> f.mappingId().equals(value.mappingId())))
+                throw invalid("report.conflictingTableOutcome");
+            long previous = aggregateBytes(report), used = number(report, "resultBytes");
+            long failureBytes = tableFailureBytes(report), version = number(report, "publicationRevision");
+            if (used < previous + failureBytes || used > MAX_REPORT_BYTES || version == Long.MAX_VALUE
+                    || report.containsKey("countSummaries")) throw unreadable("aggregate-accounting");
+            for (var entry : aggregates(report, spec, failures)) {
+                if (!entry.mappingId().equals(value.mappingId())) continue;
+                if (!entry.equals(value)) throw invalid("report.conflictingAggregateReplay");
+                return Publication.DUPLICATE;
+            }
+            var entries = new ArrayList<>(report.getList(AGGREGATES, Document.class, List.of()));
+            int ordinal = 0;
+            while (!spec.task().mappings().get(ordinal).mappingId().equals(value.mappingId())) ordinal++;
+            entries.add(new Document("formatVersion", 1).append("ordinal", ordinal)
+                    .append("expected", value.expectedRoots()).append("present", value.presentExpectedRoots())
+                    .append("matched", value.matchedExpectedRoots()).append("extra", value.extraRoots())
+                    .append("duplicates", value.duplicateTargetRoots()).append("mismatched", value.contentMismatchedRoots())
+                    .append("sourceProblems", value.sourceProblemRoots()).append("uncompared", value.uncomparedRoots())
+                    .append("unsettled", value.unsettledRoots()));
+            long bytes = encoded(new Document(AGGREGATES, entries)).length;
+            var changes = new Document(AGGREGATES, entries).append(AGGREGATE_BYTES, bytes)
+                    .append("resultBytes", used - previous + bytes).append("publicationRevision", version + 1);
+            var replacement = new Document(report);
+            replacement.putAll(changes);
+            requireReportCapacity(replacement, bytes + failureBytes);
+            requireRecoveryCapacity(replacement);
+            if (reports.updateOne(session, original(write.report(), report).append("closed", false).append("publicationRevision", version),
+                    new Document("$set", changes)).getMatchedCount() != 1) throw unreadable("aggregate-write-fence");
+            return Publication.APPLIED;
+        });
+    }
+
+    private static long aggregateBytes(Document row) {
+        if (!row.containsKey(AGGREGATES)) {
+            if (row.containsKey(AGGREGATE_BYTES)) throw unreadable("aggregate-accounting");
+            return 0;
+        }
+        long bytes = number(row, AGGREGATE_BYTES);
+        if (bytes != encoded(new Document(AGGREGATES, row.get(AGGREGATES))).length)
+            throw unreadable("aggregate-accounting");
+        return bytes;
+    }
+
+    private static List<ValidationAggregate> aggregates(Document row, ValidationRunSpec spec, List<ValidationTableFailure> failures) {
+        if (!row.containsKey(AGGREGATES)) return List.of();
+        var mappings = spec.task().mappings();
+        if (!(row.get(AGGREGATES) instanceof List<?> entries) || entries.isEmpty() || entries.size() > mappings.size())
+            throw unreadable("aggregate-scope");
+        var seen = new java.util.HashSet<String>();
+        failures.forEach(f -> seen.add(f.mappingId()));
+        var result = new ArrayList<ValidationAggregate>(entries.size());
+        for (var entry : entries) {
+            if (!(entry instanceof Document d) || d.size() != 11 || !Integer.valueOf(1).equals(d.get("formatVersion"))
+                    || !(d.get("ordinal") instanceof Integer index) || index < 0 || index >= mappings.size())
+                throw unreadable("aggregate-format");
+            var mapping = mappings.get(index);
+            if (!ValidationAggregate.supports(spec, mapping) || !seen.add(mapping.mappingId())) throw unreadable("aggregate-scope");
+            result.add(new ValidationAggregate(mapping.mappingId(), mapping.outputId(), number(d, "expected"), number(d, "present"),
+                    number(d, "matched"), number(d, "extra"), number(d, "duplicates"), number(d, "mismatched"),
+                    number(d, "sourceProblems"), number(d, "uncompared"), number(d, "unsettled")));
+        }
+        return List.copyOf(result);
+    }
+
     @Override public Publication publishTableFailure(TableFailureWrite write) {
         Objects.requireNonNull(write);
         requireCluster(write.report());
@@ -591,8 +677,10 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                 }
             }
 
+            if (aggregates(report, spec, List.of()).stream().anyMatch(a -> a.mappingId().equals(failure.mappingId())))
+                throw invalid("report.conflictingTableOutcome");
             long previous = tableFailureBytes(report);
-            long countBytes = countSummaryBytes(report);
+            long countBytes = countSummaryBytes(report) + aggregateBytes(report);
             long used = number(report, "resultBytes");
             long version = number(report, "publicationRevision");
             if (used < previous + countBytes || version == Long.MAX_VALUE
@@ -606,6 +694,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             var replacement = new Document(report);
             replacement.putAll(changes);
             requireReportCapacity(replacement, bytes + countBytes);
+            requireRecoveryCapacity(replacement);
             if (reports.updateOne(session, original(write.report(), report).append("closed", false).append("publicationRevision", version),
                     new Document("$set", changes)).getMatchedCount() != 1) throw unreadable("table-failure-write-fence");
             return Publication.APPLIED;
@@ -682,7 +771,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             var start=start(row);var spec=row.get("specSnapshot",Document.class);if(spec==null)throw unreadable("report-specification");
             var specification=verified == null ? MongoValidationTaskCodec.run(spec) : verified;var terminal=terminal(row);var facts=terminal==null?observation(row):terminal;var counts=new ArrayList<ValidationCountCheck>();
             if(!specification.fingerprint().equals(start.run().specHash()))throw unreadable("report-specification");
-            long summaryBytes=countSummaryBytes(row)+tableFailureBytes(row);
+            long summaryBytes=countSummaryBytes(row)+tableFailureBytes(row)+aggregateBytes(row);
             var failures=tableFailures(row,specification);
             var seen=new java.util.HashSet<String>();
             failures.forEach(value->seen.add(value.mappingId()));
@@ -704,11 +793,15 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                     throw unreadable("incomplete-count-report");
             }
             if(rootCount>MAX_STORED_ROOTS||retained<summaryBytes||retained>MAX_REPORT_BYTES)throw unreadable("report-accounting");
+            var totals = aggregates(row, specification, failures);
+            if (terminal == null || !"COMPLETED".equals(terminal.get("state")) || terminal.containsKey(STOP_REASON)
+                    || terminal.containsKey("failure") || window(terminal) == null || window(terminal).finishedAt() == null)
+                totals = List.of();
             return new Snapshot(start,specification,row.getBoolean("closed"),terminal==null?null:ValidationRunState.valueOf(terminal.getString("state")),
                     terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
                     facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
                     terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
-                    generatedRootIds(terminal, specification), drainedAt(terminal), confirmation(terminal), monitorWindow(terminal));
+                    generatedRootIds(terminal, specification), drainedAt(terminal), confirmation(terminal), monitorWindow(terminal), totals);
         }catch(RuntimeException bad){throw unreadable("report-snapshot");}
     }
     private static final String MONITOR_WINDOW = "monitorWindowV1";
@@ -822,8 +915,23 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         if(value instanceof List<?> list){var copied=new ArrayList<Object>();for(var child:list)copied.add(portable(child,depth+1));return copied;}
         throw unreadable("report-payload-type");
     }
+    // Legacy recovery treats optional aggregate bytes as external results. Leave enough
+    // room for that conservative total and the encoded terminal field on every open write.
+    private static long terminalReserve(Document report) {
+        return 80L * 1024 + (report.containsKey(AGGREGATES) ? 32 : 0);
+    }
+
+    private static void requireRecoveryCapacity(Document report) {
+        if (!report.containsKey(AGGREGATES)) return;
+        var fixed = new Document(report);
+        fixed.remove("observationMetadata");
+        long header = encoded(fixed).length + terminalReserve(report);
+        if (header > MAX_REPORT_HEADER_BYTES || header + number(report, "resultBytes") - tableFailureBytes(report) > MAX_REPORT_BYTES)
+            throw MongoValidationObservationCodec.limit();
+    }
+
     static void requireReportCapacity(Document report){
-        requireReportCapacity(report,countSummaryBytes(report)+tableFailureBytes(report));
+        requireReportCapacity(report,countSummaryBytes(report)+tableFailureBytes(report)+aggregateBytes(report));
     }
     private static void requireReportCapacity(Document report,long embeddedResults){
         long headerBytes=encoded(report).length;

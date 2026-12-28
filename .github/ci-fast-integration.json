@@ -56,6 +56,7 @@
   {"module": "app", "class": "io.tapstate.app.NativeValidationCommandsIT", "method": "prebirthReleaseAfterOwnerLoss"},
   {"module": "app", "class": "io.tapstate.app.NativeValidationReportHistoryIT", "method": "reducingRetentionRejectsTheOldProofAndReconcilesBothDomains"},
   {"module": "app", "class": "io.tapstate.app.NativeValidationCommandsIT", "method": "failedReleaseAfterOwnerLoss"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationReportsIT", "method": "directAggregatesAreFencedAndOnlyVisibleAfterSuccessfulTerminalMirror"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationReportsIT", "method": "recentFullBoundsHistoryBeforeProjectionAndIsolatesTaskGenerations"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationReportsIT", "method": "monitorEvidenceIsSeparateAndCannotChangeOnReplay"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationReportsIT", "method": "directProofSurvivesHistoryReplayWithoutAnOperatorPermit"},

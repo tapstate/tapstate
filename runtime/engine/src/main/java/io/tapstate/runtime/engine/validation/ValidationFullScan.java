@@ -38,6 +38,7 @@ public final class ValidationFullScan {
     private final Consumer<ValidationRootCheck> publish;
     private final java.util.function.BiConsumer<String, ValidationPairException> publishFailure;
     private final Runnable finishMapping;
+    private final Consumer<ValidationAggregate> publishAggregate;
     private final AtomicBoolean attempted=new AtomicBoolean(),cancelled=new AtomicBoolean();
     // Publishes the current merge; its stateLock serializes close with consumption.
     @SuppressWarnings("java:S3077")
@@ -54,6 +55,13 @@ public final class ValidationFullScan {
     public ValidationFullScan(ValidationRunIdentity identity, ValidationRunSpec spec, List<Mapping> mappings,
             Runnable requireCurrent, Consumer<ValidationRootCheck> publish,
             java.util.function.BiConsumer<String, ValidationPairException> publishFailure, Runnable finishMapping) {
+        this(identity, spec, mappings, requireCurrent, publish, publishFailure, finishMapping, ignored -> {});
+    }
+    public ValidationFullScan(ValidationRunIdentity identity, ValidationRunSpec spec, List<Mapping> mappings,
+            Runnable requireCurrent, Consumer<ValidationRootCheck> publish,
+            java.util.function.BiConsumer<String, ValidationPairException> publishFailure, Runnable finishMapping,
+            Consumer<ValidationAggregate> publishAggregate) {
+        this.publishAggregate = Objects.requireNonNull(publishAggregate);
         this.publishFailure = Objects.requireNonNull(publishFailure);
         this.finishMapping = Objects.requireNonNull(finishMapping);
         this.identity=Objects.requireNonNull(identity);this.spec=Objects.requireNonNull(spec);
@@ -77,8 +85,10 @@ public final class ValidationFullScan {
             check();var mapping=mappings.get(index);var declared=spec.task().mappings().get(index);
             readingMapping=mapping.id();
             ValidationPairException failed = null;
+            var counter = mapping.pairedChecker() != null && ValidationAggregate.supports(spec, declared)
+                    ? new ValidationAggregate.Counter() : null;
             try {
-                scanMapping(mapping, declared);
+                scanMapping(mapping, declared, counter);
             } catch (ValidationPairException readFailure) {
                 failed = readFailure;
             }
@@ -91,12 +101,15 @@ public final class ValidationFullScan {
             if (failed != null) {
                 if (declared.operator() != null) throw failed.diagnosis();
                 publishFailure.accept(mapping.id(), failed);
+            } else if (counter != null) {
+                publishAggregate.accept(counter.finish(mapping.id(), declared.outputId()));
+                check();
             }
             completedMappings=index+1;readingMapping=null;
         }
         check();complete=true;
     }
-    private void scanMapping(Mapping mapping, ValidationTaskSpec.Mapping declared) {
+    private void scanMapping(Mapping mapping, ValidationTaskSpec.Mapping declared, ValidationAggregate.Counter counter) {
         var merge=Objects.requireNonNull(mapping.open().apply(this::check),"ordered readers");
         try {
             active=merge;check();
@@ -130,7 +143,9 @@ public final class ValidationFullScan {
                     root=new ValidationRoot(declared.mappingId(),declared.outputId(),key,List.of());
                     if(mapping.pairedChecker()!=null){
                         check();var observation=new ValidationObservation(identity,root,1);
-                        publish(observation,mapping.pairedChecker().read(observation,pair,this::check));
+                        var result = mapping.pairedChecker().read(observation, pair, this::check);
+                        publish(observation, result);
+                        if (counter != null) counter.accept(result);
                         continue;
                     }
                 }

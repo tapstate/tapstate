@@ -213,6 +213,59 @@ class MongoValidationReportsIT {
         }
     }
 
+    @Test void directAggregatesAreFencedAndOnlyVisibleAfterSuccessfulTerminalMirror() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            for (var state : List.of(ValidationRunState.COMPLETED, ValidationRunState.STOPPED, ValidationRunState.FAILED)) {
+                var run = open(f, create.task(), "aggregate-" + state.name());
+                var access = run.reservation().access();
+                var ref = reference(run.reservation().start());
+                var totals = new ValidationAggregate("mapping", "out", 100000, 99999, 99998, 0, 0, 1, 0, 0, 0);
+                var write = new ValidationResultStore.AggregateWrite(run.run().report(), run.run().snapshot(), totals);
+                var collection = SystemCollections.VALIDATION_REPORTS.on(f.configDb);
+                var id = new Document("_id", MongoValidationAdmissionStore.reportId(run.run().identity()));
+                // Model existing external result bytes without allocating a 64 MiB payload.
+                long ceiling = MongoValidationResultStore.MAX_REPORT_BYTES - 80L * 1024;
+                collection.updateOne(id, new Document("$set", new Document("resultBytes", ceiling)));
+                assertThatThrownBy(() -> access.results().publishAggregate(write))
+                        .isInstanceOf(io.tapstate.core.common.TapstateException.class)
+                        .hasMessageContaining(ValidationError.VALUE_LIMIT_EXCEEDED.code());
+                assertThat(collection.find(id).first()).doesNotContainKey("aggregateSummaries");
+                long existing = ceiling - 16 * 1024;
+                collection.updateOne(id, new Document("$set", new Document("resultBytes", existing)));
+                assertThat(access.results().publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+                assertThat(access.results().publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
+                assertThat(access.reports().find(ref).orElseThrow().aggregates()).isEmpty();
+                var header = collection.find(id).first();
+                assertThat(header.getLong("resultBytes")).isEqualTo(existing + header.getLong("aggregateSummaryBytes"));
+                var failure = new ValidationTableFailure("mapping", ValidationTableFailure.Side.SOURCE,
+                        ValidationError.READ_FAILED.code(), "Read failed");
+                assertThatThrownBy(() -> access.results().publishTableFailure(new ValidationResultStore.TableFailureWrite(
+                        run.run().report(), run.run().snapshot(), failure))).hasMessageContaining("conflictingTableOutcome");
+                var conflict = new ValidationAggregate("mapping", "out", 100000, 99999, 99999, 0, 0, 0, 0, 0, 0);
+                assertThatThrownBy(() -> access.results().publishAggregate(new ValidationResultStore.AggregateWrite(
+                        run.run().report(), run.run().snapshot(), conflict))).hasMessageContaining("conflictingAggregateReplay");
+                var known = retire(run, state);
+                assertThat(access.results().publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.CLOSED_OR_EXPIRED);
+                assertThat(access.reports().find(ref).orElseThrow().aggregates()).isEmpty();
+                var window = new ValidationReportMetadata.Window(Instant.EPOCH, Instant.EPOCH.plusSeconds(10));
+                var mirror = new ValidationReports.TerminalMirror(known, Instant.EPOCH.plusSeconds(11), window, null);
+                assertThat(access.reports().mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                var saved = access.reports().find(ref).orElseThrow();
+                var sealed = collection.withDocumentClass(org.bson.RawBsonDocument.class).find(id).first();
+                // Older readers count the whole header as well as all external result bytes.
+                assertThat(sealed.getByteLength() + sealed.getInt64("resultBytes").getValue())
+                        .isLessThanOrEqualTo(MongoValidationResultStore.MAX_REPORT_BYTES);
+                assertThat(saved.retainedBytes()).isGreaterThan(existing);
+                if (state == ValidationRunState.COMPLETED) assertThat(saved.aggregates()).containsExactly(totals);
+                else assertThat(saved.aggregates()).isEmpty();
+            }
+        }
+    }
+
     @Test void generatedRootIdEvidenceUsesTheOriginalMappingOrderAndNeverGuessesForOldReports() {
         try (var f = new MongoValidationTaskStoreIT.Fixture()) {
             var proposal = f.create(rowComparison(f));

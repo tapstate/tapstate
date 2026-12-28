@@ -1,15 +1,18 @@
 package io.tapstate.control.core;
 
+import io.tapstate.core.validation.ValidationAggregate;
 import io.tapstate.core.validation.ValidationMethod;
 import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.spi.store.ValidationReports;
 import io.tapstate.spi.store.ValidationTaskStore;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 
 /** One output, one task generation, at most twelve retained full checks. No data-plane accesses. */
 public final class ViewHealth {
     private ViewHealth() {}
+    private static final Duration CURRENT_WINDOW = Duration.ofDays(7);
 
     public record Result(String state, String task, List<String> choices, boolean truncated,
                          String attempt, List<Run> history, List<Delivery> cdcDelivery) {}
@@ -19,10 +22,23 @@ public final class ViewHealth {
 
     public record MonitorWindow(String from, String through, String checkedRoots, String sourceReads, String targetWrites) {}
 
+    /** Decimal strings preserve every Int64 count, including in JavaScript consumers. */
+    public record Aggregates(String expectedRoots, String presentExpectedRoots, String matchedExpectedRoots,
+                             String missingRoots, String extraRoots, String duplicateTargetRoots, String contentMismatchedRoots,
+                             String sourceProblemRoots, String uncomparedRoots, String unsettledRoots) {
+        private Aggregates(ValidationAggregate a) {
+            this(Long.toString(a.expectedRoots()), Long.toString(a.presentExpectedRoots()), Long.toString(a.matchedExpectedRoots()),
+                    Long.toString(a.missingRoots()), Long.toString(a.extraRoots()), Long.toString(a.duplicateTargetRoots()),
+                    Long.toString(a.contentMismatchedRoots()), Long.toString(a.sourceProblemRoots()),
+                    Long.toString(a.uncomparedRoots()), Long.toString(a.unsettledRoots()));
+        }
+    }
+
     public record Run(ValidationReportService.Reference reference, String method, String revision,
                       String terminal, String stopReason, ValidationReportService.Window window,
                       String scope, String mapping, String sourceCount, String targetCount,
-                      String retainedObservations, Confirmation confirmation, MonitorWindow monitorWindow) {}
+                      String retainedObservations, Confirmation confirmation, MonitorWindow monitorWindow,
+                      Aggregates aggregates, String measurementReason, boolean stale) {}
 
     static Result read(ViewCatalogService.HealthTarget target, ValidationTaskStore tasks,
                        ValidationReports reports, String selected) {
@@ -98,6 +114,14 @@ public final class ViewHealth {
         boolean scoped = mapping != null && spec.method() != ValidationMethod.COUNT && spec.task().mappings().size() == 1;
         var proof = binding.state() == ViewHealthReportScope.State.OBSERVATIONS ? row.confirmation() : null;
         var observed = binding.state() == ViewHealthReportScope.State.OBSERVATIONS ? row.monitorWindow() : null;
+        var totals = binding.state() == ViewHealthReportScope.State.OBSERVATIONS && spec.method() == ValidationMethod.FULL_COLUMN
+                ? row.aggregates().stream().filter(a -> a.mappingId().equals(mapping) && a.outputId().equals(target.element()))
+                        .findFirst().orElse(null) : null;
+        if (totals != null) {
+            if (observed != null && (!totals.clean() || totals.checkedRoots() != observed.checkedRoots())) observed = null;
+            if (proof != null && (totals.checkedRoots() != proof.checkedRoots()
+                    || proof.differentRoots() != totals.checkedRoots() - totals.matchedExpectedRoots())) proof = null;
+        }
         return new Run(ValidationReportService.reference(row.reference()), spec.method().name(),
                 Long.toString(spec.task().mappingRevision()), row.terminal() == null ? null : row.terminal().name(),
                 row.stopReason() == null ? null : row.stopReason().name(), ValidationReportService.window(row.window()),
@@ -106,6 +130,26 @@ public final class ViewHealth {
                 proof == null ? null : new Confirmation(proof.from().toString(), proof.through().toString(),
                         Long.toString(proof.checkedRoots()), Long.toString(proof.differentRoots())),
                 observed == null ? null : new MonitorWindow(observed.from().toString(), observed.through().toString(),
-                        Long.toString(observed.checkedRoots()), Long.toString(observed.sourceReads()), Long.toString(observed.targetWrites())));
+                        Long.toString(observed.checkedRoots()), Long.toString(observed.sourceReads()), Long.toString(observed.targetWrites())),
+                totals == null ? null : new Aggregates(totals), measurementReason(binding, row, totals),
+                row.window() != null && row.window().finishedAt() != null
+                        && (row.window().finishedAt().isAfter(target.evaluatedAt())
+                        || Duration.between(row.window().finishedAt(), target.evaluatedAt()).compareTo(CURRENT_WINDOW) > 0));
+    }
+
+    private static String measurementReason(ViewHealthReportScope.Binding binding, ValidationReports.Snapshot row,
+                                            ValidationAggregate totals) {
+        if (binding.state() != ViewHealthReportScope.State.OBSERVATIONS) {
+            if (row.stopReason() == io.tapstate.spi.store.ValidationControlStore.StopReason.PROBLEM_LIMIT)
+                return "PROBLEM_LIMIT_REACHED";
+            return binding.state().name();
+        }
+        if (row.specification().method() == ValidationMethod.COUNT) return "METHOD_COUNT_ONLY";
+        if (row.specification().method() == ValidationMethod.UNIQUE_KEY) return "METHOD_KEY_ONLY";
+        if (row.window() == null || row.window().finishedAt() == null) return "WINDOW_UNAVAILABLE";
+        if (totals == null) return "AGGREGATE_ABSENT";
+        if (totals.unsettledRoots() > 0 || totals.sourceProblemRoots() > 0 || totals.uncomparedRoots() > 0)
+            return "INCOMPLETE_COMPARISON";
+        return totals.expectedRoots() == 0 ? "EMPTY_SCOPE" : null;
     }
 }
