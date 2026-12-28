@@ -129,7 +129,9 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                                 + ", reason=" + progress.get().get("reason"));
                         long after = revisions.find().first().getLong("revision");
                         assertThat(after).isGreaterThan(before);
+                        var baseline = held.confirmed();
                         writeAndAwaitEachTable(source, target, ids, ++value);
+                        held.awaitAdvancement(baseline);
                         held.release.countDown();
                         var positions = held.sample.get(WAIT.toSeconds(), TimeUnit.SECONDS);
                         assertThat(positions).containsKeys(TABLES.toArray(String[]::new));
@@ -468,7 +470,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
         private final Object publisher;
         private final java.lang.reflect.Field positions;
         private final java.lang.reflect.Field measurements;
-        private final Object originalPositions;
+        private final Function<String, Map<String, String>> originalPositions;
         private final Object originalMeasurements;
 
         @SuppressWarnings("unchecked")
@@ -478,16 +480,15 @@ class ValidationAdmissionKeepsPipelineObservationIT {
             measurements = io.tapstate.runtime.scheduler.ObservationPublisher.class.getDeclaredField("captureMeasurements");
             positions.setAccessible(true);
             measurements.setAccessible(true);
-            originalPositions = positions.get(publisher);
+            originalPositions = (Function<String, Map<String, String>>) positions.get(publisher);
             originalMeasurements = measurements.get(publisher);
-            var delegate = (Function<String, Map<String, String>>) originalPositions;
             var measured = (BiFunction<String, Instant, CaptureMeasurements>) originalMeasurements;
             var collections = Class.forName("io.tapstate.adapters.mongostore.MongoCommandObservation").getDeclaredField("COLLECTIONS");
             collections.setAccessible(true);
             var commands = (ThreadLocal<BiConsumer<String, String>>) collections.get(null);
             var armed = new AtomicBoolean(true);
             positions.set(publisher, (Function<String, Map<String, String>>) id -> {
-                if (!id.equals(PIPELINE) || !armed.compareAndSet(true, false)) return delegate.apply(id);
+                if (!id.equals(PIPELINE) || !armed.compareAndSet(true, false)) return originalPositions.apply(id);
                 var previous = commands.get();
                 int[] reads = {0};
                 commands.set((name, collection) -> {
@@ -503,7 +504,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                     }
                 });
                 try {
-                    var result = delegate.apply(id);
+                    var result = originalPositions.apply(id);
                     sample.complete(result);
                     return result;
                 } catch (RuntimeException | Error failure) {
@@ -517,6 +518,19 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                 var result = measured.apply(id, at);
                 return id.equals(PIPELINE) ? new CaptureMeasurements(result.snapshot(), result.runSnapshot(), result.initialLoad(), Optional.empty()) : result;
             });
+        }
+
+        Map<String, String> confirmed() {
+            return originalPositions.apply(PIPELINE);
+        }
+
+        void awaitAdvancement(Map<String, String> before) {
+            // Target visibility can precede the durable per-table acknowledgements read by the publisher.
+            Await.until("confirmed positions for all three updates", WAIT, () -> {
+                var current = confirmed();
+                return TABLES.stream().allMatch(table -> current.containsKey(table)
+                        && !current.get(table).equals(before.get(table)));
+            }, () -> "confirmed tables: " + confirmed().keySet());
         }
 
         @Override public void close() throws IllegalAccessException {
