@@ -31,7 +31,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * That is the boundary this count is defined at: what the run received, not what it managed to write to a
  * ring or forward to a consumer afterwards. A batch that arrives and then fails to be stored has crossed it,
  * and a batch the source sends a second time crosses it a second time and is counted again -- which is what
- * a count of arrivals means, as against a count of distinct rows.
+ * a count of arrivals means, as against a count of distinct rows. A capture that writes its batches on a
+ * thread of its own, as the SRS capture writer does, hands each batch to that thread first and counts it
+ * there, when that thread takes it: the count then trails the source by at most the one batch in flight,
+ * and a batch refused at the hand-off, because the writer has already closed, is not counted.
  *
  * <p>The payload those rows carried is measured at that same point and off those same events, so the two
  * readings cannot come to cover different arrivals. How many rows arrived and how much data they were are
@@ -54,8 +57,9 @@ public final class CaptureHealth {
 
     /**
      * Rows received, by source table and then by the op's wire symbol. Concurrent on both levels because it
-     * is written on whichever thread the connector calls back on -- one per subscription, and a snapshot
-     * load on top of it -- and read on the thread that polls the run.
+     * is written on whichever thread a subscription delivers its batches on -- the connector's callback
+     * thread, or a capture's own append thread -- and a snapshot load on top of it, and read on the thread
+     * that polls the run.
      */
     private final Map<String, Map<String, Long>> received = new ConcurrentHashMap<>();
 

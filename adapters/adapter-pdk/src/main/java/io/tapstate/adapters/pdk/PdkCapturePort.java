@@ -759,6 +759,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             }
 
             @Override
+            public FailureFact failureFact(Throwable failure) {
+                return connector.failureFact(captureFailure(connector, failure));
+            }
+
+            @Override
             public void close() {
                 recovery.close();closeObserver(connector);acknowledgements.close();
                 if (delivery.cancel()) {

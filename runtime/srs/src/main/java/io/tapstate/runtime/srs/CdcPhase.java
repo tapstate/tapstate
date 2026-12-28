@@ -430,7 +430,9 @@ public final class CdcPhase {
             // The capture is being torn down: closing a subscription interrupts the thread the source
             // reads on before it stops the connector. Waiting on through that would not be waiting at all
             // -- an interrupt makes every park return at once, so the wait becomes a spin -- and it would
-            // end in a verdict about the cluster for what is an ordinary close.
+            // end in a verdict about the cluster for what is an ordinary close. The SRS capture writer
+            // admits on its own append thread, which no close interrupts: it sees the close at the guard
+            // check that follows this park instead.
             throw refused;
         }
         long now = System.nanoTime();

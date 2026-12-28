@@ -1,5 +1,7 @@
 package io.tapstate.spi.capture;
 
+import io.tapstate.core.common.FailureFact;
+
 /**
  * A handle on a running CDC capture. Closing it stops the capture and releases the source; closing
  * is idempotent. While it runs, it can also be told how far its source may release its change log.
@@ -47,6 +49,14 @@ public interface Subscription extends AutoCloseable {
      * The default does nothing, which is what a port or connector that cannot acknowledge does.
      */
     default void acknowledge(SourcePosition durable) {
+    }
+
+    /**
+     * The failure this stream would report through its listener had the listener's callback thrown {@code failure}:
+     * the same coded form and diagnostic, for a listener that finishes a callback's work on another thread.
+     */
+    default FailureFact failureFact(Throwable failure) {
+        return new FailureFact(failure);
     }
 
     /** Stops the capture and releases the source. Idempotent. */
