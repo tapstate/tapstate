@@ -1318,9 +1318,7 @@ jobs:
             docker info --format 'Storage={{.Driver}} DriverStatus={{json .DriverStatus}}'
             docker buildx version
             docker buildx inspect
-            if command -v containerd >/dev/null; then
-              containerd --version
-            fi
+            containerd --version || printf '%s\n' 'containerd version unavailable'
             for store in / /var/lib/docker /var/lib/containerd; do
               if [[ -d "$store" ]]; then
                 df -h "$store"
