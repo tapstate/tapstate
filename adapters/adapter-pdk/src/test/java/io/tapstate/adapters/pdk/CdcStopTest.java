@@ -10,6 +10,7 @@ import io.tapstate.spi.capture.CaptureStart;
 import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.capture.Subscription;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -101,6 +102,7 @@ class CdcStopTest implements CaptureListener {
         }
     }
 
+    @ExtendWith(VerifiedStopFixture.RetainedModels.class)
     @Test void anUnverifiedStopCannotReleaseTheOwnerByReturningOnASecondCall() throws Exception {
         var type = StopFailureSource.class;
         var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
@@ -120,6 +122,7 @@ class CdcStopTest implements CaptureListener {
         }
     }
 
+    @ExtendWith(VerifiedStopFixture.RetainedModels.class)
     @Test void aDifferentReleaseActionCannotBorrowStopRetryApproval() throws Exception {
         var failure = new NoClassDefFoundError("private plugin detail");
         stopping = () -> { throw failure; };
@@ -182,6 +185,7 @@ class CdcStopTest implements CaptureListener {
         }
     }
 
+    @ExtendWith(VerifiedStopFixture.RetainedModels.class)
     @Test void fatalPluginStopErrorDoesNotAuthorizeAnotherAttempt() throws Exception {
         var failure = new OutOfMemoryError("simulated fatal stop");
         stopping = () -> { throw failure; };
@@ -607,6 +611,7 @@ class CdcStopTest implements CaptureListener {
         stopping = () -> {};
     }
 
+    @ExtendWith(VerifiedStopFixture.RetainedModels.class)
     @Test void aRefusedPreflightLeavesIndependentSourcesAvailable() throws Exception {
         var port = unverifiedPort(() -> {});
         refusePreparation(port);
@@ -623,6 +628,7 @@ class CdcStopTest implements CaptureListener {
         assertThat(stops).hasValue(2);
     }
 
+    @ExtendWith(VerifiedStopFixture.RetainedModels.class)
     @Test void aRefusedPreflightFencesTheSameOwnerAlreadyLoading() throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);

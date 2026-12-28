@@ -16,6 +16,7 @@ import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.capture.Subscription;
 import io.tapstate.spi.capture.SnapshotSession;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
@@ -1772,6 +1773,7 @@ class PdkCapturePortTest {
         }
     }
 
+    @ExtendWith(VerifiedStopFixture.RetainedModels.class)
     @Test void unverifiedPreflightStopRetainsTheOpeningFailureAndBlocksReplacement(@TempDir Path dir) throws Exception {
         String channel = "unverified-preflight-" + java.util.UUID.randomUUID();
         var stops = new AtomicInteger();

@@ -2,7 +2,14 @@ package io.tapstate.adapters.pdk;
 
 import io.tapstate.adapters.pdk.fixture.StopFailureSource;
 
+import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.jupiter.api.extension.InvocationInterceptor;
+import org.junit.jupiter.api.extension.ReflectiveInvocationContext;
+import org.mockito.Mockito;
+
+import java.lang.reflect.Method;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -10,6 +17,24 @@ import java.util.function.Supplier;
 /** Bind a known repeatable release action to one fixture configuration, never to the class alone. */
 public final class VerifiedStopFixture {
     private VerifiedStopFixture() {}
+
+    /** Negative stop tests intentionally retain their connector. Retire only their model sessions after assertions. */
+    static final class RetainedModels implements InvocationInterceptor {
+        @Override
+        public void interceptTestMethod(Invocation<Void> invocation, ReflectiveInvocationContext<Method> method,
+                                        ExtensionContext context) throws Throwable {
+            var sessions = new HashSet<PdkRuntimeModels>();
+            try (var scope = Mockito.mockStatic(PdkConnector.class, call -> {
+                var result = call.callRealMethod();
+                if (result instanceof PdkConnector connector) sessions.add(connector.runtimeModels);
+                return result;
+            })) {
+                invocation.proceed();
+            } finally {
+                sessions.forEach(PdkRuntimeModels::close);
+            }
+        }
+    }
 
     public static ConnectorRef reference(Supplier<Runnable> acquire) throws Exception {
         return reference(acquire, ConnectorClassLoader::acquire);
