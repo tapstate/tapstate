@@ -114,8 +114,12 @@ esac
 # Leave time for cache publication and for saving manual progress on failure.
 preparation_deadline=$((SECONDS + 65 * 60))
 
+# Resolver uses the repository prefix list to filter requests. It does not
+# select versions. Keep every other metadata failure fatal, even in a mixed log.
+prefix_warning=false
+mode=$1
 run_maven() {
-  local attempt=1 status remaining timed_out limit=720 offline=false
+  local attempt=1 status metadata remaining timed_out limit=720 offline=false
   if [[ "$1" == -o ]]; then
     limit=480
     offline=true
@@ -139,14 +143,38 @@ run_maven() {
            -Daether.transport.http.retryHandler.count.central=2 \
            -Daether.transport.http.retryHandler.intervalMax.central=30000 \
            "$@" > "$work/maven.log" 2>&1; then
+      status=0
+    else
+      status=$?
+    fi
+    # Retry attempts share the repository. Remember a prefix warning even
+    # when a later successful attempt does not repeat it.
+    metadata=$(awk '
+      BEGIN {
+        apache = "[WARNING] Could not transfer metadata /.meta/prefixes.txt from/to apache.snapshots " \
+                 "(https://repository.apache.org/snapshots): Connect to repository.apache.org:443 "
+      }
+      /^\[WARNING\] Could not transfer metadata \/\.meta\/prefixes\.txt from\/to [^ ]+ \(https:\/\/[^ )]+\): HTTP Status: (403|503)$/ { prefix=1; next }
+      index($0, apache) == 1 &&
+        substr($0, length(apache) + 1) ~ /^\[repository\.apache\.org\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\] failed: Connect timed out$/ { prefix=1; next }
+      tolower($0) ~ /could not transfer metadata|metadata .*failed to transfer/ { other=1 }
+      END { if (prefix) print "prefix"; if (other) print "other" }
+    ' "$work/maven.log") || {
+      cat "$work/maven.log" >&2
+      echo "Could not inspect Maven metadata warnings." >&2
+      return 1
+    }
+    if [[ "$metadata" == *prefix* ]]; then
+      prefix_warning=true
+    fi
+    if [[ "$status" == 0 ]]; then
       cat "$work/maven.log"
-      if grep -Ei 'Could not transfer metadata|metadata .*failed to transfer' "$work/maven.log"; then
+      if [[ "$metadata" == *other* || ( -n "$metadata" &&
+            ( "$mode" != prepare-ci || "${CONNECTOR_MAVEN_PUBLIC_INPUTS:-}" != true ) ) ]]; then
         echo "Could not establish current Maven SNAPSHOT metadata." >&2
         return 1
       fi
       return 0
-    else
-      status=$?
     fi
     cat "$work/maven.log" >&2
     timed_out=false
@@ -239,6 +267,9 @@ if [[ "$1" == prepare-ci ]]; then
   run_maven -nsu -C -N "-Dmaven.repo.local=$repo" \
     "org.apache.maven.plugins:maven-dependency-plugin:$dependency_plugin:get" \
     "-Dartifact=org.apache.maven.surefire:surefire-junit-platform:$failsafe_plugin"
+  if [[ "$prefix_warning" == true ]]; then
+    "${helper[@]}" verify-snapshots "$repo" "$shared_repository"
+  fi
   exec bash "$0" seal "$repo"
 fi
 if [[ "$1" == prepare-image ]]; then
