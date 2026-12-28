@@ -155,6 +155,11 @@ public final class RenameRules {
         if (sync == null || sync.isEmpty()) return;
         var steps = steps(pipeline, byId);
         var declared = declaredTables(pipeline, byId);
+        // The legacy workspace deferred plain writer checks for the entire open selection,
+        // including literals next to regex selectors. Still reserve their destinations.
+        boolean openSelection = pipeline.sources().stream().anyMatch(ref ->
+                byId.get(ref.id()) instanceof SourceResource source && (source.tables() == null
+                        || source.tables().isEmpty() || source.tables().stream().anyMatch(TableRef.Regex.class::isInstance)));
         var selected = selectedTables(pipeline, declared, steps, byId);
         boolean union = selectedUnion(pipeline, steps) != null;
         var physical = new LinkedHashSet<String>();
@@ -178,7 +183,7 @@ public final class RenameRules {
             for (var input : tables) {
                 var bindings = owners.computeIfAbsent(input, table -> possibleOwners(table, pipeline, byId));
                 boolean dynamic = input.source() != null && input.physical() != null
-                        && !declared.contains(new Upstream(input.source(), input.physical()));
+                        && (openSelection || !declared.contains(new Upstream(input.source(), input.physical())));
                 for (String binding : bindings) {
                     String key = TableRename.mappingKey(input.table(), binding, rule, physical);
                     boolean generated = input.physical() != null && !input.table().equals(input.physical())

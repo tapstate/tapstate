@@ -949,8 +949,6 @@ public final class ApplyService {
             resolved = draft == null ? authored : resolveRetainedKeys(authored, draft,
                     new PublicationReads(inventory.orElseGet(() -> new ArtifactStore.ReadableInventory(
                             dependencies, Optional.empty(), managedSource)), previous, managedSource, new LinkedHashMap<>()), true);
-        } catch (UncapturedDraftScope unavailable) {
-            resolved = authored;
         } catch (TapstateException refusal) {
             throw PipelineDraftService.invalidDefinition(authored.id(), refusal);
         }
@@ -1017,9 +1015,6 @@ public final class ApplyService {
         return resolveRetainedKeys(pipeline, draft, reads, false);
     }
 
-    /** Internal fallback when an offline check cannot capture the scope requested by the compiler. */
-    private static final class UncapturedDraftScope extends RuntimeException {}
-
     private PipelineResource resolveRetainedKeys(PipelineResource pipeline, PipelineDraft draft, PublicationReads reads,
             boolean availableOnly) {
         var names = new LinkedHashMap<String, Optional<Set<String>>>();
@@ -1027,23 +1022,19 @@ public final class ApplyService {
                 reads.previous() instanceof PipelineResource previous ? previous : null,
                 id -> reads.inventory().resources().stream().filter(resource -> resource instanceof SourceResource
                         && resource.id().equals(id)).map(SourceResource.class::cast).findFirst().orElse(null),
-                id -> {
-                    var captured = names.computeIfAbsent(id, key -> {
-                        for (var resource : reads.inventory().resources()) {
-                            if (!(resource instanceof SourceResource source) || !source.id().equals(key)) continue;
-                            return reads.models().computeIfAbsent(key, schemas::get)
-                                    .filter(model -> model.connectorId().equals(source.connector()))
-                                    .map(model -> {
-                                        validateSourceTableSelectors(source);
-                                        return SourceTableScope.select(source, model.model().tables()).stream()
-                                                .map(SourceTable::name).collect(java.util.stream.Collectors.toSet());
-                                    });
-                        }
-                        return Optional.empty();
-                    });
-                    if (availableOnly && captured.isEmpty()) throw new UncapturedDraftScope();
-                    return captured;
-                });
+                id -> names.computeIfAbsent(id, key -> {
+                    for (var resource : reads.inventory().resources()) {
+                        if (!(resource instanceof SourceResource source) || !source.id().equals(key)) continue;
+                        return reads.models().computeIfAbsent(key, schemas::get)
+                                .filter(model -> model.connectorId().equals(source.connector()))
+                                .map(model -> {
+                                    validateSourceTableSelectors(source);
+                                    return SourceTableScope.select(source, model.model().tables()).stream()
+                                            .map(SourceTable::name).collect(java.util.stream.Collectors.toSet());
+                                });
+                    }
+                    return Optional.empty();
+                }), availableOnly);
     }
 
     private static void validateSourceTableSelectors(SourceResource source) {

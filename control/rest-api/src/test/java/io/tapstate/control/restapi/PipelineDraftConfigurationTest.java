@@ -88,6 +88,16 @@ class PipelineDraftConfigurationTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"src", "old_orders"})
     void configurationHttpChecksUseTheSameCapturedNestRootAsPreviewAndPublication(String removed) throws Exception {
+        checkCapturedNestConfiguration(removed, false, false);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"src,false", "old_orders,false", "src,true", "old_orders,true"})
+    void configurationRetainsCapturedNestRootsWithAnIndependentSibling(String removed, boolean siblingDiscovered) throws Exception {
+        checkCapturedNestConfiguration(removed, true, siblingDiscovered);
+    }
+
+    private void checkCapturedNestConfiguration(String removed, boolean sibling, boolean siblingDiscovered) throws Exception {
         artifacts.seed("""
                 version: tapstate/v1
                 kind: source
@@ -96,15 +106,34 @@ class PipelineDraftConfigurationTest {
                 mode: cdc
                 tables: [old_orders, /old_.*/]
                 """);
-        var nodes = List.of(
+        if (sibling) artifacts.seed("""
+                version: tapstate/v1
+                kind: source
+                id: sibling
+                connector: mysql
+                mode: cdc
+                tables: [orders, /ord.*/]
+                """);
+        var nodes = new java.util.ArrayList<Map<String, Object>>(List.of(
                 Map.of("id", "input", "type", "source", "sourceId", "src", "table", "/old_.*/", "metadata", Map.of("sourceSrs", true)),
                 Map.of("id", "nested", "type", "nest", "config", Map.of("from", Map.of("root", "src"),
                         "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of()))),
                 Map.of("id", "output", "type", "target", "sourceId", "warehouse", "table", "old_orders", "config",
-                        Map.of("rename", Map.of("replace", Map.of("from", removed, "to", "")))));
-        var candidate = Map.of("pipelineId", FLOW, "mode", "dag", "graph", Map.of("nodes", nodes, "edges", List.of(
+                        Map.of("rename", Map.of("replace", Map.of("from", removed, "to", ""))))));
+        var edges = new java.util.ArrayList<Map<String, Object>>(List.of(
                 Map.of("id", "i-n", "source", "input", "target", "nested"),
-                Map.of("id", "n-o", "source", "nested", "target", "output")), "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+                Map.of("id", "n-o", "source", "nested", "target", "output")));
+        if (sibling) {
+            nodes.set(2, new LinkedHashMap<>(nodes.get(2)));
+            nodes.get(2).put("metadata", Map.of("retainedTableNames", List.of(
+                    Map.of("sourceTable", "detached", "targetTable", "detached"))));
+            nodes.add(Map.of("id", "sibling-input", "type", "source", "sourceId", "sibling", "table", "/ord.*/",
+                    "metadata", Map.of("sourceSrs", true)));
+            nodes.add(Map.of("id", "sibling-view", "type", "view", "metadata", Map.of("viewId", "independent"),
+                    "config", Map.of("primaryKey", "id")));
+            edges.add(Map.of("id", "s-v", "source", "sibling-input", "target", "sibling-view"));
+        }
+        var candidate = Map.of("pipelineId", FLOW, "mode", "dag", "graph", Map.of("nodes", nodes, "edges", edges, "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
         controller.create(FLOW, candidate);
         var saved = drafts.get(FLOW).orElseThrow();
         var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
@@ -125,6 +154,9 @@ class PipelineDraftConfigurationTest {
         }
         sourceModels.put("src", new io.tapstate.spi.store.DiscoveredSourceModel("src", "mysql", 1L,
                 new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("old_orders", List.of(
+                        new io.tapstate.spi.store.SourceField("id", "int", io.tapstate.core.common.TapstateType.INT64)), List.of("id"), List.of())))));
+        if (siblingDiscovered) sourceModels.put("sibling", new io.tapstate.spi.store.DiscoveredSourceModel("sibling", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders", List.of(
                         new io.tapstate.spi.store.SourceField("id", "int", io.tapstate.core.common.TapstateType.INT64)), List.of("id"), List.of())))));
         int expected = removed.equals("src") ? 200 : 400;
         for (boolean transientCandidate : List.of(false, true)) {

@@ -1960,6 +1960,12 @@ public final class PipelineDraftCompiler {
     static PipelineResource resolveRetainedKeys(PipelineDraft draft, PipelineResource candidate,
             PipelineResource previous, java.util.function.Function<String, SourceResource> declarations,
             java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
+        return resolveRetainedKeys(draft, candidate, previous, declarations, discovered, false);
+    }
+
+    static PipelineResource resolveRetainedKeys(PipelineDraft draft, PipelineResource candidate,
+            PipelineResource previous, java.util.function.Function<String, SourceResource> declarations,
+            java.util.function.Function<String, java.util.Optional<Set<String>>> discovered, boolean availableOnly) {
         if (draft == null || draft.mode() != PipelineDraft.Mode.DAG
                 || !(candidate.serve() instanceof ServeBlock.Inline serve)
                 || serve.sync() == null || serve.sync().size() != 1) return candidate;
@@ -1982,7 +1988,7 @@ public final class PipelineDraftCompiler {
         }
         var roots = wholeNestBindings(target, graph, steps);
         boolean legacy = legacySingleTarget(target) && !roots.isEmpty();
-        if (!roots.isEmpty()) candidate = qualifyDraftNestRoots(candidate, roots, graph, discovered);
+        if (!roots.isEmpty()) candidate = qualifyDraftNestRoots(candidate, roots, graph, discovered, availableOnly);
         if (!legacy && (!target.config().containsKey("rename") || retained.isEmpty() && !literals)) return candidate;
         var sync = serve.sync().getFirst();
         var reservations = physicalReservations(graph, steps, sync.rename());
@@ -1995,6 +2001,9 @@ public final class PipelineDraftCompiler {
                 discovered.apply(binding.id()).ifPresent(names -> capturedScope.put(node, names));
         });
         if (legacy) {
+            if (availableOnly && graph.bindings().entrySet().stream().anyMatch(entry ->
+                    roots.contains(entry.getValue().binding()) && !capturedScope.containsKey(entry.getKey())))
+                return candidate;
             // A whole-binding Nest reads the captured Source, even if its canvas hint is stale.
             var names = graphOutputTables(target, graph, steps, capturedScope);
             if (outputNames(names).size() != 1 || graph.bindings().entrySet().stream().anyMatch(entry ->
@@ -2199,11 +2208,15 @@ public final class PipelineDraftCompiler {
     // Stored DSL uses a direct binding as the destination. New graph drafts address the
     // captured physical table explicitly so the writer need not guess which convention applies.
     private static PipelineResource qualifyDraftNestRoots(PipelineResource candidate, Set<String> roots,
-            GraphInputs graph, java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
+            GraphInputs graph, java.util.function.Function<String, java.util.Optional<Set<String>>> discovered,
+            boolean availableOnly) {
         var physical = new LinkedHashMap<String, String>();
         for (var binding : graph.bindings().values()) {
             if (!roots.contains(binding.binding())) continue;
-            var scope = discovered.apply(binding.id()).orElse(Set.of());
+            var captured = discovered.apply(binding.id());
+            // An offline check defers only roots lacking captured evidence; keep every resolved root.
+            if (availableOnly && captured.isEmpty()) continue;
+            var scope = captured.orElse(Set.of());
             if (scope.size() != 1) throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of(FIELD_REASON, "target table requires exactly one upstream source table"), null);
             physical.put(binding.binding(), scope.iterator().next());
@@ -2213,7 +2226,7 @@ public final class PipelineDraftCompiler {
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest
                     && inline.from() instanceof FromClause.Aliases aliases
                     && aliases.aliases().get(nest.root().from()) instanceof FromRef.Literal root
-                    && roots.contains(root.ref())) {
+                    && physical.containsKey(root.ref())) {
                 var refs = new LinkedHashMap<>(aliases.aliases());
                 refs.put(nest.root().from(), FromRef.literal(root.ref() + "." + physical.get(root.ref())));
                 step = new Step.Inline(inline.id(), FromClause.aliases(refs), nest, inline.execution(), inline.experimental());

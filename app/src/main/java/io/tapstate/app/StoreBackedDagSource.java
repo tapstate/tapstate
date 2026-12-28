@@ -1046,7 +1046,9 @@ final class StoreBackedDagSource implements DagSource {
         if (!editor && graph.firstFailure != null
                 && graph.firstFailure.code() == ActuationError.SOURCE_TABLE_NOT_DISCOVERED)
             throw graph.firstFailure;
-        var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
+        // Match validation strips serve from its upstream slice. Preserve the stored
+        // binding address there, while editor models still describe the physical input.
+        var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams, !editor);
         var landedBy = new LinkedHashMap<String, List<String>>();
         streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams, landedBy));
         var selectedStreams = Set.copyOf(streams);
@@ -7301,6 +7303,11 @@ final class StoreBackedDagSource implements DagSource {
 
     private Map<String, TargetTable> outputModelsWithoutColumns(PipelineResource pipeline,
             Map<String, SourceVertex> vertices, Set<String> streams) {
+        return outputModelsWithoutColumns(pipeline, vertices, streams, pipeline.serve() != null);
+    }
+
+    private Map<String, TargetTable> outputModelsWithoutColumns(PipelineResource pipeline,
+            Map<String, SourceVertex> vertices, Set<String> streams, boolean storedDestinations) {
         Map<String, TargetTable> names = new LinkedHashMap<>();
         vertices.values().forEach(vertex -> names.put(vertex.stream(), new TargetTable(vertex.table(), List.of())));
         Map<String, TargetTable> physicalNames = new LinkedHashMap<>(names);
@@ -7310,7 +7317,7 @@ final class StoreBackedDagSource implements DagSource {
             Step step = stepOf(pipeline, stream);
             String table = null;
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest) {
-                RootTable root = assembledRootTable(pipeline, nest, roots, tables);
+                RootTable root = assembledRootTable(pipeline, nest, roots, tables, storedDestinations);
                 if (root != null && root.destination() != null) {
                     names.put(stream, new TargetTable(root.destination(), List.of()));
                     continue;
@@ -7347,6 +7354,11 @@ final class StoreBackedDagSource implements DagSource {
      */
     private RootTable assembledRootTable(PipelineResource pipeline, TransformBody.Nest nest,
             Map<String, NestTable> byAlias, Map<String, SourceVertex> sourceTables) {
+        return assembledRootTable(pipeline, nest, byAlias, sourceTables, pipeline.serve() != null);
+    }
+
+    private RootTable assembledRootTable(PipelineResource pipeline, TransformBody.Nest nest,
+            Map<String, NestTable> byAlias, Map<String, SourceVertex> sourceTables, boolean storedDestinations) {
         NestTable alias = byAlias.get(nest.root().from());
         if (alias == null) {
             return null;
@@ -7355,7 +7367,7 @@ final class StoreBackedDagSource implements DagSource {
         RowPreservingSource walked = rowPreservingSource(pipeline, ref, sourceTables);
         // An existing direct binding names its destination after the binding, even when
         // the root's key and field model come from a differently named physical stream.
-        String destination = pipeline.serve() != null && ref instanceof FromRef.Literal literal
+        String destination = storedDestinations && ref instanceof FromRef.Literal literal
                 && pipeline.sourceBindings().contains(literal.ref()) ? literal.ref() : null;
         return walked == null
                 ? new RootTable(alias.name(), List.of(), destination)

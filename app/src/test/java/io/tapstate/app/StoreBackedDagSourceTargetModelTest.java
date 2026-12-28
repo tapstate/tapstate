@@ -604,7 +604,7 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"src, map, archive", "src, plain, src", "src, old_orders, src",
+    @org.junit.jupiter.params.provider.CsvSource({"src, map, archive", "src, inferred, archive", "src, plain, src", "src, old_orders, src",
             "src, src, blank", "src.old_orders, src, old_orders", "src.old_orders, old_orders, blank"})
     void storedNestKeepsItsOriginalBindingDestination(String ref, String rule, String expected) {
         var store = new InMemoryStorePort();
@@ -619,10 +619,11 @@ class StoreBackedDagSourceTargetModelTest {
         store.meta().openEpoch(chain);
         var parser = new DslParser();
         String rename = switch (rule) {
-            case "map" -> ", rename: {map: {src: archive}}";
+            case "map", "inferred" -> ", rename: {map: {src: archive}}";
             case "plain" -> "";
             default -> ", rename: {replace: {from: " + rule + ", to: ''}}";
         };
+        if (!expected.equals("blank") && !rule.equals("inferred")) rename += ", match_fields_by_table: {" + expected + ": [external_no]}";
         var original = parser.parse("""
                 version: tapstate/v1
                 kind: pipeline
@@ -3378,12 +3379,14 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void plainDynamicSyncsSurviveWorkspaceAndWriterBinding(boolean reversed) {
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void plainDynamicSyncsSurviveWorkspaceAndWriterBinding(boolean reversed, boolean mixed) {
         var first = new SyncElement("first", "orders_dest", null, null, null);
         var second = new SyncElement("second", "orders_dest", null, null, null);
         var syncs = reversed ? List.of(second, first) : List.of(first, second);
         var store = discoveredCopy(List.of("orders"), first, second);
+        if (mixed) store.artifacts().save(new SourceResource("orders_src", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.literal("orders"), TableRef.regex("extra_.*")), null, null));
         var pipeline = new PipelineResource("p", null, List.of(SourceRef.spec("orders_src", true)), null, null,
                 new ServeBlock.Inline(null, FromRef.literal("orders_src.orders"), syncs, null, null), null, null);
         io.tapstate.core.dsl.Workspace.of(List.of(store.artifacts().get("orders_src").orElseThrow(),

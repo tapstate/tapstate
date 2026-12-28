@@ -83,6 +83,60 @@ class AnUnwindTargetConflictBlocksStartTest {
         });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"id", "cust_no"})
+    void directAndForwardedStartRequireCompatiblePhysicalKeys(String key) {
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: dest
+                connector: mongodb
+                config: {exists: false}
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: src
+                connector: mysql
+                mode: cdc
+                tables: [customers]
+                """));
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}]
+                transforms:
+                  - id: forwarded
+                    type: nest
+                    from: {c: customers}
+                    root: {from: c, key: [%s], embed: []}
+                serve: {from: [customers, forwarded], sync: [{id: sink, source: dest, rename: {prefix: live_}}]}
+                """.formatted(key));
+        store.artifacts().save(pipeline);
+        var customer = new SourceTable("customers", List.of(new SourceField("id", "int"),
+                new SourceField("cust_no", "string")), List.of("id"), List.of());
+        store.schemas().save(new DiscoveredSourceModel("src", "mysql", 2L, new SourceModel(List.of(customer))));
+        withStart(pipeline, true, service -> {
+            if (key.equals("id")) {
+                var started = service.start("alice", "p", List.of(), null);
+                assertThat(started.report().outcome()).isEqualTo(StartCheckReport.Outcome.READY);
+                assertThat(store.desired().pipelineIds()).containsExactly("p");
+                assertThat(audit).extracting(AuditRecord::operationId).containsExactly("pipeline.start");
+                return;
+            }
+            var refusal = catchThrowableOfType(StartRefusal.class, () -> service.start("alice", "p", List.of(), null));
+            assertThat(refusal).isNotNull();
+            assertThat(refusal.report().outcome()).isEqualTo(StartCheckReport.Outcome.BLOCKED);
+            assertThat(refusal.report().findings()).singleElement().satisfies(finding -> {
+                assertThat(finding.params()).containsEntry("reasonCode", ActuationError.STREAM_LANDS_TWO_WAYS.code());
+                assertThat(finding.actions()).isEmpty();
+            });
+            assertThat(store.desired().pipelineIds()).isEmpty();
+            assertThat(audit).isEmpty();
+        });
+    }
+
     @Test
     void twoStreamsInOneSinkReturnARefusalBeforeAnyDesiredOrAuditWrite() {
         var pipeline = pipeline("orders", "mongodb", "original_b");

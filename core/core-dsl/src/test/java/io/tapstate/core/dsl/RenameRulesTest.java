@@ -558,19 +558,21 @@ class RenameRulesTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void plainDynamicSyncsRemainCompatibleWithoutDroppingTheirClaims(boolean reversed) {
         var parser = new DslParser();
-        for (String third : List.of("none", "safe", "overlap", "static")) {
+        for (String third : List.of("none", "safe", "overlap", "mixed", "mixedOverlap", "static")) {
             var resources = new ArrayList<Resource>();
             resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: "
-                    + (third.equals("static") ? "[orders]" : "['/.*/']") + "\n"));
+                    + (third.equals("static") ? "[orders]" : third.startsWith("mixed") ? "[orders, '/extra_.*/']" : "['/.*/']") + "\n"));
             resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"));
             String ordinary = reversed ? "{id: second, source: dst}, {id: first, source: dst}"
                     : "{id: first, source: dst}, {id: second, source: dst}";
-            boolean renamed = third.equals("safe") || third.equals("overlap");
-            String extra = "{id: renamed, source: dst, rename: {prefix: " + (third.equals("overlap") ? "live_" : "out_") + "}}";
+            boolean overlap = third.equals("overlap") || third.equals("mixedOverlap");
+            boolean renamed = third.equals("safe") || overlap;
+            String prefix = third.equals("mixedOverlap") ? "extra_" : overlap ? "live_" : "out_";
+            String extra = "{id: renamed, source: dst, rename: {prefix: " + prefix + "}}";
             String sync = !renamed ? ordinary : reversed ? extra + ", " + ordinary : ordinary + ", " + extra;
             resources.add(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\nserve: {from: "
-                    + (renamed ? "[src.orders, src.live_orders]" : "src.orders") + ", sync: [" + sync + "]}\n"));
-            if (third.equals("overlap") || third.equals("static")) assertThatThrownBy(() -> Workspace.of(resources))
+                    + (renamed ? "[src.orders, src." + (third.equals("mixedOverlap") ? "extra_" : "live_") + "orders]" : "src.orders") + ", sync: [" + sync + "]}\n"));
+            if (overlap || third.equals("static")) assertThatThrownBy(() -> Workspace.of(resources))
                     .isInstanceOfSatisfying(DslException.class, error -> {
                         assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
                         assertThat(error.path()).isEqualTo(third.equals("static") || reversed ? "serve.sync[1]" : "serve.sync[2].rename");
