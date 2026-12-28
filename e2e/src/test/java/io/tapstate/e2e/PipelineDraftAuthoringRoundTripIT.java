@@ -94,6 +94,7 @@ class PipelineDraftAuthoringRoundTripIT {
             assertBlockedModel(control, incompleteId, null, "incomplete-draft-node");
             for (var example : Map.of(
                     "bad_case", Map.entry(Map.of("case", "private-case-value"), "rename.case has an unsupported value"),
+                    "null_replace", Map.entry(java.util.Collections.singletonMap("replace", null), "rename.replace must be an object"),
                     "bad_replace", Map.entry(Map.of("replace", Map.of("from", "", "to", "ignored")), "rename.replace.from must be non-empty"),
                     "bad_field", Map.entry(Map.of("private-key", "ignored"), "rename contains an unsupported rule"))
                     .entrySet()) {

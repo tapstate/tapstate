@@ -1847,13 +1847,25 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     private static void checkRetainedDottedLiteral(Map<String, List<String>> keys) {
+        checkRetainedDottedLiteral(keys, false);
+    }
+
+    @Test
+    void generatedSiblingCannotAuthorizeExplicitSharing() {
+        checkRetainedDottedLiteral(Map.of(), true);
+        checkRetainedDottedLiteral(Map.of("live_orders", List.of("id")), true);
+    }
+
+    private static void checkRetainedDottedLiteral(Map<String, List<String>> keys, boolean collide) {
         String dotted = "orders_src.orders";
         var source = new PipelineDraft.Node("source", "source", "orders_src", "/.*orders/",
                 Map.of("tables", List.of("/.*orders/")), Map.of("sourceSrs", true));
         var config = new LinkedHashMap<String, Object>();
         config.put("writeMode", "upsert");
         config.put("rename", Map.of("prefix", "live_"));
-        config.put("tableMappings", List.of(Map.of("sourceTable", dotted, "targetTable", "special")));
+        var literal = Map.of("sourceTable", dotted, "targetTable", "special");
+        config.put("tableMappings", collide ? List.of(literal,
+                Map.of("sourceTable", "other_orders", "targetTable", "live_orders")) : List.of(literal));
         if (!keys.isEmpty()) config.put("matchFieldsByTable", keys);
         var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "/.*orders/", config,
                 Map.of("retainedLiteralTables", List.of(dotted)));
@@ -1865,6 +1877,14 @@ class StoreBackedDagSourceTargetModelTest {
         var published = (PipelineResource) new DslParser().parse(
                 new CanonicalWriter().write(new PipelineDraftCompiler().compile(draft)));
         var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        if (collide) {
+            for (var names : List.of(List.of("orders", "other_orders"), List.of("other_orders", "orders", dotted))) {
+                var store = discoveredCopy(names, sync);
+                store.artifacts().save(published);
+                assertRefusedBeforeBinding(store, DslError.COMPOSITION);
+            }
+            return;
+        }
         for (var names : List.of(List.of("orders"), List.of("orders", dotted))) {
             var store = discoveredCopy(names, sync);
             store.artifacts().save(published);

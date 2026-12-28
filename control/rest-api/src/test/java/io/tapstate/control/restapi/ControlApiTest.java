@@ -228,12 +228,21 @@ class ControlApiTest {
                   from: src
                   sync: [{source: dst, rename: {replace: {from: old_, to: '', private-key: private-value}}}]
                 """;
-        String result = client().post().uri("/api/artifacts:validate")
+        var response = client().post().uri("/api/artifacts:validate")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("drafts", List.of(Map.of("content", content))))
-                .retrieve().body(String.class);
-        assertThat(result).contains("\"valid\":false", "TS0010002", "rename.replace", "\"message\":")
-                .doesNotContain("private-key", "private-value");
+                .retrieve().toEntity(ArtifactController.ValidationResponse.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var result = response.getBody();
+        assertThat(result).isNotNull();
+        assertThat(result.valid()).isFalse();
+        assertThat(result.diagnostics()).singleElement().satisfies(error -> {
+            assertThat(error.code()).isEqualTo("TS0010002");
+            assertThat(error.params()).containsEntry("field", "replacement operand")
+                    .containsEntry("path", "serve.sync[0].rename.replace");
+            assertThat(error.message()).isEqualTo("Unknown field 'replacement operand' at serve.sync[0].rename.replace.");
+        });
+        assertThat(result.toString()).doesNotContain("private-key", "private-value");
         assertThat(context.getBean(ArtifactStore.class).list()).isEmpty();
         assertThat(context.getBean(RecordingAuditStore.class).records).isEmpty();
     }

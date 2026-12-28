@@ -386,7 +386,7 @@ final class TargetModelResolver {
                 // Retain the first claim so a later rename cannot silently overlap either writer.
                 if (previous == null || (!previous.renames() && !renames)) continue;
                 if (previous.index() == index
-                        && (union || explicitSharedTable(sink, model.name(), previous.source(), source))) continue;
+                        && (union || explicitSharedTable(pipeline, sink, model.name(), previous.source(), source))) continue;
                 throw new TapstateException(DslError.COMPOSITION,
                         Map.of("path", "serve.sync.rename",
                                 "detail", "Multiple streams would write target table '" + model.name()
@@ -397,10 +397,24 @@ final class TargetModelResolver {
 
     // Older published syncs can explicitly route several tables to a single keyed or keyless writer.
     // Never extend that exception to a newly introduced replacement rule or a generated destination.
-    private static boolean explicitSharedTable(SyncElement sync, String table, String first, String next) {
+    private static boolean explicitSharedTable(PipelineResource pipeline, SyncElement sync, String table,
+            String first, String next) {
         var rule = sync.rename();
         return rule != null && rule.replace() == null && rule.map() != null
-                && table.equals(rule.map().get(first)) && table.equals(rule.map().get(next));
+                && explicitDestination(pipeline, rule, first, table) && explicitDestination(pipeline, rule, next, table);
+    }
+
+    private static boolean explicitDestination(PipelineResource pipeline, RenameSpec rule, String source, String target) {
+        if (!target.equals(rule.map().get(source))) return false;
+        // A retained dotted literal can pin its sibling to its generated name to prevent alias
+        // fallback. That pin does not authorize a second writer, even after a YAML round trip.
+        var generated = new RenameSpec(null, rule.caseMode(), rule.prefix(), rule.suffix());
+        if (!target.equals(TableRename.apply(source, generated))) return true;
+        for (var ref : pipeline.sources()) {
+            if (rule.map().containsKey(ref.binding() + "." + source)
+                    || rule.map().containsKey(ref.id() + "." + source)) return false;
+        }
+        return true;
     }
 
     /**

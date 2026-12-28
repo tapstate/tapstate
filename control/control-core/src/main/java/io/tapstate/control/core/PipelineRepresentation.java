@@ -1003,6 +1003,9 @@ public final class PipelineRepresentation {
                 throw malformed("rename contains an unsupported rule");
             }
         }
+        if (rules.containsKey(REPLACE_KEY) && rules.get(REPLACE_KEY) == null) {
+            throw malformed("rename.replace must be an object");
+        }
         if (rules.isEmpty() && mappings.isEmpty()) {
             return null;
         }

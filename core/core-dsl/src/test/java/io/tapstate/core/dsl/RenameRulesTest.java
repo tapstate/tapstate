@@ -101,6 +101,63 @@ class RenameRulesTest {
     }
 
     @Test
+    void mixedSelectionsRetainKnownInputs() {
+        checkSelectedInputs(false);
+    }
+
+    @Test
+    void filtersSelectOnlyTheirOwnTables() {
+        checkSelectedInputs(true);
+    }
+
+    private static void checkSelectedInputs(boolean filter) {
+        for (boolean reusable : List.of(true, false)) {
+            for (boolean conflict : List.of(false, true)) {
+                var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
+                var sink = new SyncElement("a", "tgt", null, rule, null);
+                var resources = batch(List.of("old_orders", "orders"), List.of(sink), List.of("tgt"));
+                resources.removeLast();
+                var refs = new ArrayList<FromRef>();
+                refs.add(FromRef.literal("src.old_orders"));
+                if (conflict) refs.add(FromRef.literal("src.orders"));
+                if (!filter) {
+                    resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                            List.of(TableRef.regex(".*")), null, null));
+                    refs.add(FromRef.regex("other.*"));
+                }
+                var inputs = new FromClause.Flow(refs);
+                var step = io.tapstate.core.model.Step.inline("keep", inputs,
+                        new io.tapstate.core.model.TransformBody.Filter("after.id > 0"), null);
+                var from = filter ? FromClause.list(FromRef.literal("keep")) : inputs;
+                if (reusable) resources.add(new io.tapstate.core.model.ServeResource("shared", null, List.of(sink), null, null, null));
+                ServeBlock serve = reusable ? new ServeBlock.Use(null, "shared", from)
+                        : new ServeBlock.Inline(null, from, List.of(sink), null, null);
+                resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")),
+                        filter ? List.of(step) : null, null, serve, null, null));
+                if (conflict) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                        error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+                else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            }
+        }
+    }
+
+    @Test
+    void qualifiedMappingOnlyAppliesWhenNoPhysicalSiblingOwnsTheName() {
+        var rule = new RenameSpec(Map.of("src.old_", "archive"), null, null, null, new RenameSpec.Replacement("old_", ""));
+        var sink = new SyncElement("a", "tgt", null, rule, null);
+        for (boolean sibling : List.of(false, true)) {
+            var tables = sibling ? List.of("old_", "src.old_") : List.of("old_");
+            var resources = batch(tables, List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                    new ServeBlock.Inline(null, FromRef.literal("src.old_"), List.of(sink), null, null), null, null));
+            if (sibling) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
     void literalReplacementRoundTripsAndRequiresExactlyTwoOperands() {
         var parser = new DslParser();
         var writer = new CanonicalWriter();

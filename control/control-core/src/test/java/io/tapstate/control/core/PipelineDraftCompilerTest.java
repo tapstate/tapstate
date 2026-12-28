@@ -1332,6 +1332,7 @@ class PipelineDraftCompilerTest {
     @Test
     void rejectsMalformedGraphRenameRulesInsteadOfSilentlyDroppingThem() {
         for (var rules : List.of(Map.of("case", "private-case-value"), Map.of("private-key", "x"),
+                java.util.Collections.singletonMap("replace", null),
                 Map.of("map", Map.of("old_orders", "x")),
                 Map.of("replace", Map.of("from", "", "to", "x")), Map.of("replace", Map.of("from", "x")),
                 Map.of("replace", Map.of("from", "x", "to", 5)), Map.of("prefix", 1))) {
