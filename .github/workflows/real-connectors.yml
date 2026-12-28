@@ -496,14 +496,29 @@ jobs:
           echo "::error::Connector shard plan unavailable (connector-plan: $PLAN_RESULT)."
           exit 1
       - uses: actions/download-artifact@v4
+        id: connector-plan-download
         with:
           name: ${{ needs.connector-plan.outputs.artifact-prefix }}connector-shard-plan
           path: ${{ runner.temp }}
+      - name: Read the collector tools from the active workflow
+        id: connector-tools
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .nightly-artifact-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/nightly-artifact-results.py
+            /.github/scripts/_ci-shards.py
       - name: Report blocked connector witnesses
         if: >-
-          needs.connector-jars.result != 'success' ||
-          (inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '')
+          !cancelled() && steps.connector-plan-download.outcome == 'success' &&
+          (needs.connector-jars.result != 'success' ||
+          (inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == ''))
+        shell: bash
         env:
+          TOOLS_OUTCOME: ${{ steps.connector-tools.outcome }}
           JARS_RESULT: ${{ needs.connector-jars.result }}
           MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}
         run: |
@@ -515,7 +530,11 @@ jobs:
           echo "::error::$reason"
           {
             printf '## Blocked connector witnesses\n%s\n' "$reason"
-            jq -ser --arg source "$SOURCE_SHA" --arg lane "$NIGHTLY_LANE" --arg mode "$CONNECTOR_INPUT_MODE" '
+            if [[ "$TOOLS_OUTCOME" != success ]]; then
+              echo "Connector shard plan validation tools unavailable." >&2
+              exit 1
+            fi
+            jq -sec --arg source "$SOURCE_SHA" --arg lane "$NIGHTLY_LANE" --arg mode "$CONNECTOR_INPUT_MODE" '
               def field: type == "string" and length > 0 and (test("[\\r\\n]") | not);
               def invalid: error("Invalid connector shard plan");
               def populated: type == "array" and length > 0;
@@ -542,11 +561,12 @@ jobs:
               if .source_sha != $source or .nightly_lane != (if $lane == "" then null else $lane end) or $plan_mode != $mode
               then error("Connector shard plan does not match the tested source, lane and input mode")
               elif (.expected | populated) and consistent then
-                .expected | map("- Not covered: " + .module + "/" +
-                  ([.class, .example, .method] | map(select(. != null)) | join("#"))) | join("\n")
+                {legacy: legacy, plan: ., summary: (.expected | map("- Not covered: " + .module + "/" +
+                  ([.class, .example, .method] | map(select(. != null)) | join("#"))) | join("\n"))}
               else invalid
               end
-            ' "$RUNNER_TEMP/connector-shards.json"
+            ' "$RUNNER_TEMP/connector-shards.json" |
+              python3 -B "$GITHUB_WORKSPACE/.nightly-artifact-tools/.github/scripts/_ci-shards.py" blocked-summary
           } >> "$GITHUB_STEP_SUMMARY"
           exit 1
       - uses: actions/download-artifact@v4
@@ -575,14 +595,6 @@ jobs:
           pattern: ${{ inputs.artifact-lane == '' && 'connector-results-*' || '' }}
           artifact-ids: ${{ steps.connector-inventory.outputs.result-ids }}
           path: ${{ runner.temp }}/retained-connector-results
-      - name: Read the retained artifact selector from the active workflow
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .nightly-artifact-tools
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: /.github/scripts/nightly-artifact-results.py
       - name: Select each shard's actual producing attempt
         shell: bash
         env:

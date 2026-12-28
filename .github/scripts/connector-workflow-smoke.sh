@@ -5,7 +5,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 CONNECTOR_WORKFLOW_ROOT="$(cd "$here/../.." && pwd)"
 export CONNECTOR_WORKFLOW_ROOT
 python3 -B - <<'PY'
-import os,pathlib,re
+import os,pathlib,re,runpy
 root=pathlib.Path(os.environ['CONNECTOR_WORKFLOW_ROOT'])
 workflow=(root/'.github/workflows/real-connectors.yml').read_text()
 workflow=workflow.replace('${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} ', '')
@@ -253,42 +253,59 @@ def check_blocked_connector_verdict(text):
     plan_guard, = (step for step in steps if step.startswith('name: Require a published connector plan'))
     assert steps.index(plan_guard) < steps.index(plan) < steps.index(blocked) < steps.index(identity)
     for step, job in ((plan_guard, 'connector-plan'), (blocked, 'connector-jars')):
-        condition = step.split('if: >-', 1)[1].split('env:', 1)[0]
-        assert ' '.join(condition.split()) == (
+        condition = re.split(r'\n        (?:env|shell):', step.split('if: >-', 1)[1], maxsplit=1)[0]
+        producer_failed = (
             f"needs.{job}.result != 'success' || "
             f"(inputs.artifact-lane != '' && needs.{job}.outputs.artifact-prefix == '')"
         )
+        expected = ("!cancelled() && steps.connector-plan-download.outcome == 'success' && "
+                    f"({producer_failed})") if job == 'connector-jars' else producer_failed
+        assert ' '.join(condition.split()) == expected, 'Blocked report must survive a failed tool checkout'
+
     assert 'PLAN_RESULT: ${{ needs.connector-plan.result }}' in plan_guard
     assert 'JARS_RESULT: ${{ needs.connector-jars.result }}' in blocked
     assert "MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}" in blocked
     assert not any('continue-on-error:' in step for step in (plan_guard, plan, blocked, identity))
     assert 'if:' not in identity and not any('always()' in step for step in steps[steps.index(identity):])
     inventory = next(step for step in steps if 'id: connector-inventory' in step)
-    assert steps[1:6] == [plan_guard, plan, blocked, identity, inventory]
+    tools, = (step for step in steps if 'path: .nightly-artifact-tools' in step)
+    assert 'id: connector-plan-download' in plan
+    assert 'id: connector-tools' in tools
+    assert 'TOOLS_OUTCOME: ${{ steps.connector-tools.outcome }}' in blocked
+    assert 'ref: ${{ github.workflow_sha }}' in tools
+    assert '/.github/scripts/_ci-shards.py' in tools and '/.github/scripts/nightly-artifact-results.py' in tools
+    assert steps[1:7] == [plan_guard, plan, tools, blocked, identity, inventory]
     assert "if: inputs.artifact-lane != ''" in inventory
-    assert "if: inputs.artifact-lane == '' || steps.connector-inventory.outputs.result-ids != ''" in steps[6]
+    assert "if: inputs.artifact-lane == '' || steps.connector-inventory.outputs.result-ids != ''" in steps[7]
     assert "MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}" in blocked
     for step, producer in ((plan, 'connector-plan'), (identity, 'connector-jars')):
         assert 'name: ${{ needs.' + producer + '.outputs.artifact-prefix }}connector-' in step
         assert step.startswith('uses: actions/download-artifact@v4\n') and 'if:' not in step
-    assert not any(re.search(r'\b(?:failure|cancelled)\(', step) for step in steps[2:])
+    assert not any(re.search(r'\b(?:failure|cancelled)\(', step) for step in steps[2:] if step != blocked)
     scripts = [dedent(step.split('run: |\n', 1)[1]) for step in (plan_guard, blocked)]
-    return scripts, steps[2:7]
+    return scripts, [plan, blocked, identity, inventory, steps[7]]
 
 (plan_script, blocked_script), collection_steps = check_blocked_connector_verdict(workflow)
 
 # Simulate artifact availability and default success gating in workflow order.
 # The producer guards and inventory conditions above constrain this small fixture.
-def collect(prefix, available, cancelled=False):
+def collect(prefix, available, cancelled=False, tools_outcome='success', job_cancelled=False):
     calls = []
     jar_prefix = '' if cancelled else prefix
     for step in collection_steps:
         if step.startswith('name: Report blocked connector witnesses'):
+            if job_cancelled:
+                return calls, 'job cancelled'
             if cancelled:
-                result = subprocess.run(['bash', '-e', '-c', blocked_script], cwd=work,
-                                        env=mismatch_env, capture_output=True, text=True)
-                assert result.returncode == 1 and not result.stderr, result
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work,
+                                        env=dict(mismatch_env, TOOLS_OUTCOME=tools_outcome),
+                                        capture_output=True, text=True)
+                assert result.returncode == 1, result
+                wanted = '' if tools_outcome == 'success' else 'Connector shard plan validation tools unavailable.'
+                assert result.stderr.strip() == wanted, result
                 return calls, result.stdout.strip()
+            if tools_outcome != 'success':
+                return calls, 'tool checkout failed'
         elif 'id: connector-inventory' in step:
             if prefix:
                 return calls, 'inventory'
@@ -307,6 +324,12 @@ def collect(prefix, available, cancelled=False):
 
 with TemporaryDirectory() as tmp:
     work = pathlib.Path(tmp)
+    checkout = work/'checkout'
+    checkout.mkdir()
+    (checkout/'.nightly-artifact-tools').symlink_to(root, target_is_directory=True)
+    runner = work/'runner'
+    runner.mkdir()
+    work = runner
     plan = work/'connector-shards.json'
     summary = work/'summary.md'
     selectors = [
@@ -319,6 +342,11 @@ with TemporaryDirectory() as tmp:
         assert result.returncode == 1, result
         assert result.stdout.strip() == f'::error::Connector shard plan unavailable (connector-plan: {status}).'
         assert not list(work.iterdir())
+    cohort = runpy.run_path(str(root/'.github/scripts/_ci-shards.py'))['cohort']
+
+    def modern(tests):
+        return dict(schema=1, cohort_hash=cohort(tests), expected=tests, shards=assignments(tests))
+
     def assignments(tests):
         return [dict(id='one', tests=tests[1:]), dict(id='two', tests=tests[:1])]
 
@@ -326,9 +354,9 @@ with TemporaryDirectory() as tmp:
     scoped = [dict(test, kind='it') for test in selectors]
     for lane in ('basic', 'feature'):
         plan_data = dict(source_sha=revision, nightly_lane=lane,
-                         connector_input_mode='upstream', expected=scoped, shards=assignments(scoped))
+                         connector_input_mode='upstream', **modern(scoped))
         plan.write_text(json.dumps(plan_data))
-        env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=str(summary), SOURCE_SHA=revision,
+        env = dict(os.environ, RUNNER_TEMP=str(work), GITHUB_WORKSPACE=str(checkout), TOOLS_OUTCOME='success', GITHUB_STEP_SUMMARY=str(summary), SOURCE_SHA=revision,
                    NIGHTLY_LANE=lane, CONNECTOR_INPUT_MODE='upstream')
         for status, missing_prefix, message in (
             ('failure', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: failure).'),
@@ -337,7 +365,7 @@ with TemporaryDirectory() as tmp:
             ('cancelled', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: cancelled).'),
         ):
             case_env = dict(env, JARS_RESULT=status, MISSING_IDENTITY_PREFIX=missing_prefix)
-            result = subprocess.run(['bash', '-e', '-c', blocked_script], cwd=work, env=case_env,
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work, env=case_env,
                                     capture_output=True, text=True)
             assert result.returncode == 1, result
             assert result.stdout.strip() == '::error::' + message, result
@@ -367,6 +395,10 @@ with TemporaryDirectory() as tmp:
             (payload(expected=[scoped[0], 17]), invalid),
             (payload(expected=[scoped[0], dict(scoped[1], method=False)]), invalid),
             (payload(expected=scoped + [method]), invalid),
+            (payload(schema=2), invalid),
+            (payload(cohort_hash='f' * 64), invalid),
+            (json.dumps({k: v for k, v in plan_data.items() if k != 'schema'}), invalid),
+            (json.dumps({k: v for k, v in plan_data.items() if k != 'cohort_hash'}), invalid),
             (payload(shards=assignments(scoped + [method])), invalid),
             (payload(shards=assignments(scoped + scoped[:1])), invalid),
             (payload(expected=scoped * 2, shards=assignments(scoped * 2)), invalid),
@@ -381,7 +413,7 @@ with TemporaryDirectory() as tmp:
                              dict(example='other'), dict(method='other'))),
         ):
             plan.write_text(data)
-            result = subprocess.run(['bash', '-e', '-c', blocked_script], cwd=work, env=mismatch_env,
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work, env=mismatch_env,
                                     capture_output=True, text=True)
             assert result.returncode != 0 and error in result.stderr, result
             assert marker not in result.stdout + result.stderr + summary.read_text()
@@ -392,7 +424,7 @@ with TemporaryDirectory() as tmp:
 
         prefix = lane + '-1-'
         scoped_plan = prefix + 'connector-shard-plan'
-        data = payload(expected=scoped + [method], shards=assignments(scoped + [method]))
+        data = payload(**modern(scoped + [method]))
         calls, annotation = collect(prefix, {scoped_plan: data}, cancelled=True)
         assert calls == [scoped_plan] and annotation == '::error::' + cancelled_message
         assert summary.read_text().splitlines() == [
@@ -404,6 +436,20 @@ with TemporaryDirectory() as tmp:
         assert set(work.iterdir()) == {plan, summary}
         summary.unlink()
         plan.unlink()
+
+        calls, annotation = collect(prefix, {scoped_plan: data}, cancelled=True, tools_outcome='failure')
+        assert calls == [scoped_plan] and annotation == '::error::' + cancelled_message
+        assert summary.read_text().splitlines() == ['## Blocked connector witnesses', cancelled_message]
+        assert set(work.iterdir()) == {plan, summary}, 'No selector or report may escape failed tool checkout'
+        summary.unlink()
+        plan.unlink()
+
+        assert collect(prefix, {}, cancelled=True, tools_outcome='failure') == ([scoped_plan], 'download failed')
+        assert not list(work.iterdir())
+        assert collect(prefix, {scoped_plan: data}, cancelled=True, job_cancelled=True) == ([scoped_plan], 'job cancelled')
+        assert set(work.iterdir()) == {plan}
+        plan.unlink()
+        print(lane, 'collector tool checkout: retained producer cause, suppressed selectors and XML')
         print(lane, 'collector: mismatched and malformed plans rejected, cancelled producer stopped after plan')
 
     for prefix, count, outcome in (('basic-1-', 0, 'download failed'), ('basic-1-', 1, 'download failed'),
@@ -429,14 +475,14 @@ with TemporaryDirectory() as tmp:
         ({}, 'release', False),
         ({'connector_input_mode': 'upstream'}, 'release', False),
         ({'connector_input_mode': 'release'}, 'release', True),
-        ({'expected': scoped, 'shards': assignments(scoped)}, 'upstream', True),
-        ({'connector_input_mode': 'release', 'expected': scoped, 'shards': assignments(scoped)}, 'release', True),
+        (modern(scoped), 'upstream', True),
+        (dict(modern(scoped), connector_input_mode='release'), 'release', True),
     ):
         plan.write_text(json.dumps(dict(legacy, **fields)))
-        case_env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=str(summary),
+        case_env = dict(os.environ, RUNNER_TEMP=str(work), GITHUB_WORKSPACE=str(checkout), TOOLS_OUTCOME='success', GITHUB_STEP_SUMMARY=str(summary),
                         SOURCE_SHA=revision, NIGHTLY_LANE='', CONNECTOR_INPUT_MODE=mode,
                         JARS_RESULT='failure', MISSING_IDENTITY_PREFIX='false')
-        result = subprocess.run(['bash', '-e', '-c', blocked_script], cwd=work, env=case_env,
+        result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work, env=case_env,
                                 capture_output=True, text=True)
         assert result.returncode != 0, result
         lines = summary.read_text().splitlines()
