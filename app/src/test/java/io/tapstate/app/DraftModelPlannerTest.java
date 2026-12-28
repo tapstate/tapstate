@@ -833,7 +833,7 @@ class DraftModelPlannerTest {
         seed(store, "right", "orders", "customers");
         var expected = sibling.equals("orders") ? "summary" : "orders";
         var graph = new PipelineDraft.Graph(List.of(
-                new PipelineDraft.Node("left-node", "source", "left", "order_history", Map.of(), Map.of()),
+                new PipelineDraft.Node("left-node", "source", "left", "/order_history/", Map.of(), Map.of()),
                 new PipelineDraft.Node("right-node", "source", "right", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
                 new PipelineDraft.Node("joined", "join", null, null, Map.of("from", Map.of("o", "right.orders", "c", "right.customers"),
                         "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),

@@ -146,7 +146,7 @@ class StoreBackedDagSourceTargetModelTest {
         var active = sibling.equals("orders") ? "summary" : "orders";
         var overrides = Map.of("summary", List.of("id"), "orders", List.of("id"));
         var graph = new PipelineDraft.Graph(List.of(
-                new PipelineDraft.Node("left-node", "source", "left", "order_history", Map.of(), Map.of()),
+                new PipelineDraft.Node("left-node", "source", "left", "/order_history/", Map.of(), Map.of()),
                 new PipelineDraft.Node("right-node", "source", "right", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
                 new PipelineDraft.Node("join-node", "join", null, null, Map.of("from", Map.of("o", "right.orders", "c", "right.customers"),
                         "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of("stepId", "joined")),
@@ -261,7 +261,7 @@ class StoreBackedDagSourceTargetModelTest {
 
     @Test
     void wholeBindingDottedExceptionsSurviveWithAndWithoutMatchOverrides() {
-        for (boolean keyed : List.of(false, true)) for (String from : List.of("orders_src", "/orders/")) {
+        for (boolean keyed : List.of(false, true)) for (String from : List.of("orders_src", "orders_src.region.customers", "/orders/")) {
             var store = new InMemoryStorePort();
             var source = new SourceResource("orders_src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
                     List.of(TableRef.regex(".*")), null, null);
@@ -284,6 +284,12 @@ class StoreBackedDagSourceTargetModelTest {
             var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
                     java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
             assertThat(new PipelineDraftCompiler().compile(draft).sourceBindings()).contains("orders_src");
+            if (from.equals("orders_src.region.customers")) {
+                assertThat(new DraftModelPlanner(store).plan(draft, java.util.Set.of("warehouse"))).singleElement().satisfies(plan -> {
+                    assertThat(plan.diagnostic()).isNull();
+                    assertThat(plan.output().table()).isEqualTo("custom_lines");
+                });
+            }
             for (var pipeline : previewAndPublish(store, draft)) {
                 var keys = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst().matchFieldsByTable();
                 if (from.equals("/orders/")) assertThat(keys).isNullOrEmpty();
@@ -303,7 +309,64 @@ class StoreBackedDagSourceTargetModelTest {
         }
     }
 
-    private static List<PipelineResource> previewAndPublish(InMemoryStorePort store, PipelineDraft draft) {
+    @Test
+    void publicationRetainsPatternCoveredDottedExceptionsAcrossRediscovery() {
+        var store = new InMemoryStorePort();
+        var source = new SourceResource("orders_src", null, "mysql", Map.of("host", "h"), SourceMode.CDC, List.of(TableRef.regex(".*")), null, null);
+        store.artifacts().save(source);
+        store.artifacts().save(new SourceResource("orders_dest", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+        var fields = List.of(new SourceField("id", "INT", TapstateType.INT64));
+        store.schemas().save(discovered(source.id(), "mysql", new SourceTable("orders", fields, List.of("id"), List.of())));
+        var input = new PipelineDraft.Node("source", "source", source.id(), "/.*orders/", Map.of("tables", List.of("/.*orders/")), Map.of("sourceSrs", true));
+        var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "live_orders", Map.of("writeMode", "upsert", "rename", Map.of("prefix", "live_"),
+                "tableMappings", List.of(Map.of("sourceTable", "orders_src.orders", "targetTable", "special"))), Map.of("retainedLiteralTables", List.of("orders_src.orders")));
+        var graph = new PipelineDraft.Graph(List.of(input, target), List.of(new PipelineDraft.Edge("out", "source", "warehouse")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+        for (var pipeline : previewAndPublish(store, draft)) {
+            var rename = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst().rename();
+            assertThat(rename.map()).containsEntry("orders_src.orders", "special");
+            assertThat(rename.literalTables()).contains("orders_src.orders");
+        }
+        store.schemas().save(new DiscoveredSourceModel(source.id(), "mysql", 2L, new SourceModel(List.of("orders", "orders_src.orders").stream()
+                .map(name -> new SourceTable(name, fields, List.of("id"), List.of())).toList())));
+        String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+        store.meta().create(chain, null); store.meta().openEpoch(chain);
+        var bound = new LinkedHashMap<String, TargetTable>();
+        new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("flow");
+        assertThat(bound.get("orders_src.orders").name()).isEqualTo("special");
+    }
+
+    @Test
+    void missingSiblingReservationCannotEraseTheOnlyRetainedMatchKey() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
+        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "h"), SourceMode.CDC, List.of(TableRef.regex(".*")), null, null));
+        for (String id : List.of("mongo", ViewTargetResolver.STATE_STORE_SOURCE_ID))
+            store.artifacts().save(new SourceResource(id, null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+        store.schemas().save(discovered("src", "mysql", new SourceTable("orders", List.of(new SourceField("id", "INT", TapstateType.INT64),
+                new SourceField("external_no", "INT", TapstateType.INT64)), List.of("id"), List.of())));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "src", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("o", "source", "other", "/.*orders/", Map.of(), Map.of()),
+                new PipelineDraft.Node("v", "view", null, null, Map.of("primaryKey", "id"), Map.of()),
+                new PipelineDraft.Node("t", "target", "mongo", "live_orders", Map.of("rename", Map.of("prefix", "live_"),
+                        "tableMappings", List.of(Map.of("sourceTable", "src.orders", "targetTable", "archive")),
+                        "matchFieldsByTable", Map.of("live_orders", List.of("external_no"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))))),
+                List.of(new PipelineDraft.Edge("o-v", "o", "v"), new PipelineDraft.Edge("s-t", "s", "t")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+        var service = publicationService(store, draft);
+        assertThatThrownBy(() -> service.publish("flow", 1, null, "author")).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED);
+            assertThat(failure.args()).containsEntry("source", "other");
+        });
+        assertThat(store.artifacts().get("flow")).isEmpty();
+        assertThat(service.find("flow")).contains(draft);
+    }
+
+    private static io.tapstate.control.core.PipelineDraftService publicationService(InMemoryStorePort store, PipelineDraft draft) {
         var drafts = org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class);
         org.mockito.Mockito.when(drafts.get(draft.pipelineId())).thenReturn(java.util.Optional.of(draft));
         org.mockito.Mockito.when(drafts.publishWithGeneration(org.mockito.Mockito.any())).thenAnswer(call -> {
@@ -316,7 +379,11 @@ class StoreBackedDagSourceTargetModelTest {
         var apply = new io.tapstate.control.core.ApplyService(io.tapstate.core.catalog.TapstateCatalog::load,
                 store.artifacts(), audit, store.schemas(), io.tapstate.control.core.PlanAdvisories.none(),
                 new StoreBackedDerivedSchemas(store, audit));
-        var service = new io.tapstate.control.core.PipelineDraftService(drafts, audit, apply);
+        return new io.tapstate.control.core.PipelineDraftService(drafts, audit, apply);
+    }
+
+    private static List<PipelineResource> previewAndPublish(InMemoryStorePort store, PipelineDraft draft) {
+        var service = publicationService(store, draft);
         var preview = service.preview(draft.pipelineId(), 1);
         var proposed = service.previewCandidate(draft.pipelineId(), draft);
         var published = service.publish(draft.pipelineId(), 1, null, "author").artifact();

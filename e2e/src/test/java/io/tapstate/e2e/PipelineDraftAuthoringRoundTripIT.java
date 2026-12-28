@@ -445,16 +445,44 @@ class PipelineDraftAuthoringRoundTripIT {
 
             control.lifecycle(pipeline, LifecycleVerb.START);
             var landed = List.of("live_ORDERS_v1", "custom_lines", "live_RETURNS_v1");
-            Await.until("all three named tables", () -> landed.stream()
-                    .allMatch(table -> Files.exists(output.resolve(table + ".csv"))),
-                    () -> String.valueOf(control.pipelineStatus(pipeline)));
-            for (int i = 0; i < landed.size(); i++) {
-                assertThat(Files.readAllLines(output.resolve(landed.get(i) + ".csv"))).contains("1," + (i + 1));
-            }
+            Await.until("all three named tables contain data", () -> landed.stream().allMatch(table -> {
+                Path file = output.resolve(table + ".csv");
+                try {
+                    return Files.exists(file) && Files.readAllLines(file).size() >= 2;
+                } catch (java.io.IOException error) {
+                    throw new java.io.UncheckedIOException(error);
+                }
+            }), () -> String.valueOf(control.pipelineStatus(pipeline)));
             control.stop(pipeline, false);
             Await.until("naming pipeline stopped before server shutdown",
                     () -> control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent(),
                     () -> String.valueOf(control.pipelineStatus(pipeline)));
+            for (int i = 0; i < landed.size(); i++) {
+                assertThat(Files.readAllLines(output.resolve(landed.get(i) + ".csv")))
+                        .containsExactly("id,seq", "1," + (i + 1));
+            }
+
+            var editedRules = new HashMap<String, Object>(rules);
+            editedRules.put("prefix", "next_");
+            var editedConfig = Map.of("rename", editedRules, "tableMappings", config.get("tableMappings"));
+            persisted.put("config", editedConfig);
+            persisted.put("table", "next_ORDERS_v1");
+            var current = control.pipelineDraft(pipeline).orElseThrow();
+            long revision = ((Number) current.get("revision")).longValue();
+            control.sourceRequest("PUT", endpoint, namingDraft(pipeline, tables, persisted), "\"" + revision + "\"", 200);
+            var edited = control.pipelineDraft(pipeline).orElseThrow();
+            var editedNodes = (List<?>) ((Map<?, ?>) edited.get("graph")).get("nodes");
+            assertThat(((Map<?, ?>) editedNodes.getLast()).get("config")).isEqualTo(editedConfig);
+            var request = Map.of("revision", revision + 1);
+            var updatedPreview = control.sourceRequest("POST", endpoint + ":preview", request, null, 200);
+            assertThat((String) ((Map<?, ?>) JsonReader.parse(updatedPreview.body())).get("dsl"))
+                    .contains("next_", "custom_lines").doesNotContain("live_", "next_RETURNS_v1");
+            control.sourceRequest("POST", endpoint + ":publish", request, null, 200);
+            var updated = (PipelineResource) new DslParser().parse(control.artifact(pipeline).orElseThrow().canonicalForm());
+            var updatedNames = ((ServeBlock.Inline) updated.serve()).sync().getFirst().rename();
+            assertThat(updatedNames.map()).containsExactlyEntriesOf(Map.of("old_items", "custom_lines"));
+            assertThat(tables.stream().map(name -> TableRename.apply(name, updatedNames)))
+                    .containsExactly("next_ORDERS_v1", "custom_lines", "next_RETURNS_v1");
         }
     }
 

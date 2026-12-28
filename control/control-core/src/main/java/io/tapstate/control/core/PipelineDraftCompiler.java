@@ -1964,7 +1964,11 @@ public final class PipelineDraftCompiler {
         var reservations = physicalReservations(graph, steps, sync.rename());
         boolean resolved = reservations != PhysicalReservations.NONE;
         var capturedScope = new LinkedHashMap<String, Set<String>>();
-        graph.bindings().forEach((node, binding) -> discovered.apply(binding.id()).ifPresent(names -> capturedScope.put(node, names)));
+        var configuredNodes = graph.nodes();
+        graph.bindings().forEach((node, binding) -> {
+            if (!optionalSourceSelections(configuredNodes.get(node)).isEmpty())
+                discovered.apply(binding.id()).ifPresent(names -> capturedScope.put(node, names));
+        });
         var captured = capturedGraphSelections(graph, discovered);
         resolved |= captured != graph || !capturedScope.isEmpty();
         graph = captured;
@@ -1973,7 +1977,7 @@ public final class PipelineDraftCompiler {
         for (var alternate : List.copyOf(outputs)) {
             if (!alternate.alternative()) continue;
             String table = alternate.name().substring(alternate.binding().length() + 1);
-            var sources = graphFactSources(table, graph.nodes(), graph.inputs(), graph.bindings(), steps);
+            var sources = graphFactSources(table, graph.nodes(), graph.inputs(), graph.bindings(), steps, capturedScope);
             int matches = 0;
             boolean unknown = false;
             for (var source : sources) {
@@ -1991,12 +1995,18 @@ public final class PipelineDraftCompiler {
             resolved = true;
         }
         if (!resolved) return candidate;
-        var rename = graphTargetNames(target, graph, steps, capturedScope).rename();
+        // Persist authored exceptions across rediscovery; only match keys describe the current resolved output.
+        var rename = sync.rename();
         reservations = physicalReservations(graph, steps, rename);
-        var physical = reservations.resolve(declarations,
-                (ref, name) -> discovered.apply(ref.id()).map(names -> names.contains(name)).orElse(false));
+        var unresolved = new HashSet<String>();
+        var physical = reservations.resolve(declarations, (ref, name) -> {
+            var names = discovered.apply(ref.id());
+            if (names.isEmpty()) unresolved.add(ref.id());
+            return names.map(values -> values.contains(name)).orElse(false);
+        });
         var active = selectedOutputs(outputNames(outputs), graphTargetMappings(target).keySet(), retained);
-        var detached = detachedTargets(retained, active, rename, outputs, physical);
+        // Keep the original keys when discovery is unavailable so the normal proof cannot be skipped.
+        var detached = unresolved.isEmpty() ? detachedTargets(retained, active, rename, outputs, physical) : Set.<String>of();
         var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), rename, target.config(), detached);
         var narrowed = new ServeBlock.Inline(serve.id(), serve.from(), List.of(selected), serve.query(), serve.push());
         return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(), candidate.transforms(),
@@ -2262,6 +2272,7 @@ public final class PipelineDraftCompiler {
                 // destinations until the captured binding scope decides which names really exist.
                 for (String name : candidates) {
                     boolean possible = ref instanceof FromRef.Literal literal ? literal.ref().equals(binding)
+                            || (qualified ? literal.ref().equals(binding + "." + name) : literal.ref().equals(name))
                             : pattern.matcher(binding).matches() || pattern.matcher(name).matches() || pattern.matcher(binding + "." + name).matches();
                     if (possible) tables.add(new PublishedTable(binding, name));
                 }
@@ -2313,11 +2324,17 @@ public final class PipelineDraftCompiler {
 
     private static List<ModelQualificationSource> graphFactSources(String table, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps) {
+        return graphFactSources(table, nodes, inputs, bindings, steps, Map.of());
+    }
+
+    private static List<ModelQualificationSource> graphFactSources(String table, Map<String, PipelineDraft.Node> nodes,
+            Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
+            Map<String, Set<String>> capturedScope) {
         var declarations = new LinkedHashMap<String, Set<String>>();
         var confirmed = new HashSet<String>();
         bindings.forEach((id, binding) -> {
             var selections = optionalSourceSelections(nodes.get(id));
-            if (selections.isEmpty()) return;
+            if (selections.isEmpty() && !capturedScope.containsKey(id)) return;
             declarations.put(binding.binding(), Set.of(table));
             if (selections.stream().anyMatch(selection -> !selection.regex() && selection.table().equals(table)))
                 confirmed.add(binding.binding());
@@ -2400,7 +2417,7 @@ public final class PipelineDraftCompiler {
                     String name = selection.renameKey();
                     if (!nestOutput && ref instanceof FromRef.Literal literal
                             && literal.ref().equals(binding.binding() + "." + name)) {
-                        var sources = graphFactSources(name, nodes, inputs, bindings, steps);
+                        var sources = graphFactSources(name, nodes, inputs, bindings, steps, capturedScope);
                         if (sources.stream().filter(ModelQualificationSource::confirmed).count() > 1) {
                             tables.add(new PublishedTable(binding.binding(), literal.ref(), false, true));
                             return;

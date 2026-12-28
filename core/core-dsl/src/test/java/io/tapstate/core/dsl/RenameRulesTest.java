@@ -51,6 +51,61 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {2, 3, 4})
+    void independentReservationsMustFitTheirPossibleDestinations(int count) {
+        var parser = new DslParser();
+        var batch = new ArrayList<Resource>();
+        var names = List.of("orders", "old_orders", "old_old_orders", "old_old_old_orders").subList(0, count);
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: " + names + "\n"));
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: ['/src[.].*/']\n"));
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"));
+        var entries = names.stream().map(name -> "src." + name + ": archive").toList();
+        batch.add(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, other]
+                view: {id: separate, from: other, primary_key: id}
+                serve:
+                  from: src
+                  sync:
+                    - source: dst
+                      rename:
+                        map: {%s}
+                        replace: {from: old_, to: ''}
+                """.formatted(String.join(", ", entries))));
+        if (count == 2) assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+        else assertThatThrownBy(() -> Workspace.of(batch)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void oneInputCanReleaseTheOnlyViableDestinationOfAnother(boolean reverse) {
+        var parser = new DslParser();
+        String names = reverse ? "items, orders" : "orders, items";
+        var batch = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [" + names + ", old_items]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: ['/src[.].*/']\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: [src, other]
+                        view: {id: separate, from: other, primary_key: id}
+                        serve:
+                          from: src
+                          sync:
+                            - source: dst
+                              rename:
+                                map: {src.orders: archive, src.items: archive}
+                                replace: {from: old_, to: ''}
+                        """));
+        assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"collision", "reverse", "distinct", "legacy"})
     void independentlyReservedNamesStillClaimAnUnavoidableDestination(String mode) {
         var parser = new DslParser();

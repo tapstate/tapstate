@@ -197,28 +197,85 @@ public final class RenameRules {
                 }
             }
         }
-        // All syncs see the same discovery snapshot. Defer only if a single outcome works for the group.
-        for (var group : uncertain.values()) {
-            if (viable(group, Outcomes::normal, claimed, union, selected, false)) continue;
-            if (viable(group, Outcomes::reserved, claimed, union, selected, false)) continue;
-            viable(group, Outcomes::qualified, claimed, union, selected, true);
-        }
+        // All syncs see one discovery snapshot. Choose a consistent outcome across inputs too:
+        // a destination free for each input in isolation may be needed by two of them.
+        checkAssignments(uncertain.values(), claimed, union, selected);
     }
 
     private record Decision(String source, String table, boolean qualificationUnknown) {}
     private record Outcomes(Claim normal, Claim reserved, Claim qualified) {}
 
-    private static boolean viable(List<Outcomes> group, java.util.function.Function<Outcomes, Claim> outcome,
-            Map<Destination, Claim> claimed, boolean union, Set<PublishedTable> selected, boolean last) {
-        var local = new LinkedHashMap<Destination, Claim>();
-        for (var choices : group) {
-            var claim = outcome.apply(choices);
-            var previous = claimed.get(claim.destination());
-            if (previous == null) previous = local.putIfAbsent(claim.destination(), claim);
-            if (last) checkClaim(claim, previous, union, selected);
-            else if (!claim.available(previous, union, selected)) return false;
+    private static final class Choice {
+        final List<List<Claim>> alternatives;
+        final Set<Integer> conflicts = new LinkedHashSet<>();
+        final List<Destination> inserted = new java.util.ArrayList<>();
+        int next;
+
+        Choice(List<Outcomes> group) {
+            alternatives = new java.util.ArrayList<>(3);
+            alternatives.add(group.stream().map(Outcomes::normal).toList());
+            var reserved = group.stream().map(Outcomes::reserved).toList();
+            var qualified = group.stream().map(Outcomes::qualified).toList();
+            if (!alternatives.contains(reserved)) alternatives.add(reserved);
+            if (!alternatives.contains(qualified)) alternatives.add(qualified);
         }
-        return true;
+
+        void undo(Map<Destination, Claim> claimed, Map<Destination, Integer> owners) {
+            for (var destination : inserted) {
+                claimed.remove(destination);
+                owners.remove(destination);
+            }
+            inserted.clear();
+        }
+    }
+
+    // Iterate instead of recursing once per selected table. On failure revisit only a decision
+    // that actually blocked a candidate, skipping independent selections between the two.
+    private static void checkAssignments(Collection<List<Outcomes>> groups, Map<Destination, Claim> claimed,
+            boolean union, Set<PublishedTable> selected) {
+        var choices = groups.stream().map(Choice::new).toList();
+        var owners = new LinkedHashMap<Destination, Integer>();
+        int index = 0;
+        Claim rejected = null;
+        Claim blocker = null;
+        search: while (index < choices.size()) {
+            var choice = choices.get(index);
+            if (choice.next < choice.alternatives.size()) {
+                for (var claim : choice.alternatives.get(choice.next++)) {
+                    var destination = claim.destination();
+                    var previous = claimed.get(destination);
+                    if (!claim.available(previous, union, selected)) {
+                        rejected = claim;
+                        blocker = previous;
+                        Integer owner = owners.get(destination);
+                        if (owner != null && owner != index) choice.conflicts.add(owner);
+                        choice.undo(claimed, owners);
+                        continue search;
+                    }
+                    if (previous == null) {
+                        claimed.put(destination, claim);
+                        owners.put(destination, index);
+                        choice.inserted.add(destination);
+                    }
+                }
+                index++;
+                continue;
+            }
+            if (choice.conflicts.isEmpty()) {
+                checkClaim(rejected, blocker, union, selected);
+                return;
+            }
+            int retry = java.util.Collections.max(choice.conflicts);
+            choice.conflicts.remove(retry);
+            choices.get(retry).conflicts.addAll(choice.conflicts);
+            while (index > retry) {
+                var skipped = choices.get(index--);
+                skipped.undo(claimed, owners);
+                skipped.next = 0;
+                skipped.conflicts.clear();
+            }
+            choices.get(retry).undo(claimed, owners);
+        }
     }
 
     private record Destination(String connection, String table) {}
