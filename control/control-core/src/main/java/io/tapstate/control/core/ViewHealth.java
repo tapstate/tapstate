@@ -105,7 +105,10 @@ public final class ViewHealth {
                        ValidationReports.Snapshot row) {
         var spec = row.specification();
         if (!covers(target, spec.task())) return null;
-        var binding = ViewHealthReportScope.resolve(target.view(), target.element(), task.task(), task.comparison(), row);
+        // Older checks describe their own frozen mapping. Keep the current task identity and
+        // destination checks, and let latestState reject the old start revision for the summary.
+        var comparison = row.admission().configurationRevision() < task.revision() ? spec.task() : task.comparison();
+        var binding = ViewHealthReportScope.resolve(target.view(), target.element(), task.task(), comparison, row);
         if (binding.state() == ViewHealthReportScope.State.UNRELATED) return null;
         var mapping = binding.mappingId();
         var count = row.counts().stream().filter(c -> c.mappingId().equals(mapping)

@@ -288,6 +288,31 @@ class ValidationReportServiceTest {
                 END, END, READ, null, roots, 1, List.of(), List.of(), null, Set.of(), null, proof, monitor);
     }
 
+    @Test void changedDefinitionKeepsTheOriginalFullTotalsInHistoryOnly() {
+        var reports = new Reports();
+        var original = reportWithProof(0, null, null);
+        var totals = new ValidationAggregate("orders", "out", 10, 10, 10, 0, 0, 0, 0, 0, 0);
+        reports.row = new ValidationReports.Snapshot(original.admission(), original.specification(), true,
+                ValidationRunState.COMPLETED, END, END, READ, null, 0, 4096, List.of(), List.of(), null,
+                Set.of(), null, null, null, List.of(totals));
+        var definitions = new Definitions(original, ValidationTaskStore.Phase.CLOSED);
+        var prior = definitions.value;
+        var spec = prior.comparison();
+        var revised = new ValidationTaskSpec("flow", spec.dependencyHashes(), 2,
+                spec.comparisonRulesVersion(), spec.mappings());
+        definitions.value = new ValidationTaskStore.Snapshot(prior.task(), 2, UUID.randomUUID(), revised,
+                prior.settings(), 1, GENERATION, false, prior.full(), prior.incremental());
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out", List.of(), END);
+        var result = ViewHealth.read(target, definitions, reports, null);
+        assertThat(result.state()).isEqualTo("DEFINITION_CHANGED");
+        assertThat(result.history()).singleElement().satisfies(row -> {
+            assertThat(row.aggregates()).isEqualTo(new ViewHealth.Aggregates("10", "10", "10", "0", "0", "0", "0", "0", "0", "0"));
+            assertThat(row.revision()).isEqualTo("1");
+            assertThat(row.scope()).isEqualTo("OBSERVATIONS");
+            assertThat(row.reference()).isEqualTo(ID);
+        });
+    }
+
     @Test void currentWindowExpiresWithoutDiscardingOriginalEvidence() {
         var reports = new Reports();
         reports.row = reportWithProof(0, null, null);
