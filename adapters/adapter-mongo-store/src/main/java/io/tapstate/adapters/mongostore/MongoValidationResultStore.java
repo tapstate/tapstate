@@ -771,11 +771,21 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                 throw unreadable("aggregate-format");
             var mapping = mappings.get(index);
             if (!ValidationAggregate.supports(spec, mapping) || !seen.add(mapping.mappingId())) throw unreadable("aggregate-scope");
-            result.add(new ValidationAggregate(mapping.mappingId(), mapping.outputId(), number(d, "expected"), number(d, "present"),
-                    number(d, "matched"), number(d, "extra"), number(d, "duplicates"), number(d, "mismatched"),
-                    number(d, "sourceProblems"), number(d, "uncompared"), number(d, "unsettled")));
+            result.add(decodeAggregate(d, mapping));
         }
         return List.copyOf(result);
+    }
+
+    private static ValidationAggregate decodeAggregate(Document d, ValidationTaskSpec.Mapping mapping) {
+        try {
+            return new ValidationAggregate(mapping.mappingId(), mapping.outputId(), number(d, "expected"), number(d, "present"),
+                    number(d, "matched"), number(d, "extra"), number(d, "duplicates"), number(d, "mismatched"),
+                    number(d, "sourceProblems"), number(d, "uncompared"), number(d, "unsettled"));
+        } catch (TapstateException failure) {
+            if (failure.code() != ValidationError.INVALID_CONTRACT) throw failure;
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", "validation", ERROR_FIELD, "aggregate-counts"), failure);
+        }
     }
 
     @Override public Publication publishTableFailure(TableFailureWrite write) {

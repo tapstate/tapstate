@@ -1,5 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.validation.*;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
@@ -318,7 +319,36 @@ class MongoValidationReportsIT {
                         .hasMessageContaining(IoError.DOCUMENT_UNREADABLE.code());
                 assertThat(collection.find(id).first()).isEqualTo(damaged);
             }
+            collection.replaceOne(id, original);
+            assertThat(access.results().publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+            var saved = collection.find(id).first();
+            // Same BSON width, but a present count greater than the expected count is impossible.
+            collection.updateOne(id, new Document("$set", new Document("aggregateSummaries.0.present", 2L)));
+            var corrupted = collection.find(id).first();
+            var root = new ValidationResultStore.RootWrite(run.run().report(),
+                    rowCheck(run.run().identity(), 8, 1, Map.of("amount", 2L)));
+            var failure = new ValidationResultStore.TableFailureWrite(run.run().report(), run.run().snapshot(),
+                    new ValidationTableFailure("mapping", ValidationTableFailure.Side.SOURCE,
+                            ValidationError.READ_FAILED.code(), "Read failed"));
+            var results = access.results();
+            assertCorruptAggregate(() -> results.publishAggregate(write));
+            assertCorruptAggregate(() -> results.publish(root));
+            assertCorruptAggregate(() -> results.publishTableFailure(failure));
+            assertThat(collection.find(id).first()).isEqualTo(corrupted);
+            collection.replaceOne(id, saved);
+            assertThat(results.publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
         }
+    }
+
+    private static void assertCorruptAggregate(org.assertj.core.api.ThrowableAssert.ThrowingCallable publish) {
+        assertThatExceptionOfType(TapstateException.class).isThrownBy(publish).satisfies(error -> {
+            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+            assertThat(error.args()).containsEntry("field", "aggregate-counts");
+            assertThat(error.getCause()).isInstanceOfSatisfying(TapstateException.class, cause -> {
+                assertThat(cause.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                assertThat(cause.args()).containsEntry("field", "aggregate.counts");
+            });
+        });
     }
 
     @Test void completedAggregatesStayHiddenWhenTheReportHasNoFinishedWindow() {
