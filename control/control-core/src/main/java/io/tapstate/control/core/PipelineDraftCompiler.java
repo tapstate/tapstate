@@ -1628,7 +1628,7 @@ public final class PipelineDraftCompiler {
         if (refs.isEmpty()) throw new IllegalArgumentException("node requires an input: " + nodeId);
         validateOutputAssemblySelections(nodeId, graph, steps, new HashSet<>());
         var active = modelBindings(graph, outputs.keySet(), steps);
-        var rename = NODE_TYPE_TARGET.equals(selected.type())
+        var rename = NODE_TYPE_TARGET.equals(selected.type()) && modelJoinsResolvable(steps)
                 ? graphTargetNames(selected, graph, steps).rename() : null;
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),
                 List.copyOf(steps.values()), null, null, null, Map.of());
@@ -1637,13 +1637,27 @@ public final class PipelineDraftCompiler {
                 qualifiedModelTables(graph, steps), modelQualificationSources(graph, steps));
     }
 
+    private static FromRef modelJoinFact(FromClause.Aliases aliases, String sql) {
+        try {
+            return aliases.aliases().get(SqlFrontEnd.factSource(sql).name());
+        } catch (io.tapstate.core.sql.SqlFrontEndException invalid) {
+            // The model resolver retains the registered SQL diagnostic and parser cause.
+            return null;
+        }
+    }
+
+    private static boolean modelJoinsResolvable(Map<String, Step.Inline> steps) {
+        return steps.values().stream().noneMatch(step -> step.body() instanceof TransformBody.Join join
+                && step.from() instanceof FromClause.Aliases aliases && modelJoinFact(aliases, join.sql()) == null);
+    }
+
     private static Map<String, List<ModelQualificationSource>> modelQualificationSources(GraphInputs graph,
             Map<String, Step.Inline> steps) {
         var result = new LinkedHashMap<String, List<ModelQualificationSource>>();
         for (var step : steps.values()) {
             if (!(step.body() instanceof TransformBody.Join join)
                     || !(step.from() instanceof FromClause.Aliases aliases)) continue;
-            var fact = aliases.aliases().get(graphJoinFactAlias(step.id(), join.sql()));
+            var fact = modelJoinFact(aliases, join.sql());
             if (!(fact instanceof FromRef.Literal literal)) continue;
             for (var entry : graph.bindings().entrySet()) {
                 var selected = sourceSelectionForRef(graph.nodes().get(entry.getKey()), entry.getValue(), fact,
@@ -1660,7 +1674,7 @@ public final class PipelineDraftCompiler {
         for (var step : steps.values()) {
             if (!(step.body() instanceof TransformBody.Join join)
                     || !(step.from() instanceof FromClause.Aliases aliases)) continue;
-            var fact = aliases.aliases().get(graphJoinFactAlias(step.id(), join.sql()));
+            var fact = modelJoinFact(aliases, join.sql());
             if (!(fact instanceof FromRef.Literal literal)) continue;
             for (var entry : graph.bindings().entrySet()) {
                 var selected = sourceSelectionForRef(graph.nodes().get(entry.getKey()), entry.getValue(), fact, graph.nodes(), graph.bindings(), steps);
@@ -1872,6 +1886,54 @@ public final class PipelineDraftCompiler {
         return new GraphTargetNames(rename, detached);
     }
 
+    /** Narrow only draft-retained keys. Explicit unknown overrides must still reach writer validation. */
+    static PipelineResource resolveRetainedKeys(PipelineDraft draft, PipelineResource candidate,
+            PipelineResource previous, java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
+        if (draft == null || draft.mode() != PipelineDraft.Mode.DAG
+                || !(candidate.serve() instanceof ServeBlock.Inline serve)
+                || serve.sync() == null || serve.sync().size() != 1
+                || serve.sync().getFirst().matchFieldsByTable() == null
+                || candidate.transforms() == null || candidate.transforms().isEmpty()) return candidate;
+        var target = draft.graph().nodes().stream().filter(node -> NODE_TYPE_TARGET.equals(node.type()))
+                .findFirst().orElse(null);
+        if (target == null || !(target.metadata().get("retainedTableNames") instanceof List<?> retained)
+                || retained.isEmpty() || !target.config().containsKey("rename")) return candidate;
+        var steps = new LinkedHashMap<String, Step.Inline>();
+        for (var step : candidate.transforms()) if (step instanceof Step.Inline inline) steps.put(step.id(), inline);
+        if (steps.values().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return candidate;
+        var graph = graphInputs(draft, true, previous);
+        var outputs = graphOutputTables(target, graph, steps);
+        boolean resolved = false;
+        for (var alternate : List.copyOf(outputs)) {
+            if (!alternate.alternative()) continue;
+            String table = alternate.name().substring(alternate.binding().length() + 1);
+            var sources = graphFactSources(table, graph.nodes(), graph.inputs(), graph.bindings(), steps);
+            int matches = 0;
+            boolean unknown = false;
+            for (var source : sources) {
+                if (source.confirmed()) {
+                    matches++;
+                    continue;
+                }
+                var names = discovered.apply(source.source().id());
+                if (names.isEmpty()) unknown = true;
+                else if (names.get().contains(table)) matches++;
+            }
+            // Without conclusive evidence leave all candidates for normal match-field validation.
+            if (unknown && matches < 2) continue;
+            outputs.remove(matches > 1 ? new PublishedTable(alternate.binding(), table) : alternate);
+            resolved = true;
+        }
+        if (!resolved) return candidate;
+        var sync = serve.sync().getFirst();
+        var active = selectedOutputs(outputNames(outputs), graphTargetMappings(target).keySet(), retained);
+        var detached = detachedTargets(retained, active, sync.rename(), outputs, graphPhysicalTables(graph, steps));
+        var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), sync.rename(), target.config(), detached);
+        var narrowed = new ServeBlock.Inline(serve.id(), serve.from(), List.of(selected), serve.query(), serve.push());
+        return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(), candidate.transforms(),
+                candidate.view(), narrowed, candidate.settings(), candidate.experimental());
+    }
+
     private static Set<String> graphPhysicalTables(GraphInputs graph, Map<String, Step.Inline> steps) {
         Set<String> physical = new LinkedHashSet<>();
         for (var nodeId : graph.bindings().keySet()) {
@@ -1932,7 +1994,11 @@ public final class PipelineDraftCompiler {
         return Set.copyOf(detached);
     }
 
-    private record PublishedTable(String binding, String name) {}
+    private record PublishedTable(String binding, String name, boolean alternative) {
+        private PublishedTable(String binding, String name) {
+            this(binding, name, false);
+        }
+    }
 
     private static Set<String> outputNames(Set<PublishedTable> outputs) {
         Set<String> names = new LinkedHashSet<>();
@@ -1967,7 +2033,9 @@ public final class PipelineDraftCompiler {
         if (target.table() == null || target.table().isBlank()) {
             return null;
         }
-        Set<String> inputTables = outputNames(graphOutputTables(target, graph, steps));
+        var outputs = graphOutputTables(target, graph, steps);
+        Set<String> inputTables = outputNames(outputs.stream().filter(output -> !output.alternative())
+                .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new)));
         if (inputTables.size() != 1) {
             throw new IllegalArgumentException("target table requires exactly one upstream source table: " + target.id());
         }
@@ -1979,8 +2047,10 @@ public final class PipelineDraftCompiler {
         if (isRegexReference(inputTable)) {
             throw new IllegalArgumentException("target table cannot rename a regex-selected source table: " + target.id());
         }
-        return inputTable.equals(target.table()) ? null
-                : new RenameSpec(Map.of(inputTable, target.table()), null, null, null);
+        if (outputs.size() == 1 && inputTable.equals(target.table())) return null;
+        var mappings = new LinkedHashMap<String, String>();
+        outputs.forEach(output -> mappings.put(output.name(), target.table()));
+        return new RenameSpec(mappings, null, null, null);
     }
 
     private static Map<String, String> graphTargetMappings(PipelineDraft.Node target) {
@@ -2080,7 +2150,7 @@ public final class PipelineDraftCompiler {
                 SourceRef source = entry.getValue();
                 String binding = source.binding();
                 if (qualified && ref instanceof FromRef.Literal literal && !literal.ref().startsWith(binding + ".")) continue;
-                for (SourceTableSelection selection : sourceTableSelections(nodes.get(entry.getKey()))) {
+                for (SourceTableSelection selection : optionalSourceSelections(nodes.get(entry.getKey()))) {
                     Pattern selected = selection.regex()
                             ? selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables") : null;
                     if (ref instanceof FromRef.Literal literal) {
@@ -2218,7 +2288,7 @@ public final class PipelineDraftCompiler {
                             && literal.ref().equals(binding.binding() + "." + name)) {
                         var sources = graphFactSources(name, nodes, inputs, bindings, steps);
                         if (sources.stream().filter(ModelQualificationSource::confirmed).count() > 1) name = literal.ref();
-                        else if (sources.size() > 1) tables.add(new PublishedTable(binding.binding(), literal.ref()));
+                        else if (sources.size() > 1) tables.add(new PublishedTable(binding.binding(), literal.ref(), true));
                     }
                     tables.add(new PublishedTable(binding.binding(), name));
                     return;

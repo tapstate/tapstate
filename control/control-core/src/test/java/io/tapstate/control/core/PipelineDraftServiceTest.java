@@ -399,6 +399,30 @@ class PipelineDraftServiceTest {
     }
 
     @Test
+    void legacySingleJoinTargetSurvivesSavedCandidatePreviewAndPublication() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("left-node", "source", "left", "/ord.*/", Map.of(), Map.of()),
+                new PipelineDraft.Node("right-node", "source", "right", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from", Map.of("o", "right.orders", "c", "right.customers"),
+                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("output", "target", "warehouse", "legacy_summary", Map.of(), Map.of()),
+                new PipelineDraft.Node("separate", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("l-v", "left-node", "separate"), new PipelineDraft.Edge("r-j", "right-node", "joined"),
+                        new PipelineDraft.Edge("j-o", "joined", "output")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("orders", 1, 3, PipelineDraft.Mode.DAG, "Orders", "", graph, null,
+                null, null, null, NOW, NOW, "alice");
+        store.seed(draft);
+        for (var preview : List.of(service.preview("orders", 3), service.previewCandidate("orders", draft))) {
+            var rename = ((io.tapstate.core.model.ServeBlock.Inline) preview.serve()).sync().getFirst().rename();
+            assertThat(rename.map()).containsExactlyInAnyOrderEntriesOf(Map.of("orders", "legacy_summary", "right.orders", "legacy_summary"));
+        }
+        service.publish("orders", 3, null, "alice");
+        var published = (PipelineResource) store.lastPublication.artifact();
+        assertThat(((io.tapstate.core.model.ServeBlock.Inline) published.serve()).sync().getFirst().rename().map())
+                .containsExactlyInAnyOrderEntriesOf(Map.of("orders", "legacy_summary", "right.orders", "legacy_summary"));
+    }
+
+    @Test
     void blankTargetDiagnosticRetainsOnlyTheSafeExpectationAndCodedCause() {
         var code = io.tapstate.core.dsl.DslError.ILLEGAL_VALUE;
         var cause = new TapstateException(code, Map.of("path", "serve.sync[0].rename",

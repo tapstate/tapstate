@@ -327,7 +327,7 @@ public final class PipelineDraftService {
                     PipelineDraftError.REVISION_CONFLICT, java.util.Map.of("id", pipelineId), null);
         }
         PipelineResource candidate = compile(pipelineId, draft, requireMatchingExistingPipeline(draft));
-        return validateAndPrepare(pipelineId, candidate);
+        return validateAndPrepare(draft, candidate);
     }
 
     public record ConfigurationCheck(Map<String, String> dependencyVersions, List<ConfigurationFinding> findings,
@@ -420,7 +420,7 @@ public final class PipelineDraftService {
     private PipelineResource previewTransient(PipelineDraft transientDraft) {
         PipelineResource existing = requireMatchingExistingPipeline(transientDraft);
         var preview = compilePreview(transientDraft, existing);
-        var prepared = validateAndPrepare(transientDraft.pipelineId(), preview.validationCopy());
+        var prepared = validateAndPrepare(transientDraft, preview.validationCopy());
         return preview.partial() == null ? prepared : preview.partial();
     }
 
@@ -543,7 +543,7 @@ public final class PipelineDraftService {
                         Map.of("id", pipelineId, REASON, "target match-field verification unavailable"), null);
             }
             ApplyService.DraftPublicationPlan planned = validation == null ? null
-                    : validation.captureDraftPublication(updatedBy, candidate);
+                    : validation.captureDraftPublication(updatedBy, candidate, draft);
             return new PreparedPublication(candidate, planned);
         } catch (TapstateException refusal) {
             if (attempt != null) attempt.failed(refusal.code(), FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);
@@ -639,14 +639,14 @@ public final class PipelineDraftService {
         return existing.resource();
     }
 
-    private PipelineResource validateAndPrepare(String pipelineId, PipelineResource candidate) {
+    private PipelineResource validateAndPrepare(PipelineDraft draft, PipelineResource candidate) {
         if (validation == null) {
             return candidate;
         }
         try {
-            return (PipelineResource) validation.prepareTyped(candidate);
+            return validation.prepareDraft(candidate, draft);
         } catch (TapstateException error) {
-            throw invalidDefinition(pipelineId, error);
+            throw invalidDefinition(draft.pipelineId(), error);
         }
     }
 

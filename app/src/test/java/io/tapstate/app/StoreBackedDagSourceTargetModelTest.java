@@ -63,6 +63,79 @@ import org.junit.jupiter.api.Test;
  * source whose model has not been discovered, whether it writes a view or a sync.
  */
 class StoreBackedDagSourceTargetModelTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"orders", "order_history"})
+    void publishResolvesRetainedJoinKeysFromTheSameDiscoveryAsTheWriter(String sibling) {
+        var store = new InMemoryStorePort();
+        var right = new SourceResource("right", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.literal("orders"), TableRef.literal("customers")), null, null);
+        var left = new SourceResource("left", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.regex("ord.*")), null, null);
+        store.artifacts().save(new SourceResource("mongo", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+        store.artifacts().save(new SourceResource(ViewTargetResolver.STATE_STORE_SOURCE_ID, null, "mongodb",
+                Map.of("uri", "u"), null, null, null, null));
+        var fields = List.of(new SourceField("id", "INT", TapstateType.INT64, null));
+        for (var source : List.of(right, left)) {
+            store.artifacts().save(source);
+            var tables = source == right ? List.of("orders", "customers") : List.of(sibling);
+            store.schemas().save(new DiscoveredSourceModel(source.id(), "mysql", 1L, new SourceModel(tables.stream()
+                    .map(name -> new SourceTable(name, fields, List.of("id"), List.of())).toList())));
+            var chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+            if (store.meta().read(chain).isEmpty()) store.meta().create(chain, null);
+            store.meta().openEpoch(chain);
+        }
+        var active = sibling.equals("orders") ? "summary" : "orders";
+        var overrides = Map.of("summary", List.of("id"), "orders", List.of("id"));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("left-node", "source", "left", "/ord.*/", Map.of(), Map.of()),
+                new PipelineDraft.Node("right-node", "source", "right", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from", Map.of("o", "right.orders", "c", "right.customers"),
+                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "summary",
+                        Map.of("rename", Map.of("replace", Map.of("from", "right.orders", "to", "summary")),
+                                "matchFieldsByTable", overrides),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "orders"),
+                                Map.of("sourceTable", "right.orders", "targetTable", "summary")))),
+                new PipelineDraft.Node("separate", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("l-v", "left-node", "separate"), new PipelineDraft.Edge("r-j", "right-node", "joined"),
+                        new PipelineDraft.Edge("j-t", "joined", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+        var drafts = org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class);
+        org.mockito.Mockito.when(drafts.get("flow")).thenReturn(java.util.Optional.of(draft));
+        org.mockito.Mockito.when(drafts.publishWithGeneration(org.mockito.Mockito.any())).thenAnswer(call -> {
+            PipelineDraft.Publication publication = call.getArgument(0);
+            store.artifacts().save(publication.artifact());
+            return new io.tapstate.spi.store.PipelineDraftStore.Published(
+                    io.tapstate.spi.store.PipelineDraftMutation.PUBLISHED, 0L);
+        });
+        var audit = new io.tapstate.control.core.AuditGate(record -> {}, java.time.Clock.systemUTC());
+        var apply = new io.tapstate.control.core.ApplyService(io.tapstate.core.catalog.TapstateCatalog::load,
+                store.artifacts(), audit, store.schemas(), io.tapstate.control.core.PlanAdvisories.none(),
+                new StoreBackedDerivedSchemas(store, audit));
+        var service = new io.tapstate.control.core.PipelineDraftService(drafts, audit, apply);
+        var preview = service.preview("flow", 1);
+        var proposed = service.previewCandidate("flow", draft);
+        var published = service.publish("flow", 1, null, "author").artifact();
+        for (var pipeline : List.of(preview, proposed, published)) {
+            var sync = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst();
+            assertThat(sync.matchFieldsByTable()).isEqualTo(Map.of(active, List.of("id")));
+        }
+        assertThat(draft.graph().nodes().get(3).config())
+                .containsEntry("matchFieldsByTable", overrides);
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        assertThat(dag.writeTargets(published)).anySatisfy(written -> assertThat(written.table()).isEqualTo(active));
+        var view = (ViewBlock.Inline) published.view();
+        var bindable = new ViewBlock.Inline(view.id(), FromRef.literal("left"), view.primaryKey(), view.storage(), view.execution());
+        store.artifacts().save(new PipelineResource(published.id(), published.metadata(), published.sources(),
+                published.transforms(), bindable, published.serve(), published.settings(), published.experimental()));
+        dag.dagFor("flow");
+        assertThat(bound.get("joined").name()).isEqualTo(active);
+        assertThat(bound.get("joined").fields()).filteredOn(TargetField::primaryKey)
+                .extracting(TargetField::name).containsExactly("id");
+    }
+
     @Test
     void regexSiblingDiscoveryDecidesJoinQualificationBeforeAnyWriterBinds() {
         for (String discoveredLeft : List.of("order_history", "orders")) {
@@ -2385,6 +2458,34 @@ class StoreBackedDagSourceTargetModelTest {
         dag.validateStart("p");
         dag.dagFor("p");
         assertThat(bound.get("shaped").name()).isEqualTo("live_orders");
+    }
+
+    @Test
+    void aWholeBindingViewReservesItsDottedTableWhenTheOtherSourceIsWritten() {
+        var store = discoveredCopy(List.of("orders"), stripOld());
+        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "other"),
+                SourceMode.CDC, List.of(TableRef.literal("orders_src.orders")), null, null));
+        store.artifacts().save(new SourceResource(ViewTargetResolver.STATE_STORE_SOURCE_ID, null, "mongodb",
+                Map.of("uri", "u"), null, null, null, null));
+        store.schemas().save(discovered("other", "mysql", new SourceTable("orders_src.orders",
+                List.of(new SourceField("id", "INT", TapstateType.INT64)), List.of("id"), List.of())));
+        OpenRingGenerations.forSources(store, "other");
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [orders_src, other]
+                view: {id: separate, from: other, primary_key: id}
+                serve:
+                  from: orders_src.orders
+                  sync: [{id: sink, source: orders_dest, rename: {map: {orders_src.orders: archive}, prefix: live_}}]
+                """);
+        store.artifacts().save(pipeline);
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        assertThat(dag.writeTargets(pipeline)).anySatisfy(written -> assertThat(written.table()).isEqualTo("live_orders"));
+        dag.dagFor("p");
+        assertThat(bound.get("orders").name()).isEqualTo("live_orders");
     }
 
     @Test

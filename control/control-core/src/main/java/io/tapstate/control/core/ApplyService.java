@@ -42,6 +42,7 @@ import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceIndex;
@@ -986,13 +987,33 @@ public final class ApplyService {
         return resources;
     }
 
+    PipelineResource prepareDraft(PipelineResource pipeline, PipelineDraft draft) {
+        var reads = capturePublicationReads(pipeline);
+        var selected = resolveRetainedKeys(pipeline, draft, reads);
+        return (PipelineResource) planResourcesAndWorkspace(List.of(selected), Map.of(), ValidationScope.ONLINE_SOURCE,
+                reads).plan().artifacts().getFirst().resource();
+    }
+
+    private PipelineResource resolveRetainedKeys(PipelineResource pipeline, PipelineDraft draft, PublicationReads reads) {
+        var names = new LinkedHashMap<String, Optional<Set<String>>>();
+        return PipelineDraftCompiler.resolveRetainedKeys(draft, pipeline,
+                reads.previous() instanceof PipelineResource previous ? previous : null,
+                id -> names.computeIfAbsent(id, key -> {
+                    for (var resource : reads.inventory().resources()) {
+                        if (!(resource instanceof SourceResource source) || !source.id().equals(key)) continue;
+                        return reads.models().computeIfAbsent(key, schemas::get)
+                                .filter(model -> model.connectorId().equals(source.connector()))
+                                .map(model -> SourceTableScope.select(source, model.model().tables()).stream()
+                                        .map(SourceTable::name).collect(java.util.stream.Collectors.toSet()));
+                    }
+                    return Optional.empty();
+                }));
+    }
+
     /** Validates and materializes one typed resource against the stored workspace without writing it. */
     public Resource prepareTyped(Resource resource) {
         Objects.requireNonNull(resource, "resource");
-        if (resource instanceof PipelineResource pipeline) {
-            return planResourcesAndWorkspace(List.of(pipeline), Map.of(), ValidationScope.ONLINE_SOURCE,
-                    capturePublicationReads(pipeline)).plan().artifacts().getFirst().resource();
-        }
+        if (resource instanceof PipelineResource pipeline) return prepareDraft(pipeline, null);
         return planResources(List.of(resource), Map.of(), ValidationScope.ONLINE_SOURCE)
                 .artifacts().getFirst().resource();
     }
@@ -1017,9 +1038,15 @@ public final class ApplyService {
     record DraftPublicationPlan(ApplyPlan plan, SchemaDerivation.PublishedInputs inputs) {}
 
     DraftPublicationPlan captureDraftPublication(String principal, Resource resource) {
+        return captureDraftPublication(principal, resource, null);
+    }
+
+    DraftPublicationPlan captureDraftPublication(String principal, Resource resource, PipelineDraft draft) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(resource, "resource");
         var reads = capturePublicationReads(resource);
+        if (draft != null && resource instanceof PipelineResource pipeline)
+            resource = resolveRetainedKeys(pipeline, draft, reads);
         var previous = Optional.ofNullable(reads.previous());
         var planned = planResourcesAndWorkspace(List.of(resource), Map.of(), ValidationScope.ONLINE_SOURCE, reads);
         var plan = planned.plan();

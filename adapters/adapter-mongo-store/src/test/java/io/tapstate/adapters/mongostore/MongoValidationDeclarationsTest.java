@@ -28,6 +28,31 @@ import org.junit.jupiter.api.Test;
 
 class MongoValidationDeclarationsTest {
     @Test
+    void collectorPinsSiblingWholeBindingDottedPhysicalNames() {
+        var parser = new DslParser();
+        var resources = new LinkedHashMap<String, Resource>();
+        for (String id : List.of("src", "other", "target")) resources.put(id, parser.parse(
+                "version: tapstate/v1\nkind: source\nid: " + id + "\nconnector: fixture\ntables: [" + (id.equals("other") ? "src.orders" : "orders") + "]\n"));
+        resources.put("flow", parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: [src, other]
+                view: {id: sibling, from: other, primary_key: id}
+                serve: {from: src.orders, sync: [{id: out, source: target,
+                  rename: {map: {src.orders: archive}, prefix: live_}}]}
+                """));
+        var collected = collect(resources);
+        assertThat(collected.dependencyHashes()).containsOnlyKeys("flow", "src", "other", "target");
+        var snapshot = new LinkedHashMap<String, Resource>();
+        collected.canonicalResources().forEach((id, body) -> snapshot.put(id, parser.parse(body)));
+        var output = ValidationDeclarations.inspect((PipelineResource) snapshot.get("flow"), snapshot,
+                new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC, "out"), ValidationDeclarations.Limits.defaults());
+        assertThat(output.destination(output.routes().getFirst(), "orders")).isEqualTo("live_orders");
+        assertThat(output.upstreamSourceIds()).containsExactly("src");
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void collectorRetainsTheSourceDeclarationThatQualifiesAJoinThroughAnotherView() {
         var parser = new DslParser();
@@ -45,6 +70,19 @@ class MongoValidationDeclarationsTest {
                 serve: {from: joined, sync: [{id: out, source: target,
                   rename: {replace: {from: right.orders, to: summary}}}]}
                 """));
+        var collected = collect(resources);
+        assertThat(collected.dependencyHashes()).containsOnlyKeys("flow", "right", "left", "target");
+        assertThat(collected.canonicalResources()).containsOnlyKeys("flow", "right", "left", "target");
+        var snapshot = new LinkedHashMap<String, Resource>();
+        collected.canonicalResources().forEach((id, body) -> snapshot.put(id, parser.parse(body)));
+        var pipeline = (PipelineResource) snapshot.get("flow");
+        var inspection = ValidationDeclarations.inspect(pipeline, snapshot,
+                new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC, "out"), ValidationDeclarations.Limits.defaults());
+        assertThat(inspection.qualifiedJoinInput(FromRef.literal("right.orders"))).isTrue();
+
+    }
+    @SuppressWarnings("unchecked")
+    private static ValidationTaskStore.DeclarationInputs collect(Map<String, Resource> resources) {
         MongoCollection<Document> collection = mock(MongoCollection.class);
         when(collection.withReadConcern(any())).thenReturn(collection);
         when(collection.withWriteConcern(any())).thenReturn(collection);
@@ -75,14 +113,8 @@ class MongoValidationDeclarationsTest {
         }).when(artifacts).validationInputsInTransaction(eq(session), anyMap());
         var collected = artifacts.validationDeclarationsInTransaction(session,
                 new ValidationTaskStore.Selection("flow", List.of("out")), 7, UUID.randomUUID());
-        assertThat(collected.dependencyHashes()).containsOnlyKeys("flow", "right", "left", "target");
-        assertThat(collected.canonicalResources()).containsOnlyKeys("flow", "right", "left", "target");
-        var snapshot = new LinkedHashMap<String, Resource>();
-        collected.canonicalResources().forEach((id, body) -> snapshot.put(id, parser.parse(body)));
-        var pipeline = (PipelineResource) snapshot.get("flow");
-        var inspection = ValidationDeclarations.inspect(pipeline, snapshot,
-                new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC, "out"), ValidationDeclarations.Limits.defaults());
-        assertThat(inspection.qualifiedJoinInput(FromRef.literal("right.orders"))).isTrue();
-        verify(artifacts).versionsInTransaction(session, List.of("left"));
+        for (String sibling : List.of("left", "other")) if (resources.containsKey(sibling))
+            verify(artifacts).versionsInTransaction(session, List.of(sibling));
+        return collected;
     }
 }

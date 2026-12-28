@@ -18,6 +18,48 @@ class ValidationDeclarationsTest {
     private static final ValidationDeclarations.Limits LIMITS = ValidationDeclarations.Limits.defaults();
 
     @Test
+    void wholeBindingSiblingReservesDottedPhysicalNames() {
+        var resources = definitions();
+        resources.put("other", parse("kind: source\nid: other\nconnector: mysql\ntables: [src.orders]\n"));
+        var pipeline = (PipelineResource) parse("""
+                kind: pipeline
+                id: pipeline
+                source: [src, other]
+                view: {id: sibling, from: other, primary_key: id}
+                serve: {from: src.orders, sync: [{id: selected, source: target,
+                  rename: {map: {src.orders: archive}, prefix: live_}}]}
+                """);
+        var output = inspect(pipeline, resources, ValidationDeclarations.OutputKind.SYNC, "selected");
+        assertThat(output.destination(output.routes().getFirst(), "orders")).isEqualTo("live_orders");
+        assertThat(output.requiredResourceIds()).contains("other");
+        assertThat(output.upstreamSourceIds()).containsExactly("src");
+    }
+
+    @Test
+    void siblingSelectorTraversalHasReferenceAndMetadataBudgets() {
+        var resources = definitions();
+        var tables = java.util.stream.IntStream.range(0, 100).mapToObj(i -> "table_" + i + "x".repeat(200)).toList();
+        resources.put("left", parse("kind: source\nid: left\nconnector: mysql\ntables: [" + String.join(",", tables) + "]\n"));
+        var pipeline = (PipelineResource) parse("""
+                kind: pipeline
+                id: pipeline
+                source: [src, {id: left, as: first}, {id: left, as: second}]
+                transforms: [{id: joined, type: join, from: {o: src.orders, c: src.orders}, engine: builtin,
+                  sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}]
+                view: {id: sibling, from: first, primary_key: id}
+                serve: {from: joined, sync: [{id: selected, source: target}]}
+                """);
+        assertThatThrownBy(() -> ValidationDeclarations.inspect(pipeline, resources,
+                new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC, "selected"),
+                new ValidationDeclarations.Limits(1024, 40, 1024, 128, LIMITS.metadataBytes())))
+                .isInstanceOf(TapstateException.class).hasMessageContaining("validation.declarations.references");
+        assertThatThrownBy(() -> ValidationDeclarations.inspect(pipeline, resources,
+                new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC, "selected"),
+                new ValidationDeclarations.Limits(1024, 16384, 1024, 128, 12000)))
+                .isInstanceOf(TapstateException.class).hasMessageContaining("validation.declarations.bytes");
+    }
+
+    @Test
     void joinQualificationPinsWholeBindingDeclarationsOutsideTheSelectedOutput() {
         var resources = definitions();
         resources.put("right", source("right"));

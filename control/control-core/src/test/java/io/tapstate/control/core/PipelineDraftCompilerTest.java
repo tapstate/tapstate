@@ -1528,6 +1528,28 @@ class PipelineDraftCompilerTest {
                 .isEqualTo(fields);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"orders", "legacy_summary"})
+    void legacySingleJoinTargetDoesNotCountPossibleNamesAsMultipleOutputs(String targetName) {
+        var template = qualificationDraft("/ord.*/", "/left[.]ord.*/", Map.of());
+        var nodes = template.graph().nodes().stream().map(node -> node.id().equals("target")
+                ? new PipelineDraft.Node("target", "target", "mongo", targetName, Map.of(), Map.of()) : node).toList();
+        var draft = dagDraft(new PipelineDraft.Graph(nodes, template.graph().edges(), template.graph().viewport()));
+        var branch = compiler.compileGraphModelBranch(draft, "target");
+        assertThat(branch.rename().map()).containsExactlyInAnyOrderEntriesOf(Map.of("orders", targetName, "right.orders", targetName));
+        var sync = ((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst();
+        assertThat(sync.rename()).isEqualTo(branch.rename());
+        var parser = new DslParser();
+        var resources = new java.util.ArrayList<io.tapstate.core.model.Resource>();
+        for (String id : List.of("left", "right", "mongo")) {
+            resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
+                    + "\nconnector: mysql\nmode: cdc\ntables: "
+                    + (id.equals("left") ? "['/ord.*/']" : id.equals("right") ? "[orders, customers]" : "[legacy_summary]") + "\n"));
+        }
+        resources.add(parser.parse(new CanonicalWriter().write(compiler.compile(draft))));
+        io.tapstate.core.dsl.Workspace.of(resources);
+    }
+
     private static PipelineDraft qualificationDraft(String leftTable, Object from, Map<String, List<String>> fields) {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("left-node", "source", "left", leftTable, Map.of(), Map.of()),
