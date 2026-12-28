@@ -1854,16 +1854,22 @@ class StoreBackedDagSourceTargetModelTest {
     void generatedSiblingCannotAuthorizeExplicitSharing() {
         checkRetainedDottedLiteral(Map.of(), true);
         checkRetainedDottedLiteral(Map.of("live_orders", List.of("id")), true);
+        checkRetainedDottedLiteral(Map.of(), true, "live_orders");
+        checkRetainedDottedLiteral(Map.of("live_orders", List.of("id")), true, "live_orders");
     }
 
     private static void checkRetainedDottedLiteral(Map<String, List<String>> keys, boolean collide) {
+        checkRetainedDottedLiteral(keys, collide, "special");
+    }
+
+    private static void checkRetainedDottedLiteral(Map<String, List<String>> keys, boolean collide, String destination) {
         String dotted = "orders_src.orders";
         var source = new PipelineDraft.Node("source", "source", "orders_src", "/.*orders/",
                 Map.of("tables", List.of("/.*orders/")), Map.of("sourceSrs", true));
         var config = new LinkedHashMap<String, Object>();
         config.put("writeMode", "upsert");
         config.put("rename", Map.of("prefix", "live_"));
-        var literal = Map.of("sourceTable", dotted, "targetTable", "special");
+        var literal = Map.of("sourceTable", dotted, "targetTable", destination);
         config.put("tableMappings", collide ? List.of(literal,
                 Map.of("sourceTable", "other_orders", "targetTable", "live_orders")) : List.of(literal));
         if (!keys.isEmpty()) config.put("matchFieldsByTable", keys);
@@ -1906,6 +1912,15 @@ class StoreBackedDagSourceTargetModelTest {
 
     @Test
     void explicitSharedMappingCanCoverTheSameTableInTwoSources() {
+        checkTwoSources(false);
+    }
+
+    @Test
+    void affixesAloneCannotMergeTwoSourcesOfTheSameTable() {
+        checkTwoSources(true);
+    }
+
+    private static void checkTwoSources(boolean affixOnly) {
         for (boolean keyed : List.of(false, true)) {
             for (var ids : List.of(List.of("left", "right"), List.of("right", "left"))) {
                 var store = new InMemoryStorePort();
@@ -1918,13 +1933,18 @@ class StoreBackedDagSourceTargetModelTest {
                 store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "u"),
                         null, null, null, null));
                 var sync = new SyncElement("sync_1", "dest", null,
-                        new RenameSpec(Map.of("orders", "combined"), null, null, null), null, null, null,
+                        affixOnly ? new RenameSpec(null, null, "live_", null)
+                                : new RenameSpec(Map.of("orders", "combined"), null, null, null), null, null, null,
                         keyed ? List.of("id") : null, null);
                 store.artifacts().save(new PipelineResource("p", null, ids.stream().<SourceRef>map(SourceRef::bare).toList(),
                         null, null, new ServeBlock.Inline(null, FromClause.list(
                                 FromRef.literal(ids.getFirst() + ".orders"), FromRef.literal(ids.getLast() + ".orders")),
                                 List.of(sync), null, null), null, null));
                 OpenRingGenerations.forSources(store, "left", "right");
+                if (affixOnly) {
+                    assertRefusedBeforeBinding(store, DslError.COMPOSITION);
+                    continue;
+                }
                 var bound = new LinkedHashMap<String, TargetTable>();
                 var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
                 dag.validateStart("p");
@@ -2143,8 +2163,10 @@ class StoreBackedDagSourceTargetModelTest {
                 assertThat(failure.args().get("path").toString()).startsWith("serve.sync").endsWith(".rename");
             });
             assertThat(bound).isEmpty();
-            for (var table : store.schemas().get("orders_src").orElseThrow().model().tables()) {
-                assertThat(store.derivedSchemas().latest("p", SourceSchemaCopy.nodeId("orders_src", table.name()))).isEmpty();
+            for (String id : pipeline.sourceIds()) {
+                for (var table : store.schemas().get(id).orElseThrow().model().tables()) {
+                    assertThat(store.derivedSchemas().latest("p", SourceSchemaCopy.nodeId(id, table.name()))).isEmpty();
+                }
             }
         }
     }

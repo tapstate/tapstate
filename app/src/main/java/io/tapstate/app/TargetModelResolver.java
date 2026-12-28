@@ -349,14 +349,9 @@ final class TargetModelResolver {
         return new TargetTable(name, target.fields(), target.indexes(), target.unwindIdentity());
     }
 
-    static boolean needsDestinationCheck(SyncElement sync) {
-        var rule = sync.rename();
-        return canCollapseNames(rule) || (rule != null && rule.map() != null && !rule.map().isEmpty());
-    }
-
     static boolean renamesTables(SyncElement sync) {
         var rule = sync.rename();
-        return rule != null && (needsDestinationCheck(sync)
+        return rule != null && (canCollapseNames(rule) || (rule.map() != null && !rule.map().isEmpty())
                 || (rule.prefix() != null && !rule.prefix().isEmpty())
                 || (rule.suffix() != null && !rule.suffix().isEmpty()));
     }
@@ -386,35 +381,13 @@ final class TargetModelResolver {
                 // Retain the first claim so a later rename cannot silently overlap either writer.
                 if (previous == null || (!previous.renames() && !renames)) continue;
                 if (previous.index() == index
-                        && (union || explicitSharedTable(pipeline, sink, model.name(), previous.source(), source))) continue;
+                        && (union || RenameRules.explicitSharedTable(pipeline, sink, model.name(), previous.source(), source))) continue;
                 throw new TapstateException(DslError.COMPOSITION,
                         Map.of("path", "serve.sync.rename",
                                 "detail", "Multiple streams would write target table '" + model.name()
                                         + "' on '" + sink.source() + "' without a shared Union"), null);
             }
         }
-    }
-
-    // Older published syncs can explicitly route several tables to a single keyed or keyless writer.
-    // Never extend that exception to a newly introduced replacement rule or a generated destination.
-    private static boolean explicitSharedTable(PipelineResource pipeline, SyncElement sync, String table,
-            String first, String next) {
-        var rule = sync.rename();
-        return rule != null && rule.replace() == null && rule.map() != null
-                && explicitDestination(pipeline, rule, first, table) && explicitDestination(pipeline, rule, next, table);
-    }
-
-    private static boolean explicitDestination(PipelineResource pipeline, RenameSpec rule, String source, String target) {
-        if (!target.equals(rule.map().get(source))) return false;
-        // A retained dotted literal can pin its sibling to its generated name to prevent alias
-        // fallback. That pin does not authorize a second writer, even after a YAML round trip.
-        var generated = new RenameSpec(null, rule.caseMode(), rule.prefix(), rule.suffix());
-        if (!target.equals(TableRename.apply(source, generated))) return true;
-        for (var ref : pipeline.sources()) {
-            if (rule.map().containsKey(ref.binding() + "." + source)
-                    || rule.map().containsKey(ref.id() + "." + source)) return false;
-        }
-        return true;
     }
 
     /**
@@ -471,7 +444,7 @@ final class TargetModelResolver {
         var resolved = syncTargets(targets, streams, sync, owners);
         if (resolved.size() < 2) return resolved;
         if (!RenameRules.servesUnion(pipeline)) {
-            if (needsDestinationCheck(sync)) {
+            if (renamesTables(sync)) {
                 checkDestinations(pipeline, List.of(sync), resolved.keySet(), targets, owners,
                         (sink, stream) -> resolved.get(stream));
             }

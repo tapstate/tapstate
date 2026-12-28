@@ -116,6 +116,8 @@ class PipelineDraftAuthoringRoundTripIT {
                     assertThat(response.body()).doesNotContain("private-", "ignored");
                     Map<Object, Object> error = new HashMap<>((Map<?, ?>) JsonReader.parse(response.body()));
                     assertThat(error).containsEntry("code", PipelineDraftError.INVALID.code())
+                            .containsEntry("message", "Pipeline draft '" + id
+                                    + "' cannot be compiled: invalid target rename: " + example.getValue().getValue() + ".")
                             .containsEntry("params", Map.of("id", id,
                                     "reason", "invalid target rename: " + example.getValue().getValue()));
                     assertThat(control.pipelineDraft(id)).contains(saved);

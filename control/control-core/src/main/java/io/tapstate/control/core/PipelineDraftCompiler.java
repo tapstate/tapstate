@@ -1808,7 +1808,9 @@ public final class PipelineDraftCompiler {
                 || !selectedOutputs(selectors, Set.of(sibling), null).contains(sibling)) return;
         var rules = PipelineRepresentation.graphRename(target.config().get("rename"), Map.of());
         String generated = TableRename.apply(sibling, rules);
-        if (!generated.equals(mappings.get(literal))) mappings.put(sibling, generated);
+        // Even equal spellings must not turn a generated destination into a
+        // qualified exception when the dotted table is absent at discovery.
+        mappings.put(sibling, generated);
     }
 
     /** A retained physical name can still be selected by a pattern after its literal row is removed. */

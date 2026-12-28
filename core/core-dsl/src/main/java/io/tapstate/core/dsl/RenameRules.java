@@ -5,6 +5,8 @@ import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.TransformResource;
+import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
@@ -30,7 +32,7 @@ import java.util.Set;
  * <ul>
  *   <li>every rename must yield a name — an explicit map entry may not be blank, and a case transform may
  *       not consume the whole source name;</li>
- *   <li>only explicit Union inputs in one sync may share a target name, and no two sync
+ *   <li>only Union inputs or fully explicit legacy mappings in one sync may share a target name, and no two sync
  *       elements may claim one target name on one connection.</li>
  * </ul>
  *
@@ -43,25 +45,16 @@ public final class RenameRules {
     }
 
     static void validate(Collection<Resource> batch) {
-        Map<String, SourceResource> sources = new LinkedHashMap<>();
-        Map<String, ServeResource> definitions = new LinkedHashMap<>();
-        for (Resource r : batch) {
-            if (r instanceof SourceResource s) {
-                sources.put(s.id(), s);
-            } else if (r instanceof ServeResource definition) {
-                definitions.put(definition.id(), definition);
-            }
-        }
-        for (Resource r : batch) {
-            if (r instanceof PipelineResource p) {
-                checkPipeline(p, sources, definitions);
-            }
+        Map<String, Resource> byId = new LinkedHashMap<>();
+        for (var resource : batch) byId.put(resource.id(), resource);
+        for (var resource : batch) {
+            if (resource instanceof PipelineResource pipeline) checkPipeline(pipeline, byId);
         }
     }
 
     /** Only a single explicitly selected Union can own a shared physical landing. */
     public static boolean servesUnion(PipelineResource pipeline) {
-        return selectedUnion(pipeline) != null;
+        return selectedUnion(pipeline, steps(pipeline, Map.of())) != null;
     }
 
     private static FromClause serveInputs(PipelineResource pipeline) {
@@ -72,19 +65,41 @@ public final class RenameRules {
         };
     }
 
-    private static Step selectedUnion(PipelineResource pipeline) {
-        FromClause from = serveInputs(pipeline);
-        if (!(from instanceof FromClause.Flow flow) || flow.refs().size() != 1
-                || !(flow.refs().getFirst() instanceof FromRef.Literal selected) || pipeline.transforms() == null) return null;
-        var steps = new LinkedHashMap<String, Step>();
-        pipeline.transforms().forEach(step -> steps.put(step.id(), step));
-        // Removing each visited step also stops a cyclic declaration.
-        var name = selected.ref();
-        while (steps.remove(name) instanceof Step.Inline step) {
+    private static Map<String, Step> steps(PipelineResource pipeline, Map<String, Resource> byId) {
+        var result = new LinkedHashMap<String, Step>();
+        if (pipeline.transforms() == null) return result;
+        for (Step step : pipeline.transforms()) {
+            if (step instanceof Step.Use use && byId.get(use.use()) instanceof TransformResource definition) {
+                step = Step.inline(use.id(), use.from(), definition.body(), use.execution(), null);
+            }
+            result.put(step.id(), step);
+        }
+        return result;
+    }
+
+    private static FromRef viewInput(PipelineResource pipeline, String name) {
+        return switch (pipeline.view()) {
+            case null -> null;
+            case ViewBlock.Inline view -> name.equals(view.id()) ? view.from() : null;
+            case ViewBlock.Use view -> name.equals(view.id()) ? view.from() : null;
+        };
+    }
+
+    private static Step selectedUnion(PipelineResource pipeline, Map<String, Step> steps) {
+        if (!(serveInputs(pipeline) instanceof FromClause.Flow flow) || flow.refs().size() != 1) return null;
+        FromRef ref = flow.refs().getFirst();
+        var visited = new LinkedHashSet<String>();
+        while (ref instanceof FromRef.Literal input && visited.add(input.ref())) {
+            var view = viewInput(pipeline, input.ref());
+            if (view != null) {
+                ref = view;
+                continue;
+            }
+            if (!(steps.get(input.ref()) instanceof Step.Inline step)) return null;
             if (step.body() instanceof TransformBody.Union) return step;
             if (!preservesTable(step) || !(step.from() instanceof FromClause.Flow inputs)
-                    || inputs.refs().size() != 1 || !(inputs.refs().getFirst() instanceof FromRef.Literal ref)) return null;
-            name = ref.ref();
+                    || inputs.refs().size() != 1) return null;
+            ref = inputs.refs().getFirst();
         }
         return null;
     }
@@ -118,100 +133,107 @@ public final class RenameRules {
         return published == null ? List.of() : List.of(published);
     }
 
-    private static Set<String> unionTables(PipelineResource pipeline, Set<String> tables) {
-        var union = selectedUnion(pipeline);
-        if (union == null || !(union.from() instanceof FromClause.Flow flow)) return Set.of();
-        var steps = new LinkedHashMap<String, Step>();
-        pipeline.transforms().forEach(step -> steps.put(step.id(), step));
-        var pending = new java.util.ArrayDeque<>(flow.refs());
-        var visited = new LinkedHashSet<String>();
-        var selected = new LinkedHashSet<String>();
-        while (!pending.isEmpty()) {
-            if (!(pending.removeFirst() instanceof FromRef.Literal literal) || !visited.add(literal.ref())) continue;
-            var name = literal.ref();
-            var step = steps.get(name);
-            if (step != null) {
-                pending.addAll(publishedInputs(step));
-            } else if (tables.contains(name)) {
-                selected.add(name);
-            } else {
-                for (var source : pipeline.sourceIds()) {
-                    if (name.startsWith(source + ".")) selected.add(name.substring(source.length() + 1));
-                }
-            }
-        }
-        return selected;
+    // Older published syncs can explicitly route several tables to a single keyed or keyless writer.
+    // Never extend that exception to a newly introduced replacement rule or a generated destination.
+    public static boolean explicitSharedTable(PipelineResource pipeline, SyncElement sync, String table,
+            String first, String next) {
+        var rule = sync.rename();
+        return rule != null && rule.replace() == null && rule.map() != null
+                && explicitDestination(pipeline, rule, first, table) && explicitDestination(pipeline, rule, next, table);
     }
 
-    private static void checkPipeline(PipelineResource pipeline, Map<String, SourceResource> sources,
-            Map<String, ServeResource> definitions) {
+    private static boolean explicitDestination(PipelineResource pipeline, RenameSpec rule, String source, String target) {
+        if (!target.equals(rule.map().get(source))) return false;
+        // A retained dotted literal can pin its sibling to its generated name to prevent alias
+        // fallback. That pin does not authorize a second writer, even after a YAML round trip.
+        var generated = new RenameSpec(null, rule.caseMode(), rule.prefix(), rule.suffix());
+        if (!target.equals(TableRename.apply(source, generated))) return true;
+        for (var ref : pipeline.sources()) {
+            if (rule.map().containsKey(ref.binding() + "." + source)
+                    || rule.map().containsKey(ref.id() + "." + source)) return false;
+        }
+        return true;
+    }
+
+    private static void checkPipeline(PipelineResource pipeline, Map<String, Resource> byId) {
         List<SyncElement> sync = switch (pipeline.serve()) {
             case null -> null;
             case ServeBlock.Inline inline -> inline.sync();
-            case ServeBlock.Use use -> definitions.containsKey(use.use()) ? definitions.get(use.use()).sync() : null;
+            case ServeBlock.Use use -> byId.get(use.use()) instanceof ServeResource definition ? definition.sync() : null;
         };
-        if (sync == null) return;
-        var declared = declaredTables(pipeline, sources);
-        var tables = selectedTables(pipeline, declared);
-        var union = unionTables(pipeline, tables.keySet());
-        // Target names already claimed on each target connection, and which sync element claimed them.
+        if (sync == null || sync.isEmpty()) return;
+        var steps = steps(pipeline, byId);
+        var declared = declaredTables(pipeline, byId);
+        var selected = selectedTables(pipeline, declared, steps);
+        boolean union = selectedUnion(pipeline, steps) != null;
+        var physical = new LinkedHashSet<String>();
+        declared.forEach(input -> physical.add(input.table()));
+        selected.forEach(input -> physical.add(input.table()));
+        // A Union also reserves its landing against other declared tables.
+        var tables = new LinkedHashSet<>(selected);
+        if (union) tables.addAll(declared);
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
-            var merged = new LinkedHashSet<String>();
-            for (var input : tables.entrySet()) {
-                String table = input.getKey();
-                String qualified = input.getValue() + "." + table;
-                var rule = element.rename();
-                String target = rule != null && rule.map() != null && !rule.map().containsKey(table)
-                        && !declared.containsKey(qualified) && !tables.containsKey(qualified)
-                        && rule.map().containsKey(qualified) ? rule.map().get(qualified) : TableRename.apply(table, rule);
-                if (union.contains(table) && !merged.add(target)) continue;
-                claim(target, table, element, i, claimed);
+            var first = new LinkedHashMap<String, String>();
+            for (var input : tables) {
+                String key = mappingKey(input, element.rename(), physical);
+                String target = TableRename.apply(key, element.rename());
+                String previous = first.putIfAbsent(target, key);
+                if (previous != null && (union ? selected.contains(input)
+                        : explicitSharedTable(pipeline, element, target, previous, key)
+                                || element.rename() == null && previous.equals(key))) continue;
+                claim(target, input.table(), element, i, claimed);
             }
         }
     }
 
-    /** Trace only the outputs reaching this serve. Keep known literals alongside dynamic inputs. */
-    private static Map<String, String> selectedTables(PipelineResource pipeline, Map<String, String> declared) {
+    private static String mappingKey(Upstream input, RenameSpec rule, Set<String> physical) {
+        String table = input.table();
+        if (rule == null || rule.map() == null || rule.map().containsKey(table) || input.source() == null) return table;
+        String qualified = input.source() + "." + table;
+        return !physical.contains(qualified) && rule.map().containsKey(qualified) ? qualified : table;
+    }
+
+    /** Trace only published outputs. A binding and its physical name together identify the stream. */
+    private static Set<Upstream> selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps) {
         if (!(serveInputs(pipeline) instanceof FromClause.Flow flow)) return declared;
-        var steps = new LinkedHashMap<String, Step>();
-        if (pipeline.transforms() != null) pipeline.transforms().forEach(step -> steps.put(step.id(), step));
-        var selected = new LinkedHashMap<String, String>();
-        // A Union also reserves its landing against other declared tables.
-        if (servesUnion(pipeline)) selected.putAll(declared);
+        var selected = new LinkedHashSet<Upstream>();
         var pending = new java.util.ArrayDeque<>(flow.refs());
         var visited = new LinkedHashSet<FromRef>();
+        var bindings = new LinkedHashSet<>(pipeline.sourceBindings());
         while (!pending.isEmpty()) {
             var ref = pending.removeFirst();
             if (!visited.add(ref)) continue;
             if (ref instanceof FromRef.Regex regex) {
                 selectMatching(regex.pattern(), declared, selected, steps.keySet(), pending);
-                continue;
-            }
-            String name = ((FromRef.Literal) ref).ref();
-            if (steps.containsKey(name)) {
-                pending.addAll(publishedInputs(steps.get(name)));
-                continue;
-            }
-            for (var source : pipeline.sources()) {
-                String binding = source.binding();
-                if (name.startsWith(binding + ".")) {
-                    selected.put(name.substring(binding.length() + 1), source.id());
-                } else if (name.equals(binding)) {
-                    declared.forEach((table, owner) -> {
-                        if (owner.equals(source.id())) selected.put(table, owner);
-                    });
-                } else if (source.id().equals(declared.get(name))) {
-                    selected.put(name, source.id());
-                }
+            } else {
+                String name = ((FromRef.Literal) ref).ref();
+                FromRef view = viewInput(pipeline, name);
+                var step = steps.get(name);
+                if (view != null) pending.add(view);
+                else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
+                    selected.add(new Upstream(null, name));
+                } else if (step != null) pending.addAll(publishedInputs(step));
+                else selectLiteral(name, bindings, declared, selected);
             }
         }
         return selected;
     }
 
-    private static void selectMatching(String expression, Map<String, String> declared, Map<String, String> selected,
+    private static void selectLiteral(String name, Set<String> bindings, Set<Upstream> declared, Set<Upstream> selected) {
+        int dot = name.indexOf('.');
+        if (dot > 0 && bindings.contains(name.substring(0, dot))) {
+            selected.add(new Upstream(name.substring(0, dot), name.substring(dot + 1)));
+        } else if (bindings.contains(name)) {
+            declared.stream().filter(input -> name.equals(input.source())).forEach(selected::add);
+        } else {
+            declared.stream().filter(input -> name.equals(input.table())).forEach(selected::add);
+        }
+    }
+
+    private static void selectMatching(String expression, Set<Upstream> declared, Set<Upstream> selected,
             Set<String> steps, Collection<FromRef> pending) {
         java.util.regex.Pattern pattern;
         try {
@@ -219,10 +241,10 @@ public final class RenameRules {
         } catch (java.util.regex.PatternSyntaxException invalid) {
             return; // Leave malformed selectors to the selector diagnostic.
         }
-        declared.forEach((name, owner) -> {
-            if (pattern.matcher(name).matches() || pattern.matcher(owner).matches()
-                    || pattern.matcher(owner + "." + name).matches()) selected.put(name, owner);
-        });
+        for (var input : declared) {
+            if (pattern.matcher(input.table()).matches() || pattern.matcher(input.source()).matches()
+                    || pattern.matcher(input.source() + "." + input.table()).matches()) selected.add(input);
+        }
         for (var step : steps) {
             if (pattern.matcher(step).matches()) pending.add(FromRef.literal(step));
         }
@@ -262,18 +284,14 @@ public final class RenameRules {
                 Map.of("value", value, "expected", "a non-blank target table name"));
     }
 
-    /** A physical name reached twice still denotes one table. Defer unknown names to discovery. */
-    private static Map<String, String> declaredTables(PipelineResource pipeline, Map<String, SourceResource> sources) {
-        var tables = new LinkedHashMap<String, String>();
-        for (String sourceId : pipeline.sourceIds()) {
-            SourceResource source = sources.get(sourceId);
-            if (source == null || source.tables() == null) continue;
-            for (TableRef ref : source.tables()) {
-                switch (ref) {
-                    case TableRef.Literal literal -> tables.putIfAbsent(literal.name(), sourceId);
-                    case TableRef.Spec spec -> tables.putIfAbsent(spec.name(), sourceId);
-                    case TableRef.Regex ignored -> { }
-                }
+    /** Resolve literal declarations per binding. Defer unknown names to discovery. */
+    private static Set<Upstream> declaredTables(PipelineResource pipeline, Map<String, Resource> byId) {
+        var tables = new LinkedHashSet<Upstream>();
+        for (var ref : pipeline.sources()) {
+            if (!(byId.get(ref.id()) instanceof SourceResource source) || source.tables() == null) continue;
+            for (TableRef table : source.tables()) {
+                if (table instanceof TableRef.Literal literal) tables.add(new Upstream(ref.binding(), literal.name()));
+                else if (table instanceof TableRef.Spec spec) tables.add(new Upstream(ref.binding(), spec.name()));
             }
         }
         return tables;

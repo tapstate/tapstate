@@ -1003,9 +1003,6 @@ public final class PipelineRepresentation {
                 throw malformed("rename contains an unsupported rule");
             }
         }
-        if (rules.containsKey(REPLACE_KEY) && rules.get(REPLACE_KEY) == null) {
-            throw malformed("rename.replace must be an object");
-        }
         if (rules.isEmpty() && mappings.isEmpty()) {
             return null;
         }
@@ -1013,6 +1010,9 @@ public final class PipelineRepresentation {
     }
 
     private static RenameSpec rename(Map<String, Object> value, Map<String, String> mappings) {
+        if (value.containsKey(REPLACE_KEY) && value.get(REPLACE_KEY) == null) {
+            throw malformed("rename.replace must be an object");
+        }
         return new RenameSpec(
                 mappings,
                 renameCase(value.get("case")),

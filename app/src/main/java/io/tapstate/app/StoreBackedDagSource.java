@@ -725,9 +725,7 @@ final class StoreBackedDagSource implements DagSource {
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
         if (serve.sync().stream().noneMatch(TargetModelResolver::renamesTables)) return;
-        // Individually injective rules can still collide across syncs on the same connection.
-        if (serve.sync().stream().noneMatch(TargetModelResolver::needsDestinationCheck)
-                && serve.sync().stream().map(SyncElement::source).distinct().count() == serve.sync().size()) return;
+        // Even an affix alone can collide when two bindings publish the same physical name.
         var keys = sourceKeyByTable(vertices);
         var sources = sourceKeysById(vertices);
         var steps = stepIds(pipeline);
