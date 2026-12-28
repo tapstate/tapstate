@@ -3,6 +3,7 @@
     "io.tapstate.e2e.NestThrottleCoalescesHotRootIT"
   ],
   "durations_seconds": {
+    "io.tapstate.e2e.ACapturedBatchIsInsertedIntoTheSrsLogWithoutUpsertsIT": null,
     "io.tapstate.e2e.ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT": 171.967,
     "io.tapstate.e2e.ACdcOnlyPipelineJoiningALiveTailReceivesOnlyWhatComesAfterItIT": 49.405,
     "io.tapstate.e2e.ACdcSourceReadsOnlyItsOwnDatabaseIT": 21.552,
