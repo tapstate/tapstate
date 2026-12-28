@@ -176,6 +176,11 @@ public final class RenameRules {
                     continue; // Only discovery can decide if this binding-specific exception applies.
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
                 String target = TableRename.apply(key, element.rename());
+                if (input.qualificationUnknown()) {
+                    String qualified = TableRename.destination(input.source() + "." + input.physical(),
+                            input.source(), element.rename(), physical);
+                    if (!java.util.Objects.equals(target, qualified)) continue;
+                }
                 String previous = first.putIfAbsent(target, key);
                 var previousStream = firstStream.putIfAbsent(target, input);
                 // Forwarded routes can share one arriving stream. Schema-aware planning
@@ -210,7 +215,11 @@ public final class RenameRules {
         return null;
     }
 
-    private record PublishedTable(String source, String table, String assembly, String physical) {
+    private record PublishedTable(String source, String table, String assembly, String physical,
+            boolean qualificationUnknown) {
+        PublishedTable(String source, String table, String assembly, String physical) {
+            this(source, table, assembly, physical, false);
+        }
         boolean sameStream(PublishedTable other) {
             if (assembly != null) return assembly.equals(other.assembly());
             return other.assembly() == null && source != null && source.equals(other.source())
@@ -236,14 +245,6 @@ public final class RenameRules {
         }
         var declarations = new LinkedHashMap<String, Set<String>>();
         declared.forEach(input -> declarations.computeIfAbsent(input.source(), ignored -> new LinkedHashSet<>()).add(input.table()));
-        PipelinePhysicalTables.forEachExplicitTable(pipeline, table -> {
-            for (var entry : selectors.entrySet()) {
-                if (entry.getValue().stream().anyMatch(selector -> selector instanceof TableRef.Literal literal
-                        ? literal.name().equals(table) : selector instanceof TableRef.Spec spec
-                                ? spec.name().equals(table) : maySelect(selector, table)))
-                    declarations.computeIfAbsent(entry.getKey(), ignored -> new LinkedHashSet<>()).add(table);
-            }
-        });
         var selectedByBinding = PipelinePhysicalTables.selectedTables(pipeline, declarations);
         while (!pending.isEmpty()) {
             var ref = pending.removeFirst();
@@ -279,7 +280,8 @@ public final class RenameRules {
                             selectLiteral(literal.ref(), bindings, declared, physical, selectors);
                             boolean qualified = TableRename.qualifiedFact(fact, bindings, selectedByBinding);
                             physical.forEach(input -> selected.add(new PublishedTable(input.source(),
-                                    qualified ? literal.ref() : input.table(), step.id(), input.table())));
+                                    qualified ? literal.ref() : input.table(), step.id(), input.table(),
+                                    !qualified && qualificationUnknown(pipeline, input, bindings, selectors))));
                         }
                     }
                 } else if (step != null) pending.addAll(publishedInputs(step));
@@ -291,6 +293,21 @@ public final class RenameRules {
             }
         }
         return selected;
+    }
+
+    /** Discovery can still qualify a fact when another selected source uses dynamic table selectors. */
+    private static boolean qualificationUnknown(PipelineResource pipeline, Upstream fact, Set<String> bindings,
+            Map<String, List<TableRef>> selectors) {
+        if (fact.source() == null) return false;
+        for (String binding : bindings) {
+            if (binding.equals(fact.source())) continue;
+            var declared = selectors.get(binding);
+            if (declared != null && !declared.isEmpty()
+                    && declared.stream().noneMatch(selector -> maySelect(selector, fact.table()))) continue;
+            var possible = PipelinePhysicalTables.selectedTables(pipeline, Map.of(binding, Set.of(fact.table())));
+            if (possible.getOrDefault(binding, Set.of()).contains(fact.table())) return true;
+        }
+        return false;
     }
 
     private static FromRef nestRootTable(FromRef root, Map<String, Step> steps) {

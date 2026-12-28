@@ -212,11 +212,26 @@ class PipelineDraftAuthoringRoundTripIT {
         }
     }
 
-    @Test
-    void uncoveredAssemblyInputsKeepTheDraftAndOmitTheSubmittedReference() {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void uncoveredAssemblyInputsKeepTheDraftAndOmitTheSubmittedReference(boolean retained,
+            @TempDir Path directory) throws Exception {
+        Path input = Files.createDirectories(directory.resolve("input"));
+        Path crm = Files.createDirectories(directory.resolve("crm"));
+        Path output = Files.createDirectories(directory.resolve("output"));
+        var tables = List.of("old_orders", "private-orders");
+        for (String name : tables) FileEndpoints.replaceTable(input.resolve(name + ".csv"), "id,seq\n1,1\n");
+        FileEndpoints.replaceTable(crm.resolve("customers.csv"), "id,seq\n1,1\n");
         try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
+            // Discovery knows the table. Only the draft's source selection excludes it.
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            control.apply(Map.of("input.tap.yml", Workspaces.cdcSourceYaml("input", input, tables, Map.of()),
+                    "crm.tap.yml", Workspaces.cdcSourceYaml("crm", crm, List.of("customers"), Map.of()),
+                    "output.tap.yml", Workspaces.targetYaml("output", output)));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            control.discoverSchema("crm", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", crm.toString()));
             String host = "unresolved_candidate";
             var incomplete = Map.<String, Object>of("pipelineId", host, "mode", "dag", "graph", Map.of(
                     "nodes", List.of(Map.of("id", "target", "type", "target", "sourceId", "output")),
@@ -224,7 +239,7 @@ class PipelineDraftAuthoringRoundTripIT {
             var original = control.createPipelineDraft(host, incomplete);
             for (String type : List.of("join", "nest")) {
                 String id = "unresolved_" + type;
-                var saved = control.createPipelineDraft(id, uncoveredDraft(id, type));
+                var saved = control.createPipelineDraft(id, uncoveredDraft(id, type, retained));
                 for (String action : List.of("preview", "publish")) {
                     var response = control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:" + action,
                             Map.of("revision", 1), null, 400);
@@ -238,14 +253,14 @@ class PipelineDraftAuthoringRoundTripIT {
                     assertThat(control.artifact(id)).isEmpty();
                 }
                 assertBlockedModel(control, id, null, ControlError.MALFORMED_REQUEST.code());
-                assertBlockedModel(control, host, uncoveredDraft(host, type), ControlError.MALFORMED_REQUEST.code());
+                assertBlockedModel(control, host, uncoveredDraft(host, type, retained), ControlError.MALFORMED_REQUEST.code());
                 assertThat(control.pipelineDraft(host)).contains(original);
                 assertThat(control.artifact(host)).isEmpty();
             }
         }
     }
 
-    private static Map<String, Object> uncoveredDraft(String id, String type) {
+    private static Map<String, Object> uncoveredDraft(String id, String type, boolean retained) {
         var nodes = new java.util.ArrayList<Map<String, Object>>();
         var edges = new java.util.ArrayList<Map<String, String>>();
         nodes.add(Map.of("id", "source", "type", "source", "sourceId", "input", "table", "/old_.*/"));
@@ -261,9 +276,17 @@ class PipelineDraftAuthoringRoundTripIT {
                     "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()));
         }
         nodes.add(Map.of("id", "assembled", "type", type, "config", body));
-        nodes.add(Map.of("id", "target", "type", "target", "sourceId", "output", "table", "live_old_orders",
-                "config", Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_old_orders", List.of("id"))),
-                "metadata", Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders")))));
+        var target = new HashMap<String, Object>();
+        target.putAll(Map.of("id", "target", "type", "target", "sourceId", "output", "table", "live_old_orders"));
+        var config = new HashMap<String, Object>();
+        config.put("rename", Map.of("prefix", "live_"));
+        target.put("config", config);
+        if (retained) {
+            config.put("matchFieldsByTable", Map.of("live_old_orders", List.of("id")));
+            target.put("metadata", Map.of("retainedTableNames", List.of(
+                    Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"))));
+        }
+        nodes.add(target);
         edges.add(Map.of("id", "assembly-target", "source", "assembled", "target", "target"));
         return Map.of("pipelineId", id, "mode", "dag", "graph", Map.of("nodes", nodes, "edges", edges,
                 "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));

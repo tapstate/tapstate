@@ -222,7 +222,7 @@ public final class PipelineViewService {
                     if (table instanceof TableRef.Literal literal) { physical.add(literal.name()); names.add(literal.name()); }
                     if (table instanceof TableRef.Spec spec) { physical.add(spec.name()); names.add(spec.name()); }
                 }
-                declarations.put(sourceRef.binding(), Set.copyOf(names));
+                declarations.put(sourceRef.binding(), java.util.Collections.unmodifiableSet(new LinkedHashSet<>(names)));
             }
         }
         return List.copyOf(summaries);

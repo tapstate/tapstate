@@ -351,6 +351,48 @@ class RenameRulesTest {
     }
 
     @Test
+    void possibleRegexSiblingsDoNotBecomeConfirmedJoinQualifications() {
+        for (String from : List.of("right.orders", "orders")) {
+            for (String leftSelector : List.of("/ord.*/", "/hist.*/")) {
+                var resources = batch(List.of("unused"), List.of(), List.of("tgt"));
+                resources.removeLast();
+                resources.removeFirst();
+                resources.add(new SourceResource("right", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                        List.of(TableRef.literal("orders"), TableRef.literal("customers")), null, null));
+                resources.add(new DslParser().parse("version: tapstate/v1\nkind: source\nid: left\nconnector: mysql\nmode: cdc\ntables: ['"
+                        + leftSelector + "']\n"));
+                var pipeline = (PipelineResource) new DslParser().parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: [right, left]
+                        transforms:
+                          - {id: shaped, type: join, from: {o: right.orders, c: right.customers}, engine: builtin,
+                             sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                        view: {id: separate, from: '/left[.](ord|hist).*/', primary_key: id}
+                        serve: {from: shaped, sync: [{id: sink, source: tgt, rename: {replace: {from: '%s', to: ''}}}]}
+                        """.formatted(from));
+                resources.add(pipeline);
+                boolean definitelyBlank = leftSelector.equals("/hist.*/") && from.equals("orders");
+                if (definitelyBlank) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+                else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+                if (!leftSelector.equals("/ord.*/")) continue;
+                for (String discovered : List.of("orders", "order_history")) {
+                    var selected = PipelinePhysicalTables.selectedTables(pipeline, Map.of(
+                            "right", List.of("orders", "customers"), "left", List.of(discovered)));
+                    boolean qualified = TableRename.qualifiedFact(FromRef.literal("right.orders"), selected.keySet(), selected);
+                    assertThat(qualified).isEqualTo(discovered.equals("orders"));
+                    var rule = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst().rename();
+                    assertThat(TableRename.apply(qualified ? "right.orders" : "orders", rule))
+                            .isEqualTo(discovered.equals("orders") ? from.equals("right.orders") ? "" : "right."
+                                    : from.equals("right.orders") ? "orders" : "");
+                }
+            }
+        }
+    }
+
+    @Test
     void aSeparateViewQualifiesTheJoinFactOnlyWhenItSelectsTheRepeatedTable() {
         for (String viewed : List.of("orders", "items")) {
             var resources = batch(List.of("orders", "customers"), List.of(), List.of("tgt"));

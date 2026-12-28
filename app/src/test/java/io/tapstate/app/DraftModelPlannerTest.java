@@ -28,8 +28,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DraftModelPlannerTest {
 
-    @Test
-    void selectedJoinModelsKeepQualificationFromAnUnexecutedSeparateView() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"direct", "filter", "map", "aliased"})
+    void selectedJoinModelsKeepQualificationFromAnUnexecutedSeparateView(String route) {
         var store = new InMemoryStorePort();
         seed(store, "left", "orders");
         seed(store, "right", "orders", "customers");
@@ -45,6 +46,23 @@ class DraftModelPlannerTest {
                 new PipelineDraft.Node("separate", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
                 List.of(new PipelineDraft.Edge("l-v", "left-node", "separate"), new PipelineDraft.Edge("r-j", "right-node", "joined"),
                         new PipelineDraft.Edge("j-t", "joined", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        if (!route.equals("direct")) {
+            var nodes = new java.util.ArrayList<>(graph.nodes());
+            if (route.equals("aliased")) {
+                seed(store, "crm", "orders", "customers");
+                nodes.set(0, new PipelineDraft.Node("left-node", "source", "crm", "orders", Map.of(), Map.of("sourceAlias", "left")));
+                nodes.set(1, new PipelineDraft.Node("right-node", "source", "crm", "orders",
+                        Map.of("tables", List.of("orders", "customers")), Map.of("sourceAlias", "right")));
+            }
+            nodes.add(new PipelineDraft.Node("separate-step", route.equals("aliased") ? "filter" : route, null, null,
+                    route.equals("filter") ? Map.of("expr", "after.id > 0")
+                            : route.equals("aliased") ? Map.of("from", "crm.orders", "expr", "after.id > 0")
+                                    : Map.of("fields", Map.of("id", "$id")), Map.of()));
+            graph = new PipelineDraft.Graph(nodes, List.of(new PipelineDraft.Edge("l-f", "left-node", "separate-step"),
+                    new PipelineDraft.Edge("f-v", "separate-step", "separate"),
+                    new PipelineDraft.Edge("r-j", "right-node", "joined"), new PipelineDraft.Edge("j-t", "joined", "target")),
+                    new PipelineDraft.Viewport(0, 0, 1));
+        }
         var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
                 Instant.EPOCH, Instant.EPOCH, "author");
         var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(draft);
@@ -68,6 +86,8 @@ class DraftModelPlannerTest {
         for (long revision : List.of(1L, 2L)) {
             var input = new PipelineDraft("flow", 1, revision, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
                     Instant.EPOCH, Instant.EPOCH, "author");
+            assertThat(new io.tapstate.control.core.PipelineDraftCompiler().compileGraphModelBranch(input, "target")
+                    .pipeline().sourceBindings()).containsExactly("right");
             var plans = new DraftModelPlanner(scoped).plan(input, Set.of("target"));
             assertThat(plans).singleElement().satisfies(plan -> {
                 assertThat(plan.output().table()).isEqualTo("summary");
@@ -79,19 +99,25 @@ class DraftModelPlannerTest {
         Mockito.verify(schemas, Mockito.never()).get("left");
     }
 
-    @Test
-    void unmatchedExplicitAssemblyInputsRemainTypedModelFailures() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"nest,false", "nest,true", "join,false", "join,true"})
+    void unmatchedExplicitAssemblyInputsRemainTypedModelFailures(String kind, boolean retained) {
         var store = new InMemoryStorePort();
-        seed(store, "mysql", "old_orders");
+        seed(store, "mysql", "old_orders", "private_orders");
+        seed(store, "crm", "customers");
+        var body = kind.equals("nest") ? Map.<String, Object>of("from", Map.of("o", "mysql.private_orders"),
+                "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
+                : Map.<String, Object>of("from", Map.of("o", "mysql.private_orders", "c", "crm.customers"),
+                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id");
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "mysql", "/old_.*/", Map.of(), Map.of()),
-                new PipelineDraft.Node("assembled", "nest", null, null, Map.of("from", Map.of("o", "mysql.private_orders"),
-                        "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of())), Map.of()),
+                new PipelineDraft.Node("dimension", "source", "crm", "customers", Map.of(), Map.of()),
+                new PipelineDraft.Node("assembled", kind, null, null, body, Map.of()),
                 new PipelineDraft.Node("target", "target", "mongo", "live_private_orders",
                         Map.of("rename", Map.of("prefix", "live_")),
-                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "private_orders", "targetTable", "live_private_orders"))))),
-                List.of(new PipelineDraft.Edge("s-a", "source", "assembled"), new PipelineDraft.Edge("a-t", "assembled", "target")),
-                new PipelineDraft.Viewport(0, 0, 1));
+                        retained ? Map.of("retainedTableNames", List.of(Map.of("sourceTable", "private_orders", "targetTable", "live_private_orders"))) : Map.of())),
+                List.of(new PipelineDraft.Edge("s-a", "source", "assembled"), new PipelineDraft.Edge("d-a", "dimension", "assembled"),
+                        new PipelineDraft.Edge("a-t", "assembled", "target")), new PipelineDraft.Viewport(0, 0, 1));
         var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
                 Instant.EPOCH, Instant.EPOCH, "author");
         assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {

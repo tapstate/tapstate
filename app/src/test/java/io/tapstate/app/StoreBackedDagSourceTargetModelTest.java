@@ -64,6 +64,66 @@ import org.junit.jupiter.api.Test;
  */
 class StoreBackedDagSourceTargetModelTest {
     @Test
+    void regexSiblingDiscoveryDecidesJoinQualificationBeforeAnyWriterBinds() {
+        for (String discoveredLeft : List.of("order_history", "orders")) {
+            var store = new InMemoryStorePort();
+            var right = new SourceResource("right", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.literal("orders"), TableRef.literal("customers")), null, null);
+            var left = new SourceResource("left", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.regex("ord.*")), null, null);
+            var target = new SourceResource("orders_dest", null, "mongodb", Map.of("uri", "u"), null, null, null, null);
+            var pipeline = (PipelineResource) new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [right, left]
+                    transforms:
+                      - {id: shaped, type: join, from: {o: right.orders, c: right.customers}, engine: builtin,
+                         sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                    view: {id: separate, from: '/left[.]ord.*/', primary_key: id}
+                    serve: {from: shaped, sync: [{id: sink, source: orders_dest,
+                      rename: {replace: {from: right.orders, to: ''}}}]}
+                    """);
+            for (var resource : List.of(right, left, target, pipeline)) store.artifacts().save(resource);
+            store.artifacts().save(new SourceResource(ViewTargetResolver.STATE_STORE_SOURCE_ID, null, "mongodb",
+                    Map.of("uri", "u"), null, null, null, null));
+            var fields = List.of(new SourceField("id", "INT", TapstateType.INT64, null));
+            var rightTables = List.of("orders", "customers").stream()
+                    .map(name -> new SourceTable(name, fields, List.of("id"), List.of())).toList();
+            store.schemas().save(new DiscoveredSourceModel("right", "mysql", 0L, new SourceModel(rightTables)));
+            store.schemas().save(discovered("left", "mysql", new SourceTable(discoveredLeft, fields, List.of("id"), List.of())));
+            for (var source : List.of(right, left)) {
+                String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+                if (store.meta().read(chain).isEmpty()) store.meta().create(chain, null);
+                store.meta().openEpoch(chain);
+            }
+            var bound = new LinkedHashMap<String, TargetTable>();
+            var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+            if (discoveredLeft.equals("orders")) {
+                assertRefusedBeforeBinding(store, DslError.ILLEGAL_VALUE);
+                assertThatThrownBy(() -> dag.dagFor("p")).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+                assertThat(bound).isEmpty();
+            } else {
+                assertThat(dag.writeTargets(pipeline)).anySatisfy(written -> assertThat(written.table()).isEqualTo("orders"));
+                // Regex views retain their independent feed-identity admission rule. The
+                // binding form selects the same discovered rows under this source selector.
+                var originalView = (ViewBlock.Inline) pipeline.view();
+                var bindableView = new ViewBlock.Inline(originalView.id(), FromRef.literal("left"),
+                        originalView.primaryKey(), originalView.storage(), originalView.execution());
+                store.artifacts().save(new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(),
+                        pipeline.transforms(), bindableView, pipeline.serve(), pipeline.settings(), pipeline.experimental()));
+                dag.dagFor("p");
+                assertThat(bound.get("shaped").name()).isEqualTo("orders");
+                assertThat(bound.get("shaped").fields()).filteredOn(TargetField::primaryKey)
+                        .extracting(TargetField::name).containsExactly("id");
+            }
+            assertThatCode(() -> io.tapstate.core.dsl.Workspace.of(List.of(right, left, target, pipeline)))
+                    .doesNotThrowAnyException();
+        }
+    }
+
+    @Test
     void everyStartChecksCurrentSourceEvidenceBeforeBindingOrRecordingAnExplicitKey() {
         var store = seededPipeline(new SyncElement("sync_1", "orders_dest", null, null, null,
                 null, null, null, Map.of("orders", List.of("external_order_no"))));

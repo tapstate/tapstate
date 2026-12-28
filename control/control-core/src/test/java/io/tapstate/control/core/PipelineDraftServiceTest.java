@@ -297,7 +297,7 @@ class PipelineDraftServiceTest {
 
     @Test
     void unmatchedAssemblyInputsKeepSafeTypedCausesAndNeverPublish() {
-        for (String type : List.of("nest", "join")) {
+        for (boolean retained : List.of(true, false)) for (String type : List.of("nest", "join")) {
             var body = type.equals("nest")
                     ? Map.<String, Object>of("from", Map.of("o", "mysql.private_orders"),
                             "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
@@ -308,9 +308,10 @@ class PipelineDraftServiceTest {
                     new PipelineDraft.Node("dimension", "source", "crm", "customers", Map.of(), Map.of()),
                     new PipelineDraft.Node("assembled", type, null, null, body, Map.of()),
                     new PipelineDraft.Node("output", "target", "warehouse", "live_private_orders",
-                            Map.of("rename", Map.of("prefix", "live_"),
-                                    "matchFieldsByTable", Map.of("live_private_orders", List.of("id"))),
-                            Map.of("retainedTableNames", List.of(Map.of("sourceTable", "private_orders", "targetTable", "live_private_orders"))))),
+                            retained ? Map.of("rename", Map.of("prefix", "live_"),
+                                    "matchFieldsByTable", Map.of("live_private_orders", List.of("id")))
+                                    : Map.of("rename", Map.of("prefix", "live_")) ,
+                            retained ? Map.of("retainedTableNames", List.of(Map.of("sourceTable", "private_orders", "targetTable", "live_private_orders"))) : Map.of())),
                     List.of(new PipelineDraft.Edge("i-a", "input", "assembled"),
                             new PipelineDraft.Edge("d-a", "dimension", "assembled"),
                             new PipelineDraft.Edge("a-o", "assembled", "output")), new PipelineDraft.Viewport(0, 0, 1));

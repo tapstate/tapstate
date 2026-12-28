@@ -55,6 +55,42 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PipelineViewServiceTest {
 
     @Test
+    void sourceDeclarationOrderKeepsTargetIdentityAndEdgesStableForWholeBindings() {
+        for (boolean filtered : List.of(false, true)) {
+            for (var names : List.of(List.of("old_orders", "old_items"), List.of("old_items", "old_orders"))) {
+                var store = new ReadOnlyArtifactStore();
+                var parser = new io.tapstate.core.dsl.DslParser();
+                store.seed(new SourceResource("inventory", null, "mysql", Map.of(), io.tapstate.core.model.SourceMode.CDC,
+                        names.stream().map(TableRef::literal).map(TableRef.class::cast).toList(), null, null));
+                var filter = io.tapstate.core.model.Step.inline("kept", io.tapstate.core.model.FromClause.list(FromRef.literal("src")),
+                        new io.tapstate.core.model.TransformBody.Filter("after.id > 0"), null);
+                var rename = new RenameSpec(Map.of("old_items", "custom_lines"), RenameCase.UPPER,
+                        "live_", "_v1", new RenameSpec.Replacement("old_", ""));
+                store.seed(new PipelineResource("p", null, List.of(SourceRef.of("inventory", null, Map.of(), "src")),
+                        filtered ? List.of(filter) : List.of(), null, new ServeBlock.Inline("serve",
+                                FromRef.literal(filtered ? "kept" : "src"), List.of(new SyncElement("sink", "target", null, rename, null)),
+                                null, null), null, null));
+                var service = new PipelineViewService(new ArtifactQueryService(store), new PipelineRepresentation());
+                var expected = names.stream().map(name -> name.equals("old_orders") ? "live_ORDERS_v1" : "custom_lines").toList();
+                for (int read = 0; read < 2; read++) {
+                    var view = service.get("p");
+                    var target = view.dag().nodes().stream().filter(node -> node.type().equals("target")).findFirst().orElseThrow();
+                    String id = "target:target:" + expected.getFirst();
+                    assertThat(target.tableRefs()).containsExactlyElementsOf(expected);
+                    assertThat(target.id()).isEqualTo(id);
+                    assertThat(target.label()).isEqualTo(expected.getFirst());
+                    assertThat(view.dag().edges()).filteredOn(edge -> edge.target().startsWith("target:"))
+                            .singleElement().satisfies(edge -> {
+                                assertThat(edge.target()).isEqualTo(id);
+                                assertThat(edge.source()).isEqualTo(filtered ? "transform:kept" : "source:src:src");
+                                assertThat(edge.id()).contains(id);
+                            });
+                }
+            }
+        }
+    }
+
+    @Test
     void pipelineViewReservesUnselectedDottedPhysicalNames() {
         var store = new ReadOnlyArtifactStore();
         var parser = new io.tapstate.core.dsl.DslParser();

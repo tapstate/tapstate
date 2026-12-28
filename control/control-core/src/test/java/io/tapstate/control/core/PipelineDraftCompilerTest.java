@@ -1448,6 +1448,50 @@ class PipelineDraftCompilerTest {
                 .containsExactlyEntriesOf(Map.of("live_orders", List.of("id")));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"nest,false", "nest,true", "join,false", "join,true"})
+    void uniqueBareAssemblyInputsMatchQualifiedInputs(String kind, boolean qualified) {
+        String orders = qualified ? "mysql.orders" : "orders";
+        String customers = qualified ? "mysql.customers" : "customers";
+        var body = kind.equals("nest") ? Map.<String, Object>of("from", Map.of("o", orders),
+                "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
+                : Map.<String, Object>of("from", Map.of("o", orders, "c", customers), "engine", "builtin",
+                        "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id");
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("assembled", kind, null, null, body, Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders",
+                        Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("id"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))))),
+                List.of(new PipelineDraft.Edge("s-a", "source", "assembled"), new PipelineDraft.Edge("a-t", "assembled", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        assertThat(compiler.compileGraphModelBranch(draft, "target").outputs()).containsExactly(FromRef.literal("assembled"));
+        var stored = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+        assertThat(((ServeBlock.Inline) stored.serve()).sync().getFirst().matchFieldsByTable())
+                .containsExactlyEntriesOf(Map.of("live_orders", List.of("id")));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"nest", "join"})
+    void ambiguousBareAssemblyInputsRemainRefusedOnFreshTargets(String kind) {
+        var body = kind.equals("nest") ? Map.<String, Object>of("from", Map.of("o", "orders"),
+                "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
+                : Map.<String, Object>of("from", Map.of("o", "orders", "c", "mysql.customers"),
+                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id");
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("first", "source", "mysql", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("second", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("assembled", kind, null, null, body, Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of("rename", Map.of("prefix", "live_")), Map.of())),
+                List.of(new PipelineDraft.Edge("a-t", "assembled", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        for (Runnable operation : List.<Runnable>of(() -> compiler.compile(draft), () -> compiler.compileGraphModelBranch(draft, "target"))) {
+            assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
+        }
+    }
+
     @Test
     void aSeparateViewSelectsTheDuplicateNameWhenTheTargetAppearsFirst() {
         var fields = Map.of("summary", List.of("id"));

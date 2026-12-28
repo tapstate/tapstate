@@ -97,6 +97,29 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
     }
 
     @Test
+    void catalogCombinesTheForwardedAndDirectRouteWithoutLosingItsInput() {
+        var prefix = new io.tapstate.core.model.RenameSpec(null, null, "live_", null);
+        for (var from : List.of(FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP)),
+                FromClause.list(FromRef.literal(STEP), FromRef.literal(TABLE)))) {
+            var store = seedStore(List.of(rootOnly(STEP, "id")), from, List.of("id"), prefix);
+            var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+            var catalog = new StoreBackedPipelineOutputNames(store, false);
+            var details = catalog.describe(pipeline, store.artifacts().list().stream()
+                    .collect(java.util.stream.Collectors.toMap(resource -> resource.id(), resource -> resource)));
+            assertThat(details.names().unresolved()).isEmpty();
+            assertThat(details.names().outputs()).singleElement().satisfies(output -> {
+                assertThat(output.table()).isEqualTo("live_customers");
+                assertThat(details.inputs().get(output.identity())).singleElement().satisfies(input -> {
+                    assertThat(input.source()).isEqualTo(SOURCE);
+                    assertThat(input.table()).isEqualTo(TABLE);
+                });
+                assertThat(details.nestMeasurements().get(output.identity()).key()).isEqualTo(TABLE);
+            });
+            assertThat(catalog.resolve(pipeline)).isEqualTo(details.names());
+        }
+    }
+
+    @Test
     void renamedDirectAndForwardedRoutesShareOnePhysicalWriterOnlyWithCompatibleKeys() {
         var from = FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP));
         var prefix = new io.tapstate.core.model.RenameSpec(null, null, "live_", null);

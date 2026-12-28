@@ -1359,6 +1359,28 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void aNestThatAssemblesRowsStillConflictsWithItsDirectRootInTheCatalog() {
+        var store = sources();
+        var pipeline = pipeline(store, """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: orders, c: customers}
+                    root:
+                      from: o
+                      key: [id]
+                      embed: [{from: c, on: {id: customer_id}, as: object, path: customer}]
+                serve:
+                  from: [orders, assembled]
+                  sync: [{id: sink, source: target, rename: {prefix: live_}}]
+                """);
+        var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
+        assertThat(result.outputs()).isEmpty();
+        assertThat(result.unresolved()).singleElement().satisfies(problem ->
+                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
+    }
+
+    @Test
     void aNestViewWaitsForLookupSnapshotDeliveryEvenWithoutAnEstimate() {
         var store = sources();
         var pipeline = pipeline(store, """

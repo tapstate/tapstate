@@ -6650,7 +6650,8 @@ final class StoreBackedDagSource implements DagSource {
             Set<String> streams = outputStreams.getOrDefault(identity, Set.of());
             if (java.util.Collections.disjoint(streams, nestSteps)) continue;
             // A stream-keyed sample cannot separate sinks or cover another stream in the same collection.
-            Set<String> arriving = streams.size() == 1 ? partial.arrivingStreams(streams.iterator().next()) : Set.of();
+            Set<String> arriving = streams.stream().flatMap(stream -> partial.arrivingStreams(stream).stream())
+                    .collect(java.util.stream.Collectors.toSet());
             String key = null;
             if (!sharedTargets.contains(output) && arriving.size() == 1
                     && !inputs.getOrDefault(identity, Set.of()).isEmpty()) {
@@ -6742,6 +6743,9 @@ final class StoreBackedDagSource implements DagSource {
         Set<String> streams = new LinkedHashSet<>();
         for (FromRef ref : refsOf(serve.from())) partial.collect(ref, streams, new HashSet<>());
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
+        // Count physical arrivals as the writer does. Retain the routes for Nest measurements.
+        var landedBy = new LinkedHashMap<String, List<String>>();
+        streams = landing(pipeline.id(), streams, names, partial.forwardedStreams, landedBy);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
         String kind = pipeline.transforms() == null || pipeline.transforms().isEmpty() ? "replica" : "view";
         List<PipelineOutputNames.Output> outputs = new ArrayList<>();
@@ -6783,7 +6787,8 @@ final class StoreBackedDagSource implements DagSource {
                     outputs.add(new PipelineOutputNames.Output(syncNodeId(sync), kind, sync.source(), entry.getValue().name(), identity));
                 }
                 if (includeInputs) {
-                    outputStreams.computeIfAbsent(identity, ignored -> new LinkedHashSet<>()).add(entry.getKey());
+                    outputStreams.computeIfAbsent(identity, ignored -> new LinkedHashSet<>())
+                            .addAll(landedBy.getOrDefault(entry.getKey(), List.of(entry.getKey())));
                     SourceVertex direct = vertices.values().stream().filter(vertex -> vertex.stream().equals(entry.getKey())).findFirst().orElse(null);
                     Set<PipelineInputs.Input> reached = serve.sync().stream().anyMatch(other ->
                             other.source().equals(sync.source()) && partial.unresolvedTargetPossible(other, entry.getValue().name()))
