@@ -33,7 +33,15 @@ public record ValidationAggregate(String mappingId, String outputId, long expect
 
     /** The ordered merge supplies each key once. No samples, findings or key sets are retained. */
     public static final class Counter {
-        private long expected, present, matched, extra, duplicates, mismatched, sourceProblems, uncompared, unsettled;
+        private long expected;
+        private long present;
+        private long matched;
+        private long extra;
+        private long duplicates;
+        private long mismatched;
+        private long sourceProblems;
+        private long uncompared;
+        private long unsettled;
 
         public void accept(ValidationRootCheck check) {
             if (check.method() != ValidationMethod.FULL_COLUMN || check.observation().run().mode() != ValidationMode.FULL)
@@ -52,6 +60,10 @@ public record ValidationAggregate(String mappingId, String outputId, long expect
             boolean problem = !check.counts().isEmpty() && check.counts().keySet().stream().anyMatch(Kind::sourceProblem);
             if (problem) sourceProblems++;
             if (check.targetPresence() == TargetPresence.ABSENT) return;
+            acceptPresent(check, duplicate, problem);
+        }
+
+        private void acceptPresent(ValidationRootCheck check, boolean duplicate, boolean problem) {
             present++;
             if (duplicate || problem || !check.notCompared().isEmpty()) uncompared++;
             else if (!check.observedAgreement()) mismatched++;

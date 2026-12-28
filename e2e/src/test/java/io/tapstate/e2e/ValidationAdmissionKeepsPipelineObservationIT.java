@@ -41,6 +41,7 @@ import org.junit.jupiter.api.Timeout;
 import org.testcontainers.containers.MongoDBContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.InstanceOfAssertFactories.MAP;
 
 @RequiresDocker
 class ValidationAdmissionKeepsPipelineObservationIT {
@@ -107,8 +108,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                 server.awaitObservationWorkersIdle();
                 int value = 0;
                 for (var operation : operations) {
-                    write(source, ids, ++value);
-                    awaitTarget(target, ids, value);
+                    writeAndAwaitEachTable(source, target, ids, ++value);
                     var prior = reading(observations).orElseThrow().getDate("observedAt");
                     server.forgetCombinedObservation(PIPELINE);
                     Map<String, Object> start;
@@ -129,8 +129,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                                 + ", reason=" + progress.get().get("reason"));
                         long after = revisions.find().first().getLong("revision");
                         assertThat(after).isGreaterThan(before);
-                        write(source, ids, ++value);
-                        awaitTarget(target, ids, value);
+                        writeAndAwaitEachTable(source, target, ids, ++value);
                         held.release.countDown();
                         var positions = held.sample.get(WAIT.toSeconds(), TimeUnit.SECONDS);
                         assertThat(positions).containsKeys(TABLES.toArray(String[]::new));
@@ -149,8 +148,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                     assertThat((List<?>) result.get("mappings")).hasSize(TABLES.size());
                     assertThat((List<?>) result.get("tableFailures")).isEmpty();
                     assertOrdersHealth(http, endpoint, token, operation, start);
-                    write(source, ids, ++value);
-                    awaitTarget(target, ids, value);
+                    writeAndAwaitEachTable(source, target, ids, ++value);
                     assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
                     assertThat(control.pipelineControllerOf(PIPELINE)).contains(owner);
                     assertThat(control.executionGenerationOf(PIPELINE)).contains(execution);
@@ -169,14 +167,13 @@ class ValidationAdmissionKeepsPipelineObservationIT {
         var history = (List<?>) health.get("history");
         assertThat(history).hasSize(1);
         var row = (Map<?, ?>) history.getFirst();
-        assertThat(((Map<?, ?>) row.get("reference")).get("run")).isEqualTo(start.get("run"));
-        assertThat(row.get("mapping")).isEqualTo("orders");
+        assertThat(row.get("reference")).asInstanceOf(MAP).containsEntry("run", start.get("run"));
+        assertThat(row).asInstanceOf(MAP).containsEntry("mapping", "orders");
         if ("task_full_column".equals(operation.get("task"))) {
             // CDC may change the value between reads, but the single order key stays present.
-            var totals = (Map<?, ?>) row.get("aggregates");
-            assertThat(totals).isNotNull();
-            assertThat(totals.get("expectedRoots")).isEqualTo("1");
-            assertThat(totals.get("presentExpectedRoots")).isEqualTo("1");
+            assertThat(row.get("aggregates")).asInstanceOf(MAP)
+                    .containsEntry("expectedRoots", "1")
+                    .containsEntry("presentExpectedRoots", "1");
         } else {
             assertThat(row.get("aggregates")).isNull();
         }
@@ -446,12 +443,20 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                 .sort(new Document("observedAt", -1)).first());
     }
 
-    private static void write(MongoDatabase source, Map<String, ObjectId> ids, int value) {
-        ids.forEach((table, id) -> source.getCollection(table).updateOne(new Document("_id", id), new Document("$set", new Document("value", value))));
+    private static void writeAndAwaitEachTable(MongoDatabase source, MongoDatabase target,
+                                               Map<String, ObjectId> ids, int value) {
+        // Only the last event of a connector batch carries its resume token. Separate the three
+        // writes so every table has a token to sample across the validation admission.
+        for (var table : TABLES) {
+            var id = ids.get(table);
+            source.getCollection(table).updateOne(new Document("_id", id), new Document("$set", new Document("value", value)));
+            awaitTarget(target, Map.of(table, id), value);
+        }
+        awaitTarget(target, ids, value);
     }
 
     private static void awaitTarget(MongoDatabase target, Map<String, ObjectId> ids, int value) {
-        Await.until("CDC delivery to all three targets", WAIT, () -> ids.entrySet().stream().allMatch(entry ->
+        Await.until("CDC delivery to " + ids.keySet(), WAIT, () -> ids.entrySet().stream().allMatch(entry ->
                 target.getCollection(entry.getKey()).find(new Document("_id", entry.getValue()).append("value", value)).first() != null),
                 () -> "expected value " + value);
     }

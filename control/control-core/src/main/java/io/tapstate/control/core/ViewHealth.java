@@ -6,6 +6,7 @@ import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.spi.store.ValidationReports;
 import io.tapstate.spi.store.ValidationTaskStore;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 
@@ -115,29 +116,50 @@ public final class ViewHealth {
                 && c.outputId().equals(target.element())).findFirst().orElse(null);
         // A retained count is an observation index size, never a confirmed discrepancy count.
         boolean scoped = mapping != null && spec.method() != ValidationMethod.COUNT && spec.task().mappings().size() == 1;
-        var proof = binding.state() == ViewHealthReportScope.State.OBSERVATIONS ? row.confirmation() : null;
-        var observed = binding.state() == ViewHealthReportScope.State.OBSERVATIONS ? row.monitorWindow() : null;
-        var totals = binding.state() == ViewHealthReportScope.State.OBSERVATIONS && spec.method() == ValidationMethod.FULL_COLUMN
-                ? row.aggregates().stream().filter(a -> a.mappingId().equals(mapping) && a.outputId().equals(target.element()))
-                        .findFirst().orElse(null) : null;
-        if (totals != null) {
-            if (observed != null && (!totals.clean() || totals.checkedRoots() != observed.checkedRoots())) observed = null;
-            if (proof != null && (totals.checkedRoots() != proof.checkedRoots()
-                    || proof.differentRoots() != totals.checkedRoots() - totals.matchedExpectedRoots())) proof = null;
-        }
+        var totals = aggregateFor(binding, row, target.element());
         return new Run(ValidationReportService.reference(row.reference()), spec.method().name(),
                 Long.toString(spec.task().mappingRevision()), row.terminal() == null ? null : row.terminal().name(),
                 row.stopReason() == null ? null : row.stopReason().name(), ValidationReportService.window(row.window()),
                 binding.state().name(), mapping, count == null ? null : Long.toString(count.sourceCount()),
                 count == null ? null : Long.toString(count.targetCount()), scoped ? Long.toString(row.rootCount()) : null,
-                proof == null ? null : new Confirmation(proof.from().toString(), proof.through().toString(),
-                        Long.toString(proof.checkedRoots()), Long.toString(proof.differentRoots())),
-                observed == null ? null : new MonitorWindow(observed.from().toString(), observed.through().toString(),
-                        Long.toString(observed.checkedRoots()), Long.toString(observed.sourceReads()), Long.toString(observed.targetWrites())),
+                confirmation(binding, row, totals), monitorWindow(binding, row, totals),
                 totals == null ? null : new Aggregates(totals), measurementReason(binding, row, totals),
-                row.window() != null && row.window().finishedAt() != null
-                        && (row.window().finishedAt().isAfter(target.evaluatedAt())
-                        || Duration.between(row.window().finishedAt(), target.evaluatedAt()).compareTo(CURRENT_WINDOW) > 0));
+                stale(row, target.evaluatedAt()));
+    }
+
+    private static ValidationAggregate aggregateFor(ViewHealthReportScope.Binding binding,
+            ValidationReports.Snapshot row, String element) {
+        if (binding.state() != ViewHealthReportScope.State.OBSERVATIONS
+                || row.specification().method() != ValidationMethod.FULL_COLUMN) return null;
+        return row.aggregates().stream()
+                .filter(a -> a.mappingId().equals(binding.mappingId()) && a.outputId().equals(element))
+                .findFirst().orElse(null);
+    }
+
+    private static Confirmation confirmation(ViewHealthReportScope.Binding binding,
+            ValidationReports.Snapshot row, ValidationAggregate totals) {
+        var proof = row.confirmation();
+        if (binding.state() != ViewHealthReportScope.State.OBSERVATIONS || proof == null) return null;
+        if (totals != null && (totals.checkedRoots() != proof.checkedRoots()
+                || proof.differentRoots() != totals.checkedRoots() - totals.matchedExpectedRoots())) return null;
+        return new Confirmation(proof.from().toString(), proof.through().toString(),
+                Long.toString(proof.checkedRoots()), Long.toString(proof.differentRoots()));
+    }
+
+    private static MonitorWindow monitorWindow(ViewHealthReportScope.Binding binding,
+            ValidationReports.Snapshot row, ValidationAggregate totals) {
+        var observed = row.monitorWindow();
+        if (binding.state() != ViewHealthReportScope.State.OBSERVATIONS || observed == null) return null;
+        if (totals != null && (!totals.clean() || totals.checkedRoots() != observed.checkedRoots())) return null;
+        return new MonitorWindow(observed.from().toString(), observed.through().toString(),
+                Long.toString(observed.checkedRoots()), Long.toString(observed.sourceReads()),
+                Long.toString(observed.targetWrites()));
+    }
+
+    private static boolean stale(ValidationReports.Snapshot row, Instant now) {
+        if (row.window() == null || row.window().finishedAt() == null) return false;
+        var end = row.window().finishedAt();
+        return end.isAfter(now) || Duration.between(end, now).compareTo(CURRENT_WINDOW) > 0;
     }
 
     private static String measurementReason(ViewHealthReportScope.Binding binding, ValidationReports.Snapshot row,

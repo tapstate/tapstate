@@ -150,7 +150,8 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
                     require();counts.run();
                 }else{
                     scan=new ValidationFullScan(identity,spec,plan.mappings(),this::require,this::publishRoot,
-                            this::publishTableFailure, () -> plan.finishMapping(this::require), this::publishAggregate);
+                            new ValidationFullScan.Completion(this::publishTableFailure,
+                                    () -> plan.finishMapping(this::require), this::publishAggregate));
                     var observation = runs.monitor == null ? null : runs.monitor.open(original, this::require, monitorReads);
                     require();scan.run();
                     if (observation != null && scan.complete() && failedMappings.isEmpty() && !differences) {

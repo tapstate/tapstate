@@ -405,6 +405,105 @@ class ValidationReportServiceTest {
         assertThatThrownBy(() -> reportWithProof(0, direct, null)).isInstanceOf(TapstateException.class);
     }
 
+    @Test void onlyCompatibleTotalsCanKeepTheOriginalConfirmationOrMonitorWindow() {
+        var clean = new ValidationAggregate("orders", "out", 9, 9, 9, 0, 0, 0, 0, 0, 0);
+        var extra = new ValidationAggregate("orders", "out", 8, 8, 8, 1, 0, 0, 0, 0, 0);
+        var otherSize = new ValidationAggregate("orders", "out", 8, 8, 8, 0, 0, 0, 0, 0, 0);
+        var confirmation = new ValidationReports.Confirmation(Instant.EPOCH, END, 9, 0);
+        var monitor = new ValidationReports.MonitorWindow(Instant.EPOCH, END, 9, 12, 11, 1, 2);
+        assertThat(measured(clean, confirmation, null).confirmation()).isNotNull();
+        assertThat(measured(clean, null, monitor).monitorWindow()).isNotNull();
+        for (var conflict : List.of(extra, otherSize)) {
+            var observed = measured(conflict, null, monitor);
+            assertThat(observed.monitorWindow()).isNull();
+            assertThat(observed.aggregates()).isNotNull();
+            var unconfirmed = measured(conflict, confirmation, null);
+            assertThat(unconfirmed.confirmation()).isNull();
+            assertThat(unconfirmed.aggregates()).isEqualTo(observed.aggregates());
+        }
+    }
+
+    @Test void aggregatePublicationRequiresTheSameMethodRunAndOutput() {
+        var direct = directComparison();
+        var report = snapshot(direct).report();
+        var counts = new ValidationAggregate("orders", "out", 1, 1, 1, 0, 0, 0, 0, 0, 0);
+        var countOnly = snapshot();
+        var otherMode = new ValidationRunIdentity(report.run().owner(), "task", "run", ValidationMode.INCREMENTAL,
+                direct.fingerprint(), 1, "direct-full-v1");
+        var incremental = new ValidationResultStore.Report(otherMode, 1);
+        var original = new ValidationResultStore.AggregateWrite(report, direct, counts);
+        assertThat(original.report()).isEqualTo(report);
+        assertWrongScope(incremental, direct, counts);
+        assertWrongScope(countOnly.report(), direct, counts);
+        assertWrongScope(countOnly.report(), countOnly.specification(), counts);
+        assertWrongScope(report, direct, new ValidationAggregate("customers", "out", 1, 1, 1, 0, 0, 0, 0, 0, 0));
+        assertWrongScope(report, direct, new ValidationAggregate("orders", "elsewhere", 1, 1, 1, 0, 0, 0, 0, 0, 0));
+    }
+
+    private static void assertWrongScope(ValidationResultStore.Report report, ValidationRunSpec spec,
+                                         ValidationAggregate counts) {
+        assertThatExceptionOfType(TapstateException.class)
+                .isThrownBy(() -> new ValidationResultStore.AggregateWrite(report, spec, counts))
+                .satisfies(error -> {
+                    assertThat(error.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                    assertThat(error.args()).containsEntry("field", "report.aggregateScope");
+                });
+    }
+
+    @Test void partialOrUnfinishedReportsCannotCarryCompleteTotals() {
+        var complete = ValidationRunState.COMPLETED;
+        var failed = new ValidationReportMetadata.Failure(null, Map.of(), "ReadFailure", "Read failed", "source", true);
+        assertUnpublishable(false, null, READ, null, null);
+        assertUnpublishable(true, ValidationRunState.STOPPED, READ, null, null);
+        assertUnpublishable(true, complete, READ, failed, null);
+        assertUnpublishable(true, complete, READ, null, ValidationControlStore.StopReason.PROBLEM_LIMIT);
+        assertUnpublishable(true, complete, null, null, null);
+        assertUnpublishable(true, complete, new ValidationReportMetadata.Window(Instant.EPOCH, null), null, null);
+    }
+
+    private static void assertUnpublishable(boolean closed, ValidationRunState terminal,
+            ValidationReportMetadata.Window window, ValidationReportMetadata.Failure failure,
+            ValidationControlStore.StopReason stopReason) {
+        var spec = directComparison();
+        var admission = snapshot(spec).admission();
+        var totals = List.of(new ValidationAggregate("orders", "out", 9, 9, 9, 0, 0, 0, 0, 0, 0));
+        var finished = terminal == null ? null : END;
+        assertThatExceptionOfType(TapstateException.class)
+                .isThrownBy(() -> new ValidationReports.Snapshot(admission, spec, closed, terminal,
+                        finished, finished, window, failure, 0, 4096, List.of(), List.of(), stopReason,
+                        Set.of(), null, null, null, totals))
+                .satisfies(error -> {
+                    assertThat(error.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                    assertThat(error.args()).containsEntry("field", "report.aggregateWindow");
+                });
+    }
+
+    @Test void incompleteAndForeignMeasurementsNeverBecomeCleanRatios() {
+        var unsettled = new ValidationAggregate("orders", "out", 1, 1, 1, 0, 0, 0, 0, 0, 1);
+        var problem = new ValidationAggregate("orders", "out", 1, 0, 0, 0, 0, 0, 1, 0, 0);
+        for (var counts : List.of(unsettled, problem)) {
+            assertThat(measured(counts, null, null).measurementReason()).isEqualTo("INCOMPLETE_COMPARISON");
+        }
+        var otherMapping = new ValidationAggregate("customers", "out", 1, 1, 1, 0, 0, 0, 0, 0, 0);
+        var otherOutput = new ValidationAggregate("orders", "elsewhere", 1, 1, 1, 0, 0, 0, 0, 0, 0);
+        for (var counts : List.of(otherMapping, otherOutput)) {
+            var result = measured(counts, null, null);
+            assertThat(result.aggregates()).isNull();
+            assertThat(result.measurementReason()).isEqualTo("AGGREGATE_ABSENT");
+        }
+    }
+
+    private static ViewHealth.Run measured(ValidationAggregate aggregate, ValidationReports.Confirmation proof,
+                                           ValidationReports.MonitorWindow monitor) {
+        var report = snapshot(directComparison());
+        var row = new ValidationReports.Snapshot(report.admission(), report.specification(), true,
+                ValidationRunState.COMPLETED, END, END, READ, null, 0, 4096, List.of(), List.of(), null,
+                Set.of(), null, proof, monitor, List.of(aggregate));
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out", List.of(), END);
+        var tasks = new Definitions(row, ValidationTaskStore.Phase.CLOSED);
+        return ViewHealth.project(target, tasks.value, row);
+    }
+
     @Test void evidenceIsRestrictedToACompletedFullColumnScanInsideItsReadingInterval() {
         var spec = directComparison();
         var complete = ValidationRunState.COMPLETED;
