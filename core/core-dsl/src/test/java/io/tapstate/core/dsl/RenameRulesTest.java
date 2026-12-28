@@ -556,6 +556,36 @@ class RenameRulesTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void dynamicDirectNestKeepsPlainWritersAndReservesRenamedLandings(boolean reversed) {
+        var parser = new DslParser();
+        for (String mode : List.of("plain", "safe", "overlap")) {
+            String ordinary = reversed ? "{id: second, source: dst}, {id: first, source: dst}"
+                    : "{id: first, source: dst}, {id: second, source: dst}";
+            String extra = mode.equals("safe") ? "{id: renamed, source: dst, rename: {prefix: live_}}"
+                    : "{id: renamed, source: dst, rename: {map: {src: src}, replace: {from: old_, to: ''}}}";
+            String syncs = mode.equals("plain") ? ordinary : reversed ? extra + ", " + ordinary : ordinary + ", " + extra;
+            var resources = List.of(
+                    parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/old_.*/']\n"),
+                    parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                    parser.parse("""
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: p
+                            source: src
+                            transforms: [{id: nested, type: nest, from: {r: src}, root: {from: r, key: [id], embed: []}}]
+                            serve: {from: nested, sync: [%s]}
+                            """.formatted(syncs)));
+            if (mode.equals("overlap")) assertThatThrownBy(() -> Workspace.of(resources))
+                    .isInstanceOfSatisfying(DslException.class, error -> {
+                        assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+                        assertThat(error.path()).startsWith("serve.sync[");
+                    });
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void plainDynamicSyncsRemainCompatibleWithoutDroppingTheirClaims(boolean reversed) {
         var parser = new DslParser();
         for (String third : List.of("none", "safe", "overlap", "mixed", "mixedOverlap", "static")) {

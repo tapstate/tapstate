@@ -182,8 +182,8 @@ public final class RenameRules {
             checkBlankMapEntries(rule, "serve.sync[" + i + "].rename.map");
             for (var input : tables) {
                 var bindings = owners.computeIfAbsent(input, table -> possibleOwners(table, pipeline, byId));
-                boolean dynamic = input.source() != null && input.physical() != null
-                        && (openSelection || !declared.contains(new Upstream(input.source(), input.physical())));
+                boolean dynamic = input.source() != null && (openSelection
+                        || input.physical() != null && !declared.contains(new Upstream(input.source(), input.physical())));
                 for (String binding : bindings) {
                     String key = TableRename.mappingKey(input.table(), binding, rule, physical);
                     boolean generated = input.physical() != null && !input.table().equals(input.physical())

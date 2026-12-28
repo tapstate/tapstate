@@ -1933,8 +1933,7 @@ public final class PipelineDraftCompiler {
         }
         Object retained = target.metadata().get("retainedTableNames");
         Object literals = target.metadata().get("retainedLiteralTables");
-        Set<PublishedTable> outputs = retained instanceof List<?> || literals instanceof List<?>
-                ? graphOutputTables(target, graph, steps, capturedScope) : Set.of();
+        Set<PublishedTable> outputs = graphOutputTables(target, graph, steps, capturedScope);
         Set<String> active = selectedOutputs(outputNames(outputs), tableMappings.keySet(), retained);
         // Keep provenance through publication. An absent sibling is not a map entry and can
         // only trigger validation if it is actually selected or discovered.

@@ -86,14 +86,17 @@ class PipelineDraftConfigurationTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"table", "tables", "typed"})
-    void invalidDirectCopySelectorsRefuseBeforeRetainedKeysCanBeDetached(String form) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"table,true", "tables,true", "typed,true", "table,false", "tables,false", "typed,false"})
+    void invalidDirectCopySelectorsRefuseBeforeRetainedKeysCanBeDetached(String form, boolean retained) throws Exception {
         var config = form.equals("tables") ? Map.<String, Object>of("tables", List.of("/[private-/"))
                 : form.equals("typed") ? Map.<String, Object>of("tables", List.of(Map.of("table", "[private-", "tableKind", "regex"))) : Map.<String, Object>of();
         var source = Map.of("id", "input", "type", "source", "sourceId", "shop", "table", "/[private-/", "config", config);
-        var target = Map.of("id", "output", "type", "target", "sourceId", "warehouse", "table", "live_orders", "config",
-                Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("external_no"))),
-                "metadata", Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))));
+        var target = new LinkedHashMap<String, Object>(Map.of("id", "output", "type", "target", "sourceId", "warehouse", "table", "live_orders",
+                "config", Map.of("rename", Map.of("prefix", "live_"))));
+        if (retained) {
+            target.put("config", Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("external_no"))));
+            target.put("metadata", Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))));
+        }
         var candidate = Map.<String, Object>of("pipelineId", FLOW, "mode", "dag", "graph", Map.of("nodes", List.of(source, target),
                 "edges", List.of(Map.of("id", "out", "source", "input", "target", "output")),
                 "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));

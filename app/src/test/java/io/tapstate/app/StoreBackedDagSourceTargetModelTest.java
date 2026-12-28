@@ -3442,6 +3442,43 @@ class StoreBackedDagSourceTargetModelTest {
         });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void dynamicDirectNestBindsTwoPlainWritersAfterWorkspaceValidation(boolean reversed) {
+        var store = new InMemoryStorePort();
+        var source = new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.regex("old_.*")), null, null);
+        var destination = new SourceResource("dst", null, "mongodb", Map.of("uri", "u"), null, null, null, null);
+        store.artifacts().save(source);
+        store.artifacts().save(destination);
+        store.schemas().save(discovered("src", "mysql", new SourceTable("old_orders",
+                List.of(new SourceField("id", "INT", TapstateType.INT64)), List.of("id"), List.of())));
+        String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+        store.meta().create(chain, null);
+        store.meta().openEpoch(chain);
+        String syncs = reversed ? "{id: second, source: dst}, {id: first, source: dst}"
+                : "{id: first, source: dst}, {id: second, source: dst}";
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: src
+                transforms: [{id: nested, type: nest, from: {r: src}, root: {from: r, key: [id], embed: []}}]
+                serve: {from: nested, sync: [%s]}
+                """.formatted(syncs));
+        io.tapstate.core.dsl.Workspace.of(List.of(source, destination, pipeline));
+        store.artifacts().save(pipeline);
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var dag = new StoreBackedDagSource(store, mapCapturingBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound).hasSize(2).allSatisfy(models -> {
+            assertThat(models.values()).extracting(TargetTable::name).containsExactly("src");
+            assertThat(models.values()).allSatisfy(model ->
+                    assertThat(model.fields()).extracting(TargetField::name).containsExactly("id"));
+        });
+    }
+
     @Test
     void aSeparateRenameDoesNotInvalidatePreviouslyStoredPlainSyncs() {
         var first = new SyncElement("first", "orders_dest", null, null, null);

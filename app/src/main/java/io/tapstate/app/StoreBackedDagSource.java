@@ -1370,12 +1370,11 @@ final class StoreBackedDagSource implements DagSource {
                 // destination with its original code and context before checking keys.
                 if (serve.sync().stream().anyMatch(TargetModelResolver::renamesTables)) {
                     captured.checkDiscoveredRenames(inlined, captured.sourceVertices(inlined, false));
-                    // The strict name check above cannot see a conflict that differs only by key.
-                    // The catalog already compared both keys against this same captured schema.
-                    for (var problem : names.unresolved()) {
-                        if (ActuationError.STREAM_LANDS_TWO_WAYS.code().equals(problem.code())) {
-                            throw new TapstateException(ActuationError.STREAM_LANDS_TWO_WAYS, problem.params(), null);
-                        }
+                }
+                // The catalog compares landing keys even when neither writer renames tables.
+                for (var problem : names.unresolved()) {
+                    if (ActuationError.STREAM_LANDS_TWO_WAYS.code().equals(problem.code())) {
+                        throw new TapstateException(ActuationError.STREAM_LANDS_TWO_WAYS, problem.params(), null);
                     }
                 }
                 throw MatchFieldsRules.unavailableOutput(firstNode, null, names.unresolved().getFirst().code());

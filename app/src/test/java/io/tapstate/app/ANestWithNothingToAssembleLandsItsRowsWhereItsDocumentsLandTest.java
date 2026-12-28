@@ -195,9 +195,10 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
         }
     }
 
-    @Test
-    void explicitMatchFieldsDoNotReplaceNestLandingDiagnostic() {
-        var prefix = new io.tapstate.core.model.RenameSpec(null, null, "live_", null);
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void explicitMatchFieldsDoNotReplaceNestLandingDiagnostic(boolean renamed) {
+        var prefix = renamed ? new io.tapstate.core.model.RenameSpec(null, null, "live_", null) : null;
         var store = seedStore(List.of(rootOnly(STEP, "cust_no")),
                 FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP)), List.of("id"), prefix);
         store.artifacts().save(new SourceResource("other_target", null, "fake", Map.of("host", "other"), null,

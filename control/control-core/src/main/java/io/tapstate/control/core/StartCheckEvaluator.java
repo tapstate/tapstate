@@ -128,12 +128,7 @@ public final class StartCheckEvaluator {
             plan = planner.plan(definition, prior, intent, original);
         } catch (TapstateException coded) {
             // A known invalid destination cannot be resolved by retrying a target probe.
-            var path = coded.args().get("path");
-            boolean invalidDestination = coded.code() == DslError.COMPOSITION
-                    && ("serve.sync".equals(path) || "serve.sync.rename".equals(path))
-                    || coded.code() == DslError.ILLEGAL_VALUE && "serve.sync.rename".equals(path)
-                    || ActuationErrorDefinitions.STREAM_LANDS_TWO_WAYS.code().equals(coded.code().code());
-            if (invalidDestination && selectedChecks.stream().anyMatch(check -> TargetNotEmptyCheck.ID.equals(check.id()))) {
+            if (invalidDestination(coded) && selectedChecks.stream().anyMatch(check -> TargetNotEmptyCheck.ID.equals(check.id()))) {
                 var finding = unavailable(TargetNotEmptyCheck.ID, pipelineId, StartFinding.Behavior.BLOCK,
                         describe(coded), coded.code().code());
                 return new StartEvaluation(pipelineId, intent, contentHash, started, null, List.of(finding));
@@ -189,6 +184,18 @@ public final class StartCheckEvaluator {
             TapstateException coded = StartCheckFailures.coded(failed);
             return List.of(unavailable(check, context, describe(coded), coded.code().code()));
         }
+    }
+
+    private static boolean invalidDestination(TapstateException failure) {
+        var code = failure.code();
+        var path = failure.args().get("path");
+        if (code == DslError.COMPOSITION) return "serve.sync".equals(path) || "serve.sync.rename".equals(path);
+        if (code == DslError.ILLEGAL_VALUE) {
+            return "serve.sync.rename".equals(path) || path instanceof String field && field.endsWith(".match_fields");
+        }
+        return ActuationErrorDefinitions.STREAM_LANDS_TWO_WAYS.code().equals(code.code())
+                || ActuationErrorDefinitions.SYNC_MATCH_TABLE_UNKNOWN.code().equals(code.code())
+                || ActuationErrorDefinitions.SYNC_MATCH_FIELD_UNKNOWN.code().equals(code.code());
     }
 
     private StartFinding unavailable(StartCheck check, StartCheckContext context, String reason, String reasonCode) {
