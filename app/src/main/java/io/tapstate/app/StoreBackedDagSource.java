@@ -51,6 +51,7 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRef;
+import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.BatchSpec;
@@ -1040,12 +1041,26 @@ final class StoreBackedDagSource implements DagSource {
         var graph = new PartialOutputStreams(pipeline, unresolved, terminal, discoveredQualifications(branch, inputs));
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
+        // A missing discovered table is not an invalid declaration. Other unresolved
+        // outputs retain their existing match_fields diagnostic, including bad Join aliases.
+        if (!editor && graph.firstFailure != null
+                && graph.firstFailure.code() == ActuationError.SOURCE_TABLE_NOT_DISCOVERED)
+            throw graph.firstFailure;
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
         var landedBy = new LinkedHashMap<String, List<String>>();
         streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams, landedBy));
+        var selectedStreams = Set.copyOf(streams);
+        var selectedOwners = sourceIdByTable(pipeline, graph.vertices, graph.assemblies);
         graph.declaredDotted.addAll(branch.reservations().resolve(
                 id -> inputs.get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElse(null),
-                (ref, name) -> exposedTable(inputs, ref, name)));
+                (ref, name) -> exposedTable(inputs, ref, name),
+                key -> selectedStreams.stream().anyMatch(stream -> {
+                    var table = names.get(stream);
+                    if (table == null || branch.rename() == null || branch.rename().map() == null
+                            || branch.rename().map().containsKey(table.name())) return false;
+                    return key.equals(TargetModelResolver.mappingKey(stream, table.name(), branch.rename(), selectedOwners))
+                            && !TableRename.apply(key, branch.rename()).equals(TableRename.apply(table.name(), branch.rename()));
+                })));
         var owners = sourceIdByTable(pipeline, graph.vertices, graph.assemblies);
         var sources = capturedSources(graph.vertices, ignored -> null);
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, Set.copyOf(pipeline.sourceBindings()));
@@ -6853,6 +6868,7 @@ final class StoreBackedDagSource implements DagSource {
     private final class PartialOutputStreams {
         private final PipelineResource pipeline;
         private final List<PipelineOutputNames.Unresolved> unresolved;
+        private TapstateException firstFailure;
         private final Map<String, List<TapstateException>> failures = new LinkedHashMap<>();
         private final Map<String, Optional<SourceResource>> failedDefinitions = new LinkedHashMap<>();
         private final Map<String, SourceVertex> vertices;
@@ -7160,6 +7176,7 @@ final class StoreBackedDagSource implements DagSource {
         }
 
         private void record(TapstateException error) {
+            if (firstFailure == null) firstFailure = error;
             var problem = outputProblem(pipeline, error);
             if (!unresolved.contains(problem)) unresolved.add(problem);
         }

@@ -29,6 +29,28 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class DraftModelPlannerTest {
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void physicalOverrideShadowsOnlyItsOwnQualifiedReservation(boolean shadowed) {
+        var store = new InMemoryStorePort(); seed(store, "src", "orders");
+        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "test"), SourceMode.CDC, List.of(TableRef.regex(".*")), null, null));
+        var mappings = new java.util.ArrayList<Map<String,String>>();
+        mappings.add(Map.of("sourceTable", "src.orders", "targetTable", "archive"));
+        if (shadowed) mappings.add(Map.of("sourceTable", "orders", "targetTable", "custom_lines"));
+        var graph = new PipelineDraft.Graph(List.of(new PipelineDraft.Node("s", "source", "src", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("o", "source", "other", "/.*orders/", Map.of(), Map.of()),
+                new PipelineDraft.Node("v", "view", null, null, Map.of("primaryKey", "id"), Map.of()),
+                new PipelineDraft.Node("t", "target", "mongo", "custom_lines", Map.of("rename", Map.of("prefix", "live_"), "tableMappings", mappings), Map.of())),
+                List.of(new PipelineDraft.Edge("o-v", "o", "v"), new PipelineDraft.Edge("s-t", "s", "t")), new PipelineDraft.Viewport(0, 0, 1));
+        for (long revision : List.of(1L, 2L)) {
+            var draft = new PipelineDraft("flow", 1, revision, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+            assertThat(new DraftModelPlanner(store).plan(draft, Set.of("t"))).singleElement().satisfies(plan -> {
+                if (shadowed) { assertThat(plan.diagnostic()).isNull(); assertThat(plan.output().table()).isEqualTo("custom_lines"); }
+                else { assertThat(plan.diagnostic()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code()); assertThat(plan.deriveJson()).isNull(); }
+            });
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"order_history", "orders"})
     void legacyJoinTargetKeepsOneModelForEitherDiscovery(String discovered) {
         var store = new InMemoryStorePort();

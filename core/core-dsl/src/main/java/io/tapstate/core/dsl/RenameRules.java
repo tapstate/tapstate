@@ -163,43 +163,56 @@ public final class RenameRules {
                 tables.add(new PublishedTable(input.source(), input.table(), null, input.table()));
         });
         var claimed = new LinkedHashMap<Destination, Claim>();
-        var uncertain = new LinkedHashMap<Decision, List<Outcomes>>();
+        var uncertain = new LinkedHashMap<Decision, Map<String, List<Outcomes>>>();
+        var owners = new LinkedHashMap<PublishedTable, List<String>>();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
             var rule = element.rename();
             checkBlankMapEntries(rule, "serve.sync[" + i + "].rename.map");
             for (var input : tables) {
-                if (input.source() == null && pipeline.sourceBindings().stream().anyMatch(binding ->
-                        !TableRename.mappingKey(input.table(), binding, rule, physical).equals(input.table())))
-                    continue; // Only discovery can decide if this binding-specific exception applies.
-                String key = TableRename.mappingKey(input.table(), input.source(), rule, physical);
-                boolean generated = input.physical() != null && !input.table().equals(input.physical());
-                var normal = new Claim(input, element, i, key, generated);
-                var reserved = !key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId)
-                        ? new Claim(input, element, i, input.table(), generated) : normal;
-                var qualified = normal;
-                if (input.qualificationUnknown()) {
-                    String name = input.source() + "." + input.physical();
-                    qualified = new Claim(input, element, i, TableRename.mappingKey(name, input.source(), rule, physical), true);
-                }
-                boolean fixed = normal.destination().equals(reserved.destination())
-                        && normal.destination().equals(qualified.destination());
-                if (fixed) {
-                    // A change in how a name was derived cannot free its destination. Give legacy
-                    // writers the most permissive possible claim until discovery resolves sharing.
-                    var owner = normal.explicit() ? normal : reserved.explicit() ? reserved : qualified;
-                    checkClaim(owner, claimed.putIfAbsent(owner.destination(), owner), union, selected);
-                }
-                if (!fixed || normal.canShare() != reserved.canShare() || normal.canShare() != qualified.canShare()) {
-                    var decision = new Decision(input.source(), input.table(), input.qualificationUnknown());
-                    uncertain.computeIfAbsent(decision, ignored -> new java.util.ArrayList<>())
-                            .add(new Outcomes(normal, reserved, qualified));
+                var bindings = owners.computeIfAbsent(input, table -> possibleOwners(table, pipeline, byId));
+                for (String binding : bindings) {
+                    String key = TableRename.mappingKey(input.table(), binding, rule, physical);
+                    boolean generated = input.physical() != null && !input.table().equals(input.physical());
+                    var normal = new Claim(input, element, i, key, generated);
+                    var reserved = !key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId)
+                            ? new Claim(input, element, i, input.table(), generated) : normal;
+                    var qualified = normal;
+                    if (input.qualificationUnknown()) {
+                        String name = binding + "." + input.physical();
+                        qualified = new Claim(input, element, i, TableRename.mappingKey(name, binding, rule, physical), true);
+                    }
+                    // Even an invariant name can lose the right to share if it becomes generated.
+                    // Never let a provisional claim mask the other writers of that destination.
+                    if (bindings.size() == 1 && normal.equals(reserved) && normal.equals(qualified)) {
+                        checkClaim(normal, claimed.putIfAbsent(normal.destination(), normal), union, selected);
+                    } else {
+                        var decision = new Decision(input.source(), input.table(), input.qualificationUnknown());
+                        uncertain.computeIfAbsent(decision, ignored -> new LinkedHashMap<>())
+                                .computeIfAbsent(binding, ignored -> new java.util.ArrayList<>())
+                                .add(new Outcomes(normal, reserved, qualified));
+                    }
                 }
             }
         }
         // All syncs see one discovery snapshot. Choose a consistent outcome across inputs too:
         // a destination free for each input in isolation may be needed by two of them.
         checkAssignments(uncertain.values(), claimed, union, selected);
+    }
+
+    private static List<String> possibleOwners(PublishedTable input, PipelineResource pipeline,
+            Map<String, Resource> byId) {
+        if (input.source() != null) return List.of(input.source());
+        var bindings = new java.util.ArrayList<String>();
+        for (var reference : pipeline.sources()) {
+            if (input.physical() == null || !(byId.get(reference.id()) instanceof SourceResource source)
+                    || source.tables() == null || source.tables().isEmpty()
+                    || source.tables().stream().anyMatch(selector -> maySelect(selector, input.physical())))
+                bindings.add(reference.binding());
+        }
+        // An assembly without an identifiable owner can also publish its own unqualified name.
+        if (input.physical() == null || bindings.isEmpty()) bindings.add(null);
+        return bindings;
     }
 
     private record Decision(String source, String table, boolean qualificationUnknown) {}
@@ -211,13 +224,17 @@ public final class RenameRules {
         final List<Destination> inserted = new java.util.ArrayList<>();
         int next;
 
-        Choice(List<Outcomes> group) {
+        Choice(Map<String, List<Outcomes>> owners) {
             alternatives = new java.util.ArrayList<>(3);
-            alternatives.add(group.stream().map(Outcomes::normal).toList());
-            var reserved = group.stream().map(Outcomes::reserved).toList();
-            var qualified = group.stream().map(Outcomes::qualified).toList();
-            if (!alternatives.contains(reserved)) alternatives.add(reserved);
-            if (!alternatives.contains(qualified)) alternatives.add(qualified);
+            for (var group : owners.values()) {
+                add(group.stream().map(Outcomes::normal).toList());
+                add(group.stream().map(Outcomes::reserved).toList());
+                add(group.stream().map(Outcomes::qualified).toList());
+            }
+        }
+
+        private void add(List<Claim> candidate) {
+            if (!alternatives.contains(candidate)) alternatives.add(candidate);
         }
 
         void undo(Map<Destination, Claim> claimed, Map<Destination, Integer> owners) {
@@ -231,7 +248,7 @@ public final class RenameRules {
 
     // Iterate instead of recursing once per selected table. On failure revisit only a decision
     // that actually blocked a candidate, skipping independent selections between the two.
-    private static void checkAssignments(Collection<List<Outcomes>> groups, Map<Destination, Claim> claimed,
+    private static void checkAssignments(Collection<Map<String, List<Outcomes>>> groups, Map<Destination, Claim> claimed,
             boolean union, Set<PublishedTable> selected) {
         var choices = groups.stream().map(Choice::new).toList();
         var owners = new LinkedHashMap<Destination, Integer>();
@@ -290,16 +307,12 @@ public final class RenameRules {
 
         String owner() { return sync.id() == null ? String.valueOf(index) : sync.id(); }
 
-        boolean canShare() {
-            return explicitSharedTable(sync, explicit, true);
-        }
-
         boolean available(Claim previous, boolean union, Set<PublishedTable> selected) {
             if (destination.table() == null || destination.table().isBlank()) return false;
             if (previous == null) return true;
             if (previous.index() != index) return false;
             if (input.sameStream(previous.input())) return true;
-            if (union) return selected.contains(input);
+            if (union) return selected.contains(input) && selected.contains(previous.input());
             return explicitSharedTable(sync, previous.explicit(), explicit)
                     || !TableRename.active(sync.rename()) && previous.key().equals(key);
         }

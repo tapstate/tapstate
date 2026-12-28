@@ -366,6 +366,70 @@ class StoreBackedDagSourceTargetModelTest {
         assertThat(service.find("flow")).contains(draft);
     }
 
+    @Test
+    void capturedWholeBindingReservationKeepsTheNonDefaultKey() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
+        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "h"), SourceMode.CDC, List.of(TableRef.regex(".*")), null, null));
+        for (String id : List.of("mongo", ViewTargetResolver.STATE_STORE_SOURCE_ID))
+            store.artifacts().save(new SourceResource(id, null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+        store.schemas().save(discovered("src", "mysql", new SourceTable("orders", List.of(new SourceField("id", "INT", TapstateType.INT64),
+                new SourceField("external_no", "INT", TapstateType.INT64)), List.of("id"), List.of())));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "src", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("o", "source", "other", "/order_history/", Map.of(), Map.of()),
+                new PipelineDraft.Node("f", "filter", null, null, Map.of("from", "other", "expr", "after.id > 0"), Map.of()),
+                new PipelineDraft.Node("v", "view", null, null, Map.of("primaryKey", "id"), Map.of()),
+                new PipelineDraft.Node("t", "target", "mongo", "live_orders", Map.of("rename", Map.of("prefix", "live_"),
+                        "tableMappings", List.of(Map.of("sourceTable", "src.orders", "targetTable", "archive")),
+                        "matchFieldsByTable", Map.of("live_orders", List.of("external_no"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))))),
+                List.of(new PipelineDraft.Edge("o-f", "o", "f"), new PipelineDraft.Edge("f-v", "f", "v"), new PipelineDraft.Edge("s-t", "s", "t")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+        store.schemas().save(discovered("other", "mysql", new SourceTable("src.orders", List.of(new SourceField("id", "INT", TapstateType.INT64)), List.of("id"), List.of())));
+        for (String id : List.of("src", "other")) {
+            var source = (SourceResource) store.artifacts().get(id).orElseThrow();
+            String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+            if (store.meta().read(chain).isEmpty()) store.meta().create(chain, null);
+            store.meta().openEpoch(chain);
+        }
+        for (var pipeline : previewAndPublish(store, draft))
+            assertThat(((ServeBlock.Inline) pipeline.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(Map.of("live_orders", List.of("external_no")));
+        var bound = new LinkedHashMap<String, TargetTable>();
+        new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("flow");
+        assertThat(bound.get("orders").name()).isEqualTo("live_orders");
+        assertThat(bound.get("orders").writeKey()).containsExactly("external_no");
+    }
+
+    @Test
+    void missingCapturedAssemblyTableKeepsItsDiscoveryDiagnostic() {
+        for (String kind : List.of("nest", "join")) {
+            var store = new InMemoryStorePort();
+            store.artifacts().save(new SourceResource("mysql", null, "mysql", Map.of("host", "h"), SourceMode.CDC, List.of(TableRef.regex("old_.*")), null, null));
+            store.artifacts().save(new SourceResource("mongo", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+            store.schemas().save(discovered("mysql", "mysql", new SourceTable("old_items", List.of(new SourceField("id", "INT", TapstateType.INT64)), List.of("id"), List.of())));
+            var config = kind.equals("nest") ? Map.<String,Object>of("from", Map.of("o", "mysql.old_orders"), "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()))
+                    : Map.<String,Object>of("from", Map.of("o", "mysql.old_orders", "c", "mysql.old_items"), "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id");
+            var graph = new PipelineDraft.Graph(List.of(new PipelineDraft.Node("s", "source", "mysql", "/old_.*/", Map.of(), Map.of()),
+                    new PipelineDraft.Node("a", kind, null, null, config, Map.of()),
+                    new PipelineDraft.Node("t", "target", "mongo", "live_old_orders", Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_old_orders", List.of("id"))),
+                            Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"))))),
+                    List.of(new PipelineDraft.Edge("s-a", "s", "a"), new PipelineDraft.Edge("a-t", "a", "t")), new PipelineDraft.Viewport(0, 0, 1));
+            var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                    java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+            var service = publicationService(store, draft);
+            for (Runnable action : List.<Runnable>of(() -> service.preview("flow", 1), () -> service.previewCandidate("flow", draft), () -> service.publish("flow", 1, null, "author")))
+                assertThatThrownBy(action::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    var diagnostic = failure.getCause() instanceof TapstateException cause ? cause : failure;
+                    assertThat(diagnostic.code()).as("%s; %s; nested=%s", kind, diagnostic.args(), diagnostic.getCause()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED);
+                    assertThat(diagnostic.args()).containsEntry("source", "mysql").containsEntry("table", "old_orders");
+                });
+            assertThat(store.artifacts().get("flow")).isEmpty();
+            assertThat(service.find("flow")).contains(draft);
+        }
+    }
+
     private static io.tapstate.control.core.PipelineDraftService publicationService(InMemoryStorePort store, PipelineDraft draft) {
         var drafts = org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class);
         org.mockito.Mockito.when(drafts.get(draft.pipelineId())).thenReturn(java.util.Optional.of(draft));

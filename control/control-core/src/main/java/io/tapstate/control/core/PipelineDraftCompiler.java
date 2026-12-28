@@ -1584,6 +1584,11 @@ public final class PipelineDraftCompiler {
 
         public Set<String> resolve(java.util.function.Function<String, SourceResource> lookup,
                 java.util.function.BiPredicate<SourceRef, String> exposed) {
+            return resolve(lookup, exposed, ignored -> true);
+        }
+
+        public Set<String> resolve(java.util.function.Function<String, SourceResource> lookup,
+                java.util.function.BiPredicate<SourceRef, String> exposed, java.util.function.Predicate<String> relevant) {
             var physical = new LinkedHashSet<>(known);
             for (String id : sources) {
                 SourceResource source = lookup.apply(id);
@@ -1594,7 +1599,7 @@ public final class PipelineDraftCompiler {
                 }
             }
             candidates.forEach((name, potential) -> {
-                if (!physical.contains(name) && potential.stream().anyMatch(candidate ->
+                if (relevant.test(name) && !physical.contains(name) && potential.stream().anyMatch(candidate ->
                         candidate.confirmed() || exposed.test(candidate.source(), name))) physical.add(name);
             });
             return physical;
@@ -1603,13 +1608,18 @@ public final class PipelineDraftCompiler {
 
     private static PhysicalReservations physicalReservations(GraphInputs graph, Map<String, Step.Inline> steps,
             RenameSpec rename) {
+        return physicalReservations(graph, steps, rename, Map.of());
+    }
+
+    private static PhysicalReservations physicalReservations(GraphInputs graph, Map<String, Step.Inline> steps,
+            RenameSpec rename, Map<String, Set<String>> capturedScope) {
         if (rename == null || rename.map() == null || rename.map().keySet().stream().noneMatch(key -> key.contains(".")))
             return PhysicalReservations.NONE;
         var known = graphPhysicalTables(graph, steps);
         var candidates = new LinkedHashMap<String, List<ModelQualificationSource>>();
         for (String name : rename.map().keySet()) {
             if (name.contains(".") && !known.contains(name)) {
-                candidates.put(name, graphFactSources(name, graph.nodes(), graph.inputs(), graph.bindings(), steps));
+                candidates.put(name, graphFactSources(name, graph.nodes(), graph.inputs(), graph.bindings(), steps, capturedScope));
             }
         }
         var ids = graph.bindings().values().stream().map(SourceRef::id).collect(java.util.stream.Collectors.toSet());
@@ -1969,9 +1979,7 @@ public final class PipelineDraftCompiler {
             if (!optionalSourceSelections(configuredNodes.get(node)).isEmpty())
                 discovered.apply(binding.id()).ifPresent(names -> capturedScope.put(node, names));
         });
-        var captured = capturedGraphSelections(graph, discovered);
-        resolved |= captured != graph || !capturedScope.isEmpty();
-        graph = captured;
+        resolved |= !capturedScope.isEmpty();
         if (!resolved && steps.values().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return candidate;
         var outputs = graphOutputTables(target, graph, steps, capturedScope);
         for (var alternate : List.copyOf(outputs)) {
@@ -1997,7 +2005,7 @@ public final class PipelineDraftCompiler {
         if (!resolved) return candidate;
         // Persist authored exceptions across rediscovery; only match keys describe the current resolved output.
         var rename = sync.rename();
-        reservations = physicalReservations(graph, steps, rename);
+        reservations = physicalReservations(graph, steps, rename, capturedScope);
         var unresolved = new HashSet<String>();
         var physical = reservations.resolve(declarations, (ref, name) -> {
             var names = discovered.apply(ref.id());
@@ -2011,25 +2019,6 @@ public final class PipelineDraftCompiler {
         var narrowed = new ServeBlock.Inline(serve.id(), serve.from(), List.of(selected), serve.query(), serve.push());
         return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(), candidate.transforms(),
                 candidate.view(), narrowed, candidate.settings(), candidate.experimental());
-    }
-
-    private static GraphInputs capturedGraphSelections(GraphInputs graph,
-            java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
-        var nodes = new LinkedHashMap<>(graph.nodes());
-        boolean resolved = false;
-        for (var entry : graph.bindings().entrySet()) {
-            var node = nodes.get(entry.getKey());
-            var selections = optionalSourceSelections(node);
-            if (selections.stream().noneMatch(SourceTableSelection::regex)) continue;
-            var names = discovered.apply(entry.getValue().id());
-            if (names.isEmpty()) continue;
-            var tables = names.get().stream().filter(name -> sourceSelects(selections, name)).sorted().toList();
-            var config = new LinkedHashMap<>(node.config());
-            config.put(FIELD_TABLES, tables);
-            nodes.put(entry.getKey(), new PipelineDraft.Node(node.id(), node.type(), node.sourceId(), null, config, node.metadata()));
-            resolved = true;
-        }
-        return resolved ? new GraphInputs(nodes, graph.inputs(), graph.bindings(), graph.aliasesBySource(), graph.stepNodes(), graph.bindingFailures()) : graph;
     }
 
     private static Set<String> graphPhysicalTables(GraphInputs graph, Map<String, Step.Inline> steps) {
@@ -2201,7 +2190,17 @@ public final class PipelineDraftCompiler {
         }
         PipelineDraft.Node node = nodes.get(nodeId);
         if (FIELD_SOURCE.equals(node.type())) {
-            for (SourceTableSelection selection : optionalSourceSelections(node)) {
+            var selections = optionalSourceSelections(node);
+            var scope = capturedScope.get(nodeId);
+            if (scope != null && selections.stream().anyMatch(SourceTableSelection::regex)) {
+                // Discovery narrows dynamic outputs, never the declarations used to validate explicit references.
+                for (var selection : selections) if (!selection.regex())
+                    tables.add(new PublishedTable(bindings.get(nodeId).binding(), selection.renameKey()));
+                for (String name : scope) if (sourceSelects(selections, name))
+                    tables.add(new PublishedTable(bindings.get(nodeId).binding(), name));
+                return;
+            }
+            for (SourceTableSelection selection : selections) {
                 tables.add(new PublishedTable(bindings.get(nodeId).binding(), selection.renameKey()));
             }
             return;

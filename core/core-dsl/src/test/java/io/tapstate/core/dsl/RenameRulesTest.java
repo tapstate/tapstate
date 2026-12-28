@@ -51,6 +51,65 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"forward", "reverse", "distinct"})
+    void aReservationCannotReleaseAnExplicitSharedDestination(String mode) {
+        var parser = new DslParser();
+        String names = mode.equals("reverse") ? "items, orders" : "orders, items";
+        var batch = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [" + names + "]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: ['/src[.]orders/']\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: backup\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: [src, other]
+                        view: {id: separate, from: other, primary_key: id}
+                        serve:
+                          from: src
+                          sync:
+                            - {id: first, source: dst, rename: {map: {src.orders: orders, items: orders}}}
+                            - {id: second, source: backup, rename: {prefix: live_, map: {src.orders: %s}}}
+                        """.formatted(mode.equals("distinct") ? "custom" : "live_items")));
+        if (mode.equals("distinct")) assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+        else assertThatThrownBy(() -> Workspace.of(batch)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"forward", "reverse", "distinct", "unmapped", "correlated"})
+    void aBareDynamicInputMustHaveOneViableOwnerAcrossSyncs(String mode) {
+        var parser = new DslParser();
+        String second = switch (mode) {
+            case "distinct", "correlated" -> ", b.orders: custom";
+            case "unmapped" -> "";
+            default -> ", b.orders: archive";
+        };
+        var batch = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: a\nconnector: mysql\nmode: cdc\ntables: ['/orders|archive/']\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: b\nconnector: mysql\nmode: cdc\ntables: ['/orders|other/']\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: backup\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: [%s]
+                        serve:
+                          from: [orders, a.archive]
+                          sync:
+                            - {id: first, source: dst, rename: {map: {a.orders: archive%s}}}
+                            %s
+                        """.formatted(mode.equals("reverse") ? "b, a" : "a, b", second,
+                        mode.equals("correlated") ? "- {id: second, source: backup, rename: {map: {b.orders: archive}}}" : "")));
+        if (mode.equals("distinct") || mode.equals("unmapped"))
+            assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+        else assertThatThrownBy(() -> Workspace.of(batch)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {2, 3, 4})
     void independentReservationsMustFitTheirPossibleDestinations(int count) {
         var parser = new DslParser();
@@ -939,6 +998,30 @@ class RenameRulesTest {
                 null, null));
 
         assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aPossibleAliasCannotShareWithAnUnselectedUnionInput(boolean conflict) {
+        var parser = new DslParser();
+        var batch = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: ['/src[.]orders/', "
+                        + (conflict ? "orders" : "other_orders") + "]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: [src, other]
+                        transforms:
+                          - {id: merged, type: union, from: [src.orders, src.items]}
+                        view: {id: separate, from: other, primary_key: id}
+                        serve: {from: merged, sync: [{source: dst, rename: {map: {src.orders: orders}}}]}
+                        """));
+        if (!conflict) assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+        else assertThatThrownBy(() -> Workspace.of(batch)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
     }
 
     @Test
