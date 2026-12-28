@@ -22,6 +22,7 @@ import io.tapstate.spi.store.*;
 import java.time.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -1372,6 +1373,110 @@ class ScopedPipelineCaptureCoordinatorTest {
         }).when(f.runtime).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "admitSourceLog",
                 definition, SourceCaptureResolution.of(definition));
+    }
+
+    /** A saved shared Source whose every capture permit is denied, with maintenance ticks driven by hand. */
+    private static Fixture deniedSavedSource(boolean admissionPending) throws Exception {
+        var f = new Fixture(ReadMode.CDC_ONLY);
+        var timer = (ScheduledExecutorService) ReflectionTestUtils.getField(f.coordinator, "maintenance");
+        timer.shutdownNow();
+        assertThat(timer.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+        var prepared = ((CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null)).preparation();
+        var artifact = f.connectors.resolve("fixture");
+        when(f.connectors.resolveCaptureStartup("fixture")).thenReturn(artifact);
+        when(f.configuration.issueForSource(eq(BUSINESS), anyString(), anyString(), anyString(), any()))
+                .thenReturn(new CaptureCreationResult.AlreadyIssued(prepared));
+        when(f.ownership.admissionPending()).thenReturn(admissionPending);
+        f.coordinator.withSavedSources(f.memory.artifacts(), f.memory.schemas());
+        return f;
+    }
+
+    /** One maintenance tick; the coordinator schedules them once a second. */
+    private static void tick(Fixture f) {
+        ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+    }
+
+    private static void makeFullPassDue(Fixture f) {
+        ReflectionTestUtils.setField(f.coordinator, "nextSourceReconcile", System.nanoTime());
+    }
+
+    @Test void aSourceDeniedWhileItsMemberIsBeingAdmittedIsTriedAgainBeforeTheNextFullPass() throws Exception {
+        try (var f = deniedSavedSource(true)) {
+            tick(f);
+            verify(f.ownership).acquireInitial(any());
+
+            // The full pass is 10 s away; the next tick asks again.
+            tick(f);
+
+            verify(f.ownership, times(2)).acquireInitial(any());
+        }
+    }
+
+    @Test void aRefusalWhileAdmissionWasStillPendingBeforeTheAttemptIsRetried() throws Exception {
+        try (var f = deniedSavedSource(true)) {
+            // Pending until the attempt is refused, admitted from then on.
+            var pending = new AtomicBoolean(true);
+            when(f.ownership.admissionPending()).thenAnswer(call -> pending.get());
+            doAnswer(call -> {
+                pending.set(false);
+                return new CaptureOwnership.Permit(false, f.capture);
+            }).when(f.ownership).acquireInitial(any());
+            tick(f);
+
+            tick(f);
+
+            verify(f.ownership, times(2)).acquireInitial(any());
+        }
+    }
+
+    @Test void aCaptureHeldByAnotherOwnerIsAskedForAgainOnlyByTheNextFullPass() throws Exception {
+        try (var f = deniedSavedSource(false)) {
+            tick(f);
+            tick(f);
+            tick(f);
+            verify(f.ownership).acquireInitial(any());
+
+            makeFullPassDue(f);
+            tick(f);
+
+            verify(f.ownership, times(2)).acquireInitial(any());
+        }
+    }
+
+    @Test void aSourceIsStillRetriedAfterAFailedSourceListRead() throws Exception {
+        try (var f = deniedSavedSource(true)) {
+            var unavailable = new AtomicBoolean();
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenAnswer(call -> {
+                if (unavailable.get()) throw new IllegalStateException("store unavailable");
+                return f.memory.artifacts().list();
+            });
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            tick(f);
+            unavailable.set(true);
+            tick(f);
+            unavailable.set(false);
+
+            tick(f);
+
+            verify(f.ownership, times(2)).acquireInitial(any());
+        }
+    }
+
+    @Test void aSourceStillBeingRetriedDoesNotHoldBackTheFullPass() throws Exception {
+        try (var f = deniedSavedSource(true)) {
+            tick(f);
+            tick(f);
+            verify(f.configuration, never()).issueForSource(eq(BUSINESS), eq("added"), anyString(), anyString(), any());
+            f.memory.artifacts().create(new SourceResource("added", null, "fixture", f.source.config(), SourceMode.CDC,
+                    f.source.tables(), new Srs("added", null, null, null, true), null));
+
+            // A retry pass visits only the denied Source; the next full pass must still see the new one.
+            makeFullPassDue(f);
+            tick(f);
+
+            verify(f.configuration).issueForSource(eq(BUSINESS), eq("added"), anyString(), anyString(), any());
+        }
     }
 
     @Test void recoveryKeepsTheFirstReaderFreeWhileWaitingForAnotherSource() throws Exception {
