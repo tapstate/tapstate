@@ -446,8 +446,6 @@ class ScopedPipelineCaptureCoordinatorTest {
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
         var host = new PdkCapturePort.HostShutdown();
         var type = io.tapstate.app.fixture.DirectDrainSource.class;
-        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
-        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
         var parked = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var reader = new AtomicReference<Thread>();
@@ -457,6 +455,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             if (stops.incrementAndGet() == 1) throw cause;
             release.countDown();
         };
+        var ref = io.tapstate.adapters.pdk.VerifiedStopFixture.withStopAction(type, stop);
         Runnable resolve = () -> {
             reader.set(Thread.currentThread());
             parked.countDown();
@@ -3615,9 +3614,6 @@ class ScopedPipelineCaptureCoordinatorTest {
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void hostCloseRetainsTheClaimUntilTheOriginalPluginStops(boolean timeout) throws Exception {
-        var type = io.tapstate.adapters.pdk.fixture.StopFailureSource.class;
-        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
-        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
         var refused = new IllegalStateException("private plugin detail");
         var stops = new AtomicInteger();
         var opened = new AtomicInteger();
@@ -3628,6 +3624,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             opened.incrementAndGet();
             return () -> { if (stops.incrementAndGet() == 1 && !timeout) throw refused; };
         };
+        var ref = io.tapstate.adapters.pdk.VerifiedStopFixture.reference(acquire);
         var config = new CaptureConfig("fixture", Map.of("acquire", acquire), List.of("t1"));
         var stores = new SrsStores(mock(SrsChainStore.class, RETURNS_SELF),
                 mock(SrsModelStore.class, RETURNS_SELF), mock(SrsLogStore.class),

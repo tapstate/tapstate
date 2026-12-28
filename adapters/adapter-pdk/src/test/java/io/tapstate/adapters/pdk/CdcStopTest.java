@@ -47,9 +47,7 @@ class CdcStopTest implements CaptureListener {
     private volatile Runnable provisioning = () -> {};
 
     private PdkCapturePort port() throws Exception {
-        var type = StopFailureSource.class;
-        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
-        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var ref = VerifiedStopFixture.reference(acquire);
         return new PdkCapturePort(id -> {
             provisioning.run();
             return ref;
@@ -100,6 +98,102 @@ class CdcStopTest implements CaptureListener {
             assertThat(stops).hasValue(3);
             assertThat(held).hasValue(0);
             assertThat(signals).isEmpty();
+        }
+    }
+
+    @Test void anUnverifiedStopCannotReleaseTheOwnerByReturningOnASecondCall() throws Exception {
+        var type = StopFailureSource.class;
+        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        try (var port = new PdkCapturePort(id -> ref)) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            assertRefused(sub);
+            stopping = () -> {};
+            var repeated = assertThrows(TapstateException.class, sub::close);
+            assertThat(repeated.getCause()).isSameAs(refused);
+            assertThat(repeated.getMessage()).doesNotContain(refused.getMessage());
+            assertThat(repeated.args().get("detail").toString()).doesNotContain("retry");
+            assertBlocked(port, config(false));
+            assertThat(stops).hasValue(1);
+            assertThat(held).hasValue(1);
+        }
+    }
+
+    @Test void aDifferentReleaseActionCannotBorrowStopRetryApproval() throws Exception {
+        var failure = new NoClassDefFoundError("private plugin detail");
+        stopping = () -> { throw failure; };
+        var ref = VerifiedStopFixture.reference(() -> () -> {});
+        try (var port = new PdkCapturePort(id -> ref)) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            assertThat(assertThrows(LinkageError.class, sub::close)).isSameAs(failure);
+            stopping = () -> {};
+            assertThat(assertThrows(LinkageError.class, sub::close)).isSameAs(failure);
+            assertBlocked(port, config(false));
+            assertThat(stops).hasValue(1);
+            assertThat(held).hasValue(1);
+        }
+    }
+
+    @Test void explicitCloseRetriesPluginLinkageFailureAfterPartialCleanup() throws Exception {
+        var failure = new NoClassDefFoundError("private plugin detail");
+        var firstResource = new AtomicInteger(1);
+        stopping = () -> {
+            if (firstResource.getAndSet(0) == 1) throw failure;
+        };
+        try (var port = port()) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            assertThat(assertThrows(NoClassDefFoundError.class, sub::close)).isSameAs(failure);
+            assertThat(firstResource).hasValue(0);
+            assertBlocked(port, config(false));
+            assertThat(stops).hasValue(1);
+            assertThat(held).hasValue(1);
+            sub.close();
+            sub.close();
+            assertThat(opens).hasValue(1);
+            assertThat(stops).hasValue(2);
+            assertThat(held).hasValue(0);
+            try (var replacement = open(port, false)) {
+                assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            }
+            assertThat(opens).hasValue(2);
+            assertThat(held).hasValue(0);
+        }
+    }
+
+    @Test void persistentPluginLinkageFailureKeepsTheOriginalOwner() throws Exception {
+        try (var port = port()) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            for (int attempt = 1; attempt <= 2; attempt++) {
+                var failure = new LinkageError("stop attempt " + attempt);
+                stopping = () -> { throw failure; };
+                assertThat(assertThrows(LinkageError.class, sub::close)).isSameAs(failure);
+                assertBlocked(port, config(false));
+                assertThat(stops).hasValue(attempt);
+                assertThat(held).hasValue(1);
+            }
+            assertThat(opens).hasValue(1);
+            stopping = () -> {};
+            sub.close();
+            assertThat(held).hasValue(0);
+        }
+    }
+
+    @Test void fatalPluginStopErrorDoesNotAuthorizeAnotherAttempt() throws Exception {
+        var failure = new OutOfMemoryError("simulated fatal stop");
+        stopping = () -> { throw failure; };
+        try (var port = port()) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            assertThat(assertThrows(OutOfMemoryError.class, sub::close)).isSameAs(failure);
+            stopping = () -> {};
+            assertThat(assertThrows(OutOfMemoryError.class, sub::close)).isSameAs(failure);
+            assertBlocked(port, config(false));
+            assertThat(stops).hasValue(1);
+            assertThat(held).hasValue(1);
         }
     }
 
@@ -267,12 +361,10 @@ class CdcStopTest implements CaptureListener {
     }
 
     @Test void closingWhileTheReplacementLoadsStillPreventsWorkerAdmission() throws Exception {
-        var type = StopFailureSource.class;
-        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
         var loads = new AtomicInteger();
         var entered = new CountDownLatch(1);
         var allow = new CountDownLatch(1);
-        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null, null, null, false, paths -> {
+        var ref = VerifiedStopFixture.reference(acquire, paths -> {
             if (loads.incrementAndGet() == 2) {
                 entered.countDown();
                 await(allow);
@@ -494,4 +586,76 @@ class CdcStopTest implements CaptureListener {
             assertThat(stops).hasValue(2);
         }
     }
+    private PdkCapturePort unverifiedPort(Runnable loading) throws Exception {
+        var type = StopFailureSource.class;
+        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null, null, null, false, paths -> {
+            loading.run();
+            return ConnectorClassLoader.acquire(paths);
+        });
+        return new PdkCapturePort(id -> ref);
+    }
+
+    private void refusePreparation(PdkCapturePort port) {
+        var original = new TapstateException(io.tapstate.spi.store.IoError.SRS_MODEL_UNAVAILABLE,
+                Map.of("chain", "original", "table", "t1", "version", "0"), null);
+        var preparing = port.withStreamPreparation(actual -> { throw original; });
+        assertThat(assertThrows(TapstateException.class, () -> open(preparing, false))).isSameAs(original);
+        assertThat(original.getSuppressed()).singleElement().isInstanceOf(TapstateException.class);
+        assertThat(held).hasValue(1);
+        assertThat(stops).hasValue(1);
+        stopping = () -> {};
+    }
+
+    @Test void aRefusedPreflightLeavesIndependentSourcesAvailable() throws Exception {
+        var port = unverifiedPort(() -> {});
+        refusePreparation(port);
+        var other = new CaptureConfig("demo", Map.of("acquire", acquire, "database", "other"), List.of("t1"));
+        try (var independent = port.cdc(other, CaptureStart.present(), this)) {
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+        }
+        assertThat(held).hasValue(1);
+        var blocked = assertThrows(TapstateException.class, () -> open(port, false));
+        assertThat(blocked.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+        assertThat(blocked.getCause()).isSameAs(refused);
+        assertThat(blocked.args().toString()).contains("preflight").doesNotContain(refused.getMessage());
+        assertThrows(TapstateException.class, port::close);
+        assertThat(stops).hasValue(2);
+    }
+
+    @Test void aRefusedPreflightFencesTheSameOwnerAlreadyLoading() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var loads = new AtomicInteger();
+        var port = unverifiedPort(() -> {
+            if (loads.incrementAndGet() == 1) {
+                entered.countDown();
+                await(release);
+            }
+        });
+        try (var callers = Executors.newSingleThreadExecutor()) {
+            var replacement = callers.submit(() -> {
+                try (var unexpected = open(port, false)) {
+                    assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+                    throw new AssertionError("replacement delivered");
+                } catch (TapstateException blocked) {
+                    assertThat(blocked.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    return null;
+                }
+            });
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                refusePreparation(port);
+            } finally {
+                release.countDown();
+            }
+            replacement.get(5, TimeUnit.SECONDS);
+        }
+        assertThat(opens).hasValue(1);
+        assertThat(signals).isEmpty();
+        assertThrows(TapstateException.class, port::close);
+        assertThat(stops).hasValue(1);
+        assertThat(held).hasValue(1);
+    }
+
 }

@@ -1,9 +1,7 @@
 package io.tapstate.e2e;
 
 import io.tapstate.adapters.pdk.ConnectorError;
-import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkCapturePort;
-import io.tapstate.adapters.pdk.fixture.StopFailureSource;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.runtime.srs.CaptureHealth;
 import io.tapstate.runtime.srs.CaptureObservation;
@@ -12,7 +10,6 @@ import io.tapstate.spi.capture.CaptureListener;
 import io.tapstate.spi.capture.CaptureStart;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -25,15 +22,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class ObservedCdcStopIT {
     @Test void retiringAnObserverDoesNotProveTheSourceStopped() throws Exception {
-        var type = StopFailureSource.class;
-        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
-        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
         var stops = new AtomicInteger();
         var retired = new AtomicInteger();
         var refused = new IllegalStateException("private source detail");
         Supplier<Runnable> acquire = () -> () -> {
             if (stops.incrementAndGet() == 1) throw refused;
         };
+        var ref = io.tapstate.adapters.pdk.VerifiedStopFixture.reference(acquire);
         var config = new CaptureConfig("fixture", Map.of("acquire", acquire), List.of("t1"));
         var observation = CaptureObservation.create(ignored -> new CaptureObservation.Hooks() {
             @Override public CaptureListener wrap(CaptureListener original) { return original; }

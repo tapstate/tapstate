@@ -1751,7 +1751,7 @@ class PdkCapturePortTest {
         String channel="preflight-stop-retry-"+java.util.UUID.randomUUID();
         var stops=new java.util.concurrent.atomic.AtomicInteger();var provisions=new java.util.concurrent.atomic.AtomicInteger();
         System.getProperties().put(channel,stops);
-        var ref=new ConnectorRef(List.of(Synthetic.retryingStopSource(dir,channel)),"synthetic.RetryingStopSource","2.0.8",null);
+        var ref=VerifiedStopFixture.retryingPreflight(Synthetic.retryingStopSource(dir,channel));
         var port=new PdkCapturePort(id -> {provisions.incrementAndGet();return ref;}).withStreamPreparation(actual -> {
             throw new TapstateException(io.tapstate.spi.store.IoError.SRS_MODEL_UNAVAILABLE,Map.of("chain","original","table","t1","version","0"),null);
         });
@@ -1769,6 +1769,40 @@ class PdkCapturePortTest {
         } finally {
             try {((AutoCloseable)(Object)port).close();}catch(TapstateException expectedOnDefectiveVersion) { }
             System.getProperties().remove(channel);
+        }
+    }
+
+    @Test void unverifiedPreflightStopRetainsTheOpeningFailureAndBlocksReplacement(@TempDir Path dir) throws Exception {
+        String channel = "unverified-preflight-" + java.util.UUID.randomUUID();
+        var stops = new AtomicInteger();
+        var provisions = new AtomicInteger();
+        var ref = new ConnectorRef(List.of(Synthetic.retryingStopSource(dir, channel)),
+                "synthetic.RetryingStopSource", "2.0.8", null);
+        var original = new TapstateException(io.tapstate.spi.store.IoError.SRS_MODEL_UNAVAILABLE,
+                Map.of("chain", "original", "table", "t1", "version", "0"), null);
+        var port = new PdkCapturePort(id -> {
+            provisions.incrementAndGet();
+            return ref;
+        }).withStreamPreparation(actual -> { throw original; });
+        System.getProperties().put(channel, stops);
+        try {
+            Runnable open = () -> port.cdc(config("t1"), CaptureStart.present(), (events, position) -> {});
+            assertThatThrownBy(open::run).isSameAs(original);
+            assertThat(original.getSuppressed()).singleElement().isInstanceOfSatisfying(TapstateException.class,
+                    cleanup -> assertThat(cleanup.code()).isEqualTo(ConnectorError.CAPTURE_FAILED));
+            var cause = original.getSuppressed()[0].getCause();
+            assertThat(cause).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(open::run).isInstanceOfSatisfying(TapstateException.class, blocked -> {
+                assertThat(blocked.getCause()).isSameAs(cause);
+                assertThat(blocked.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                assertThat(blocked.getMessage()).doesNotContain("synthetic transient stop failure");
+            });
+            assertThatThrownBy(port::close).isInstanceOfSatisfying(TapstateException.class,
+                    cleanup -> assertThat(cleanup.code()).isEqualTo(ConnectorError.CAPTURE_FAILED));
+            assertThat(stops).hasValue(1);
+            assertThat(provisions).hasValue(1);
+        } finally {
+            System.getProperties().remove(channel, stops);
         }
     }
 
@@ -1794,7 +1828,7 @@ class PdkCapturePortTest {
             assertThat(entered.await(5,TimeUnit.SECONDS)).isTrue();
             // Arrange the exact race state after a timed-out caller cancels a just-admitted callback.
             delivery.cancel();
-            assertThatThrownBy(() -> port.abortPreflight(connector,worker,delivery))
+            assertThatThrownBy(() -> port.abortPreflight(config("t1"),connector,worker,delivery))
                     .isInstanceOfSatisfying(TapstateException.class,failure -> assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED));
             assertThat(exited.getCount()).isOne();
             assertThatThrownBy(() -> port.snapshotSession(config("t1")))
