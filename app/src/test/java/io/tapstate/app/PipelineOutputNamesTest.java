@@ -959,6 +959,12 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void generatedJoinQualificationCannotConsumeALiteralOnlyOverride() {
+        assertQualifiedJoin(", rename: {map: {right.orders: archive}, literalTables: [right.orders], prefix: live_}",
+                "live_right.orders");
+    }
+
+    @Test
     void qualifiedJoinKeepsItsExistingDefaultWriteAddress() {
         assertQualifiedJoin("", "right.orders");
     }
@@ -1865,6 +1871,52 @@ class PipelineOutputNamesTest {
             assertThat(row.location().collection()).isEqualTo("unknown.orders");
             assertThat(row.status().eventAgeSeconds()).isEqualTo(901);
         });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"src.orders", "unrelated"})
+    void unresolvedSiblingReservationWithholdsCatalogDestinationUntilDiscovery(String discovered) {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: unknown\nconnector: mongodb\ntables: ['/src[.]orders|unrelated/']\n"));
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, unknown]\nview: {id: managed, from: unknown, primary_key: id}\nserve: {from: src.orders, sync: [{id: sink, source: target, rename: {prefix: live_, map: {src.orders: archive}}}]}\n"));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        lag(store, Map.of("src.orders", 7L));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        var before = query.catalog();
+        assertThat(before.items()).extracting(row -> row.location().collection()).doesNotContain("archive", "live_orders");
+        assertThat(before.unresolved()).anySatisfy(problem -> {
+            assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code());
+            assertThat(problem.params()).containsEntry("source", "unknown");
+        });
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var broken = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(broken).schemas();
+        var original = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "unknown", "field", "schema"), null);
+        doThrow(original).when(schemas).get("unknown");
+        var failed = catalog(broken, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+        assertThat(failed.items()).extracting(row -> row.location().collection()).doesNotContain("archive", "live_orders");
+        assertThat(failed.unresolved()).anySatisfy(problem -> {
+            assertThat(problem.code()).isEqualTo(original.code().code());
+            assertThat(problem.params()).containsEntry("id", "unknown").containsEntry("field", "schema");
+        });
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable(discovered,
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        // Once discovered, the dotted physical table owns its raw metric spelling.
+        lag(store, Map.of("orders", 7L, "src.orders", discovered.equals("src.orders") ? 900L : 7L));
+        var recovered = query.catalog();
+        assertThat(recovered.unresolved()).isEmpty();
+        String destination = discovered.equals("src.orders") ? "live_orders" : "archive";
+        assertThat(recovered.items()).filteredOn(row -> row.location().collection().equals(destination))
+                .singleElement().satisfies(row -> {
+                    if (discovered.equals("src.orders")) {
+                        assertThat(row.status().eventAgeSeconds()).isNull();
+                        assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                    } else assertThat(row.status().eventAgeSeconds()).isEqualTo(8);
+                });
     }
 
     private static final Instant LAG_AT = Instant.parse("2026-10-29T00:00:00Z");

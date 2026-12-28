@@ -165,6 +165,7 @@ public final class RenameRules {
                 tables.add(new PublishedTable(input.source(), input.table(), null, input.table()));
         });
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
+        var uncertain = new java.util.ArrayList<UncertainClaim>();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
@@ -175,13 +176,18 @@ public final class RenameRules {
                         !TableRename.mappingKey(input.table(), binding, element.rename(), physical).equals(input.table())))
                     continue; // Only discovery can decide if this binding-specific exception applies.
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
-                String target = TableRename.apply(key, element.rename());
+                String target = TableRename.apply(key, element.rename(),
+                        input.physical() != null && !input.table().equals(input.physical()));
                 if (!key.equals(input.table()) && !java.util.Objects.equals(target, TableRename.apply(input.table(), element.rename()))
-                        && possiblePhysicalReservation(key, pipeline, byId)) continue;
+                        && possiblePhysicalReservation(key, pipeline, byId)) {
+                    uncertain.add(new UncertainClaim(input, element, i, key, target,
+                            TableRename.apply(input.table(), element.rename()), first, firstStream));
+                    continue;
+                }
 
                 if (input.qualificationUnknown()) {
                     String qualified = TableRename.destination(input.source() + "." + input.physical(),
-                            input.source(), element.rename(), physical);
+                            input.source(), element.rename(), physical, true);
                     if (!java.util.Objects.equals(target, qualified)) continue;
                 }
                 String previous = first.putIfAbsent(target, key);
@@ -195,7 +201,31 @@ public final class RenameRules {
                 claim(target, input.table(), element, i, claimed);
             }
         }
+        for (var candidate : uncertain) {
+            String owner = candidate.element().id() == null ? String.valueOf(candidate.index()) : candidate.element().id();
+            String[] targets = {candidate.target(), candidate.alternative()};
+            String[] keys = {candidate.key(), candidate.input().table()};
+            boolean allBlocked = true;
+            for (int option = 0; option < targets.length; option++) {
+                String target = targets[option];
+                if (target == null || target.isBlank()) continue;
+                String previousOwner = claimed.getOrDefault(candidate.element().source(), Map.of()).get(target);
+                if (previousOwner == null) { allBlocked = false; break; }
+                if (!owner.equals(previousOwner)) continue;
+                var previous = candidate.streams().get(target);
+                if (previous != null && candidate.input().sameStream(previous)
+                        || (union ? selected.contains(candidate.input())
+                                : explicitSharedTable(candidate.element(), target, candidate.first().get(target), keys[option]))) {
+                    allBlocked = false;
+                    break;
+                }
+            }
+            if (allBlocked) claim(candidate.target(), candidate.input().table(), candidate.element(), candidate.index(), claimed);
+        }
     }
+
+    private record UncertainClaim(PublishedTable input, SyncElement element, int index, String key, String target,
+            String alternative, Map<String, String> first, Map<String, PublishedTable> streams) {}
 
     private static boolean possiblePhysicalReservation(String name, PipelineResource pipeline, Map<String, Resource> byId) {
         var candidates = new LinkedHashMap<String, Set<String>>();

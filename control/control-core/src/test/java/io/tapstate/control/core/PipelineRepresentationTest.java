@@ -919,6 +919,42 @@ class PipelineRepresentationTest {
     }
 
     @Test
+    void unresolvedSelectorsRemainSelectorsInTheProjectedTarget() {
+        for (String selector : List.of("old_.*", "old_[")) {
+            var rename = new RenameSpec(null, null, "live_", null);
+            var pipeline = new PipelineResource("p", null, refs("inventory"), List.of(), null,
+                    new ServeBlock.Inline("sink", FromRef.regex(selector),
+                            List.of(new SyncElement("sink", "target", null, rename, null)), null, null), null, null);
+            var dag = representation.toView(pipeline, "h".repeat(64),
+                    List.of(new PipelineSourceSummary("inventory", null, "mysql"))).dag();
+            assertThat(dag.nodes()).filteredOn(node -> node.type().equals("target"))
+                    .extracting(PipelineDagNode::label).containsExactly("/" + selector + "/");
+        }
+    }
+
+    @Test
+    void regexTerminalsExpandDeclaredTablesBeforeApplyingNamingRules() {
+        for (boolean filtered : List.of(false, true)) {
+            var sources = List.of(new PipelineSourceSummary("inventory", null, "mysql", true, Map.of(), "src"));
+            var rename = new RenameSpec(Map.of("old_items", "custom_lines"), io.tapstate.core.model.RenameCase.UPPER,
+                    "live_", "_v1", new RenameSpec.Replacement("old_", ""));
+            var filter = Step.inline("kept", FromClause.list(FromRef.regex("old_.*")), new TransformBody.Filter("after.id > 0"), null);
+            var pipeline = new PipelineResource("p", null, List.of(SourceRef.of("inventory", null, Map.of(), "src")),
+                    filtered ? List.of(filter) : List.of(), null, new ServeBlock.Inline("sink",
+                            filtered ? FromRef.literal("kept") : FromRef.regex("old_.*"), List.of(new SyncElement("sink", "target", null, rename, null)),
+                            null, null), null, null);
+            var dag = representation.toView(pipeline, "h".repeat(64), sources, null,
+                    java.util.Set.of("old_orders", "old_items"), Map.of("src", java.util.Set.of("old_orders", "old_items")))
+                    .dag();
+            var target = dag.nodes().stream().filter(node -> node.type().equals("target")).findFirst().orElseThrow();
+            assertThat(target.tableRefs()).containsExactlyInAnyOrder("live_ORDERS_v1", "custom_lines");
+            assertThat(target.label()).isIn("live_ORDERS_v1", "custom_lines");
+            assertThat(target.id()).isEqualTo("target:target:" + target.label());
+            assertThat(dag.edges()).anySatisfy(edge -> assertThat(edge.target()).isEqualTo(target.id()));
+        }
+    }
+
+    @Test
     void aSeparateViewControlsQualificationOfTheJoinFactInTheProjectedTarget() {
         for (String viewed : List.of("orders", "items")) {
             var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""

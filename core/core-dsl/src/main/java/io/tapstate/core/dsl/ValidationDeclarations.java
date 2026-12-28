@@ -230,8 +230,12 @@ public final class ValidationDeclarations {
         }
 
         public String destination(Route route, String table) {
-            String target = TableRename.destination(table, route.binding(), sync.rename(), physical);
-            if (!target.equals(TableRename.destination(table, route.binding(), sync.rename(), possiblePhysical)))
+            return destination(route, table, false);
+        }
+
+        private String destination(Route route, String table, boolean qualified) {
+            String target = TableRename.destination(table, route.binding(), sync.rename(), physical, qualified);
+            if (!target.equals(TableRename.destination(table, route.binding(), sync.rename(), possiblePhysical, qualified)))
                 throw unresolvedDestination();
             return target;
         }
@@ -240,13 +244,13 @@ public final class ValidationDeclarations {
             String target = null;
             for (Route route : routes) {
                 if (!route.source().equals(source) || route.table() != null && !route.table().equals(table)) continue;
-                String candidate = destination(route, published);
+                String candidate = destination(route, published, !table.equals(published));
                 if (target != null && !target.equals(candidate))
                     throw new TapstateException(ValidationError.RULE_UNSUPPORTED,
                             Map.of("node", output.id(), "field", "rename", "rule", "validation.destination-binding-ambiguous"), null);
                 target = candidate;
             }
-            return target == null ? TableRename.apply(published, sync.rename()) : target;
+            return target == null ? TableRename.apply(published, sync.rename(), !table.equals(published)) : target;
         }
 
         /** Refuse only when pending discovery can change the comparison address. */

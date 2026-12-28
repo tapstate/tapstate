@@ -318,7 +318,8 @@ class ValidationSelectedDeclarationsTest {
 
     @Test void qualifiedJoinValidationUsesThePublishedFactName() {
         for (String rename : List.of("", ", rename: {replace: {from: right.orders, to: summary}}",
-                ", rename: {map: {right.orders: archive}}")) {
+                ", rename: {map: {right.orders: archive}}",
+                ", rename: {map: {right.orders: archive}, literalTables: [right.orders], prefix: live_}")) {
             var original = inputs("serve: {from: input.orders, sync: [{id: out, source: target}]}", false);
             var resources = new LinkedHashMap<String, String>();
             original.canonicalResources().forEach((id, value) -> { if (id.equals("target")) resources.put(id, value); });
@@ -339,7 +340,8 @@ class ValidationSelectedDeclarationsTest {
                     original.parentGeneration());
             var selected = ValidationSelectedDeclarations.preflight(inputs,
                     List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "right", "orders")));
-            String expected = rename.isEmpty() ? "right.orders" : rename.contains("replace") ? "summary" : "archive";
+            String expected = rename.isEmpty() ? "right.orders" : rename.contains("replace") ? "summary"
+                    : rename.contains("literalTables") ? "live_right.orders" : "archive";
             assertThat(selected.operatorMappings()).singleElement().satisfies(mapping ->
                     assertThat(mapping.target().table()).isEqualTo(expected));
             assertThat(ValidationSelectedDeclarations.syncTable(selected.mapping("mapping"), "right", "orders"))

@@ -2045,15 +2045,15 @@ public final class PipelineDraftCompiler {
         }
         for (var output : outputs) {
             for (String table : selectedOutputs(Set.of(output.name()), active, null)) {
-                detached.remove(TableRename.destination(table, output.binding(), rename, physical));
+                detached.remove(TableRename.destination(table, output.binding(), rename, physical, output.qualified()));
             }
         }
         return Set.copyOf(detached);
     }
 
-    private record PublishedTable(String binding, String name, boolean alternative) {
+    private record PublishedTable(String binding, String name, boolean alternative, boolean qualified) {
         private PublishedTable(String binding, String name) {
-            this(binding, name, false);
+            this(binding, name, false, false);
         }
     }
 
@@ -2220,14 +2220,13 @@ public final class PipelineDraftCompiler {
                             tables.add(new PublishedTable(binding, physical));
                     } else {
                         if (graphFromRef(selection.reference(binding)).equals(ref)
-                                || pattern.matcher(binding).matches() || pattern.matcher(source.id()).matches()) {
+                                || pattern.matcher(binding).matches()) {
                             tables.add(new PublishedTable(binding, selection.renameKey()));
                         }
                         Set<String> names = selected == null ? Set.of(selection.table()) : candidates;
                         for (String name : names) {
                             if ((selected == null || selected.matcher(name).matches())
-                                    && (pattern.matcher(name).matches() || pattern.matcher(binding + "." + name).matches()
-                                            || pattern.matcher(source.id() + "." + name).matches()))
+                                    && (pattern.matcher(name).matches() || pattern.matcher(binding + "." + name).matches()))
                                 tables.add(new PublishedTable(binding, name));
                         }
                     }
@@ -2327,7 +2326,7 @@ public final class PipelineDraftCompiler {
         if (nestOutput) {
             for (var candidate : nodes.values()) {
                 if (isGraphTransform(candidate) && !candidate.id().equals(nodeId)
-                        && (FromRef.literal(candidate.id()).equals(ref) || FromRef.literal(graphStepId(candidate)).equals(ref))) {
+                        && FromRef.literal(graphStepId(candidate)).equals(ref)) {
                     collectNestRootTables(candidate.id(), nodes, inputs, bindings, steps, visited, tables, candidates);
                     return;
                 }
@@ -2344,17 +2343,19 @@ public final class PipelineDraftCompiler {
                     if (!nestOutput && ref instanceof FromRef.Literal literal
                             && literal.ref().equals(binding.binding() + "." + name)) {
                         var sources = graphFactSources(name, nodes, inputs, bindings, steps);
-                        if (sources.stream().filter(ModelQualificationSource::confirmed).count() > 1) name = literal.ref();
-                        else if (sources.size() > 1) tables.add(new PublishedTable(binding.binding(), literal.ref(), true));
+                        if (sources.stream().filter(ModelQualificationSource::confirmed).count() > 1) {
+                            tables.add(new PublishedTable(binding.binding(), literal.ref(), false, true));
+                            return;
+                        }
+                        if (sources.size() > 1) tables.add(new PublishedTable(binding.binding(), literal.ref(), true, true));
                     }
                     tables.add(new PublishedTable(binding.binding(), name));
                     return;
                 }
                 continue;
             }
-            if (nestOutput && !candidateId.equals(nodeId)
-                    && (FromRef.literal(candidateId).equals(ref)
-                            || FromRef.literal(graphStepId(candidate)).equals(ref))) {
+            if (nestOutput && isGraphTransform(candidate) && !candidateId.equals(nodeId)
+                    && FromRef.literal(graphStepId(candidate)).equals(ref)) {
                 collectNestRootTables(candidateId, nodes, inputs, bindings, steps, visited, tables, candidates);
                 return;
             }

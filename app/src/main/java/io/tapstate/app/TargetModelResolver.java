@@ -725,7 +725,8 @@ final class TargetModelResolver {
         if (rename == null) return target;
         if (rename.map() == null) return rename(target, rename);
         String key = mappingKey(stream, target.name(), rename, sourceIdByTable);
-        return key.equals(target.name()) ? rename(target, rename) : renamedTable(target, rename.map().get(key));
+        boolean generated = sourceIdByTable instanceof SourceOwners resolved && resolved.qualifiedJoins.contains(stream);
+        return renamedTable(target, TableRename.apply(key, rename, generated));
     }
 
     /** Source identity lookup with separate physical-name evidence for resolved graphs. */
@@ -733,7 +734,10 @@ final class TargetModelResolver {
         private final Map<String, String> owners;
         private final Set<String> physical;
 
-        SourceOwners(Map<String, String> owners, Set<String> physical) {
+        private final Set<String> qualifiedJoins;
+
+        SourceOwners(Map<String, String> owners, Set<String> physical, Set<String> qualifiedJoins) {
+            this.qualifiedJoins = Set.copyOf(qualifiedJoins);
             this.owners = Collections.unmodifiableMap(owners);
             this.physical = Set.copyOf(physical);
         }

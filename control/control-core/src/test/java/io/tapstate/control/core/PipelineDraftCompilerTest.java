@@ -33,6 +33,45 @@ class PipelineDraftCompilerTest {
     private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
 
     @Test
+    void explicitNestRootsIgnoreUnrelatedCanvasIdsInBothNodeOrders() {
+        for (boolean reverse : List.of(false, true)) {
+            var nodes = new java.util.ArrayList<>(List.of(
+                    new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of("tables", List.of("orders", "items")), Map.of()),
+                    new PipelineDraft.Node("mysql.orders", "filter", null, null,
+                            Map.of("from", "mysql.items", "expr", "after.id > 0"), Map.of("stepId", "kept_items")),
+                    new PipelineDraft.Node("assembled", "nest", null, null,
+                            Map.of("from", Map.of("o", "mysql.orders"), "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of())), Map.of()),
+                    new PipelineDraft.Node("target", "target", "mongo", "live_orders",
+                            Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable",
+                                    Map.of("live_orders", List.of("order_code"), "live_items", List.of("item_code"))),
+                            Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"),
+                                    Map.of("sourceTable", "items", "targetTable", "live_items"))))));
+            if (reverse) java.util.Collections.reverse(nodes);
+            var draft = dagDraft(new PipelineDraft.Graph(nodes, List.of(new PipelineDraft.Edge("a-t", "assembled", "target")), new PipelineDraft.Viewport(0, 0, 1)));
+            compiler.compileGraphModelBranch(draft, "target");
+            var stored = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+            assertThat(((ServeBlock.Inline) stored.serve()).sync().getFirst().matchFieldsByTable())
+                    .containsExactlyEntriesOf(Map.of("live_orders", List.of("order_code")));
+        }
+    }
+
+    @Test
+    void aliasedRegexRetainsOnlyExecutableBindingMatches() {
+        var draft = dagDraft(new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "inventory", "orders", Map.of("tables", List.of("orders", "items")), Map.of("sourceAlias", "east")),
+                new PipelineDraft.Node("kept", "filter", null, null, Map.of("from", "/(inventory[.]items|east[.]orders)/", "expr", "after.id > 0"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders",
+                        Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("order_code"), "live_items", List.of("item_code"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"), Map.of("sourceTable", "items", "targetTable", "live_items"))))),
+                List.of(new PipelineDraft.Edge("s-k", "source", "kept"), new PipelineDraft.Edge("k-t", "kept", "target")), new PipelineDraft.Viewport(0, 0, 1)));
+        compiler.compileGraphModelBranch(draft, "target");
+        var stored = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+        assertThat(stored.sourceBindings()).containsExactly("east");
+        assertThat(((ServeBlock.Inline) stored.serve()).sync().getFirst().matchFieldsByTable())
+                .containsExactlyEntriesOf(Map.of("live_orders", List.of("order_code")));
+    }
+
+    @Test
     void twoRelationsCanReadTheSameTableWithDifferentPreprocessingAndAnUnfinishedDestination() {
         var template = wizardDraft();
         var first = template.wizard().related().getFirst();

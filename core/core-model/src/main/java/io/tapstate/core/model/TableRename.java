@@ -60,7 +60,13 @@ public final class TableRename {
     }
 
     public static String destination(String table, String binding, RenameSpec rename, java.util.Set<String> physical) {
-        return apply(mappingKey(table, binding, rename, physical), rename);
+        return destination(table, binding, rename, physical, false);
+    }
+
+    /** A Join can publish a qualified fact name that is not a physical dotted table. */
+    public static String destination(String table, String binding, RenameSpec rename,
+            java.util.Set<String> physical, boolean generatedQualification) {
+        return apply(mappingKey(table, binding, rename, physical), rename, generatedQualification);
     }
 
     /** An authored physical name wins over a legacy binding-qualified alias. */
@@ -75,11 +81,16 @@ public final class TableRename {
 
     /** The target name for {@code sourceName}, or {@code sourceName} itself when no rule reaches it. */
     public static String apply(String sourceName, RenameSpec rename) {
+        return apply(sourceName, rename, false);
+    }
+
+    public static String apply(String sourceName, RenameSpec rename, boolean generatedQualification) {
         if (rename == null) {
             return sourceName;
         }
         Map<String, String> explicit = rename.map();
-        if (explicit != null && explicit.containsKey(sourceName)) {
+        if (explicit != null && explicit.containsKey(sourceName)
+                && !(generatedQualification && rename.literalTables() != null && rename.literalTables().contains(sourceName))) {
             return explicit.get(sourceName);
         }
         RenameSpec.Replacement replace = rename.replace();

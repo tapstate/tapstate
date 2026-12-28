@@ -50,6 +50,21 @@ class RenameRulesTest {
                 failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void rejectsAQualifiedCollisionWhenEveryReservationOutcomeConflicts(boolean certain) {
+        var parser = new DslParser();
+        var batch = new ArrayList<Resource>();
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items, backup]\n"));
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: ['/src[.]orders|unrelated/']\n"));
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"));
+        batch.add(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\nview: {id: separate, from: other, primary_key: id}\nserve: {from: src, sync: [{source: dst, rename: {prefix: live_, map: {src.orders: live_items, backup: "
+                + (certain ? "live_orders" : "safe_backup") + "}}}]}\n"));
+        if (certain) assertThatThrownBy(() -> Workspace.of(batch)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+        else assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+    }
+
     @Test
     void repeatedRenameIsLocatedBeforeAnEarlierRuleCanBeDiscarded() {
         for (boolean inline : List.of(true, false)) {

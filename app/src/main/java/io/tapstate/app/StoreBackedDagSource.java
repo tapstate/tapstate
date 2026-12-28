@@ -2464,9 +2464,12 @@ final class StoreBackedDagSource implements DagSource {
         // Only physical names reserve a spelling. Generated stream IDs and assembly IDs
         // still identify the owning source but must not consume its qualified aliases.
         var physical = new HashSet<String>();
+        var qualifiedStreams = new HashSet<String>();
+        var qualifiedJoins = new HashSet<String>();
         Set<Set<String>> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (SourceVertex vertex : sourceVertices.values()) {
             physical.add(vertex.table());
+            if (!vertex.table().equals(vertex.stream())) qualifiedStreams.add(vertex.stream());
             if (seen.add(vertex.dottedNames())) physical.addAll(vertex.dottedNames());
         }
         PipelinePhysicalTables.forEachExplicitTable(pipeline, physical::add);
@@ -2480,12 +2483,15 @@ final class StoreBackedDagSource implements DagSource {
             if (root != null) {
                 Set<String> streams = streamsReaching(pipeline, root, keys, sources, sourceVertices, steps);
                 if (streams.size() == 1) {
-                    String owner = byTable.get(streams.iterator().next());
+                    String fact = streams.iterator().next();
+                    String owner = byTable.get(fact);
                     if (owner != null) byTable.put(step.id(), owner);
+                    if (qualifiedStreams.contains(fact) && step instanceof Step.Inline inline
+                            && inline.body() instanceof TransformBody.Join) qualifiedJoins.add(step.id());
                 }
             }
         }
-        return new TargetModelResolver.SourceOwners(byTable, physical);
+        return new TargetModelResolver.SourceOwners(byTable, physical, qualifiedJoins);
     }
 
     /** Keeps physical table names and stream identities attached to their explicit source selection. */
@@ -7136,6 +7142,10 @@ final class StoreBackedDagSource implements DagSource {
             var result = new LinkedHashMap<String, TargetTable>();
             for (String stream : streams) {
                 try {
+                    String table = names.get(stream).name();
+                    String key = TargetModelResolver.mappingKey(stream, table, sync.rename(), owners);
+                    if (!key.equals(table) && !java.util.Objects.equals(io.tapstate.core.model.TableRename.apply(key, sync.rename()),
+                            io.tapstate.core.model.TableRename.apply(table, sync.rename()))) requireUnambiguousUnavailableSources(key);
                     result.put(stream, TargetModelResolver.renameForStream(stream, names.get(stream), sync.rename(), owners));
                 } catch (TapstateException invalid) {
                     record(invalid);

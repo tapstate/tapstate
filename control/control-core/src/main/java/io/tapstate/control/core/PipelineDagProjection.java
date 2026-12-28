@@ -197,9 +197,12 @@ final class PipelineDagProjection {
                         io.tapstate.core.dsl.PipelinePhysicalTables.selectedTables(pipeline, declarations));
                 var physical = new LinkedHashSet<>(declared);
                 io.tapstate.core.dsl.PipelinePhysicalTables.forEachExplicitTable(pipeline, physical::add);
-                sourceTables.forEach(table -> physical.add(table.name()));
+                sourceTables.stream().filter(table -> table.kind() == NameKind.PHYSICAL)
+                        .forEach(table -> physical.add(table.name()));
                 List<String> targetTables = sourceTables.stream()
-                        .map(table -> TableRename.destination(table.name(), table.binding(), sync.rename(), physical))
+                        .map(table -> table.kind() == NameKind.SELECTOR ? table.name()
+                                : TableRename.destination(table.name(), table.binding(), sync.rename(), physical,
+                                        table.kind() == NameKind.QUALIFIED))
                         .distinct().toList();
                 String targetTable = targetTables.getFirst();
                 String targetNodeId = targetNodeId(sync.source(), targetTable);
@@ -279,7 +282,13 @@ final class PipelineDagProjection {
         return "view:" + id;
     }
 
-    private record PublishedTable(String binding, String name) {}
+    private enum NameKind { PHYSICAL, QUALIFIED, SELECTOR }
+
+    private record PublishedTable(String binding, String name, NameKind kind) {
+        PublishedTable(String binding, String name) {
+            this(binding, name, NameKind.PHYSICAL);
+        }
+    }
 
     private static PublishedTable publishedTable(FromRef ref, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations) {
         var resolved = resolveSourceTable(ref, sources, declarations);
@@ -300,10 +309,34 @@ final class PipelineDagProjection {
 
     private static void collectTablesForRef(FromRef reference, Map<String, Step> stepsById,
             Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations, ViewBlock view, Map<String, Set<String>> selectedTables) {
-        if (!(reference instanceof FromRef.Literal literal)) {
-            tables.add(publishedTable(reference, sources, declarations));
+        if (reference instanceof FromRef.Regex regex) {
+            var selector = new PublishedTable(null, referenceLabel(reference), NameKind.SELECTOR);
+            java.util.regex.Pattern pattern;
+            try {
+                pattern = java.util.regex.Pattern.compile(regex.pattern());
+            } catch (java.util.regex.PatternSyntaxException invalid) {
+                // Leave selector diagnostics to validation. A read-only projection still shows the reference.
+                tables.add(selector);
+                return;
+            }
+            boolean matched = false;
+            for (var source : sources) {
+                for (String table : declarations.getOrDefault(source.binding(), Set.of())) {
+                    if (pattern.matcher(source.binding()).matches() || pattern.matcher(table).matches()
+                            || pattern.matcher(source.binding() + "." + table).matches()) {
+                        tables.add(new PublishedTable(source.binding(), table));
+                        matched = true;
+                    }
+                }
+            }
+            for (String step : stepsById.keySet()) if (pattern.matcher(step).matches()) {
+                matched = true;
+                collectTablesForRef(FromRef.literal(step), stepsById, visiting, tables, sources, declarations, view, selectedTables);
+            }
+            if (!matched) tables.add(selector);
             return;
         }
+        var literal = (FromRef.Literal) reference;
         String name = literal.ref();
         if (view != null && viewId(view).equals(name) && visiting.add(name)) {
             try {
@@ -339,7 +372,7 @@ final class PipelineDagProjection {
                     FromRef fact = joinFactRef(inline.from(), join.sql());
                     if (fact instanceof FromRef.Literal factName && TableRename.qualifiedFact(fact,
                             sources.stream().map(PipelineSourceSummary::binding).toList(), selectedTables)) {
-                        tables.add(new PublishedTable(publishedTable(fact, sources, declarations).binding(), factName.ref()));
+                        tables.add(new PublishedTable(publishedTable(fact, sources, declarations).binding(), factName.ref(), NameKind.QUALIFIED));
                     } else {
                         tables.add(fact == null ? new PublishedTable(null, name) : publishedTable(fact, sources, declarations));
                     }
