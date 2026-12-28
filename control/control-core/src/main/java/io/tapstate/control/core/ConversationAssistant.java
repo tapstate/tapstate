@@ -18,6 +18,7 @@ public interface ConversationAssistant {
     Map<String,Object> authorizedContext(PipelineDraft draft, List<Map<String,Object>> requirements,
             Map<String,Object> clarification, Map<String,Object> candidate, List<Reference> refs,
             SourceSchemaQueryService.DiscoveryRead discovery);
+    Map<String,Object> localizedFailure(String code, Map<String,Object> params, Locale locale);
     Map<String,Object> workingProjection(PipelineDraft base, Map<String,Object> wizard, Map<String,Object> context);
     Map<String,Object> inputEvidence(Map<String,Object> validated, Map<String,Object> context);
     Map<String,Object> reviewContext(PipelineDraft draft, Map<String,Object> candidate, ConversationState.Proposal original);

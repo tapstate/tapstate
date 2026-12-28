@@ -112,27 +112,42 @@ final class AssistantModelEvidence {
 
     private static boolean validTransformReads(
             List<PipelineDraft.Transform> steps, Set<String> arrays, Set<String> optional, boolean afterOnly) {
+        Set<String> nullable = new HashSet<>();
         for (var step : steps) {
-            if (arrays.isEmpty() && optional.isEmpty()) break;
+            if (arrays.isEmpty() && optional.isEmpty() && nullable.isEmpty()) break;
             if (FILTER.equals(step.type())) {
-                var reads = RowExpressions.filterMemberReads(text(step.fields().get("expr")), arrays, optional);
+                var reads = RowExpressions.filterMemberReads(text(step.fields().get("expr")), arrays, optional, nullable);
                 if (reads.unsafe()) return false;
                 // Map runs for both images of an update. Presence in after proves nothing about before.
                 afterOnly |= reads.afterOnly();
-                if (afterOnly) optional.removeAll(reads.presentAfter());
+                if (afterOnly) {
+                    optional.removeAll(reads.presentAfter());
+                    nullable.removeAll(reads.presentAfter());
+                }
             } else if (MAP.equals(step.type())) {
-                if (!validMapReads(step, arrays, optional)) return false;
+                if (!validMapReads(step, arrays, optional, nullable)) return false;
+                var projected = new HashSet<String>();
+                step.fields().forEach((name, value) -> {
+                    if ((optional.contains(name) || nullable.contains(name))
+                            && value instanceof String expression && expression.startsWith("=")
+                            && RowExpressions.directObjectProjection(expression.substring(1), name, nullable.contains(name)).isPresent())
+                        projected.add(name);
+                });
                 moveColumns(step, arrays);
                 moveColumns(step, optional);
+                moveColumns(step, nullable);
+                projected.remove(step.softDelete());
+                nullable.addAll(projected);
             } else break;
         }
         return true;
     }
 
-    private static boolean validMapReads(PipelineDraft.Transform step, Set<String> arrays, Set<String> optional) {
+    private static boolean validMapReads(
+            PipelineDraft.Transform step, Set<String> arrays, Set<String> optional, Set<String> nullable) {
         for (var value : step.fields().values()) {
             if (!(value instanceof String expression) || !expression.startsWith("=")) continue;
-            if (RowExpressions.unsafeValueMemberRead(expression.substring(1), arrays, optional)) return false;
+            if (RowExpressions.unsafeValueMemberRead(expression.substring(1), arrays, optional, nullable)) return false;
         }
         return true;
     }

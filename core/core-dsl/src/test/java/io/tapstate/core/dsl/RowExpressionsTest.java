@@ -55,6 +55,49 @@ class RowExpressionsTest {
     }
 
     @Test
+    void optionalMembersRequireEvidenceOnTheEvaluatedPath() {
+        var optional = Set.of("customer");
+        for (String expression : java.util.List.of(
+                "after.id > 0 ? after.customer.name : ''",
+                "has(after.other) ? after.customer.name : ''",
+                "has(after.customer) ? '' : after.customer.name",
+                "after.id > 0 && after.customer.name == 'Ada'",
+                "has(after.customer) || after.customer.name == 'Ada'",
+                "[1].map(item, after.customer.name)")) {
+            assertThat(RowExpressions.unsafeValueMemberRead(expression, Set.of(), optional)).as(expression).isTrue();
+        }
+        for (String expression : java.util.List.of(
+                "has(after.customer) && (after.id > 0 || after.customer.name == 'Ada') ? after.customer.name : ''",
+                "!has(after.customer) ? '' : after.customer.name",
+                "!has(after.customer) || after.customer.name == 'Ada'",
+                "has(after.customer) && after.id > 0 ? after.customer.name : ''",
+                "has(after.customer) ? [1].map(item, after.customer.name) : []")) {
+            assertThat(RowExpressions.unsafeValueMemberRead(expression, Set.of(), optional)).as(expression).isFalse();
+        }
+    }
+
+    @Test
+    void materializedNullRequiresANonNullFactForTheSameObject() {
+        var nullable = Set.of("customer");
+        for (String expression : java.util.List.of("after.customer.name",
+                "has(after.customer) ? after.customer.name : ''",
+                "after.other != null ? after.customer.name : ''",
+                "after.customer != null || after.customer.name == 'Ada'")) {
+            assertThat(RowExpressions.unsafeValueMemberRead(expression, Set.of(), Set.of(), nullable))
+                    .as(expression).isTrue();
+        }
+        for (String expression : java.util.List.of("after.customer != null ? after.customer.name : ''",
+                "after.customer == null ? '' : after.customer.name",
+                "null == after.customer || after.customer.name == 'Ada'")) {
+            assertThat(RowExpressions.unsafeValueMemberRead(expression, Set.of(), Set.of(), nullable))
+                    .as(expression).isFalse();
+        }
+        assertThat(RowExpressions.directObjectProjection(
+                "after.customer != null ? {'name': after.customer.name} : dyn(null)", "customer", true))
+                .hasValue(java.util.List.of("name"));
+    }
+
+    @Test
     void onlyNecessarySnapshotConditionsEstablishObjectPresenceForLaterSteps() {
         var children = Set.of("customer", "address");
         var read = RowExpressions.filterMemberReads(

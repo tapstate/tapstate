@@ -166,8 +166,9 @@ public final class ConversationState {
         while (labels.find()) if (credentialName(labels.group(1))) return true;
         return false;
     }
+    static final Map<String,Object> INVALID_INPUT = Map.of("reason", "invalid conversation input");
     public static TapstateException invalid() {
-        return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", "invalid conversation input"), null);
+        return new TapstateException(ControlError.MALFORMED_REQUEST, INVALID_INPUT, null);
     }
     public static TapstateException missing() { return AiProviderService.error(ControlError.AI_CONVERSATION_NOT_FOUND); }
     public static TapstateException changed() { return AiProviderService.error(ControlError.AI_CONVERSATION_CHANGED); }

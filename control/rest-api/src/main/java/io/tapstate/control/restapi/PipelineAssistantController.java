@@ -327,6 +327,15 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         return io.tapstate.control.core.ConversationAssistant.progress(stage, state);
     }
 
+    @Override
+    public Map<String,Object> localizedFailure(String code, Map<String,Object> params, Locale locale) {
+        var rendered = catalog.renderAvailable(code, params, locale);
+        if (rendered.isEmpty()) return Map.of();
+        var text = rendered.orElseThrow();
+        return text.solution() == null ? Map.of("message", text.message())
+                : Map.of("message", text.message(), "solution", text.solution());
+    }
+
     void generateTurn(PipelineDraft base, AiProviderController.Route route,
             List<List<Map<String, String>>> authorizedHistoryGroups, String latestInput,
             Map<String, Object> context, Locale locale, Runnable guard,

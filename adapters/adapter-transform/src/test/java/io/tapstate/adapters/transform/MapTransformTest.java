@@ -149,6 +149,33 @@ class MapTransformTest {
         assertThat(refine.transform(deletion).getFirst().after()).isEqualTo(absentOutput);
     }
 
+    @Test
+    void unrelatedConditionsAndPresenceAloneCannotProtectMaterializedNulls() {
+        var unmatched = Envelope.insert(1L, "orders", Map.of("id", 10086), null);
+        var first = map(fields("customer", FieldRule.computed(
+                "has(after.customer) ? {'name': after.customer.name} : dyn(null)")));
+        var projected = first.transform(unmatched).getFirst();
+        assertThat(projected.after()).containsEntry("customer", null);
+        for (String expression : List.of("after.id > 0 ? after.customer.name : ''",
+                "has(after.customer) ? after.customer.name : ''", "after.customer.name")) {
+            var next = map(fields("customerName", FieldRule.computed(expression)));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> next.transform(projected))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED);
+                        assertThat(failure.getCause()).isNotNull();
+                    });
+        }
+        var guarded = map(fields("customerName", FieldRule.computed(
+                "has(after.customer) && after.customer != null ? after.customer.name : ''")));
+        var matched = Map.<String,Object>of("id", 10086, "customer", Map.of("name", "Ada"));
+        var arrival = first.transform(Envelope.update(2L, "orders", unmatched.after(), matched, null)).getFirst();
+        var result = guarded.transform(arrival).getFirst();
+        assertThat(result.before()).containsEntry("customerName", "");
+        assertThat(result.after()).containsEntry("customerName", "Ada");
+        var deletion = first.transform(Envelope.update(3L, "orders", matched, unmatched.after(), null)).getFirst();
+        assertThat(guarded.transform(deletion).getFirst().after()).containsEntry("customerName", "");
+    }
+
     private static TransformPort map(LinkedHashMap<String, FieldRule> fields) {
         return StatelessTransforms.map(MapSpec.from(new TransformBody.MapProjection(fields)));
     }

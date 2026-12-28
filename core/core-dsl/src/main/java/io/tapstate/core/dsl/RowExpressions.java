@@ -35,6 +35,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 /**
@@ -597,21 +598,36 @@ public final class RowExpressions {
 
     /** Check computed fields against known list and optional object shapes in the after image. */
     public static boolean unsafeValueMemberRead(String expression, Set<String> arrays, Set<String> optional) {
-        return unsafeMemberRead(valueAst(expression), arrays, optional);
+        return unsafeValueMemberRead(expression, arrays, optional, Set.of());
+    }
+
+    /** Nullable objects are present fields whose value may be null after a projection. */
+    public static boolean unsafeValueMemberRead(
+            String expression, Set<String> arrays, Set<String> optional, Set<String> nullable) {
+        return unsafeMemberRead(valueAst(expression), arrays, optional, nullable);
     }
 
     /** Required predicates describe the after image only. Updates can also carry a before image. */
     public record FilterMemberReads(boolean unsafe, boolean afterOnly, Set<String> presentAfter) {}
 
     public static FilterMemberReads filterMemberReads(String expression, Set<String> arrays, Set<String> optional) {
+        return filterMemberReads(expression, arrays, optional, Set.of());
+    }
+
+    public static FilterMemberReads filterMemberReads(
+            String expression, Set<String> arrays, Set<String> optional, Set<String> nullable) {
         var ast = predicateAst(expression);
-        boolean unsafe = unsafeMemberRead(ast, arrays, optional);
-        if (unsafe || optional.isEmpty()) return new FilterMemberReads(unsafe, false, Set.of());
+        boolean unsafe = unsafeMemberRead(ast, arrays, optional, nullable);
+        if (unsafe || optional.isEmpty() && nullable.isEmpty()) return new FilterMemberReads(unsafe, false, Set.of());
         boolean afterOnly = requires(ast.getExpr(), term ->
                 isOpCheck(term, Operator.EQUALS, "r") || isOpCheck(term, Operator.EQUALS, "i"));
         var present = new LinkedHashSet<String>();
-        for (String field : optional) {
-            if (requires(ast.getExpr(), term -> presenceTest(term, field))) present.add(field);
+        var objects = new LinkedHashSet<>(optional);
+        objects.addAll(nullable);
+        for (String field : objects) {
+            if ((!optional.contains(field) || implies(ast.getExpr(), true, (term, outcome) -> outcome && presenceTest(term, field)))
+                    && (!nullable.contains(field) || implies(ast.getExpr(), true, (term, outcome) -> nonNullTest(term, field, outcome))))
+                present.add(field);
         }
         return new FilterMemberReads(false, afterOnly, Set.copyOf(present));
     }
@@ -621,11 +637,14 @@ public final class RowExpressions {
         return expr.call().args().stream().anyMatch(term -> requires(term, guard));
     }
 
-    private static boolean unsafeMemberRead(CelAbstractSyntaxTree ast, Set<String> arrays, Set<String> optional) {
+    private static boolean unsafeMemberRead(
+            CelAbstractSyntaxTree ast, Set<String> arrays, Set<String> optional, Set<String> nullable) {
         return CelNavigableAst.fromAst(ast).getRoot().allNodes().anyMatch(node -> {
             String column = memberColumn(node.expr());
             if (column == null || isComprehensionVariable(node, AFTER)) return false;
-            return arrays.contains(column) || optional.contains(column) && unconditional(node);
+            return arrays.contains(column)
+                    || optional.contains(column) && !guarded(node, (term, outcome) -> outcome && presenceTest(term, column))
+                    || nullable.contains(column) && !guarded(node, (term, outcome) -> nonNullTest(term, column, outcome));
         });
     }
 
@@ -639,20 +658,43 @@ public final class RowExpressions {
         return null;
     }
 
-    // Only reject reads that must execute when the object is absent. A branch,
-    // short-circuit expression or comprehension body may guard the access.
-    private static boolean unconditional(CelNavigableExpr node) {
+    // A branch protects a read only when its evaluated condition proves the matching object fact.
+    private static boolean guarded(CelNavigableExpr node, BiPredicate<CelExpr,Boolean> fact) {
         for (var parent = node.parent().orElse(null); parent != null; parent = node.parent().orElse(null)) {
             var expr = parent.expr();
-            if (expr.getKind() == CelExpr.ExprKind.Kind.COMPREHENSION
-                    && expr.comprehension().iterRange().id() != node.expr().id()) return false;
-            if (binary(expr, Operator.LOGICAL_AND) || binary(expr, Operator.LOGICAL_OR)) return false;
+            if ((binary(expr, Operator.LOGICAL_AND) || binary(expr, Operator.LOGICAL_OR))
+                    && expr.call().args().getLast().id() == node.expr().id()
+                    && implies(expr.call().args().getFirst(), binary(expr, Operator.LOGICAL_AND), fact)) return true;
             if (expr.getKind() == CelExpr.ExprKind.Kind.CALL
-                    && Operator.CONDITIONAL.getFunction().equals(expr.call().function())
-                    && expr.call().args().getFirst().id() != node.expr().id()) return false;
+                    && Operator.CONDITIONAL.getFunction().equals(expr.call().function())) {
+                var args = expr.call().args();
+                if (args.get(1).id() == node.expr().id() && implies(args.getFirst(), true, fact)
+                        || args.get(2).id() == node.expr().id() && implies(args.getFirst(), false, fact)) return true;
+            }
             node = parent;
         }
-        return true;
+        return false;
+    }
+
+    private static boolean implies(CelExpr expr, boolean outcome, BiPredicate<CelExpr,Boolean> fact) {
+        if (expr.getKind() == CelExpr.ExprKind.Kind.CALL && expr.call().target().isEmpty()
+                && Operator.LOGICAL_NOT.getFunction().equals(expr.call().function()) && expr.call().args().size() == 1)
+            return implies(expr.call().args().getFirst(), !outcome, fact);
+        boolean and = binary(expr, Operator.LOGICAL_AND);
+        if (and || binary(expr, Operator.LOGICAL_OR)) {
+            var args = expr.call().args();
+            boolean left = implies(args.getFirst(), outcome, fact);
+            boolean right = implies(args.getLast(), outcome, fact);
+            return and == outcome ? left || right : left && right;
+        }
+        return fact.test(expr, outcome);
+    }
+
+    private static boolean nonNullTest(CelExpr expr, String field, boolean outcome) {
+        if (!binary(expr, outcome ? Operator.NOT_EQUALS : Operator.EQUALS)) return false;
+        var args = expr.call().args();
+        return field.equals(directAfterColumn(args.getFirst())) && nullLiteral(args.getLast())
+                || nullLiteral(args.getFirst()) && field.equals(directAfterColumn(args.getLast()));
     }
 
     /** A joined object can be absent. A previous projection may also have materialized it as null. */
@@ -680,12 +722,9 @@ public final class RowExpressions {
         if (call.target().isPresent() || !Operator.CONDITIONAL.getFunction().equals(call.function())
                 || call.args().size() != 3 || !isDynamicNull(call.args().getLast())) return false;
         var test = call.args().getFirst();
-        if (presenceTest(test, field)) return !nullable;
-        if (!binary(test, Operator.LOGICAL_AND)) return false;
-        var check = test.call().args().getLast();
-        return presenceTest(test.call().args().getFirst(), field) && binary(check, Operator.NOT_EQUALS)
-                && field.equals(directAfterColumn(check.call().args().getFirst()))
-                && nullLiteral(check.call().args().getLast());
+        return nullable
+                ? implies(test, true, (term, outcome) -> nonNullTest(term, field, outcome))
+                : implies(test, true, (term, outcome) -> outcome && presenceTest(term, field));
     }
 
     private static boolean binary(CelExpr expr, Operator operator) {

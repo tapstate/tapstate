@@ -186,5 +186,9 @@
   "TS0210047": {
     "message": "Persistent conversation storage is unavailable.",
     "solution": "Check the installation and storage status before retrying."
+  },
+  "TS0210048": {
+    "message": "This reply exceeds the storage limit for a single conversation turn.",
+    "solution": "Select fewer tables or narrow the requested changes, then try again."
   }
 }

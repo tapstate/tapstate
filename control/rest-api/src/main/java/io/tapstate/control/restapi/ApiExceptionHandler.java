@@ -267,6 +267,7 @@ class ApiExceptionHandler {
             Map.entry(ControlError.AI_CONVERSATION_CONFLICT.code(), HttpStatus.CONFLICT),
             Map.entry(ControlError.AI_CONVERSATION_CHANGED.code(), HttpStatus.PRECONDITION_FAILED),
             Map.entry(ControlError.AI_CONVERSATION_BUSY.code(), HttpStatus.CONFLICT),
+            Map.entry(ControlError.AI_ATTEMPT_STORAGE_LIMIT.code(), HttpStatus.UNPROCESSABLE_CONTENT),
             Map.entry(ControlError.AI_CONVERSATION_UNAVAILABLE.code(), HttpStatus.SERVICE_UNAVAILABLE),
             Map.entry(ControlError.AUTH_FAILED.code(), HttpStatus.UNAUTHORIZED),
             Map.entry(ControlError.UNAUTHENTICATED.code(), HttpStatus.UNAUTHORIZED),

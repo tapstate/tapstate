@@ -400,6 +400,10 @@ public final class ConversationHistory {
                 if (p.seq() != ++last || last > offset.through()
                         || !turn.equals(p.turn()) || !attempt.equals(p.attempt())) throw unreadableSequence(ref);
                 var entry = access.json().readPart(p);
+                if (entry.get("code") instanceof String code) {
+                    entry.putAll(access.assistant().localizedFailure(code,
+                            ConversationCodec.object(entry.get("params")), access.locale()));
+                }
                 entry.put("partSeq", last);
                 parts.add(entry);
             }

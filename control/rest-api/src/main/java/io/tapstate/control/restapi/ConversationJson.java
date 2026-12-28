@@ -1,6 +1,7 @@
 package io.tapstate.control.restapi;
 
 import io.tapstate.control.core.ConversationCodec;
+import io.tapstate.control.core.ConversationReview;
 import io.tapstate.spi.store.PipelineDraft;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.SerializationFeature;
@@ -26,7 +27,9 @@ public record ConversationJson(ObjectMapper json) implements ConversationCodec {
         try {
             var target = PipelineDraftJson.read(json, expected, base.pipelineId(), base.revision() + 1, actor);
             var actual = PipelineDraftJson.read(json, body, base.pipelineId(), base.revision() + 1, actor);
-            if (!actual.equals(target)) throw changed();
+            if (!actual.equals(target)
+                    || !ConversationReview.projectionOrders(body).equals(ConversationReview.projectionOrders(expected)))
+                throw changed();
         } catch (IllegalArgumentException | tools.jackson.core.JacksonException ex) {
             throw invalid();
         }

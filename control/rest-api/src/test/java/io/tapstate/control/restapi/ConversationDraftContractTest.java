@@ -178,6 +178,48 @@ class ConversationDraftContractTest {
                 .containsExactly(Map.of("path", "items", "before", List.of("id", "product"), "after", List.of("id", "product")));
     }
 
+    @Test void computedObjectProjectionKeepsItsNullableShapeAcrossMaps() throws Exception {
+        var fixture = AssistantWizardJson.object(json.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
+                .readAllBytes(), Map.class));
+        var wizard = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")),
+                "orders-sync", 1, "author").wizard();
+        var context = Map.<String,Object>of("sources", List.of(Map.of("sourceId", "orders_mysql", "tables", List.of(
+                table("orders", List.of("id"), "int", "customer_id"),
+                table("customers", List.of("id"), "int", "name"),
+                table("order_items", List.of("id"), "int", "order_id")))));
+        var project = new PipelineDraft.Transform("project", "map", Map.of("customer",
+                "=has(after.customer) ? {'name': after.customer.name} : dyn(null)"));
+        for (String expression : List.of("after.customer.name", "has(after.customer) ? after.customer.name : ''",
+                "after.id > 0 ? after.customer.name : ''")) {
+            var next = new PipelineDraft.Transform("next", "map", Map.of("customerName", "=" + expression));
+            assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                    List.of(project, next), wizard.output()), context)).as(expression).isFalse();
+        }
+        var safe = new PipelineDraft.Transform("next", "map", Map.of("customerName",
+                "=has(after.customer) && after.customer != null ? after.customer.name : ''"));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                List.of(project, safe), wizard.output()), context)).isTrue();
+        var rename = new PipelineDraft.Transform("rename", "map", Map.of("client", "$customer"));
+        var renamedRead = new PipelineDraft.Transform("next", "map", Map.of("customerName", "=after.client.name"));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                List.of(project, rename, renamedRead), wizard.output()), context)).isFalse();
+        var refine = new PipelineDraft.Transform("refine", "map", Map.of("customer",
+                "=after.customer != null ? {'name': after.customer.name} : dyn(null)"));
+        var refinedRead = new PipelineDraft.Transform("next", "map", Map.of("customerName", "=after.customer.name"));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                List.of(project, refine, refinedRead), wizard.output()), context)).isFalse();
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                List.of(project, refine, safe), wizard.output()), context)).isTrue();
+        var snapshot = new PipelineDraft.Transform("matched", "filter", Map.of("expr", "op == 'r' && has(after.customer)"));
+        var read = new PipelineDraft.Transform("next", "map", Map.of("customerName", "=after.customer.name"));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                List.of(project, snapshot, read), wizard.output()), context)).isFalse();
+        var nonnull = new PipelineDraft.Transform("matched", "filter",
+                Map.of("expr", "op == 'i' && has(after.customer) && after.customer != null"));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                List.of(project, nonnull, read), wizard.output()), context)).isTrue();
+    }
+
     @Test void inheritedJoinsBindAliasesToTheirSavedColumns() {
         var columns = List.of("id", "account_id", "billing_id", "other_id").stream()
                 .map(field -> Map.of("name", field, "type", "int")).toList();

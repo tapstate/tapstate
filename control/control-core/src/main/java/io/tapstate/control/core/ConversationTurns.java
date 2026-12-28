@@ -1,6 +1,6 @@
 package io.tapstate.control.core;
 
-import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.TapstateException;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -293,18 +293,18 @@ public final class ConversationTurns {
 
     private static void checkBudget(ConversationAccess a, String id, String turn, String attempt, Run run, long turnDelta) {
         // Bound every terminal state in one pass over the (potentially large) basis.
-        // "interrupted" is longest, and at most a failure code and a stop receipt are needed.
+        // Reserve the longest state and the largest permitted failure parameters plus a stop receipt.
         var upperRun = new Run(run.basis(), "interrupted", run.through() + 1, run.dependencies(),
                 run.outcome(), null, run.bytes());
         var terminal = Map.of("type", "finish", "state", "interrupted",
-                "code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
+                "code", ControlError.MALFORMED_REQUEST.code(), "params", INVALID_INPUT);
         var receipt = new Receipt("0".repeat(64), new Accepted(id, turn, attempt, "cancelled", Long.MAX_VALUE));
         long upper = run.bytes() + bytes(a.encode(upperRun)) + bytes(a.encode(terminal))
                 + receiptBytes("x".repeat(128), a.encode(receipt)) + Math.max(0, turnDelta);
-        if (upper > ALLOWANCE) throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+        if (upper > ALLOWANCE) throw AiProviderService.error(ControlError.AI_ATTEMPT_STORAGE_LIMIT);
     }
 
-    static Header terminate(ConversationAccess a, Write db, Header h, Head head, String state, TapstateErrorCode code) {
+    static Header terminate(ConversationAccess a, Write db, Header h, Head head, String state, TapstateException failure) {
         var gen = head.generation();
         if (!gen.active()) throw conflict();
         var run = a.run(db, h.id(), gen.turnId(), gen.attemptId());
@@ -326,7 +326,11 @@ public final class ConversationTurns {
         var event = new java.util.LinkedHashMap<String,Object>();
         event.put("type", "finish");
         event.put("state", state);
-        if (code != null) event.put("code", code.code());
+        if (failure != null) {
+            event.put("code", failure.code().code());
+            if (failure.code() == ControlError.MALFORMED_REQUEST && INVALID_INPUT.equals(failure.args()))
+                event.put("params", INVALID_INPUT);
+        }
         String terminal = a.encode(event);
         db.append(h.id(), new Part(gen.turnId(), gen.attemptId(), end, terminal));
         var result = new Run(run.basis(), state, end, run.dependencies(),

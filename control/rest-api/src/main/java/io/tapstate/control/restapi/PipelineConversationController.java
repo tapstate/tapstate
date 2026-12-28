@@ -129,7 +129,7 @@ final class PipelineConversationController {
             try {
                 worker.launch(requests.generator(request));
             }
-            catch (TapstateException ex) { worker.fail(ex.code()); }
+            catch (TapstateException ex) { worker.fail(ex); }
         }
         return result("accepted".equals(admission.result().state()) ? 202 : 200, admission.result());
     }

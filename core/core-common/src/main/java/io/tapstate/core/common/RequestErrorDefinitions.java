@@ -110,6 +110,9 @@ public final class RequestErrorDefinitions {
     public static final ProductErrorDefinition AI_CONVERSATION_UNAVAILABLE =
             DEFINITIONS.define(47, Severity.ERROR, Set.of());
 
+    public static final ProductErrorDefinition AI_ATTEMPT_STORAGE_LIMIT =
+            DEFINITIONS.define(48, Severity.ERROR, Set.of());
+
     private RequestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

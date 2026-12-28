@@ -37,7 +37,7 @@ public final class ConversationWorker {
 
         String accept(String delta, boolean end) {
             if (delta.length() > ConversationTurns.ALLOWANCE - visible.length())
-                throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+                throw AiProviderService.error(ControlError.AI_ATTEMPT_STORAGE_LIMIT);
             visible.append(delta);
             if (sensitive(visible.toString())) throw AiProviderService.error(ControlError.AI_PROVIDER_FAILED);
             // Keep URI tokens intact: Unicode punctuation may belong to an unfinished authority.
@@ -75,18 +75,18 @@ public final class ConversationWorker {
 
     public void launch(ConversationAssistant.Generator generator) {
         if (!CAPACITY.tryAcquire()) {
-            fail(ControlError.AI_OVERLOADED);
+            fail(AiProviderService.error(ControlError.AI_OVERLOADED));
             return;
         }
         Thread.startVirtualThread(() -> {
             try { execute(generator); }
-            catch (TapstateException ex) { fail(ex.code()); }
-            catch (RuntimeException ex) { fail(ControlError.AI_PROVIDER_FAILED); }
+            catch (TapstateException ex) { fail(ex); }
+            catch (RuntimeException ex) { fail(new TapstateException(ControlError.AI_PROVIDER_FAILED, Map.of(), ex)); }
             finally { CAPACITY.release(); }
         });
     }
 
-    public void fail(io.tapstate.core.common.TapstateErrorCode error) {
+    public void fail(TapstateException error) {
         // The original authority may already be gone. Only the fenced reaper can then close the lease.
         try {
             a.write(db -> {
@@ -400,7 +400,7 @@ public final class ConversationWorker {
         String encoded = a.encode(data);
         long bytes = run.bytes() + encoded.getBytes(StandardCharsets.UTF_8).length;
         if (bytes > ConversationTurns.ALLOWANCE || seq > 2048)
-            throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+            throw AiProviderService.error(ControlError.AI_ATTEMPT_STORAGE_LIMIT);
         db.append(id, new Part(current.turn(), current.id(), seq, encoded));
         var updated = new Run(run.basis(), "running", seq, sources, outcome, null, bytes);
         ConversationTurns.checkBudget(a, id, current.turn(), current.id(), updated);

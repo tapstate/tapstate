@@ -70,6 +70,8 @@ class PipelineAssistantControllerTest {
             "customer | {'name': after.customer.name} | false",
             "customer | has(after.customer) ? {'name': after.customer.name} : dyn(null) | true",
             "customerName | after.customer.name | false",
+            "customerName | after.id > 0 ? after.customer.name : '' | false",
+            "customerName | has(after.customer) ? '' : after.customer.name | false",
             "customerName | after.customer['name'] | false",
             "customerName | has(after.customer) ? after.customer.name : '' | true"
     })
@@ -117,6 +119,26 @@ class PipelineAssistantControllerTest {
         var steps = AssistantWizardJson.writeTransforms(candidate.get("transforms"));
         assertThat(steps).hasSize(3);
         assertThat(steps.subList(0, 2)).isEqualTo(saved);
+    }
+
+    @Test void validatedProjectionChainMustGuardMaterializedNulls() throws Exception {
+        var saved = List.of(Map.of("id", "project", "type", "map", "fields", Map.of("customer",
+                "=has(after.customer) ? {'name': after.customer.name} : dyn(null)")));
+        for (String expression : List.of("after.customer.name", "has(after.customer) ? after.customer.name : ''",
+                "has(after.customer) && after.customer != null ? after.customer.name : ''")) {
+            var rule = Map.of("outputField", "customerName", "ruleType", "compute", "value", "=" + expression);
+            var change = Map.<String,Object>of("id", "next", "type", "map", "enabled", true,
+                    "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(rule))));
+            var result = validateOrderChange("snapshot_and_cdc", saved, change);
+            boolean valid = expression.contains("!= null");
+            assertThat(result).as(expression).containsEntry("valid", valid);
+            if (!valid) {
+                assertThat(result).doesNotContainKey("candidateWizard");
+                var diagnostics = AssistantWizardJson.list(AssistantWizardJson.object(result.get("validation")).get("diagnostics"));
+                assertThat(AssistantWizardJson.object(diagnostics.getFirst()))
+                        .containsEntry("code", ControlError.AI_INVALID_PROPOSAL.code());
+            }
+        }
     }
 
     private Map<String, Object> validateOrderChange(

@@ -55,7 +55,7 @@ class ConversationContractTest {
             released = result.releaseBytes();
         } else {
             terminalHeader = ConversationTurns.terminate(access, db, h, head, state,
-                    "failed".equals(state) ? ControlError.AI_PROVIDER_FAILED : null);
+                    "failed".equals(state) ? AiProviderService.error(ControlError.AI_PROVIDER_FAILED) : null);
             var saved = org.mockito.ArgumentCaptor.forClass(Attempt.class);
             var frame = org.mockito.ArgumentCaptor.forClass(Part.class);
             var delta = org.mockito.ArgumentCaptor.forClass(Long.class);
@@ -84,7 +84,7 @@ class ConversationContractTest {
         var oversized = new Run(new Basis("tag", "requirements"), "running", 2, dependencies, "answer", null, 120);
         assertThatThrownBy(() -> ConversationTurns.checkBudget(access, "c", "t", "1", oversized))
                 .isInstanceOfSatisfying(TapstateException.class,
-                        ex -> assertThat(ex.code()).isEqualTo(ControlError.AI_PROVIDER_OUTPUT_LIMIT));
+                        ex -> assertThat(ex.code()).isEqualTo(ControlError.AI_ATTEMPT_STORAGE_LIMIT));
         var nearLimit = new Run(oversized.basis(), "running", 2048, Set.of(), "answer", null,
                 ConversationTurns.ALLOWANCE - 100);
         assertThatThrownBy(() -> ConversationTurns.checkBudget(access, "c", "t", "1", nearLimit))
@@ -134,7 +134,7 @@ class ConversationContractTest {
             assertThat(turns.action("c", "t", action, true).dispatch()).isFalse();
             assertThat(fixture.used).isEqualTo(reserved);
             fixture.header = ConversationTurns.terminate(fixture.scoped, fixture.db, fixture.header,
-                    fixture.scoped.head(fixture.header), "failed", ControlError.AI_PROVIDER_FAILED);
+                    fixture.scoped.head(fixture.header), "failed", AiProviderService.error(ControlError.AI_PROVIDER_FAILED));
             long retained = fixture.used;
             assertThat(retained).isGreaterThan(190_000);
             assertThat(fixture.active).isZero();
@@ -286,7 +286,7 @@ class ConversationContractTest {
         assertThat(fixture.turns.get("first")).isEqualTo(original);
         assertThat(fixture.parts).noneSatisfy(part -> assertThat(access.fields(part.data())).containsEntry("type", "data-proposal"));
         assertThat(access.fields(fixture.parts.getLast().data())).containsEntry("state", "failed")
-                .containsEntry("code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
+                .containsEntry("code", ControlError.AI_ATTEMPT_STORAGE_LIMIT.code());
         var failed = fixture.scoped.run(fixture.attempts.get("t/1"));
         long retained = failed.bytes() + ConversationTurns.bytes(fixture.attempts.get("t/1").data())
                 + ConversationTurns.bytes(fixture.parts.getLast().data());
@@ -392,8 +392,12 @@ class ConversationContractTest {
         assertThat(fixture.scoped.head(fixture.header).generation().state()).isEqualTo("failed");
         assertThat(fixture.active).isZero();
         assertThat(fixture.scoped.run(fixture.attempts.get("t/1")).dependencies()).isEmpty();
-        assertThat(access.fields(fixture.parts.getLast().data())).containsEntry("state", "failed")
-                .containsEntry("code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
+        var terminal = access.fields(fixture.parts.getLast().data());
+        assertThat(terminal).containsEntry("state", "failed");
+        assertThat(terminal).containsEntry("code", ControlError.AI_ATTEMPT_STORAGE_LIMIT.code());
+        var message = io.tapstate.messages.MessageCatalog.bundled().render(
+                (String) terminal.get("code"), Map.of(), Locale.ENGLISH);
+        assertThat(message.message()).contains("storage limit").doesNotContain("provider");
         assertThat(fixture.used).isBetween(1L, 2000L);
         verify(generator).reducedContext(eq("Design"), anyMap());
         verifyNoMoreInteractions(generator);
@@ -810,7 +814,7 @@ class ConversationContractTest {
         worker.checkGeneration();
         assertThat(f.attempts.get("t/1").leaseUntil()).isGreaterThan(nearExpiry);
         assertThat(f.parts).isEmpty();
-        worker.fail(ControlError.AI_PROVIDER_FAILED);
+        worker.fail(AiProviderService.error(ControlError.AI_PROVIDER_FAILED));
         assertThat(f.scoped.head(f.header).generation().state()).isEqualTo("failed");
     }
 
@@ -832,7 +836,7 @@ class ConversationContractTest {
         var run = new Run(new Basis("1", ""), "running", 1, Set.of(), null, null, 80);
         when(db.attempt("c","turn","1")).thenReturn(Optional.of(new Attempt("turn","1", 1, access.encode(run))));
         var worker = new ConversationWorker(scoped, new ConversationTurns.Accepted("c", "turn", "1", "accepted", 1));
-        worker.fail(io.tapstate.control.core.ControlError.AI_PROVIDER_FAILED);
+        worker.fail(AiProviderService.error(ControlError.AI_PROVIDER_FAILED));
         verify(db).attempt("c","turn","1");
         verify(db, never()).append(anyString(), any(Part.class));
         verify(db, never()).update(any(), anyLong());
@@ -884,6 +888,13 @@ class ConversationContractTest {
         assertThat(sensitive("https://host:8080 and https://name@host")).isFalse();
     }
 
+    @Test void oversizedTextIsALocalStorageFailureEvenWithoutAProviderRefusal() {
+        var text = new ConversationWorker.TextBoundary();
+        var excessive = "x".repeat(Math.toIntExact(ConversationTurns.ALLOWANCE + 1));
+        assertThatThrownBy(() -> text.accept(excessive, true)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_ATTEMPT_STORAGE_LIMIT));
+    }
+
     @Test void nonWhitespaceSentencesAreDeliveredBeforeTextEnds() {
         var boundary = new ConversationWorker.TextBoundary();
         String first = "\u9009\u62e9\u8ba2\u5355\u3002";
@@ -930,7 +941,7 @@ class ConversationContractTest {
         when(db.parts("c", "ask", "1", 0, 3, 2049)).thenReturn(List.of(
                 new Part("ask", "1", 1, access.encode(Map.of("type", "text-delta", "delta", "word ".repeat(5000)))),
                 new Part("ask", "1", 2, access.encode(Map.of("type", "data-status", "data", feedback))),
-                new Part("ask", "1", 3, access.encode(Map.of("type", "finish")))));
+                new Part("ask", "1", 3, access.encode(Map.of("type", "finish", "state", "completed")))));
         var dependencies = new java.util.HashSet<String>();
         var reply = ConversationClarification.read(access, db, "c", "ask", Set.of("source")::containsAll, dependencies);
         assertThat(reply.scope(List.of(choice))).containsExactly(choice);
@@ -964,7 +975,7 @@ class ConversationContractTest {
         when(db.attempts(anyList())).thenReturn(runs);
         when(db.initialParts(anyList(), anyInt())).thenReturn(Map.of(new Ref("c", "t512", "1"), List.of(
                 new Part("t512", "1", 1, access.encode(Map.of("type", "text-delta", "delta", "latest"))),
-                new Part("t512", "1", 2, access.encode(Map.of("type", "finish"))))));
+                new Part("t512", "1", 2, access.encode(Map.of("type", "finish", "state", "completed"))))));
         var next = new Question("next", "digest", "t512", "1", Path.empty(), 513, null, List.of(), null, null);
         assertThat(worker.history(db, next, 513, access.visibility())).containsExactly(List.of(
                 Map.of("role", "user", "content", "Question 512"), Map.of("role", "assistant", "content", "latest")));
@@ -990,7 +1001,7 @@ class ConversationContractTest {
             runs.put(ref, new Attempt(id, "1", 0, access.encode(run)));
             frames.put(ref, List.of(new Part(id, "1", 1, access.encode(Map.of("type","text-delta","delta","reply " + n))),
                     new Part(id, "1", 2, access.encode(n == 4
-                            ? Map.of("type","data-proposal","data","private payload") : Map.of("type","finish")))));
+                            ? Map.of("type","data-proposal","proposalId","p","data",Map.of("candidateWizard",Map.of("title","private payload"))) : Map.of("type","finish","state","completed")))));
         }
         when(db.turns("c", 69, 64)).thenReturn(turns.subList(0,64));
         when(db.turns("c", 5, 64)).thenReturn(turns.subList(64,68));

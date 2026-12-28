@@ -22,6 +22,36 @@ public final class ConversationReview {
     record Proof(String conversation, String proposal, String branch, long version, Basis basis,
                  String bodyDigest, String evidenceDigest, long expires) {}
     record Receipt(String digest, String status, long revision, String draftETag) {}
+    /** Keeps semantic projection order in review proofs without ordering ordinary JSON objects. */
+    private static Object reviewedDraft(Map<String,Object> body) {
+        var orders = projectionOrders(body);
+        return orders.isEmpty() ? body : List.of(body, orders);
+    }
+
+    public static List<List<String>> projectionOrders(Map<String,Object> body) {
+        var orders = new java.util.ArrayList<List<String>>();
+        if (body.get("wizard") instanceof Map<?,?> wizard) {
+            if (wizard.get("root") instanceof Map<?,?> root) projectionOrders(root.get("preTransforms"), orders);
+            if (wizard.get("related") instanceof List<?> related) {
+                for (Object value : related) {
+                    if (value instanceof Map<?,?> node) projectionOrders(node.get("preTransforms"), orders);
+                }
+            }
+            projectionOrders(wizard.get("transforms"), orders);
+        }
+        return orders;
+    }
+
+    private static void projectionOrders(Object raw, List<List<String>> orders) {
+        if (!(raw instanceof List<?> transforms)) return;
+        for (Object value : transforms) {
+            if (value instanceof Map<?,?> transform && "map".equals(transform.get("type"))
+                    && transform.get("fields") instanceof Map<?,?> fields) {
+                orders.add(fields.keySet().stream().map(String::valueOf).toList());
+            }
+        }
+    }
+
     private final ConversationAccess a;
 
     public ConversationReview(ConversationAccess access) { this.a = access; }
@@ -57,7 +87,7 @@ public final class ConversationReview {
             if (!DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
             validated.recheck(a, db, head.path().proposal());
             var proof = new Proof(id, proposal, head.path().branch(), input.expectedVersion(),
-                    a.basis(db, head.path()), a.digest(input.draft()),
+                    a.basis(db, head.path()), a.digest(reviewedDraft(input.draft())),
                     validated.evidenceDigest(), System.currentTimeMillis() + 300_000);
             return Map.of("reviewToken", db.seal("apply", a.encode(proof)), "draftETag", input.draftETag());
         });
@@ -134,7 +164,7 @@ public final class ConversationReview {
 
     public ApplyResult apply(String tag, String token, String action, Map<String,Object> body, PipelineDraft replacement) {
         key(action);
-        String digest = a.digest(List.of("apply", tag, token, body));
+        String digest = a.digest(List.of("apply", tag, token, reviewedDraft(body)));
         // Only a new mutation consumes a time-limited review. An exact retry can still read
         // its scoped receipt after the review expires or a sibling updates the draft.
         if (token.length() > 4096) throw invalid();
@@ -169,7 +199,7 @@ public final class ConversationReview {
         String id = proof.conversation();
         if (proof.expires() <= System.currentTimeMillis()) throw changed();
         PipelineDraft current = a.current(tag);
-        if (!tag.equals(proof.basis().tag()) || !proof.bodyDigest().equals(a.digest(body))) throw changed();
+        if (!tag.equals(proof.basis().tag()) || !proof.bodyDigest().equals(a.digest(reviewedDraft(body)))) throw changed();
         var validated = validate(id, proof.proposal(), new Review(proof.version(), tag, body), current);
         return a.writeVisible(validated.connections(), validated.verifyEvidence(), (db, visible) -> {
             Header h = a.header(db, id);

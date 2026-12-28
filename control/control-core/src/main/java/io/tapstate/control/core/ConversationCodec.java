@@ -49,10 +49,7 @@ public interface ConversationCodec {
     @SuppressWarnings("unchecked")
     default Map<String, Object> readPart(Part part) {
         String id = part.turn() + "/" + part.attempt() + "/" + part.seq();
-        return stored(id, part.data(), LinkedHashMap.class, frame ->
-                frame.get("type") instanceof String type && !type.isBlank()
-                && (!"text-delta".equals(type) || frame.get("delta") instanceof String)
-                && (!type.startsWith("data-") || frame.get("data") != null));
+        return stored(id, part.data(), LinkedHashMap.class, ConversationFrames::readable);
     }
 
     @SuppressWarnings("unchecked")
@@ -101,7 +98,7 @@ public interface ConversationCodec {
         return value instanceof String text && text.matches("[0-9a-f]{64}");
     }
 
-    private static boolean positiveLong(Object value) {
+    static boolean positiveLong(Object value) {
         return (value instanceof Integer || value instanceof Long) && ((Number) value).longValue() > 0;
     }
 

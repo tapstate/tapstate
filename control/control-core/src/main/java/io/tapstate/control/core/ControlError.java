@@ -33,6 +33,7 @@ public enum ControlError implements TapstateErrorCode {
     AI_CONVERSATION_CONFLICT(RequestErrorDefinitions.AI_CONVERSATION_CONFLICT),
     AI_CONVERSATION_CHANGED(RequestErrorDefinitions.AI_CONVERSATION_CHANGED),
     AI_CONVERSATION_BUSY(RequestErrorDefinitions.AI_CONVERSATION_BUSY),
+    AI_ATTEMPT_STORAGE_LIMIT(RequestErrorDefinitions.AI_ATTEMPT_STORAGE_LIMIT),
     AI_CONVERSATION_UNAVAILABLE(RequestErrorDefinitions.AI_CONVERSATION_UNAVAILABLE),
     /** Structurally invalid client input; programmer invariant violations remain bare failures. */
     MALFORMED_REQUEST(RequestErrorDefinitions.MALFORMED_REQUEST),

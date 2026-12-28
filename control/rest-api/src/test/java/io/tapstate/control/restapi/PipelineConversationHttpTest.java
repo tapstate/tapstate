@@ -189,7 +189,8 @@ class PipelineConversationHttpTest {
                 new ConversationState.Basis("tag", "requirements"), "completed", count, dependencies, "answer", null, count * 40))));
         for (int sequence = 1; sequence <= count; sequence++) {
             Map<String, Object> part = sequence == count ? Map.of("type", "finish", "state", "completed")
-                    : sequence == count - 1 ? Map.of("type", "data-proposal", "data", Map.of("restricted", "restricted-proposal"))
+                    : sequence == count - 1 ? Map.of("type", "data-proposal", "proposalId", "p", "data",
+                            Map.of("candidateWizard", Map.of("title", "restricted-proposal")))
                     : Map.of("type", "text-delta", "delta", "authorized-reply-" + sequence);
             fixture.db.append(id, new Part("t", "1", sequence, json.writeValueAsString(part)));
         }
@@ -384,15 +385,28 @@ class PipelineConversationHttpTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"private-payload", "null", "{}", "{\"type\":\"text-delta\"}"})
+    @ValueSource(strings = {"private-payload", "null", "{}", "{\"type\":\"text-delta\"}",
+            "{\"type\":\"text-delta\",\"delta\":\"ok\",\"privateField\":\"private-payload\"}",
+            "{\"type\":\"data-unknown\",\"data\":\"private-payload\"}",
+            "{\"type\":\"text-start\",\"id\":false}", "{\"type\":\"text-end\",\"id\":{}}",
+            "{\"type\":\"data-status\",\"data\":\"private-payload\"}",
+            "{\"type\":\"data-proposal\",\"data\":[],\"proposalId\":\"p\"}",
+            "{\"type\":\"data-progress\",\"data\":{\"stage\":\"design\",\"state\":\"started\",\"extra\":\"private-payload\"}}",
+            "{\"type\":\"data-decision\",\"data\":{\"action\":\"withdraw\"}}",
+            "{\"type\":\"finish\",\"state\":\"failed\",\"code\":\"private-payload\"}",
+            "{\"type\":\"finish\",\"state\":\"failed\",\"code\":\"TS0210001\",\"params\":{\"reason\":\"private-payload\"}}",
+            "{\"type\":\"finish\",\"state\":\"completed\",\"privateField\":\"private-payload\"}"})
     void unreadablePartIsCodedAcrossHistoryAndSnapshot(String data) throws Exception {
         String id = scopedHistory();
-        var broken = List.of(new Part("t", "1", 1, data));
+        var broken = List.of(new Part("t", "1", 1, data),
+                new Part("t", "1", 2, json.writeValueAsString(Map.of("type", "text-delta", "delta", "authorized-reply"))),
+                new Part("t", "1", 3, json.writeValueAsString(Map.of("type", "finish", "state", "completed"))));
         doReturn(Map.of(new Ref(id, "t", "1"), broken)).when(fixture.db).initialParts(anyList(), anyInt());
         doReturn(broken).when(fixture.db).parts(eq(id), eq("t"), eq("1"), anyLong(), anyLong(), anyInt());
-        for (String operation : List.of("messages", "snapshot")) {
+        for (String operation : List.of("messages", "snapshot", "events")) {
             var failure = request(client(), get(historyEndpoint(id, operation)), 500);
             assertThat(failure).containsEntry("code", IoError.DOCUMENT_UNREADABLE.code());
+            assertThat(AssistantWizardJson.object(failure.get("params"))).containsEntry("field", "data").containsEntry("id", "t/1/1");
             assertThat(json.writeValueAsString(failure)).doesNotContain("private-payload",
                     "Restricted order question", "authorized-reply");
         }
@@ -444,6 +458,7 @@ class PipelineConversationHttpTest {
             case "detail" -> "/" + id;
             case "messages" -> "/" + id + "/messages";
             case "snapshot" -> "/" + id + "/turns/t/attempts/1";
+            case "events" -> "/" + id + "/turns/t/attempts/1/events";
             case "selected-snapshot" -> "/" + id + "/turns/t";
             default -> throw new AssertionError(operation);
         };
@@ -523,7 +538,8 @@ class PipelineConversationHttpTest {
             long after = call.getArgument(3);
             var rows = java.util.stream.LongStream.rangeClosed(after + 1, Math.min(66, after + 64))
                     .mapToObj(sequence -> new Part("t", "1", sequence, json.writeValueAsString(sequence == 65
-                            ? Map.of("type", "data-proposal", "data", Map.of("restricted", "restricted-proposal"))
+                            ? Map.of("type", "data-proposal", "proposalId", "p", "data",
+                            Map.of("candidateWizard", Map.of("title", "restricted-proposal")))
                             : Map.of("type", "text-delta", "delta", "authorized-reply-" + sequence)))).toList();
             if (pages.incrementAndGet() == 2) scope.removeOrders();
             return rows;
@@ -588,6 +604,94 @@ class PipelineConversationHttpTest {
         verify(fixture.db).replaceDraft(argThat(saved -> saved.revision() == 2
                 && "order_documents".equals(saved.wizard().output().config().get("table"))));
         verify(model).proposeBudgeted(any(), anyList(), anyString(), anyMap(), any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"review, final", "put, final", "replay, final",
+            "review, root", "put, root", "replay, root", "review, related", "put, related", "replay, related"})
+    void reviewedProjectionOrderCannotChangeAtReviewSaveOrReplay(String boundary, String location) throws Exception {
+        var client = client();
+        var initial = create(client);
+        String path = ROOT + "/" + initial.get("id");
+        var fields = new LinkedHashMap<String, Object>();
+        fields.put("id", "$id");
+        fields.put("copy", "$id");
+        var wizard = new LinkedHashMap<>(AssistantWizardJson.object(PipelineDraftJson.write(json, draft).get("wizard")));
+        var tables = List.of("orders", "customers").stream().map(table -> new SchemaReport.Table(table,
+                List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of())).toList();
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(new SchemaReport("src", "mysql", tables, 1)));
+        projectionAt(wizard, location, fields);
+        var candidate = AssistantWizardJson.view(wizard);
+        candidate.put("destinationTable", "order_documents");
+        var proposal = propose(client, path, initial, candidate);
+        var fresh = request(client, get(path), 200);
+        var mutation = new LinkedHashMap<>(PipelineDraftJson.write(json, draft));
+        mutation.put("wizard", AssistantWizardJson.wire(candidate, AssistantWizardJson.object(mutation.get("wizard"))));
+        var reversed = new LinkedHashMap<>(mutation);
+        var reversedWizard = new LinkedHashMap<>(AssistantWizardJson.object(mutation.get("wizard")));
+        var reverseFields = new LinkedHashMap<String, Object>();
+        reverseFields.put("copy", "$id");
+        reverseFields.put("id", "$id");
+        projectionAt(reversedWizard, location, reverseFields);
+        reversed.put("wizard", reversedWizard);
+        if (boundary.equals("review")) {
+            assertThat(request(client, body(post(proposal + ":review"), Map.of("draft", reversed,
+                    "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"))), 412))
+                    .containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
+            verify(fixture.db, never()).replaceDraft(any());
+            return;
+        }
+        var proof = request(client, body(post(proposal + ":review"), Map.of("draft", mutation,
+                "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"))), 200);
+        String tag = (String) proof.get("draftETag");
+        String token = (String) proof.get("reviewToken");
+        when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
+        if (boundary.equals("put")) {
+            assertThat(request(client, reviewedPut(tag, token, reversed), 412))
+                    .containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
+            verify(fixture.db, never()).replaceDraft(any());
+            request(client, get(path + "/actions/apply-model"), 404);
+        }
+        assertThat(request(client, reviewedPut(tag, token, mutation), 200)).containsEntry("revision", 2);
+        var ordinaryOrder = new LinkedHashMap<String, Object>();
+        mutation.entrySet().stream().toList().reversed().forEach(e -> ordinaryOrder.put(e.getKey(), e.getValue()));
+        var ordinaryWizard = new LinkedHashMap<>(AssistantWizardJson.object(mutation.get("wizard")));
+        var ordinaryOutput = new LinkedHashMap<>(AssistantWizardJson.object(ordinaryWizard.get("output")));
+        var ordinaryConfig = new LinkedHashMap<String, Object>();
+        AssistantWizardJson.object(ordinaryOutput.get("config")).entrySet().stream().toList().reversed()
+                .forEach(e -> ordinaryConfig.put(e.getKey(), e.getValue()));
+        ordinaryOutput.put("config", ordinaryConfig);
+        ordinaryWizard.put("output", ordinaryOutput);
+        ordinaryOrder.put("wizard", ordinaryWizard);
+        assertThat(request(client, reviewedPut(tag, token, ordinaryOrder), 200)).containsEntry("status", "applied");
+        if (boundary.equals("replay")) {
+            assertThat(request(client, reviewedPut(tag, token, reversed), 409))
+                    .containsEntry("code", ControlError.AI_CONVERSATION_CONFLICT.code());
+        }
+        verify(fixture.db, times(1)).replaceDraft(argThat(saved -> {
+            var transforms = switch (location) {
+                case "root" -> saved.wizard().root().preTransforms();
+                case "related" -> saved.wizard().related().getFirst().preTransforms();
+                default -> saved.wizard().transforms();
+            };
+            return new ArrayList<>(transforms.getFirst().fields().keySet()).equals(List.of("id", "copy"));
+        }));
+    }
+
+    private void projectionAt(Map<String, Object> wizard, String location, Map<String, Object> fields) {
+        var transforms = List.of(Map.of("id", "project", "type", "map", "fields", fields));
+        switch (location) {
+            case "root" -> {
+                var root = new LinkedHashMap<>(AssistantWizardJson.object(wizard.get("root")));
+                root.put("preTransforms", transforms);
+                wizard.put("root", root);
+            }
+            case "related" -> wizard.put("related", List.of(Map.of("id", "customer", "parentId", "root",
+                    "sourceId", "src", "table", "customers", "preTransforms", transforms,
+                    "relation", Map.of("shape", "object", "path", "customer", "key", List.of("id"),
+                            "on", List.of(Map.of("childField", "id", "parentField", "id"))))));
+            default -> wizard.put("transforms", transforms);
+        }
     }
 
     @ParameterizedTest
@@ -1065,6 +1169,33 @@ class PipelineConversationHttpTest {
         assertThat(send(reopened, path, edit)).contains("select-tables").doesNotContain("data-proposal");
         assertThat(inventory).hasSize(2);
         verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @Test void invalidSavedWizardReportsOnlyTheSafeReasonAcrossDeliveryAndReopen() throws Exception {
+        enableModel();
+        var projection = new PipelineDraft.Transform("project", "map", Map.of("password", "=after.private_payload"));
+        var wizard = new PipelineDraft.Wizard(draft.wizard().root(), List.of(), List.of(projection), draft.wizard().output());
+        var unsafe = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null, wizard,
+                null, null, null, draft.createdAt(), draft.updatedAt(), "author");
+        when(drafts.get("orders")).thenReturn(Optional.of(unsafe));
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var submitted = request(first, body(post(path + "/turns"), submission(head, "invalid-wizard")), 202);
+        String turn = path + "/turns/" + submitted.get("turnId");
+        var catalog = io.tapstate.messages.MessageCatalog.bundled();
+        var code = ControlError.MALFORMED_REQUEST.code();
+        var params = Map.<String,Object>of("reason", "invalid conversation input");
+        var stream = stream(first, turn, null);
+        var locale = java.util.Locale.SIMPLIFIED_CHINESE;
+        for (var endpoint : List.of(turn + "/attempts/1", path + "/messages")) {
+            var reply = request(client(), get(endpoint).header("Accept-Language", "zh-CN"), 200).toString();
+            assertThat(reply).contains("failed", code, "params", catalog.render(code, params, locale).message())
+                    .doesNotContain("password", "private_payload", "{reason}");
+        }
+        assertThat(stream).contains("failed", code, "params", catalog.render(code, params, java.util.Locale.ENGLISH).message())
+                .doesNotContain("password", "private_payload", "{reason}");
+        verifyNoInteractions(model);
     }
 
     @Test void unsafeProviderOutputLeavesOnlyTheProviderDiagnosticInStreamAndReplay() throws Exception {
