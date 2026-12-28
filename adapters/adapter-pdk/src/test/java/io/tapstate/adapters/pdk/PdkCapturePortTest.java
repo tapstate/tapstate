@@ -72,6 +72,32 @@ class PdkCapturePortTest {
         }
     }
 
+    @Test void hostDrainRejectsCallbacksBeforeTheSweepReachesTheSecondReader() throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var first = org.mockito.Mockito.spy(new PdkCapturePort.CdcDelivery());
+        var second = new PdkCapturePort.CdcDelivery();
+        host.register(first, first::cancel);
+        host.register(second, second::cancel);
+        var writes = new AtomicInteger();
+        var refused = new AtomicReference<CancellationException>();
+        org.mockito.Mockito.doAnswer(call -> {
+            // The host has closed admission, but has not visited the second reader yet.
+            try {
+                second.accept(writes::incrementAndGet);
+            } catch (CancellationException failure) {
+                refused.set(failure);
+            }
+            return call.callRealMethod();
+        }).when(first).drain();
+
+        host.drain().get(5, TimeUnit.SECONDS);
+        assertThat(writes).hasValue(0);
+        assertThat(refused.get()).isNotNull();
+        assertThat(second.refusedByHost(refused.get())).isTrue();
+        assertThat(first.refusedByHost(refused.get())).isFalse();
+        assertThat(second.refusedByHost(new CancellationException(refused.get().getMessage()))).isFalse();
+    }
+
     @Test void hostDrainRejectsLaterCallbacksBeforePositionAndPreservesTheActiveBatch() throws Exception {
         var host = new PdkCapturePort.HostShutdown();
         var delivery = new PdkCapturePort.CdcDelivery();

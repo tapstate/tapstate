@@ -797,7 +797,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
         synchronized void register(CdcDelivery delivery, Runnable stop) {
             if (stopping) stop.run();
-            else readers.put(delivery, stop);
+            else {
+                delivery.host = this;
+                readers.put(delivery, stop);
+            }
         }
 
         synchronized void remove(CdcDelivery delivery) {
@@ -1081,6 +1084,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         private final ReentrantLock staging;
         private volatile boolean closed;
 
+        private volatile HostShutdown host;
         private CompletableFuture<Void> draining;
         // A resolver can be revoked without waiting for plugin exit. A writer cannot.
         private boolean resolvingAnchor;
@@ -1165,7 +1169,9 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                     // On expiry leave the reservation pending until the host requests cancellation.
                     if (closed || !resolvingAnchor || limit != null && limit - System.nanoTime() <= 0) return false;
                     resolvingAnchor = false;
-                } else if (draining != null) {
+                } else if (draining != null || (host != null && host.stopping)) {
+                    // The host closes admission before it visits each reader. Use the same refusal identity.
+                    if (draining == null) drain();
                     var cancelled = new CancellationException(CAPTURE_CLOSED);
                     cancelled.initCause(drainStarted);
                     throw cancelled;
