@@ -44,6 +44,24 @@ class TargetIdentityResolverTest {
     }
 
     @Test
+    void aReversibleProjectionUsesTheOriginalMatchAndIndexEvidence() {
+        var base = expanded("_id", PRESERVED);
+        var withMatch = new TargetTable(base.name(), base.fields(), base.indexes(), base.unwindIdentity(),
+                List.of("_id", "position"), "a".repeat(64), false, true);
+        var matchPlan = TargetIdentityResolver.resolve(withMatch, document());
+        var restore = PdkWriterModels.logicalView(withMatch, matchPlan).orElseThrow();
+        var different = withMatch.withCreateMatchIndex(false);
+        assertThat(PdkWriterModels.logicalView(different, matchPlan)).isEmpty();
+        var inputs = PdkSinkPreparations.FrozenTargets.of(Map.of("first", withMatch, "second", different),
+                Map.of("first", matchPlan, "second", matchPlan));
+        assertThat(inputs.logical()).containsEntry("first", withMatch).containsEntry("second", different);
+        assertThat(inputs.physical()).containsEntry("first", matchPlan).containsEntry("second", matchPlan);
+        var recovered = inputs.physical().get("first").target();
+        assertThat(recovered).isNotSameAs(matchPlan.target());
+        assertThat(restore.apply(recovered)).isEqualTo(withMatch);
+    }
+
+    @Test
     void aCompositeTargetKeyNeedsNoProjection() {
         var facts = new TargetIdentityFacts(true, false, List.of("id", "position"), Set.of(),
                 Set.of("id", "position", "value"), List.of(List.of("id", "position")),
