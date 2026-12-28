@@ -4316,6 +4316,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ASourceHandsOverItsNextBatchWhileTheLastIsWrittenIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: The source hands over its next batch while the SRS append of the last one is held, and both reach the log once and in order."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.SrsExpansionCapacityIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Matched-load and saturation probes exercise expansion, restart and timeout with the original MongoDB connector."
