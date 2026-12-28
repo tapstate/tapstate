@@ -432,6 +432,7 @@ public final class DslParser {
     // ---- pipeline -----------------------------------------------------------------
 
     private PipelineResource pipeline(YamlMap m) {
+        m.requireUniqueKeys();
         m.requireOnly(PIPELINE_KEYS);
         m.requirePresent(REQUIRED_PIPELINE_KEYS);
         List<Step> transforms = transforms(m.seq(TRANSFORMS_FIELD));

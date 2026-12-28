@@ -7311,6 +7311,10 @@ final class StoreBackedDagSource implements DagSource {
             String table = null;
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest) {
                 RootTable root = assembledRootTable(pipeline, nest, roots, tables);
+                if (root != null && root.destination() != null) {
+                    names.put(stream, new TargetTable(root.destination(), List.of()));
+                    continue;
+                }
                 if (root != null) table = root.name();
             } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
                 // A join's compiled fact name retains qualification when physical source names repeat.
@@ -7347,10 +7351,15 @@ final class StoreBackedDagSource implements DagSource {
         if (alias == null) {
             return null;
         }
-        RowPreservingSource walked = rowPreservingSource(pipeline, aliasRef(pipeline, nest), sourceTables);
+        var ref = aliasRef(pipeline, nest);
+        RowPreservingSource walked = rowPreservingSource(pipeline, ref, sourceTables);
+        // An existing direct binding names its destination after the binding, even when
+        // the root's key and field model come from a differently named physical stream.
+        String destination = pipeline.serve() != null && ref instanceof FromRef.Literal literal
+                && pipeline.sourceBindings().contains(literal.ref()) ? literal.ref() : null;
         return walked == null
-                ? new RootTable(alias.name(), List.of())
-                : new RootTable(walked.stream(), walked.projections());
+                ? new RootTable(alias.name(), List.of(), destination)
+                : new RootTable(walked.stream(), walked.projections(), destination);
     }
 
     /**
@@ -7358,7 +7367,7 @@ final class StoreBackedDagSource implements DagSource {
      * the table first. The maps are what turn the table's column names into the ones the root's key is
      * written in.
      */
-    private record RootTable(String name, List<Map<String, FieldRule>> projections) {}
+    private record RootTable(String name, List<Map<String, FieldRule>> projections, String destination) {}
 
     /** The reference a nest step binds its root alias to, or null where the step declares no aliases. */
     private static FromRef aliasRef(PipelineResource pipeline, TransformBody.Nest nest) {
@@ -7426,8 +7435,10 @@ final class StoreBackedDagSource implements DagSource {
 
     private static TargetTable nestTarget(RootTable root, TransformBody.Nest nest, Map<String, TargetTable> sources) {
         TargetTable source = sources.get(root.name());
-        return source == null ? new TargetTable(root.name(), List.of())
+        TargetTable model = source == null ? new TargetTable(root.name(), List.of())
                 : TargetModelResolver.keyedOn(projectedModel(source, root.projections()), nest.root().key());
+        return root.destination() == null ? model
+                : new TargetTable(root.destination(), model.fields(), model.indexes(), model.unwindIdentity());
     }
 
     /**

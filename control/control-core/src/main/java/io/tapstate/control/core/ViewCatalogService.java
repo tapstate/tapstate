@@ -131,7 +131,7 @@ public final class ViewCatalogService {
             PipelineStatus status = publication == null ? null : publication.status();
             PipelineMetrics metrics = publication == null ? null : publication.metrics();
             PipelineSnapshot snapshot = publication == null ? null : publication.snapshot();
-            var measurements = MeasurementKeys.of(description);
+            var measurements = MeasurementKeys.of((PipelineResource) resources.get(pipelineId), description);
             for (PipelineOutputNames.Output output : description.names().outputs()) {
                 var stats = resources.get(output.connection()) instanceof SourceResource
                         ? targetStats.apply(output.connection(), output.table()).orElse(null) : null;
@@ -199,8 +199,8 @@ public final class ViewCatalogService {
     }
     private record EventAge(Long seconds,Instant observedAt,boolean clockInvalid) { }
     /** A physical table named src.orders owns that measurement even when src also has an orders table. */
-    private record MeasurementKeys(Set<String> qualified, Set<String> literal) {
-        static MeasurementKeys of(PipelineOutputNames.Description description) {
+    private record MeasurementKeys(Set<String> qualified, Set<String> literal, Map<String, String> bindings) {
+        static MeasurementKeys of(PipelineResource pipeline, PipelineOutputNames.Description description) {
             var physical = description.inputs().values().stream().flatMap(Set::stream)
                     .map(PipelineInputs.Input::table).filter(Objects::nonNull)
                     .filter(table -> !description.qualifiedTables().contains(table))
@@ -209,11 +209,26 @@ public final class ViewCatalogService {
             // Only actual duplicate inputs always have qualified streams. Incomplete
             // discovery can require qualification provisionally without freeing a raw key.
             physical.removeAll(description.duplicateTables());
-            return new MeasurementKeys(description.qualifiedTables(), physical);
+            var bySource = new HashMap<String, Set<String>>();
+            var byBinding = new HashMap<String, Set<String>>();
+            for (var source : pipeline.sources()) {
+                bySource.computeIfAbsent(source.id(), ignored -> new java.util.HashSet<>()).add(source.binding());
+                byBinding.computeIfAbsent(source.binding(), ignored -> new java.util.HashSet<>()).add(source.id());
+            }
+            var bindings = new HashMap<String, String>();
+            bySource.forEach((source, candidates) -> {
+                if (candidates.size() == 1) {
+                    String binding = candidates.iterator().next();
+                    if (byBinding.get(binding).size() == 1) bindings.put(source, binding);
+                }
+            });
+            return new MeasurementKeys(description.qualifiedTables(), physical, Map.copyOf(bindings));
         }
 
         String alias(PipelineInputs.Input input) {
-            String key = input.source() + "." + input.table();
+            String binding = bindings.get(input.source());
+            if (binding == null) return null;
+            String key = binding + "." + input.table();
             return literal.contains(key) ? null : key;
         }
 

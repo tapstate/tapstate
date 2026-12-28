@@ -888,6 +888,56 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,parse", "true,parse", "false,declared", "true,declared", "false,migration", "true,migration"})
+    void duplicatePipelineServeCannotHideAnEarlierRule(boolean invalidFirst, String entry) {
+        var parser = new DslParser();
+        String first = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: src
+                serve:
+                  from: src
+                  sync: [{source: dst, rename: {replace: {from: %s, to: private-target}}}]
+                """.formatted(invalidFirst ? "''" : "private-first");
+        String document = first + "serve: {from: src, sync: [{source: dst}]}\n";
+        Runnable read = switch (entry) {
+            case "declared" -> () -> parser.parseWithDeclaredFields(document);
+            case "migration" -> () -> parser.parseDropping(document, java.util.Set.of());
+            default -> () -> parser.parse(document);
+        };
+        assertThatThrownBy(read::run).isInstanceOfSatisfying(DslException.class, error -> {
+            assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+            assertThat(error.path()).isEqualTo("serve");
+            assertThat(error.line()).isEqualTo(8);
+            assertThat(error.column()).isEqualTo(1);
+            assertThat(error.args()).containsEntry("value", "duplicate key")
+                    .containsEntry("expected", "one occurrence per key");
+            assertThat(error.getMessage()).doesNotContain("private-");
+        });
+        if (!invalidFirst) assertThatCode(() -> parser.parse(first)).doesNotThrowAnyException();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"source", "transforms", "view"})
+    void pipelineParentKeysAreUniqueBeforeTheirChildrenAreRead(String field) {
+        String header = "version: tapstate/v1\nkind: pipeline\nid: p\n" + (field.equals("source") ? "" : "source: src\n");
+        String values = switch (field) {
+            case "source" -> "source: private-first\nsource: src\n";
+            case "view" -> "view: {id: private-first, from: src.orders}\nview: {id: visible, from: src.orders, primary_key: id}\n";
+            default -> "transforms: [{id: private-first, type: filter, expr: ''}]\ntransforms: []\n";
+        };
+        String document = header + values;
+        assertThatThrownBy(() -> new DslParser().parse(document)).isInstanceOfSatisfying(DslException.class, error -> {
+            assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+            assertThat(error.path()).isEqualTo(field);
+            assertThat(error.line()).isEqualTo(field.equals("source") ? 5 : 6);
+            assertThat(error.column()).isEqualTo(1);
+            assertThat(error.getMessage()).doesNotContain("private-");
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void duplicateSyncListsCannotHideAnEarlierRule(boolean inline) {
         var parser = new DslParser();

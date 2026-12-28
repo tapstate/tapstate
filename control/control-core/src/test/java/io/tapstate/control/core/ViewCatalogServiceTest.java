@@ -162,4 +162,104 @@ class ViewCatalogServiceTest {
         assertThat(status.observationAgeSeconds()).isNull();
     }
 
+    private ViewCatalogService aliasedCatalog(Observation sample, boolean repeatedSource) {
+        var parser = new DslParser();
+        String eastId = repeatedSource ? "shared_db" : "east_db";
+        String westId = repeatedSource ? "shared_db" : "west_db";
+        var pipeline = (io.tapstate.core.model.PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: pipeline
+                source: [{id: %s, as: east}, {id: %s, as: west}]
+                serve:
+                  from: '/.*orders/'
+                  sync:
+                    - id: out
+                      source: views
+                      rename: {map: {east.orders: east_summary, west.orders: west_summary}}
+                """.formatted(eastId, westId));
+        var resources = new LinkedHashMap<String, Resource>();
+        resources.put(pipeline.id(), pipeline);
+        for (String id : new LinkedHashSet<>(List.of(eastId, westId, "views"))) {
+            resources.put(id, new io.tapstate.core.model.SourceResource(id, null, "test", Map.of(), null,
+                    List.of(io.tapstate.core.model.TableRef.literal("orders")), null, null));
+        }
+        var store = new ArtifactStore() {
+            public void saveAll(List<Resource> ignored) { throw new AssertionError("read only"); }
+            public Optional<Resource> get(String id) { return Optional.ofNullable(resources.get(id)); }
+            public List<Resource> list() { return List.copyOf(resources.values()); }
+        };
+        var artifacts = new ArtifactQueryService(store);
+        var observations = new ObservationStore() {
+            public void save(Observation ignored) { throw new AssertionError("read only"); }
+            public Optional<Observation> read(String id) { throw new AssertionError("batch read required"); }
+            public Map<String, Observation> readAll(List<String> ids) { return Map.of("pipeline", sample); }
+            public void delete(String id) { throw new AssertionError("read only"); }
+        };
+        var schemas = new SchemaStore() {
+            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("read only"); }
+            public Optional<DiscoveredSourceModel> get(String id) { return Optional.empty(); }
+        };
+        var browser = new DataBrowserService(store, schemas, config -> List.of(),
+                (config, table) -> { throw new AssertionError("no target stats"); },
+                (config, query) -> { throw new AssertionError("no target rows"); },
+                (config, request, listener) -> { throw new AssertionError("no target rows"); });
+        var lineage = new LinkedHashMap<String, Set<io.tapstate.core.dsl.PipelineInputs.Input>>();
+        for (String binding : List.of("east", "west")) {
+            var inputs = io.tapstate.core.dsl.PipelineInputs.reaching(pipeline, resources,
+                    io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal(binding + ".orders")));
+            assertThat(inputs).containsExactly(new io.tapstate.core.dsl.PipelineInputs.Input(binding.equals("east") ? eastId : westId, "orders"));
+            lineage.put(binding + "_summary", inputs);
+        }
+        var outputNames = new PipelineOutputNames() {
+            public List<Output> of(io.tapstate.core.model.PipelineResource ignored) {
+                return List.of(new Output("out", "copy", "views", "east_summary", "east_summary"),
+                        new Output("out", "copy", "views", "west_summary", "west_summary"));
+            }
+            public Description describe(io.tapstate.core.model.PipelineResource definition, Map<String, Resource> ignored) {
+                return new Description(resolve(definition), lineage, Set.of("orders"), Map.of(), Set.of("orders"), Set.of("orders"));
+            }
+        };
+        return new ViewCatalogService(artifacts, new PipelineObservationQueryService(artifacts, observations), browser,
+                outputNames, Clock.fixed(T.plusSeconds(1), ZoneOffset.UTC));
+    }
+
+    @Test void aliasedSourceStreamsKeepTheirOwnLagWithoutChangingPhysicalLineage() {
+        var result = aliasedCatalog(observation(T, point("east.orders", 3, T), point("west.orders", 90, T),
+                point("east_db.orders", 500, T), point("west_db.orders", 600, T), point("orders", 700, T)), false).list();
+        assertThat(result).extracting(item -> item.location().collection(), item -> item.status().state(), item -> item.status().eventAgeSeconds())
+                .containsExactly(tuple("east_summary", "fresh", 4L), tuple("west_summary", "fresh", 91L));
+    }
+
+    @Test void aliasedSourceStreamsKeepSnapshotProgressSeparateFromOtherAliasesAndArtifactIds() {
+        var metrics = observation(T, point("east.orders", 3, T), point("west.orders", 90, T));
+        var sample = new Observation("pipeline", PipelineState.RUNNING, Map.of(), Map.of(
+                "east.orders", new TableSnapshot(25, 100L, 25, false),
+                "west.orders", new TableSnapshot(100, 100L, 100, true),
+                "east_db.orders", new TableSnapshot(1, 100L, 1, false),
+                "west_db.orders", new TableSnapshot(2, 100L, 2, false)), Map.of(), null, T, metrics.facts());
+        var result = aliasedCatalog(sample, false).list();
+        assertThat(result).extracting(item -> item.location().collection(), item -> item.status().state(), item -> item.status().percent())
+                .containsExactly(tuple("east_summary", "loading", 25), tuple("west_summary", "fresh", null));
+        assertThat(result.getFirst().status().reason()).isEqualTo("snapshot-loading");
+        assertThat(result.getLast().status().eventAgeSeconds()).isEqualTo(91L);
+    }
+
+    @Test void anotherAliasesMetricOrTheArtifactPrefixCannotFillAMissingStreamMeasurement() {
+        var result = aliasedCatalog(observation(T, point("west.orders", 90, T), point("east_db.orders", 1, T), point("orders", 2, T)), false).list();
+        assertThat(result.getFirst().status().state()).isEqualTo("stale");
+        assertThat(result.getFirst().status().reason()).isEqualTo("measurement-unavailable");
+        assertThat(result.getFirst().status().eventAgeSeconds()).isNull();
+        assertThat(result.getLast().status().eventAgeSeconds()).isEqualTo(91L);
+    }
+
+    @Test void aPhysicalSourceWithSeveralBindingsDoesNotGuessOneAliasesLagForAnother() {
+        var result = aliasedCatalog(observation(T, point("east.orders", 3, T), point("west.orders", 90, T), point("shared_db.orders", 1, T)), true).list();
+        assertThat(result).allSatisfy(item -> {
+            assertThat(item.status().state()).isEqualTo("stale");
+            assertThat(item.status().reason()).isEqualTo("measurement-unavailable");
+            assertThat(item.status().eventAgeSeconds()).isNull();
+        });
+    }
+
 }

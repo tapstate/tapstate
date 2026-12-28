@@ -1699,7 +1699,7 @@ public final class PipelineDraftCompiler {
                 !FIELD_SOURCE.equals(selected.type()) && !NODE_TYPE_TARGET.equals(selected.type()),
                 qualifiedModelTables(graph, steps), modelQualificationSources(graph, steps),
                 physicalReservations(graph, steps, rename),
-                legacySingleTarget(selected) && !wholeNestBindings(pipeline).isEmpty() ? selected.table() : null);
+                legacySingleTarget(selected) && !wholeNestBindings(selected, graph, steps).isEmpty() ? selected.table() : null);
     }
 
     private static FromRef modelJoinFact(FromClause.Aliases aliases, String sql) {
@@ -1966,12 +1966,12 @@ public final class PipelineDraftCompiler {
         var target = draft.graph().nodes().stream().filter(node -> NODE_TYPE_TARGET.equals(node.type()))
                 .findFirst().orElse(null);
         if (target == null) return candidate;
-        var roots = legacySingleTarget(target) ? wholeNestBindings(candidate) : Set.<String>of();
-        boolean legacy = !roots.isEmpty();
-        if (!legacy && !target.config().containsKey("rename")) return candidate;
+        boolean hasNest = candidate.transforms() != null && candidate.transforms().stream().anyMatch(
+                step -> step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest);
+        if (!hasNest && !target.config().containsKey("rename")) return candidate;
         var retained = target.metadata().get("retainedTableNames") instanceof List<?> names ? names : List.of();
         boolean literals = target.metadata().get("retainedLiteralTables") instanceof List<?> names && !names.isEmpty();
-        if (!legacy && retained.isEmpty() && !literals) return candidate;
+        if (!hasNest && retained.isEmpty() && !literals) return candidate;
         var graph = graphInputs(draft, true, previous);
         var steps = new LinkedHashMap<String, Step.Inline>();
         if (candidate.transforms() != null) for (var step : candidate.transforms()) {
@@ -1980,6 +1980,10 @@ public final class PipelineDraftCompiler {
                 if (node != null) steps.put(node, inline);
             }
         }
+        var roots = wholeNestBindings(target, graph, steps);
+        boolean legacy = legacySingleTarget(target) && !roots.isEmpty();
+        if (!roots.isEmpty()) candidate = qualifyDraftNestRoots(candidate, roots, graph, discovered);
+        if (!legacy && (!target.config().containsKey("rename") || retained.isEmpty() && !literals)) return candidate;
         var sync = serve.sync().getFirst();
         var reservations = physicalReservations(graph, steps, sync.rename());
         boolean resolved = reservations != PhysicalReservations.NONE;
@@ -2153,16 +2157,62 @@ public final class PipelineDraftCompiler {
         return tables;
     }
 
-    private static Set<String> wholeNestBindings(PipelineResource pipeline) {
-        if (pipeline.transforms() == null) return Set.of();
-        var bindings = new HashSet<String>();
-        for (var step : pipeline.transforms()) {
+    /** Only a Filter or Map with one literal input passes through a whole Nest root binding. */
+    private static Set<String> wholeNestBindings(PipelineDraft.Node target, GraphInputs graph,
+            Map<String, Step.Inline> steps) {
+        var byId = new HashMap<String, Step.Inline>();
+        steps.values().forEach(step -> byId.put(step.id(), step));
+        var roots = new LinkedHashSet<String>();
+        var visited = new HashSet<String>();
+        var pending = new java.util.ArrayDeque<>(graph.inputs().getOrDefault(target.id(), List.of()));
+        while (!pending.isEmpty()) {
+            String node = pending.remove();
+            if (!visited.add(node)) continue;
+            var step = steps.get(node);
+            if (step == null) continue;
+            if (step.body() instanceof TransformBody.Nest nest && step.from() instanceof FromClause.Aliases aliases) {
+                FromRef ref = aliases.aliases().get(nest.root().from());
+                var seen = new HashSet<String>();
+                while (ref instanceof FromRef.Literal literal && seen.add(literal.ref())) {
+                    var producer = byId.get(literal.ref());
+                    if (producer == null) {
+                        if (graph.bindings().values().stream().anyMatch(b -> b.binding().equals(literal.ref())))
+                            roots.add(literal.ref());
+                        break;
+                    }
+                    if (!(producer.body() instanceof TransformBody.Filter || producer.body() instanceof TransformBody.MapProjection)
+                            || !(producer.from() instanceof FromClause.Flow flow) || flow.refs().size() != 1) break;
+                    ref = flow.refs().getFirst();
+                }
+            } else if (step.body() instanceof TransformBody.Filter || step.body() instanceof TransformBody.MapProjection) {
+                pending.addAll(graph.inputs().getOrDefault(node, List.of()));
+            }
+        }
+        return roots;
+    }
+
+    // Stored DSL uses a direct binding as the destination. New graph drafts address the
+    // captured physical table explicitly so the writer need not guess which convention applies.
+    private static PipelineResource qualifyDraftNestRoots(PipelineResource candidate, Set<String> roots,
+            GraphInputs graph, java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
+        var transforms = new ArrayList<Step>();
+        for (var step : candidate.transforms()) {
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest
                     && inline.from() instanceof FromClause.Aliases aliases
                     && aliases.aliases().get(nest.root().from()) instanceof FromRef.Literal root
-                    && pipeline.sourceBindings().contains(root.ref())) bindings.add(root.ref());
+                    && roots.contains(root.ref())) {
+                var binding = graph.bindings().values().stream().filter(b -> b.binding().equals(root.ref())).findFirst().orElseThrow();
+                var scope = discovered.apply(binding.id()).orElse(Set.of());
+                if (scope.size() == 1) {
+                    var refs = new LinkedHashMap<>(aliases.aliases());
+                    refs.put(nest.root().from(), FromRef.literal(root.ref() + "." + scope.iterator().next()));
+                    step = new Step.Inline(inline.id(), FromClause.aliases(refs), nest, inline.execution(), inline.experimental());
+                }
+            }
+            transforms.add(step);
         }
-        return bindings;
+        return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(), transforms,
+                candidate.view(), candidate.serve(), candidate.settings(), candidate.experimental());
     }
 
     private static boolean legacySingleTarget(PipelineDraft.Node target) {
@@ -2178,6 +2228,8 @@ public final class PipelineDraftCompiler {
         if (target.table() == null || target.table().isBlank()) {
             return null;
         }
+        // The canvas may contain an obsolete table, a pattern, or several selectors.
+        if (!wholeNestBindings(target, graph, steps).isEmpty()) return null;
         return legacyRename(target, graphOutputTables(target, graph, steps));
     }
 
