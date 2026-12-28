@@ -148,6 +148,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                     assertThat(result).containsEntry("terminal", "COMPLETED");
                     assertThat((List<?>) result.get("mappings")).hasSize(TABLES.size());
                     assertThat((List<?>) result.get("tableFailures")).isEmpty();
+                    assertOrdersHealth(http, endpoint, token, operation, start);
                     write(source, ids, ++value);
                     awaitTarget(target, ids, value);
                     assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
@@ -158,6 +159,26 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                 source.drop();
                 target.drop();
             }
+        }
+    }
+
+    private static void assertOrdersHealth(HttpClient http, URI endpoint, String token,
+                                           Map<String, Object> operation, Map<String, Object> start) {
+        var health = request(http, endpoint, token, "/api/views/health?pipeline=" + PIPELINE
+                + "&view=" + PIPELINE + ":out:orders&task=" + operation.get("task"), null);
+        var history = (List<?>) health.get("history");
+        assertThat(history).hasSize(1);
+        var row = (Map<?, ?>) history.getFirst();
+        assertThat(((Map<?, ?>) row.get("reference")).get("run")).isEqualTo(start.get("run"));
+        assertThat(row.get("mapping")).isEqualTo("orders");
+        if ("task_full_column".equals(operation.get("task"))) {
+            // CDC may change the value between reads, but the single order key stays present.
+            var totals = (Map<?, ?>) row.get("aggregates");
+            assertThat(totals).isNotNull();
+            assertThat(totals.get("expectedRoots")).isEqualTo("1");
+            assertThat(totals.get("presentExpectedRoots")).isEqualTo("1");
+        } else {
+            assertThat(row.get("aggregates")).isNull();
         }
     }
 
