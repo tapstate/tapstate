@@ -2418,6 +2418,11 @@ public final class PipelineDraftCompiler {
             PipelineDraft.Node candidate = nodes.get(candidateId);
             SourceRef binding = bindings.get(candidateId);
             if (binding != null) {
+                if (nestOutput && ref instanceof FromRef.Literal literal && literal.ref().equals(binding.binding())
+                        && capturedScope.containsKey(candidateId)) {
+                    collectOutputTables(candidateId, nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
+                    return;
+                }
                 SourceTableSelection selection = sourceSelectionForRef(candidate, binding, ref, nodes, bindings, steps);
                 if (selection != null) {
                     String name = selection.renameKey();

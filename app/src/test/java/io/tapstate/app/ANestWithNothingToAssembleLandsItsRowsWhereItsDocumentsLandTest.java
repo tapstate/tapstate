@@ -8,6 +8,8 @@ import io.tapstate.core.common.NumericType;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.model.FieldRule;
+import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.NestRoot;
@@ -136,6 +138,31 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
             var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
             assertThat(new StoreBackedPipelineOutputNames(store, false).resolve(pipeline).outputs())
                     .extracting(output -> output.table()).containsExactly(expected);
+        }
+    }
+
+    @Test
+    void catalogAndWriterKeepPhysicalNestRootsWhenBothEmbeddedStagesAreServed() {
+        var embedded = new Embed("child", Map.of("id", "id"), EmbedAs.ARRAY, "children",
+                List.of("id"), List.of("id"), null, null, List.of());
+        var first = Step.inline("old_summary", FromClause.aliases(Map.of("root", FromRef.literal(TABLE),
+                        "child", FromRef.literal(TABLE))),
+                new TransformBody.Nest(null, null, new NestRoot("root", List.of("id"), null, null, List.of(embedded))), null);
+        var second = Step.inline("final", FromClause.aliases(Map.of("previous", FromRef.literal("old_summary"),
+                        "child", FromRef.literal(TABLE))),
+                new TransformBody.Nest(null, null, new NestRoot("previous", List.of("id"), null, null, List.of(embedded))), null);
+        var rename = new io.tapstate.core.model.RenameSpec(null, null, null, null,
+                new io.tapstate.core.model.RenameSpec.Replacement("old_", ""));
+        for (var order : List.of(List.of("old_summary", "final"), List.of("final", "old_summary"))) {
+            var from = FromClause.list(FromRef.literal(order.getFirst()), FromRef.literal(order.getLast()));
+            var store = seedStore(List.of(first, second), from, List.of("id"), rename);
+            AtomicReference<Map<String, TargetTable>> bound = new AtomicReference<>();
+            new StoreBackedDagSource(store, capturing(bound)).plannedDagFor(PIPELINE, null);
+            assertThat(bound.get().values()).extracting(TargetTable::name).containsExactlyInAnyOrder(TABLE, "summary");
+            var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+            var outputs = new StoreBackedPipelineOutputNames(store, false).resolve(pipeline);
+            assertThat(outputs.unresolved()).isEmpty();
+            assertThat(outputs.outputs()).extracting(output -> output.table()).containsExactlyInAnyOrder(TABLE, "summary");
         }
     }
 

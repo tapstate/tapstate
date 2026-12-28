@@ -2606,6 +2606,7 @@ final class StoreBackedDagSource implements DagSource {
         // literal spelling reserved even when neither competing vertex can be shown.
         if (!ambiguous.isEmpty()) {
             dotted.addAll(ambiguous);
+            catalog.dottedMeasurements.addAll(ambiguous);
             vertices.values().removeIf(vertex -> ambiguous.contains(vertex.stream()));
         }
         return vertices;
@@ -2623,8 +2624,16 @@ final class StoreBackedDagSource implements DagSource {
                         .orElseThrow(() -> new TapstateException(io.tapstate.core.dsl.DslError.MISSING_REFERENCE,
                                 Map.of("path", "sources", "ref", sourceId), null));
         if (source.tables() != null) for (TableRef selector : source.tables()) {
-            if (selector instanceof TableRef.Literal literal && literal.name().contains(".")) dotted.add(literal.name());
-            if (selector instanceof TableRef.Spec spec && spec.name().contains(".")) dotted.add(spec.name());
+            String name = switch (selector) {
+                case TableRef.Literal literal -> literal.name();
+                case TableRef.Spec spec -> spec.name();
+                case TableRef.Regex ignored -> null;
+            };
+            if (name == null || !name.contains(".")) continue;
+            dotted.add(name);
+            // Only a selected name can own a measurement, even when it has not been discovered.
+            if (catalog != null && PipelineTableSelection.references(pipeline, ref.binding(), name))
+                catalog.dottedMeasurements.add(name);
         }
         SourceModel discovered = modelInputs.apply(ref.binding(), source);
         if (catalog != null && discovered != null) catalog.discoveries.put(ref.binding(), discovered);
@@ -6688,7 +6697,7 @@ final class StoreBackedDagSource implements DagSource {
                 if (resources != null) {
                     qualifiedTables = qualifiedTables(pipeline, partial);
                     // Even an invalid landing reserves its physical input measurement.
-                    physicalTables.addAll(partial.declaredDotted);
+                    physicalTables.addAll(partial.dottedMeasurements);
                     for (var vertex : partial.vertices.values()) {
                         physicalTables.add(vertex.table());
                     }
@@ -6907,6 +6916,7 @@ final class StoreBackedDagSource implements DagSource {
         }
 
         private final Set<String> declaredDotted = new LinkedHashSet<>();
+        private final Set<String> dottedMeasurements = new LinkedHashSet<>();
         private final Set<String> qualifiedTables = new LinkedHashSet<>();
 
         private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved,
@@ -7132,11 +7142,12 @@ final class StoreBackedDagSource implements DagSource {
             // This symbolic vertex is request-local name evidence, never a runnable capture binding.
             String marker = source + "." + table;
             Map<String, SourceVertex> possible = new LinkedHashMap<>(vertices);
-            possible.put(marker, new SourceVertex(pipeline.id(), source, pipeline.sourceReference(source).id(), table, null, marker, Set.of()));
+            possible.put(marker, new SourceVertex(pipeline.id(), source, pipeline.sourceReference(source).id(), table, null, table, declaredDotted));
             Map<String, Long> counts = possible.values().stream().collect(java.util.stream.Collectors.groupingBy(
                     SourceVertex::table, java.util.stream.Collectors.counting()));
             possible.replaceAll((key, vertex) -> counts.get(vertex.table()) > 1
                     ? vertex.qualified() : vertex);
+            String missingStream = possible.get(marker).stream();
             Map<String, String> possibleKeys = sourceKeyByTable(possible);
             Map<String, List<String>> possibleSources = sourceKeysById(possible);
             pipeline.sourceBindings().forEach(id -> possibleSources.putIfAbsent(id, List.of()));
@@ -7150,7 +7161,7 @@ final class StoreBackedDagSource implements DagSource {
                     Set<String> roots = new LinkedHashSet<>();
                     if (!collectStreams(pipeline, FromRef.literal(output.getKey()), possibleKeys, possibleSources,
                             possible, steps, roots, new HashSet<>(), StreamWalk.OUTPUT_ROOTS, ignored -> true)) return true;
-                    if (roots.contains(marker)) return true;
+                    if (roots.contains(missingStream)) return true;
                 }
                 return false;
             } catch (TapstateException unavailable) {
@@ -7263,6 +7274,7 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, SourceVertex> vertices, Set<String> streams) {
         Map<String, TargetTable> names = new LinkedHashMap<>();
         vertices.values().forEach(vertex -> names.put(vertex.stream(), new TargetTable(vertex.table(), List.of())));
+        Map<String, TargetTable> physicalNames = new LinkedHashMap<>(names);
         Map<String, SourceVertex> tables = sourceTablesByName(vertices);
         Map<String, NestTable> roots = nestTableNamesByAlias(pipeline, tables);
         for (String stream : streams) {
@@ -7283,7 +7295,7 @@ final class StoreBackedDagSource implements DagSource {
                 continue;
             }
             if (table != null) {
-                names.put(stream, names.getOrDefault(table, new TargetTable(table, List.of())));
+                names.put(stream, physicalNames.getOrDefault(table, new TargetTable(table, List.of())));
             }
         }
         return names;

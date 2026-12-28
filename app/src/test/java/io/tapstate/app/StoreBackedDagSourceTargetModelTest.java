@@ -616,6 +616,53 @@ class StoreBackedDagSourceTargetModelTest {
         }
     }
 
+    @Test
+    void dynamicNestRootBindingsRetainKeysFromTheCapturedPhysicalSelection() {
+        for (boolean filtered : List.of(false, true)) {
+            for (boolean aliased : List.of(false, true)) {
+                var store = new InMemoryStorePort();
+                var source = new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                        List.of(TableRef.regex("ord.*")), null, null);
+                store.artifacts().save(source);
+                store.artifacts().save(new SourceResource("mongo", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+                var fields = List.of(new SourceField("id", "INT", TapstateType.INT64), new SourceField("external_no", "INT", TapstateType.INT64));
+                String binding = aliased ? "selected" : "src";
+                var nodes = new ArrayList<PipelineDraft.Node>();
+                var metadata = new LinkedHashMap<String, Object>();
+                metadata.put("sourceSrs", true);
+                if (aliased) metadata.put("sourceAlias", binding);
+                nodes.add(new PipelineDraft.Node("s", "source", "src", "/ord.*/", Map.of(), metadata));
+                if (filtered) nodes.add(new PipelineDraft.Node("f", "filter", null, null,
+                        Map.of("from", binding, "expr", "after.id > 0"), Map.of()));
+                nodes.add(new PipelineDraft.Node("nested", "nest", null, null,
+                        Map.of("from", Map.of("root", filtered ? "f" : binding),
+                                "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of())), Map.of()));
+                nodes.add(new PipelineDraft.Node("t", "target", "mongo", "live_orders",
+                        Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("external_no"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_orders")))));
+                var edges = filtered ? List.of(new PipelineDraft.Edge("s-f", "s", "f"), new PipelineDraft.Edge("f-n", "f", "nested"), new PipelineDraft.Edge("n-t", "nested", "t"))
+                        : List.of(new PipelineDraft.Edge("s-n", "s", "nested"), new PipelineDraft.Edge("n-t", "nested", "t"));
+                var graph = new PipelineDraft.Graph(nodes, edges, new PipelineDraft.Viewport(0, 0, 1));
+                var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+                store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1L, new SourceModel(List.of(
+                        new SourceTable("orders", fields, List.of("id"), List.of()),
+                        new SourceTable("customers", fields, List.of("id"), List.of())))));
+                String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+                store.meta().create(chain, null); store.meta().openEpoch(chain);
+                for (var pipeline : previewAndPublish(store, draft))
+                    assertThat(((ServeBlock.Inline) pipeline.serve()).sync().getFirst().matchFieldsByTable())
+                            .as("filtered=%s aliased=%s", filtered, aliased).isEqualTo(Map.of("live_orders", List.of("external_no")));
+                var bound = new LinkedHashMap<String, TargetTable>();
+                new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("flow");
+                assertThat(bound.values()).singleElement().satisfies(table -> {
+                    assertThat(table.name()).isEqualTo("live_orders");
+                    assertThat(table.writeKey()).containsExactly("external_no");
+                });
+            }
+        }
+    }
+
     private static io.tapstate.control.core.PipelineDraftService publicationService(InMemoryStorePort store, PipelineDraft draft) {
         return publicationService(store, draft, org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class));
     }

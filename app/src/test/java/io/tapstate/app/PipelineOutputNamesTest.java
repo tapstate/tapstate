@@ -1668,6 +1668,74 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void aMissingJoinFactUsesOnlyTheQualificationItWouldReceiveOnDiscovery() {
+        for (String target : List.of("src.orders", "orders")) {
+            var store = mixedSourceStore("[old_orders, items]");
+            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 1L,
+                    new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("items",
+                            List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
+            pipeline(store, """
+                    transforms:
+                      - id: assembled
+                        type: join
+                        from: {o: src.old_orders, i: src.items}
+                        engine: builtin
+                        sql: SELECT o.id FROM o LEFT JOIN i ON o.id = i.id
+                    serve:
+                      from: [src.items, assembled]
+                      sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}, map: {items: %s}}}]
+                    """.formatted(target));
+            lag(store, Map.of("items", 7L));
+            var result = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+            assertThat(result.unresolved()).anySatisfy(problem -> {
+                assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
+                assertThat(problem.params()).containsEntry("table", "old_orders");
+            });
+            assertThat(result.items()).singleElement().satisfies(row -> {
+                assertThat(row.location().collection()).isEqualTo(target);
+                if (target.equals("orders")) assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                else assertThat(row.status().eventAgeSeconds()).isEqualTo(8L);
+            });
+        }
+    }
+
+    @Test
+    void anUnselectedDottedDeclarationDoesNotReserveAnotherBindingsMeasurements() {
+        var store = mixedSourceStore("[orders]");
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: peer
+                connector: mongodb
+                mode: cdc
+                tables: [orders, src.orders]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, peer]
+                serve:
+                  from: [src, peer.orders]
+                  sync: [{id: sink, source: target, rename: {map: {peer.orders: peer_orders}}}]
+                """));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        var ages = Map.of("src.orders", 7L, "peer.orders", 16L);
+        lag(store, ages);
+        assertThat(query.list()).hasSize(2).anySatisfy(row -> {
+            assertThat(row.location().collection()).isEqualTo("orders");
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(8L);
+        });
+        lag(store, ages, Map.of("src.orders", new TableSnapshot(2, 4L, 50, false)));
+        assertThat(query.list()).anySatisfy(row -> {
+            assertThat(row.location().collection()).isEqualTo("orders");
+            assertThat(row.status().reason()).isEqualTo("snapshot-loading");
+            assertThat(row.status().percent()).isEqualTo(50);
+        });
+    }
+
+    @Test
     void finiteMissingSelectionsOnlyHideLagForPossibleRenameCollisions() {
         var store = sources();
         store.artifacts().save(new DslParser().parse("""
