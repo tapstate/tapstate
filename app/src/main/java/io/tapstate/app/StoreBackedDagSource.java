@@ -1351,7 +1351,7 @@ final class StoreBackedDagSource implements DagSource {
                 // A catalog can describe partial results. Startup must report a refused
                 // destination with its original code and context before checking keys.
                 if (serve.sync().stream().anyMatch(TargetModelResolver::renamesTables)) {
-                    captured.checkDiscoveredRenames(inlined, captured.sourceVertices(inlined, true));
+                    captured.checkDiscoveredRenames(inlined, captured.sourceVertices(inlined, false));
                 }
                 throw MatchFieldsRules.unavailableOutput(firstNode, null, names.unresolved().getFirst().code());
             }

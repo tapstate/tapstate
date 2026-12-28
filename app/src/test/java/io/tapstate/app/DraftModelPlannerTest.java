@@ -824,6 +824,45 @@ class DraftModelPlannerTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"orders", "order_history"})
+    void explicitSiblingFilterQualifiesTheModelOnlyForDiscoveredOrders(String sibling) {
+        var store = new InMemoryStorePort();
+        seed(store, "left", new String[] {sibling});
+        store.artifacts().save(new SourceResource("left", null, "mysql", Map.of("host", "test"), SourceMode.CDC,
+                List.of(TableRef.regex("ord.*")), null, null));
+        seed(store, "right", "orders", "customers");
+        var expected = sibling.equals("orders") ? "summary" : "orders";
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("left-node", "source", "left", "order_history", Map.of(), Map.of()),
+                new PipelineDraft.Node("right-node", "source", "right", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from", Map.of("o", "right.orders", "c", "right.customers"),
+                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", expected, Map.of(
+                        "rename", Map.of("replace", Map.of("from", "right.orders", "to", "summary")),
+                        "matchFieldsByTable", Map.of(expected, List.of("id"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", expected)))),
+                new PipelineDraft.Node("left-filter", "filter", null, null, Map.of("from", "left", "expr", "after.id > 0"), Map.of()),
+                new PipelineDraft.Node("separate", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("l-f", "left-node", "left-filter"), new PipelineDraft.Edge("f-v", "left-filter", "separate"), new PipelineDraft.Edge("r-j", "right-node", "joined"),
+                        new PipelineDraft.Edge("j-t", "joined", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        for (long revision : List.of(1L, 2L)) {
+            var draft = new PipelineDraft("flow", 1, revision, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                    Instant.EPOCH, Instant.EPOCH, "author");
+            var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(draft);
+            var sync = ((io.tapstate.core.model.ServeBlock.Inline) compiled.serve()).sync().getFirst();
+            assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
+                assertThat(plan.output().table()).isEqualTo(expected);
+                assertThat(plan.diagnostic()).isNull();
+                assertThat(plan.deriveJson().get()).contains("\"id\"");
+            });
+            assertThat(sync.matchFieldsByTable()).containsEntry(expected, List.of("id"));
+            assertThat(new StoreBackedDagSource(store).writeTargets(compiled)).filteredOn(target ->
+                    target.kind() == io.tapstate.control.core.PipelineWriteTargets.WriteTarget.Kind.SYNC)
+                    .extracting(io.tapstate.control.core.PipelineWriteTargets.WriteTarget::table).containsExactly(expected);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"src.orders", "other_table"})
     void scopedTargetsHonorDottedNamesReservedByASeparateView(String sibling) {
         var store = new InMemoryStorePort();

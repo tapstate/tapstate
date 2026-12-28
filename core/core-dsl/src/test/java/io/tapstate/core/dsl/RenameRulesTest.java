@@ -51,6 +51,36 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"collision", "reverse", "distinct", "legacy"})
+    void independentlyReservedNamesStillClaimAnUnavoidableDestination(String mode) {
+        var parser = new DslParser();
+        var batch = new ArrayList<Resource>();
+        String tables = mode.equals("reverse") ? "orders, old_orders" : "old_orders, orders";
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [" + tables + "]\n"));
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: ['/src[.].*/']\n"));
+        batch.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"));
+        batch.add(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, other]
+                view: {id: separate, from: other, primary_key: id}
+                serve:
+                  from: src
+                  sync:
+                    - source: dst
+                      rename:
+                        map: {src.old_orders: orders, src.orders: %s}
+                        %s
+                """.formatted(mode.equals("distinct") ? "archive" : "orders",
+                        mode.equals("legacy") ? "" : "replace: {from: old_, to: ''}")));
+        if (mode.equals("distinct") || mode.equals("legacy"))
+            assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+        else assertThatThrownBy(() -> Workspace.of(batch)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"same", "distinctMap", "distinctPrefix", "alternatingPairs"})
     void aDottedReservationIsOneDecisionAcrossAllSyncs(String mode) {
         var parser = new DslParser();

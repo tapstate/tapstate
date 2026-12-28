@@ -182,9 +182,15 @@ public final class RenameRules {
                     String name = input.source() + "." + input.physical();
                     qualified = new Claim(input, element, i, TableRename.mappingKey(name, input.source(), rule, physical), true);
                 }
-                if (normal.sameLanding(reserved) && normal.sameLanding(qualified)) {
-                    checkClaim(normal, claimed.putIfAbsent(normal.destination(), normal), union, selected);
-                } else {
+                boolean fixed = normal.destination().equals(reserved.destination())
+                        && normal.destination().equals(qualified.destination());
+                if (fixed) {
+                    // A change in how a name was derived cannot free its destination. Give legacy
+                    // writers the most permissive possible claim until discovery resolves sharing.
+                    var owner = normal.explicit() ? normal : reserved.explicit() ? reserved : qualified;
+                    checkClaim(owner, claimed.putIfAbsent(owner.destination(), owner), union, selected);
+                }
+                if (!fixed || normal.canShare() != reserved.canShare() || normal.canShare() != qualified.canShare()) {
                     var decision = new Decision(input.source(), input.table(), input.qualificationUnknown());
                     uncertain.computeIfAbsent(decision, ignored -> new java.util.ArrayList<>())
                             .add(new Outcomes(normal, reserved, qualified));
@@ -227,8 +233,8 @@ public final class RenameRules {
 
         String owner() { return sync.id() == null ? String.valueOf(index) : sync.id(); }
 
-        boolean sameLanding(Claim other) {
-            return destination.equals(other.destination()) && explicit == other.explicit;
+        boolean canShare() {
+            return explicitSharedTable(sync, explicit, true);
         }
 
         boolean available(Claim previous, boolean union, Set<PublishedTable> selected) {

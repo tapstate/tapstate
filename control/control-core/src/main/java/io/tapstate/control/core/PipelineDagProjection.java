@@ -220,12 +220,15 @@ final class PipelineDagProjection {
                                 .filter(table -> table.kind() == NameKind.SELECTOR).map(PublishedTable::name).forEach(displayed::add);
                         targetTables = List.copyOf(displayed);
                     }
-                    else if (!resolved.unresolved().isEmpty()
-                            && sourceTables.stream().noneMatch(table -> table.kind() == NameKind.SELECTOR)) {
-                        var references = serve.from() instanceof FromClause.Flow flow ? flow.refs()
-                                : ((FromClause.Aliases) serve.from()).aliases().values();
-                        references.forEach(reference -> nodeFor(reference, upstreamNodes, sourceSummaries, sourceNodes));
-                        continue;
+                    else if (!resolved.unresolved().isEmpty()) {
+                        targetTables = sourceTables.stream().filter(table -> table.kind() == NameKind.SELECTOR)
+                                .map(PublishedTable::name).distinct().toList();
+                        if (targetTables.isEmpty()) {
+                            var references = serve.from() instanceof FromClause.Flow flow ? flow.refs()
+                                    : ((FromClause.Aliases) serve.from()).aliases().values();
+                            references.forEach(reference -> nodeFor(reference, upstreamNodes, sourceSummaries, sourceNodes));
+                            continue;
+                        }
                     }
                 }
                 String targetTable = targetTables.getFirst();

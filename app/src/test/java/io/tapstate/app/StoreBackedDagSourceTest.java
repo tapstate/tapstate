@@ -1387,18 +1387,108 @@ class StoreBackedDagSourceTest {
         store.artifacts().save(pipeline);
         discovered(store, "src", "orders", "items");
         discovered(store, "other", discoveredTable);
-        var binder = org.mockito.Mockito.mock(StoreBackedDagSource.SinkWriterBinder.class);
+        var bound = new java.util.ArrayList<String>();
+        var bindCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var binder = new StoreBackedDagSource.SinkWriterBinder() {
+            @Override public com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter> bind(String connector,
+                    Map<String, Object> config, io.tapstate.spi.sink.WriteMode mode, io.tapstate.spi.sink.DdlPolicy ddl,
+                    io.tapstate.spi.sink.TargetTable table, io.tapstate.core.model.PipelineNode node) {
+                bindCalls.incrementAndGet();
+                if (table != null) bound.add(table.name());
+                return () -> null;
+            }
+            @Override public com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter> bind(String connector,
+                    Map<String, Object> config, io.tapstate.spi.sink.WriteMode mode, io.tapstate.spi.sink.DdlPolicy ddl,
+                    Map<String, io.tapstate.spi.sink.TargetTable> tables, io.tapstate.core.model.PipelineNode node) {
+                bindCalls.incrementAndGet();
+                tables.values().forEach(table -> bound.add(table.name()));
+                return () -> null;
+            }
+        };
         var source = new StoreBackedDagSource(store, binder);
         if (discoveredTable.equals("src.orders")) {
             assertThat(source.writeTargets(pipeline)).filteredOn(target -> target.kind()
                     == io.tapstate.control.core.PipelineWriteTargets.WriteTarget.Kind.SYNC)
                     .extracting(io.tapstate.control.core.PipelineWriteTargets.WriteTarget::table)
                     .containsExactlyInAnyOrder("live_orders", "live_items");
+            assertThatThrownBy(() -> source.dagFor("p")).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ActuationError.VIEW_KEY_NOT_FEED_IDENTITY));
+            assertThat(bound).isEmpty();
+            assertThat(bindCalls.get()).isZero();
+            store.artifacts().save(new PipelineResource("p", null, pipeline.sources(), null,
+                    new ViewBlock.Inline("separate", FromRef.regex(".*"), "id", null), pipeline.serve(), null, null));
+            assertThatThrownBy(() -> source.dagFor("p")).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ActuationError.VIEW_FED_BY_MANY_TABLES));
+            assertThat(bindCalls.get()).isZero();
+            var runnable = new PipelineResource("p", null, pipeline.sources(),
+                    List.of(Step.inline("separate", FromClause.list(FromRef.literal("other")), new TransformBody.Filter("true"), null)),
+                    null, pipeline.serve(), null, null);
+            store.artifacts().save(runnable);
+            source.dagFor("p");
+            assertThat(bound).containsExactlyInAnyOrder("live_orders", "live_items");
         } else {
             assertThatThrownBy(() -> source.dagFor("p")).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION));
         }
-        org.mockito.Mockito.verifyNoInteractions(binder);
+        if (!discoveredTable.equals("src.orders")) {
+            assertThat(bound).isEmpty();
+            assertThat(bindCalls.get()).isZero();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"missing", "src.orders", "unrelated"})
+    void keyedPublicationPreservesUnresolvedSiblingDiscovery(String sibling) {
+        var store = new InMemoryStorePort();
+        var parser = new io.tapstate.core.dsl.DslParser();
+        for (String document : List.of(
+                "version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\nconfig: {host: h}\ntables: [orders, items]\n",
+                "version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\nconfig: {host: h}\ntables: ['/src[.]orders|unrelated/']\n",
+                "version: tapstate/v1\nkind: source\nid: dest\nconnector: mongodb\nconfig: {uri: u}\n")) store.artifacts().save(parser.parse(document));
+        store.artifacts().save(new SourceResource(ViewTargetResolver.STATE_STORE_SOURCE_ID, null, "mongodb",
+                Map.of("uri", "u"), null, null, null, null));
+        var before = store.artifacts().list();
+        var fields = List.of(new SourceField("id", "INT", TapstateType.INT64));
+        store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1L, new SourceModel(List.of("orders", "items").stream()
+                .map(name -> new SourceTable(name, fields, List.of("id"), List.of())).toList())));
+        if (!sibling.equals("missing")) store.schemas().save(new DiscoveredSourceModel("other", "mysql", 1L,
+                new SourceModel(List.of(new SourceTable(sibling, fields, List.of("id"), List.of())))));
+        var graph = new io.tapstate.spi.store.PipelineDraft.Graph(List.of(
+                new io.tapstate.spi.store.PipelineDraft.Node("src", "source", "src", "orders", Map.of("tables", List.of("orders", "items")), Map.of("sourceSrs", true)),
+                new io.tapstate.spi.store.PipelineDraft.Node("other", "source", "other", "/src[.]orders|unrelated/", Map.of(), Map.of("sourceSrs", true)),
+                new io.tapstate.spi.store.PipelineDraft.Node("view", "view", null, null, Map.of("primaryKey", "id"), Map.of()),
+                new io.tapstate.spi.store.PipelineDraft.Node("target", "target", "dest", null,
+                        Map.of("rename", Map.of("prefix", "live_"), "tableMappings", List.of(Map.of("sourceTable", "src.orders", "targetTable", "live_items")),
+                                "matchFields", List.of("id")), Map.of())),
+                List.of(new io.tapstate.spi.store.PipelineDraft.Edge("o-v", "other", "view"),
+                        new io.tapstate.spi.store.PipelineDraft.Edge("s-t", "src", "target")), new io.tapstate.spi.store.PipelineDraft.Viewport(0, 0, 1));
+        var draft = new io.tapstate.spi.store.PipelineDraft("p", 1, 1, io.tapstate.spi.store.PipelineDraft.Mode.DAG,
+                "P", null, graph, null, null, null, null, java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+        var drafts = org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class);
+        org.mockito.Mockito.when(drafts.get("p")).thenReturn(java.util.Optional.of(draft));
+        org.mockito.Mockito.when(drafts.publishWithGeneration(org.mockito.Mockito.any())).thenAnswer(call -> {
+            io.tapstate.spi.store.PipelineDraft.Publication publication = call.getArgument(0);
+            store.artifacts().save(publication.artifact());
+            return new io.tapstate.spi.store.PipelineDraftStore.Published(io.tapstate.spi.store.PipelineDraftMutation.PUBLISHED, 0L);
+        });
+        var audit = new io.tapstate.control.core.AuditGate(record -> {}, java.time.Clock.systemUTC());
+        var apply = new io.tapstate.control.core.ApplyService(io.tapstate.core.catalog.TapstateCatalog::load,
+                store.artifacts(), audit, store.schemas(), io.tapstate.control.core.PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        var service = new io.tapstate.control.core.PipelineDraftService(drafts, audit, apply);
+        if (sibling.equals("src.orders")) {
+            service.publish("p", 1, null, "author");
+            assertThat(store.artifacts().get("p")).isPresent();
+        } else {
+            assertThatThrownBy(() -> service.publish("p", 1, null, "author")).isInstanceOfSatisfying(TapstateException.class, error -> {
+                if (sibling.equals("missing")) {
+                    assertThat(error.code()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED);
+                    assertThat(error.args()).containsEntry("source", "other");
+                } else assertThat(error.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION);
+            });
+            org.mockito.Mockito.verify(drafts, org.mockito.Mockito.never()).publishWithGeneration(org.mockito.Mockito.any());
+            assertThat(store.artifacts().get("p")).isEmpty();
+            assertThat(store.artifacts().list()).containsExactlyInAnyOrderElementsOf(before);
+        }
     }
 
     // ---- fixtures ----------------------------------------------------------------------

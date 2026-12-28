@@ -1905,6 +1905,11 @@ public final class PipelineDraftCompiler {
 
     private static GraphTargetNames graphTargetNames(PipelineDraft.Node target, GraphInputs graph,
             Map<String, Step.Inline> steps) {
+        return graphTargetNames(target, graph, steps, Map.of());
+    }
+
+    private static GraphTargetNames graphTargetNames(PipelineDraft.Node target, GraphInputs graph,
+            Map<String, Step.Inline> steps, Map<String, Set<String>> capturedScope) {
         Map<String, String> tableMappings = graphTargetMappings(target);
         if (!target.config().containsKey("rename")) {
             return new GraphTargetNames(legacyTargetRename(target, tableMappings, graph, steps), Set.of());
@@ -1912,7 +1917,7 @@ public final class PipelineDraftCompiler {
         Object retained = target.metadata().get("retainedTableNames");
         Object literals = target.metadata().get("retainedLiteralTables");
         Set<PublishedTable> outputs = retained instanceof List<?> || literals instanceof List<?>
-                ? graphOutputTables(target, graph, steps) : Set.of();
+                ? graphOutputTables(target, graph, steps, capturedScope) : Set.of();
         Set<String> active = selectedOutputs(outputNames(outputs), tableMappings.keySet(), retained);
         // Keep provenance through publication. An absent sibling is not a map entry and can
         // only trigger validation if it is actually selected or discovered.
@@ -1943,10 +1948,10 @@ public final class PipelineDraftCompiler {
                 || serve.sync() == null || serve.sync().size() != 1) return candidate;
         var target = draft.graph().nodes().stream().filter(node -> NODE_TYPE_TARGET.equals(node.type()))
                 .findFirst().orElse(null);
-        if (target == null || !(target.metadata().get("retainedTableNames") instanceof List<?> retained)
-                || retained.isEmpty() || !target.config().containsKey("rename")
-                || PipelineRepresentation.targetOption(target.config(), "matchFieldsByTable", "match_fields_by_table") == null)
-            return candidate;
+        if (target == null || !target.config().containsKey("rename")) return candidate;
+        var retained = target.metadata().get("retainedTableNames") instanceof List<?> names ? names : List.of();
+        boolean literals = target.metadata().get("retainedLiteralTables") instanceof List<?> names && !names.isEmpty();
+        if (retained.isEmpty() && !literals) return candidate;
         var graph = graphInputs(draft, true, previous);
         var steps = new LinkedHashMap<String, Step.Inline>();
         if (candidate.transforms() != null) for (var step : candidate.transforms()) {
@@ -1986,11 +1991,13 @@ public final class PipelineDraftCompiler {
             resolved = true;
         }
         if (!resolved) return candidate;
+        var rename = graphTargetNames(target, graph, steps, capturedScope).rename();
+        reservations = physicalReservations(graph, steps, rename);
         var physical = reservations.resolve(declarations,
                 (ref, name) -> discovered.apply(ref.id()).map(names -> names.contains(name)).orElse(false));
         var active = selectedOutputs(outputNames(outputs), graphTargetMappings(target).keySet(), retained);
-        var detached = detachedTargets(retained, active, sync.rename(), outputs, physical);
-        var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), sync.rename(), target.config(), detached);
+        var detached = detachedTargets(retained, active, rename, outputs, physical);
+        var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), rename, target.config(), detached);
         var narrowed = new ServeBlock.Inline(serve.id(), serve.from(), List.of(selected), serve.query(), serve.push());
         return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(), candidate.transforms(),
                 candidate.view(), narrowed, candidate.settings(), candidate.experimental());
@@ -2251,6 +2258,13 @@ public final class PipelineDraftCompiler {
                     }
                     continue;
                 }
+                // Explicit references can reach tables beyond the canvas selector. Keep possible
+                // destinations until the captured binding scope decides which names really exist.
+                for (String name : candidates) {
+                    boolean possible = ref instanceof FromRef.Literal literal ? literal.ref().equals(binding)
+                            : pattern.matcher(binding).matches() || pattern.matcher(name).matches() || pattern.matcher(binding + "." + name).matches();
+                    if (possible) tables.add(new PublishedTable(binding, name));
+                }
                 for (SourceTableSelection selection : optionalSourceSelections(nodes.get(entry.getKey()))) {
                     Pattern selected = selection.regex()
                             ? selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables") : null;
@@ -2303,17 +2317,17 @@ public final class PipelineDraftCompiler {
         var confirmed = new HashSet<String>();
         bindings.forEach((id, binding) -> {
             var selections = optionalSourceSelections(nodes.get(id));
-            if (sourceSelects(selections, table)) {
-                declarations.put(binding.binding(), Set.of(table));
-                if (selections.stream().anyMatch(selection -> !selection.regex() && selection.table().equals(table)))
-                    confirmed.add(binding.binding());
-            }
+            if (selections.isEmpty()) return;
+            declarations.put(binding.binding(), Set.of(table));
+            if (selections.stream().anyMatch(selection -> !selection.regex() && selection.table().equals(table)))
+                confirmed.add(binding.binding());
         });
         var clauses = new ArrayList<FromClause>();
         steps.values().forEach(step -> clauses.add(step.from()));
         for (var node : nodes.values()) {
             if (FIELD_SOURCE.equals(node.type())) continue;
             if (isGraphTransform(node) && node.config().containsKey("from")) {
+                if (steps.containsKey(node.id())) continue;
                 var tokens = new LinkedHashSet<String>();
                 Object from = node.config().get("from");
                 Collection<?> values = from instanceof Map<?, ?> map ? map.values()
@@ -2339,7 +2353,7 @@ public final class PipelineDraftCompiler {
             }
             for (String id : inputs.getOrDefault(node.id(), List.of())) {
                 var source = bindings.get(id);
-                if (source != null && declarations.containsKey(source.binding()))
+                if (source != null && sourceSelects(optionalSourceSelections(nodes.get(id)), table))
                     clauses.add(FromClause.list(FromRef.literal(source.binding() + "." + table)));
             }
         }
