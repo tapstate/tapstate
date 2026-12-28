@@ -798,7 +798,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         synchronized void register(CdcDelivery delivery, Runnable stop) {
             if (stopping) stop.run();
             else {
-                delivery.host = this;
+                delivery.registeredHost.set(this);
                 readers.put(delivery, stop);
             }
         }
@@ -1084,7 +1084,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         private final ReentrantLock staging;
         private volatile boolean closed;
 
-        private volatile HostShutdown host;
+        private final AtomicReference<HostShutdown> registeredHost = new AtomicReference<>();
         private CompletableFuture<Void> draining;
         // A resolver can be revoked without waiting for plugin exit. A writer cannot.
         private boolean resolvingAnchor;
@@ -1158,6 +1158,16 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             accept(batch, null);
         }
 
+        // Called under the delivery lock. The host can stop admission before it visits this reader.
+        private void requireCallbackAdmission() {
+            HostShutdown host = registeredHost.get();
+            if (draining == null && (host == null || !host.stopping)) return;
+            if (draining == null) drain();
+            var cancelled = new CancellationException(CAPTURE_CLOSED);
+            cancelled.initCause(drainStarted);
+            throw cancelled;
+        }
+
         private boolean accept(Runnable batch, HostShutdown reservedAnchor) {
             if (staging != null && staging.isHeldByCurrentThread())
                 throw new IllegalStateException("a connector reentered its own bounded delivery");
@@ -1169,12 +1179,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                     // On expiry leave the reservation pending until the host requests cancellation.
                     if (closed || !resolvingAnchor || limit != null && limit - System.nanoTime() <= 0) return false;
                     resolvingAnchor = false;
-                } else if (draining != null || (host != null && host.stopping)) {
-                    // The host closes admission before it visits each reader. Use the same refusal identity.
-                    if (draining == null) drain();
-                    var cancelled = new CancellationException(CAPTURE_CLOSED);
-                    cancelled.initCause(drainStarted);
-                    throw cancelled;
+                } else {
+                    requireCallbackAdmission();
                 }
                 if (closed) throw new CancellationException(CAPTURE_CLOSED);
                 active.add(current);
