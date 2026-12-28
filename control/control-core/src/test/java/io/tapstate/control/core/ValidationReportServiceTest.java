@@ -468,10 +468,13 @@ class ValidationReportServiceTest {
         var admission = snapshot(spec).admission();
         var totals = List.of(new ValidationAggregate("orders", "out", 9, 9, 9, 0, 0, 0, 0, 0, 0));
         var finished = terminal == null ? null : END;
+        List<ValidationCountCheck> counts = List.of();
+        List<ValidationTableFailure> failures = List.of();
+        Set<String> generated = Set.of();
         assertThatExceptionOfType(TapstateException.class)
                 .isThrownBy(() -> new ValidationReports.Snapshot(admission, spec, closed, terminal,
-                        finished, finished, window, failure, 0, 4096, List.of(), List.of(), stopReason,
-                        Set.of(), null, null, null, totals))
+                        finished, finished, window, failure, 0, 4096, counts, failures, stopReason,
+                        generated, null, null, null, totals))
                 .satisfies(error -> {
                     assertThat(error.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
                     assertThat(error.args()).containsEntry("field", "report.aggregateWindow");

@@ -271,6 +271,39 @@ class MongoValidationReportsIT {
         }
     }
 
+    @Test void finalizedMappingAllowsOnlyReplayOfItsRecordedRoot() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var run = open(f, create.task(), "final-root");
+            var access = run.reservation().access();
+            var results = access.results();
+            var report = run.run().report();
+            var identity = run.run().identity();
+            var first = new ValidationResultStore.RootWrite(report, rowCheck(identity, 7, 1, null));
+            var latest = new ValidationResultStore.RootWrite(report, rowCheck(identity, 7, 2, Map.of("amount", 2L)));
+            var conflict = new ValidationResultStore.RootWrite(report, rowCheck(identity, 7, 2, null));
+            var newer = new ValidationResultStore.RootWrite(report, rowCheck(identity, 7, 3, null));
+            assertThat(results.publish(first)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+            assertThat(results.publish(latest)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+            var counts = new ValidationAggregate("mapping", "out", 1, 1, 0, 0, 0, 1, 0, 0, 0);
+            var summary = new ValidationResultStore.AggregateWrite(report, run.run().snapshot(), counts);
+            assertThat(results.publishAggregate(summary)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+            var ref = reference(run.reservation().start());
+            var before = access.reports().find(ref).orElseThrow();
+            assertThat(results.publish(latest)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
+            assertThat(results.publish(first)).isEqualTo(ValidationResultStore.Publication.STALE_OBSERVATION);
+            assertThatThrownBy(() -> results.publish(conflict)).hasMessageContaining("report.conflictingReplay");
+            assertThatThrownBy(() -> results.publish(newer)).hasMessageContaining("report.mappingFinalized");
+            var after = access.reports().find(ref).orElseThrow();
+            assertThat(after.rootCount()).isOne();
+            assertThat(after.retainedBytes()).isEqualTo(before.retainedBytes());
+            assertThat(results.publishAggregate(summary)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
+        }
+    }
+
     @Test void aggregateCannotReplaceAPreviouslyRecordedMappingFailure() {
         try (var f = new MongoValidationTaskStoreIT.Fixture()) {
             var proposal = f.create(rowComparison(f));
@@ -322,6 +355,27 @@ class MongoValidationReportsIT {
             collection.replaceOne(id, original);
             assertThat(access.results().publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.APPLIED);
             var saved = collection.find(id).first();
+            // Ordinals must reference an existing mapping and use the original BSON type.
+            for (var invalid : List.of(new Document("ordinal", -1), new Document("ordinal", 1),
+                    new Document("ordinal", 0L), new Document("formatVersion", 2))) {
+                var entry = new Document(saved.getList("aggregateSummaries", Document.class).getFirst());
+                entry.putAll(invalid);
+                var entries = List.of(entry);
+                var damaged = new Document(saved);
+                damaged.put("aggregateSummaries", entries);
+                long bytes = bsonBytes(new Document("aggregateSummaries", entries));
+                damaged.put("aggregateSummaryBytes", bytes);
+                damaged.put("resultBytes", bytes);
+                collection.replaceOne(id, damaged);
+                var publisher = access.results();
+                assertThatExceptionOfType(TapstateException.class).isThrownBy(() -> publisher.publishAggregate(write))
+                        .satisfies(error -> {
+                            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                            assertThat(error.args()).containsEntry("field", "aggregate-format");
+                        });
+                assertThat(collection.find(id).first()).isEqualTo(damaged);
+            }
+            collection.replaceOne(id, saved);
             // Same BSON width, but a present count greater than the expected count is impossible.
             collection.updateOne(id, new Document("$set", new Document("aggregateSummaries.0.present", 2L)));
             var corrupted = collection.find(id).first();
