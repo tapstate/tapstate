@@ -2239,7 +2239,9 @@ public final class PipelineDraftCompiler {
                     continue;
                 }
             }
-            boolean qualified = ref instanceof FromRef.Literal literal && bindings.values().stream()
+            boolean wholeBinding = ref instanceof FromRef.Literal literal && bindings.values().stream()
+                    .anyMatch(source -> literal.ref().equals(source.binding()));
+            boolean qualified = !wholeBinding && ref instanceof FromRef.Literal literal && bindings.values().stream()
                     .anyMatch(source -> literal.ref().startsWith(source.binding() + "."));
             Pattern pattern = ref instanceof FromRef.Regex regex ? selectorPattern(regex.pattern(), "transforms.from") : null;
             if (pattern != null) {
@@ -2251,6 +2253,7 @@ public final class PipelineDraftCompiler {
             for (var entry : bindings.entrySet()) {
                 SourceRef source = entry.getValue();
                 String binding = source.binding();
+                if (wholeBinding && ref instanceof FromRef.Literal literal && !literal.ref().equals(binding)) continue;
                 if (qualified && ref instanceof FromRef.Literal literal && !literal.ref().startsWith(binding + ".")) continue;
                 var scope = capturedScope.get(entry.getKey());
                 if (scope != null) {

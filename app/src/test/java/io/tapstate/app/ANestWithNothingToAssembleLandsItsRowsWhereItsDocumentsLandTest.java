@@ -247,13 +247,15 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
         assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
                 .isInstanceOfSatisfying(TapstateException.class,
                         refused -> assertThat(refused.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS));
-        assertThatThrownBy(() -> new StoreBackedDagSource(store, capturing(new AtomicReference<>()))
+        var bound = new AtomicReference<Map<String, TargetTable>>();
+        assertThatThrownBy(() -> new StoreBackedDagSource(store, capturing(bound))
                 .plannedDagFor(PIPELINE, null))
                 .isInstanceOfSatisfying(TapstateException.class, refused -> {
                     assertThat(refused.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS);
                     assertThat(refused.args()).containsEntry("pipeline", PIPELINE).containsEntry("stream", TABLE)
                             .containsEntry("nest", nest).containsEntry("other", other);
                 });
+        assertThat(bound.get()).isNull();
     }
 
     /** Records the map handed to the sink binder without building a writer. */

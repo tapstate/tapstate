@@ -1798,11 +1798,20 @@ class PipelineOutputNamesTest {
                 .findFirst().orElseThrow().identity();
         assertThat(details.inputs().get(ordersIdentity))
                 .containsExactly(new PipelineInputs.Input("b", "orders"));
-        var catalog = catalog(store);
+        var catalog = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
         assertThat(catalog.list()).extracting(row -> row.location().collection())
                 .containsExactly("out_orders", "out_customers");
         assertThat(catalog.healthTarget("p", "p:" + ordersIdentity)).isPresent()
                 .get().satisfies(target -> assertThat(target.view().location().collection()).isEqualTo("out_orders"));
+        lag(store, Map.of("orders", 4L));
+        assertThat(catalog.list()).filteredOn(row -> row.location().collection().equals("out_orders"))
+                .singleElement().satisfies(row -> {
+                    assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                    assertThat(row.status().eventAgeSeconds()).isNull();
+                });
+        lag(store, Map.of("b.orders", 4L));
+        assertThat(catalog.list()).filteredOn(row -> row.location().collection().equals("out_orders"))
+                .singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(5L));
         var bound = new java.util.ArrayList<Map<String, io.tapstate.spi.sink.TargetTable>>();
         var binder = new StoreBackedDagSource.SinkWriterBinder() {
             @Override
@@ -1826,6 +1835,24 @@ class PipelineOutputNamesTest {
         assertThatThrownBy(() -> dag.validateStart("p")).isInstanceOf(TapstateException.class)
                 .hasMessageContaining(io.tapstate.core.dsl.DslError.COMPOSITION.code());
         assertThat(bound).isEmpty();
+    }
+
+    @Test
+    void conflictingPassthroughLandingDoesNotHideIndependentCatalogOutput() {
+        var store = sources();
+        var pipeline = pipeline(store, """
+                transforms:
+                  - {id: scripted, from: orders, type: js, script: "function process(r){return r;}"}
+                  - {id: forwarded, type: nest, from: {input: scripted}, root: {from: input, key: [id]}}
+                serve:
+                  from: [orders, forwarded, customers]
+                  sync: [{id: sink, source: target}]
+                """);
+        var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
+        assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("customers");
+        assertThat(result.unresolved()).anySatisfy(problem ->
+                assertThat(problem.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS.code()));
+        assertThat(catalog(store).list()).extracting(row -> row.location().collection()).containsExactly("customers");
     }
 
     @Test

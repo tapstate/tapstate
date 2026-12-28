@@ -2556,11 +2556,12 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered) {
-        return sourceVertices(pipeline, skipUndiscovered, null, null, new LinkedHashSet<>(), null);
+        return sourceVertices(pipeline, skipUndiscovered, null, null, new LinkedHashSet<>(), new LinkedHashSet<>(), null);
     }
 
     private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered,
             Map<String, List<TapstateException>> failures, FromClause editTerminal, Set<String> dotted,
+            Set<String> qualifiedTables,
             java.util.function.Consumer<TapstateException> catalogProblem) {
         Map<String, SourceVertex> vertices = new LinkedHashMap<>();
         // Reserve literal names across the whole selection, including sources with no discovered vertex.
@@ -2579,6 +2580,7 @@ final class StoreBackedDagSource implements DagSource {
         }
         Map<String, Long> counts = vertices.values().stream().collect(java.util.stream.Collectors.groupingBy(
                 SourceVertex::table, java.util.stream.Collectors.counting()));
+        counts.forEach((table, count) -> { if (count > 1) qualifiedTables.add(table); });
         vertices.replaceAll((key, vertex) -> counts.get(vertex.table()) > 1
                 ? vertex.qualified() : vertex);
         // A physical dotted name and a qualified duplicate can otherwise collapse into one stream
@@ -5136,7 +5138,14 @@ final class StoreBackedDagSource implements DagSource {
 
     private static Set<String> landing(String pipelineId, Set<String> streams, Map<String, TargetTable> targets,
             Map<String, Set<String>> passedOn, Map<String, List<String>> landedBy) {
+        return landing(pipelineId, streams, targets, passedOn, landedBy, null);
+    }
+
+    private static Set<String> landing(String pipelineId, Set<String> streams, Map<String, TargetTable> targets,
+            Map<String, Set<String>> passedOn, Map<String, List<String>> landedBy,
+            java.util.function.Consumer<TapstateException> catalogProblem) {
         Set<String> landing = new LinkedHashSet<>(streams);
+        Set<String> conflicted = new HashSet<>();
         for (String stream : streams) {
             TargetTable target = targets.get(stream);
             if (target == null || !passedOn.containsKey(stream)) {
@@ -5162,10 +5171,22 @@ final class StoreBackedDagSource implements DagSource {
                     landing.add(arriving);
                     targets.put(arriving, target);
                 } else {
-                    requireSameLanding(pipelineId, arriving, stream, routes.getFirst(), targets.get(arriving), target);
+                    try {
+                        requireSameLanding(pipelineId, arriving, stream, routes.getFirst(), targets.get(arriving), target);
+                    } catch (TapstateException unavailable) {
+                        if (catalogProblem == null) throw unavailable;
+                        catalogProblem.accept(unavailable);
+                        conflicted.add(arriving);
+                        continue;
+                    }
                     targets.put(arriving, mergeLandingTargets(targets.get(arriving), target));
                 }
             }
+        }
+        if (!conflicted.isEmpty()) {
+            landing.removeAll(conflicted);
+            conflicted.forEach(targets::remove);
+            conflicted.forEach(landedBy::remove);
         }
         return landing;
     }
@@ -6774,6 +6795,7 @@ final class StoreBackedDagSource implements DagSource {
         partial.vertices.values().forEach(vertex -> owners.computeIfAbsent(vertex.table(), ignored -> new HashSet<>())
                 .add(vertex.sourceId()));
         Set<String> qualified = new HashSet<>();
+        qualified.addAll(partial.qualifiedTables);
         owners.forEach((table, sources) -> {
             if (sources.size() > 1 || !partial.failures.isEmpty() && pipeline.sourceBindings().size() > 1)
                 qualified.add(table);
@@ -6806,7 +6828,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
         // Count physical arrivals as the writer does. Retain the routes for Nest measurements.
         var landedBy = new LinkedHashMap<String, List<String>>();
-        streams = landing(pipeline.id(), streams, names, partial.forwardedStreams, landedBy);
+        streams = landing(pipeline.id(), streams, names, partial.forwardedStreams, landedBy, partial::record);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
         String kind = pipeline.transforms() == null || pipeline.transforms().isEmpty() ? "replica" : "view";
         List<PipelineOutputNames.Output> outputs = new ArrayList<>();
@@ -6893,15 +6915,17 @@ final class StoreBackedDagSource implements DagSource {
         }
 
         private final Set<String> declaredDotted = new LinkedHashSet<>();
+        private final Set<String> qualifiedTables = new LinkedHashSet<>();
 
         private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved,
-                FromClause editTerminal, Set<String> qualifiedTables) {
+                FromClause editTerminal, Set<String> existingQualifications) {
             this.pipeline = pipeline;
             this.unresolved = unresolved;
-            vertices = sourceVertices(pipeline, false, failures, editTerminal, declaredDotted,
+            this.qualifiedTables.addAll(existingQualifications);
+            vertices = sourceVertices(pipeline, false, failures, editTerminal, declaredDotted, this.qualifiedTables,
                     editTerminal == null ? this::record : null);
-            if (!qualifiedTables.isEmpty()) {
-                vertices.replaceAll((key, vertex) -> qualifiedTables.contains(vertex.table()) ? vertex.qualified() : vertex);
+            if (!existingQualifications.isEmpty()) {
+                vertices.replaceAll((key, vertex) -> existingQualifications.contains(vertex.table()) ? vertex.qualified() : vertex);
                 Set<String> streams = new HashSet<>();
                 for (SourceVertex vertex : vertices.values()) {
                     if (!streams.add(vertex.stream()))

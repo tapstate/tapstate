@@ -9,6 +9,9 @@ import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationMethod;
+import io.tapstate.core.validation.ValidationKey;
+import io.tapstate.core.validation.ValidationKeyBinding;
+import io.tapstate.core.validation.ValidationOperatorBinding;
 import io.tapstate.spi.store.ValidationReportAdmission;
 import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.adapters.pdk.ConnectorRef;
@@ -314,6 +317,58 @@ class ValidationSelectedDeclarationsTest {
                 List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "right", "orders")));
         assertThat(selected.operatorMappings()).singleElement().satisfies(mapping ->
                 assertThat(mapping.target().table()).isEqualTo("summary"));
+    }
+
+    @Test void aJoinLookupDoesNotPublishASecondRenamedTarget() {
+        var original = inputs("serve: {from: input.orders, sync: [{id: out, source: target}]}", false);
+        var resources = new LinkedHashMap<String, String>();
+        resources.put("target", original.canonicalResources().get("target"));
+        resources.put("src", "version: tapstate/v1\nkind: source\nid: src\nconnector: fixture\ntables: [old_orders]\n");
+        resources.put("crm", "version: tapstate/v1\nkind: source\nid: crm\nconnector: fixture\ntables: [orders]\n");
+        resources.put("flow", """
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: [src, crm]
+                transforms: [{id: joined, from: {o: src.old_orders, c: crm.orders}, type: join,
+                  engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}]
+                serve: {from: joined, sync: [{id: out, source: target, rename: {replace: {from: old_, to: ''}}}]}
+                """);
+        var hashes = new TreeMap<String, String>();
+        resources.forEach((id, value) -> hashes.put(id, CanonicalHash.of(new DslParser().parse(value))));
+        var input = new ValidationTaskStore.DeclarationInputs(original.selection(), 5, hashes, resources,
+                original.parentGeneration());
+        var selected = ValidationSelectedDeclarations.preflight(input,
+                List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "src", "old_orders")));
+        var mapping = selected.operatorMappings().getFirst();
+        assertThat(mapping.target().table()).isEqualTo("orders");
+        var side = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.NATIVE_COUNT,
+                List.of(), "a".repeat(64), "b".repeat(64));
+        var key = List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER, Set.of("exact-number")));
+        var lookup = new ValidationTaskSpec.Table("c", "crm", null, null, "orders", null, null);
+        var relation = new ValidationOperatorBinding.Relation("c", null, List.of("c"),
+                ValidationOperatorBinding.Shape.JOIN, lookup, key, key, List.of(), List.of(), hashes.get("crm"), "d".repeat(64));
+        var operator = new ValidationOperatorBinding(side, side, List.of(), List.of(relation),
+                List.of(new ValidationOperatorBinding.Rule("joined", "join", "1", "c".repeat(64))));
+        var saved = new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                mapping.source(), mapping.target(), null, operator);
+        assertThat(ValidationDirectMappings.declare(selected.artifacts(), List.of(saved),
+                ignored -> selected.mapping("mapping"))).singleElement().satisfies(declaration ->
+                        assertThat(declaration.mapping().target().table()).isEqualTo("orders"));
+
+        // The same lookup also routed directly to the sink contributes independent rows.
+        var independent = new LinkedHashMap<>(resources);
+        independent.put("flow", resources.get("flow").replace("from: joined,", "from: [joined, crm.orders],"));
+        var updatedHashes = new TreeMap<>(hashes);
+        updatedHashes.put("flow", CanonicalHash.of(new DslParser().parse(independent.get("flow"))));
+        var both = ValidationSelectedDeclarations.preflight(new ValidationTaskStore.DeclarationInputs(
+                original.selection(), 6, updatedHashes, independent, original.parentGeneration()),
+                List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "src", "old_orders")));
+        assertThatThrownBy(() -> ValidationDirectMappings.declare(both.artifacts(), List.of(saved),
+                ignored -> both.mapping("mapping"))).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                    assertThat(failure.args()).containsEntry("rule", "direct.target-fan-in");
+                });
     }
 
     @Test void qualifiedJoinValidationUsesThePublishedFactName() {

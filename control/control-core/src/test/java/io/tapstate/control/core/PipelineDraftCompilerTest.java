@@ -33,6 +33,25 @@ class PipelineDraftCompilerTest {
     private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
 
     @Test
+    void exactBindingsPrecedeBareTablesButDoNotRestrictRegexOrQualifiedInputs() {
+        for (String from : List.of("src", "other.src", "/src/")) {
+            var graph = new PipelineDraft.Graph(List.of(new PipelineDraft.Node("s", "source", "src", "/ord.*/", Map.of(), Map.of()),
+                    new PipelineDraft.Node("o", "source", "other", "src", Map.of(), Map.of()),
+                    new PipelineDraft.Node("f", "filter", null, null, Map.of("from", from, "expr", "after.id > 0"), Map.of()),
+                    new PipelineDraft.Node("t", "target", "mongo", "live_orders", Map.of("rename", Map.of("prefix", "live_"),
+                            "matchFieldsByTable", Map.of("live_orders", List.of("id"), "live_src", List.of("id"))),
+                            Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"), Map.of("sourceTable", "src", "targetTable", "live_src"))))),
+                    List.of(new PipelineDraft.Edge("s-f", "s", "f"), new PipelineDraft.Edge("o-f", "o", "f"), new PipelineDraft.Edge("f-t", "f", "t")), new PipelineDraft.Viewport(0, 0, 1));
+            var draft = dagDraft(graph);
+            var result = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null, ignored -> null,
+                    id -> java.util.Optional.of(java.util.Set.of(id.equals("src") ? "orders" : "src")));
+            var keys = ((ServeBlock.Inline) result.serve()).sync().getFirst().matchFieldsByTable();
+            if (from.equals("/src/")) assertThat(keys).containsOnlyKeys("live_orders", "live_src");
+            else assertThat(keys).containsOnlyKeys(from.equals("src") ? "live_orders" : "live_src");
+        }
+    }
+
+    @Test
     void aBareLiteralDoesNotInventAnExtraOwnerWhenAnotherScopeResolvesIt() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("s", "source", "mysql", "/old_.*/", Map.of(), Map.of()),

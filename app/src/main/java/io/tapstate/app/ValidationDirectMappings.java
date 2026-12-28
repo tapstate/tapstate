@@ -4,6 +4,8 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.validation.ValidationOperatorBinding;
 import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.spi.store.SourceTable;
@@ -98,11 +100,14 @@ final class ValidationDirectMappings {
                 throw invalid("nodeBinding");
             if (!ValidationSelectedDeclarations.syncTable(selected, source.id(), mapping.source().table()).equals(mapping.target().table()))
                 throw invalid("targetTableScope");
-            // Inspection has already resolved aliases to the physical sources reached by this output.
+            // Lookup inputs feed the Join, not a second writer. Keep any independent
+            // route from the same table in scope, including during native enumeration.
+            var published = selected.routes().stream()
+                    .filter(route -> !joinLookup(mapping, route)).toList();
             var declaration = new Declared(mapping, source, target, selected.sync(),
-                    selected.routes().stream().filter(route -> route.source().equals(source.id())).toList(), selected);
+                    published.stream().filter(route -> route.source().equals(source.id())).toList(), selected);
             // The output scope includes routes omitted from the user's comparison selection.
-            for (var route : selected.routes()) {
+            for (var route : published) {
                 if (route.table() == null) {
                     if (!route.source().equals(source.id()))
                         throw unsupported(mapping.outputId(), "from", "direct.table-scope-unknown");
@@ -128,6 +133,16 @@ final class ValidationDirectMappings {
             declarations.add(declaration);
         }
         return List.copyOf(declarations);
+    }
+
+    private static boolean joinLookup(ValidationTaskSpec.Mapping mapping, ValidationDeclarations.Route route) {
+        if (mapping.operator() == null || route.table() == null
+                || route.steps().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return false;
+        if (route.source().equals(mapping.source().sourceId()) && route.table().equals(mapping.source().table())) return false;
+        return mapping.operator().relations().stream().anyMatch(relation ->
+                relation.shape() == ValidationOperatorBinding.Shape.JOIN
+                        && relation.source().sourceId().equals(route.source())
+                        && relation.source().table().equals(route.table()));
     }
 
     private static void requireUniqueTarget(java.util.Set<List<Object>> targets,ValidationTaskSpec.Mapping mapping,SourceResource target){
