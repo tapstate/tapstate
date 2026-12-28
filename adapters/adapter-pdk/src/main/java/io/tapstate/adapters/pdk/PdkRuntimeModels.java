@@ -138,7 +138,6 @@ final class PdkRuntimeModels implements AutoCloseable {
         var original = freeze(body, id, error);
         Function<byte[], T> decode = bytes -> project.apply(
                 (TapTable) ConnectorOffsetCodec.fromToken(id, new String(bytes, StandardCharsets.US_ASCII), loader));
-        if (body.length > LARGE) return () -> decode.apply(original.get());
         return bind(body, observed, original, decode);
     }
 
@@ -216,11 +215,11 @@ final class PdkRuntimeModels implements AutoCloseable {
         }
 
         @SuppressWarnings("unchecked") // Each key is allocated once and populated only through this entry.
-        T get(Supplier<byte[]> original, Function<byte[], T> decode) {
+        synchronized T get(Supplier<byte[]> original, Function<byte[], T> decode) {
+            byte[] bytes = null;
             synchronized (PdkRuntimeModels.this) {
                 if (closed) throw new IllegalStateException("connector model session closed");
                 warm();
-                byte[] bytes = null;
                 try {
                     var value = hot.get(key);
                     if (value != null) return (T) value;
@@ -228,16 +227,19 @@ final class PdkRuntimeModels implements AutoCloseable {
                 } catch (RuntimeException failure) {
                     unavailable(failure);
                 }
-                boolean missing = bytes == null || !digest.equals(PreparedTargetModel.hash(bytes));
-                if (missing) {
-                    bytes = original.get();
-                    if (!digest.equals(PreparedTargetModel.hash(bytes)))
-                        throw new IllegalStateException("frozen model changed");
-                }
-                var value = decode.apply(bytes);
-                save(bytes, value, missing);
-                return value;
             }
+            // Serialize misses for this key only. The original may require a remote receipt read.
+            boolean missing = bytes == null || !digest.equals(PreparedTargetModel.hash(bytes));
+            if (missing) {
+                bytes = original.get();
+                if (!digest.equals(PreparedTargetModel.hash(bytes)))
+                    throw new IllegalStateException("frozen model changed");
+            }
+            var value = decode.apply(bytes);
+            synchronized (PdkRuntimeModels.this) {
+                if (!closed) save(bytes, value, missing);
+            }
+            return value;
         }
 
         // The first demand can take over a queued warm without waiting for the executor.
@@ -270,7 +272,8 @@ final class PdkRuntimeModels implements AutoCloseable {
 
         private void save(byte[] bytes, T value, boolean disk) {
             try {
-                if (disk && pool.disk != null) pool.disk.put(key, bytes);
+                // Oversized observations share the single wide hot slot. Their frozen original is the backing copy.
+                if (disk && bytes.length <= LARGE && pool.disk != null) pool.disk.put(key, bytes);
                 hot.put(key, value);
             } catch (RuntimeException failure) {
                 unavailable(failure);
@@ -282,13 +285,12 @@ final class PdkRuntimeModels implements AutoCloseable {
 
     synchronized <T> Supplier<T> bind(byte[] body, T initial, Supplier<byte[]> original, Function<byte[], T> decode) {
         if (closed) throw new IllegalStateException("connector model session closed");
-        if (body.length > LARGE) return () -> initial;
         var entry = seed(body, initial, null);
         return entry == null ? () -> decode.apply(original.get()) : () -> entry.get(original, decode);
     }
 
     synchronized <T> Entry<T> seed(byte[] body, T initial, Executor prefetch) {
-        if (closed || body.length > LARGE) return null;
+        if (closed) return null;
         try {
             if (pool == null) pool = acquire();
         } catch (RuntimeException failure) {

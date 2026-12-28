@@ -45,7 +45,29 @@ class MongoSrsModelCacheTest {
         }
     }
 
+    @Test void malformedNestedKeysKeepTheRebuildDiagnosticWithOrWithoutAWarmBody() {
+        var original = model(1, 1, 0, "int");
+        var row = MongoSrsModelStore.document(original);
+        var id = row.get("_id", org.bson.Document.class);
+        var context = id.get("captureContext", org.bson.Document.class);
+        context.remove("epoch");
+        assertUnreadable(row);
+        context.put("epoch", "raw-secret-sentinel");
+        assertUnreadable(row);
+        context.put("epoch", 1L);
+        id.put("modelVersion", 0);
+        assertUnreadable(row);
+        id.put("modelVersion", 0L);
+        id.put("chain", 12);
+        assertUnreadable(row);
+        id.put("captureContext", null);
+        assertUnreadable(row);
+    }
+
     private void assertUnreadable(org.bson.Document row) {
+        assertThatThrownBy(() -> MongoSrsModelStore.decodeBody(row, model(1, 1, 0, "int")))
+                .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
         assertThatThrownBy(() -> store.decode(row)).isInstanceOfSatisfying(TapstateException.class, error -> {
             assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
             assertThat(error.getMessage()).doesNotContain("raw-secret-sentinel");
@@ -66,6 +88,9 @@ class MongoSrsModelCacheTest {
     @Test void aMalformedForeignRowIsUnreadableBeforeCheckingItsScope() {
         var row = MongoSrsModelStore.document(model(1, 1, 0, "int"));
         row.put("_id", MongoSrsModelStore.key(new SrsModelKey("chain", "orders1", "foreign", 1, 0)));
+        assertThatThrownBy(() -> MongoSrsModelStore.decodeBody(row, model(1, 1, 0, "int")))
+                .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
         assertThatThrownBy(() -> store.decode(row)).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
         row.remove("formatVersion");

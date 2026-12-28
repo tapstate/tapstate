@@ -160,14 +160,20 @@ public final class SrsSnapshotPreparation implements AutoCloseable {
         var missing = new TreeMap<String, String>();
         for (String table : owed)
             if (!references.containsKey(table)) missing.put(table, tableRings.get(table));
-        Map<String, SrsModelKey> selected = Map.of();
+        record Projection(SrsModelKey key, long sequence, boolean exact) {}
+        Map<String, Projection> selected = Map.of();
         if (missing.size() > 8 && models instanceof SrsPublishedModels.Selection reader) {
             selected = reader.snapshotSelection(run.miningChainId(), missing, model -> {
                 String table = model.key().table();
                 validateModel(table, model, capturedTables.get(table), comparison);
-                if (copies != null) copies.remember(model);
-                return model.key();
+                return new Projection(model.key(), model.ddlSequence(),
+                        model.table().equals(structural(capturedTables.get(table))));
             }).orElseThrow(this::unavailable);
+            if (!missing.keySet().equals(selected.keySet())) throw unavailable();
+            for (var entry : selected.entrySet()) {
+                if (entry.getValue() == null || !entry.getKey().equals(entry.getValue().key().table()))
+                    throw unavailable();
+            }
         }
         var candidates = missing.isEmpty() || !selected.isEmpty() ? Map.<String, SrsModel>of()
                 : models.publishedForNewSnapshot(run.miningChainId(), missing).orElseThrow(this::unavailable);
@@ -175,8 +181,12 @@ public final class SrsSnapshotPreparation implements AutoCloseable {
             requireOpen();
             if (selected.containsKey(table)) {
                 var projected = selected.get(table);
-                if (projected == null || !table.equals(projected.table())) throw unavailable();
-                references.put(table, projected);
+                // A retried projection cannot publish cache entries. Reuse only exact observed bodies.
+                if (copies != null && projected.exact()) {
+                    copies.remember(new SrsModel(projected.key(), tableRings.get(table),
+                            capturedTables.get(table), projected.sequence()));
+                }
+                references.put(table, projected.key());
                 continue;
             }
             var key = references.get(table);

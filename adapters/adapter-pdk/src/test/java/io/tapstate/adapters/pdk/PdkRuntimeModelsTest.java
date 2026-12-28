@@ -27,6 +27,55 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class PdkRuntimeModelsTest {
+    @Test void oversizedObservationSharesOneDecodedTableAcrossRows(@TempDir Path root) {
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(root), Map.of())) {
+            var table = new TapTable("orders").add(new TapField("id", "x".repeat(7 * 1024 * 1024)));
+            assertThat(ConnectorOffsetCodec.toToken("mongodb", table).length()).isGreaterThan(8 * 1024 * 1024);
+            var frozen = PdkSourceModels.freeze(connector, Map.of("orders", table));
+            assertThat(frozen.tables().get("orders") == table).isTrue();
+            connector.runtimeModels.invalidate();
+            var restored = frozen.tables().get("orders");
+            assertThat(restored != table).isTrue();
+            var schema = frozen.declared().get("orders");
+            assertThat(schema.fields().get("id") == restored.getNameFieldMap().get("id")).isTrue();
+            for (int i = 0; i < 100; i++) assertThat(schema == frozen.declared().get("orders")).isTrue();
+        }
+    }
+
+    @Test void frozenTargetsRespectMissingMapsAndUnassessedStreams() {
+        var target = new TargetTable("orders", List.of(new TargetField("id", "bigint", true)));
+        var absent = PdkSinkPreparations.FrozenTargets.of(null, null);
+        assertThat(absent.logical()).isEmpty();
+        assertThat(absent.physical()).isNull();
+        var targets = Map.of("orders", target);
+        var unassessed = PdkSinkPreparations.FrozenTargets.of(targets, null);
+        assertThat(unassessed.logical()).isEqualTo(targets);
+        assertThat(unassessed.physical()).isNull();
+        var missing = PdkSinkPreparations.FrozenTargets.of(targets, Map.of());
+        assertThat(missing.logical()).isEqualTo(targets);
+        assertThat(missing.physical()).isEmpty();
+    }
+
+    @Test void absentIdentitySurvivesIterationAndSerialization() throws Exception {
+        var target = new TargetTable("orders", List.of(new TargetField("id", "bigint", true)));
+        try (var writer = new PdkWriterModels()) {
+            writer.bind("orders", target, null, null, "mongodb");
+            var view = writer.identities();
+            assertThat(view.entrySet().iterator().next().getValue()).isNull();
+            assertThat(view.values()).containsOnlyNulls();
+            var bytes = new java.io.ByteArrayOutputStream();
+            try (var output = new java.io.ObjectOutputStream(bytes)) {
+                output.writeObject(view);
+            }
+            try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()))) {
+                var restored = (Map<?, ?>) input.readObject();
+                assertThat(restored.containsKey("orders")).isTrue();
+                assertThat(restored.get("orders")).isNull();
+                assertThatThrownBy(restored::clear).isInstanceOf(UnsupportedOperationException.class);
+            }
+        }
+    }
+
     @Test void contextAndDecoderRecoverTheOriginalObservationAfterEviction(@TempDir Path root) {
         Path directory;
         try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(root), Map.of())) {
@@ -127,6 +176,37 @@ class PdkRuntimeModelsTest {
         }
     }
 
+    @Test void overlappingMissesDecodeOneCopyForTheSameEntry() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var reads = new AtomicInteger();
+        try (var workers = Executors.newFixedThreadPool(2); var models = new PdkRuntimeModels()) {
+            var body = new byte[] {1};
+            var entry = models.bind(body, new Object(), () -> {
+                reads.incrementAndGet();
+                entered.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("read stalled");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                return body;
+            }, ignored -> new Object());
+            models.invalidate();
+            var first = workers.submit(entry::get);
+            try {
+                assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+                var second = workers.submit(entry::get);
+                release.countDown();
+                assertThat(second.get(10, TimeUnit.SECONDS)).isSameAs(first.get(10, TimeUnit.SECONDS));
+                assertThat(reads).hasValue(1);
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
     @Test void closeDuringRefillCannotPublishIntoAnotherOpen() throws Exception {
         var entered = new CountDownLatch(1);
         var resume = new CountDownLatch(1);
@@ -144,13 +224,15 @@ class PdkRuntimeModelsTest {
             }, bytes -> "reloaded");
             models.invalidate();
             var original = models.directory();
+            var hot = models.bind(body, "hot", () -> body, bytes -> "unexpected");
             var read = workers.submit(value::get);
             try {
                 assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(workers.submit(hot::get).get(2, TimeUnit.SECONDS)).isEqualTo("hot");
                 var close = workers.submit(models::close);
+                close.get(3, TimeUnit.SECONDS);
                 resume.countDown();
                 assertThat(read.get(10, TimeUnit.SECONDS)).isEqualTo("reloaded");
-                close.get(10, TimeUnit.SECONDS);
             } finally {
                 resume.countDown();
             }

@@ -28,25 +28,30 @@ final class ScopedSinkStateProvider {
     PdkSinkPort open(HazelcastInstance member,ConfiguredSinkRun run,SinkConfig config,ConnectorProvisioner provisioner,SharedSinkConnectors sharing,String slot) {
         return open(member, run, config, provisioner, sharing, slot, new WriterStartup());
     }
-    private final Map<ConfiguredSinkRun, PdkSinkPreparations.RunModels> models = new java.util.concurrent.ConcurrentHashMap<>();
+    private record ActiveRun(java.util.concurrent.CompletableFuture<Void> terminal, PdkSinkPreparations.RunModels cache) {
+        PdkSinkPreparations.RunModels current() { return terminal.isDone() ? null : cache; }
+    }
+
+    private final Map<ConfiguredSinkRun, ActiveRun> models = new java.util.concurrent.ConcurrentHashMap<>();
 
     PdkSinkPreparations.RunModels runModels(HazelcastInstance member, ConfiguredSinkRun run, String slot) {
         if (!slot.startsWith("writer:") || run.purpose() != io.tapstate.core.model.PipelineNode.Purpose.SYNC) return null;
         var existing = models.get(run);
-        if (existing != null) return existing;
+        if (existing != null) return existing.current();
         if (!member.getConfig().getJetConfig().isEnabled()) return null;
         var job = member.getJet().getJob(run.original().pipelineId());
         if (job == null || !run.original().equals(job.getConfig().getArgument(
                 io.tapstate.runtime.engine.Engine.RUN_IDENTITY_ARGUMENT))) return null;
         var terminal = job.getFuture();
-        var created = new PdkSinkPreparations.RunModels();
+        if (terminal.isDone()) return null;
+        var created = new ActiveRun(terminal, new PdkSinkPreparations.RunModels());
         existing = models.putIfAbsent(run, created);
-        if (existing != null) return existing;
+        if (existing != null) return existing.current();
         // Jet disposes the writers on suspend. Only completion terminates this original run.
         terminal.whenComplete((ignored, failure) -> {
-            if (models.remove(run, created)) created.close();
+            if (models.remove(run, created)) created.cache().close();
         });
-        return created;
+        return created.current();
     }
 
     static final class WriterStartup {

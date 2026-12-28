@@ -26,6 +26,14 @@ class ConfiguredSinkRunTest {
     private static final TargetTable TARGET=new TargetTable("target",List.of(new TargetField("id","int",true)));
     private static PdkSinkWriterFactory factory(){return new PdkSinkWriterFactory("demo",Map.of(),WriteMode.UPSERT,DdlPolicy.FAIL,Map.of("orders",TARGET),NODE,OnFullLoad.CLEAR,true);}
 
+    @Test void configuredSyncNormalizesAbsentTargetsWithoutRelaxingAssessmentCoverage() throws Exception {
+        var ref = new ConnectorRef(List.of(), "not.loaded", "2.0.8", null, null, HASH, false);
+        var run = ConfiguredSinkRun.prepare(FENCE, factory().config(), PipelineNode.Purpose.SYNC, notes(), id -> ref, () -> {});
+        var restored = copy(factory().withTargets(null).forRun(run));
+        assertThat(restored.preparationInputs(SCOPE)).isEmpty();
+        assertThatThrownBy(() -> factory().forRun(run, Map.of())).isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void onlyTheOriginalJobMayShareModelsAcrossWriterGroups() {
         var notes = notes();
         var ref = new ConnectorRef(List.of(), "not.loaded", "2.0.8", null, null, HASH, false);
@@ -52,6 +60,17 @@ class ConfiguredSinkRunTest {
         assertThat(provider.runModels(member, run, "writer:0:1")).isSameAs(first);
         verify(job).getFuture();
         terminal.cancel(false);
+        assertThat(provider.runModels(member, run, "writer:0:0")).isNull();
+        var racing = new java.util.concurrent.CompletableFuture<Void>() {
+            @Override public java.util.concurrent.CompletableFuture<Void> whenComplete(
+                    java.util.function.BiConsumer<? super Void, ? super Throwable> action) {
+                complete(null);
+                return super.whenComplete(action);
+            }
+        };
+        when(job.getFuture()).thenReturn(racing);
+        assertThat(provider.runModels(member, run, "writer:0:0")).isNull();
+        assertThat(racing).isCompleted();
         when(jet.getJob("p1")).thenReturn(null);
         assertThat(provider.runModels(member, run, "writer:0:0")).isNull();
         assertThat(terminal.cancel(false)).isTrue();

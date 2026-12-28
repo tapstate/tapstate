@@ -67,8 +67,12 @@ final class PdkWriterModels implements AutoCloseable {
             Map<String, TargetIdentityPlan> identities) {
         var logical = new LinkedHashMap<String, Supplier<TargetTable>>();
         var physical = new LinkedHashMap<String, Supplier<TargetIdentityPlan>>();
-        targets.forEach((stream, target) -> {
-            var identity = identities.get(stream);
+        if (targets != null) targets.forEach((stream, target) -> {
+            var identity = identities == null ? null : identities.get(stream);
+            if (identity == null) {
+                logical.put(stream, compact(target));
+                return;
+            }
             var projected = compact(identity.target());
             var restore = logicalView(target, identity);
             logical.put(stream, restore.isPresent() ? () -> restore.get().apply(projected.get()) : compact(target));
@@ -76,7 +80,7 @@ final class PdkWriterModels implements AutoCloseable {
             physical.put(stream, () -> project(plan, projected.get()));
         });
         return new PdkSinkPreparations.FrozenTargets(new ModelView<>(logical, value -> value),
-                new ModelView<>(physical, value -> value));
+                identities == null ? null : new ModelView<>(physical, value -> value));
     }
 
     private static Supplier<TargetTable> compact(TargetTable target) {

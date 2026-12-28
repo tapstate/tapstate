@@ -12,7 +12,10 @@ import java.util.function.Supplier;
 final class ModelView<T, V> extends AbstractMap<String, V> implements java.io.Serializable {
     @java.io.Serial private static final long serialVersionUID = 1L;
     // Keep the existing factory wire shape. No cache, supplier or connector is serialized.
-    @java.io.Serial private Object writeReplace() { return Map.copyOf(this); }
+    @java.io.Serial private Object writeReplace() {
+        var values = new java.util.LinkedHashMap<>(this);
+        return values.containsValue(null) ? java.util.Collections.unmodifiableMap(values) : Map.copyOf(values);
+    }
 
     private final transient Map<String, Supplier<T>> entries;
     private final transient Function<T, V> project;
@@ -38,7 +41,7 @@ final class ModelView<T, V> extends AbstractMap<String, V> implements java.io.Se
                     @Override public boolean hasNext() { return names.hasNext(); }
                     @Override public Entry<String, V> next() {
                         String name = names.next();
-                        return Map.entry(name, get(name));
+                        return new SimpleImmutableEntry<>(name, get(name));
                     }
                 };
             }
