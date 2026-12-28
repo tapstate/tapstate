@@ -950,6 +950,7 @@ public final class ApplyService {
                     new PublicationReads(inventory.orElseGet(() -> new ArtifactStore.ReadableInventory(
                             dependencies, Optional.empty(), managedSource)), previous, managedSource, new LinkedHashMap<>()), true);
         } catch (TapstateException refusal) {
+            if (!(refusal instanceof DslException) && refusal.code() != ControlError.MALFORMED_REQUEST) throw refusal;
             throw PipelineDraftService.invalidDefinition(authored.id(), refusal);
         }
         final PipelineResource pipeline = resolved;

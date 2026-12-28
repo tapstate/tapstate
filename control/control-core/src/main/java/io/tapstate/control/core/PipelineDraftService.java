@@ -13,6 +13,7 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -646,6 +647,11 @@ public final class PipelineDraftService {
         try {
             return validation.prepareDraft(candidate, draft);
         } catch (TapstateException error) {
+            // A failed schema read says nothing about the validity of the submitted draft.
+            if (error.code() == IoError.STORE_UNAVAILABLE || error.code() == IoError.STORE_UNAUTHORIZED
+                    || error.code() == IoError.SCHEMA_READ_CONTENTION || error.code() == IoError.DOCUMENT_UNREADABLE) {
+                throw error;
+            }
             throw invalidDefinition(draft.pipelineId(), error);
         }
     }

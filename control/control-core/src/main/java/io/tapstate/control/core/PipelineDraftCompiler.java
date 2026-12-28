@@ -2397,7 +2397,7 @@ public final class PipelineDraftCompiler {
                         // A literal is a required address, not a dynamic range to erase when discovery misses it.
                         boolean absentEverywhere = capturedScope.values().stream().noneMatch(names -> names.contains(name));
                         if (scope.contains(name) || qualified || absentEverywhere
-                                && sourceSelects(optionalSourceSelections(nodes.get(entry.getKey())), name))
+                                && graphInputBinding(nodes.get(entry.getKey())).selectsTable(name))
                             tables.add(new PublishedTable(binding, name));
                     } else {
                         boolean whole = pattern == null || pattern.matcher(binding).matches();
@@ -2665,21 +2665,33 @@ public final class PipelineDraftCompiler {
             if (qualified && !literal.ref().startsWith(binding.binding() + ".")) return null;
         }
         var selections = optionalSourceSelections(source);
-        for (var selection : selections) if (selection.regex())
-            selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables");
+        boolean bare = false;
         if (ref instanceof FromRef.Literal literal) {
             String token = literal.ref();
             boolean qualified = bindings.values().stream().anyMatch(value -> token.startsWith(value.binding() + "."));
             if (qualified && !token.startsWith(binding.binding() + ".")) return null;
-            if (token.equals(binding.binding())) return selections.size() == 1 ? selections.getFirst() : null;
-            if (!qualified) {
+            if (!qualified && !token.equals(binding.binding())) {
                 if (bindings.values().stream().anyMatch(value -> token.equals(value.binding()))) return null;
+                // Owner lookup is evidence gathering, not validation of every sibling's draft.
                 long owners = bindings.entrySet().stream().filter(entry ->
-                        sourceSelects(optionalSourceSelections(nodes.get(entry.getKey())), token))
+                        graphInputBinding(nodes.get(entry.getKey())).selectsTable(token))
                         .map(entry -> entry.getValue().binding()).distinct().count();
-                return owners == 1 && sourceSelects(selections, token)
-                        ? new SourceTableSelection(token, false) : null;
+                if (owners == 0) {
+                    // Without an identifiable owner, keep the original malformed-selector refusal.
+                    for (var selection : selections) if (selection.regex())
+                        selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables");
+                    return null;
+                }
+                if (owners != 1 || !graphInputBinding(source).selectsTable(token)) return null;
+                bare = true;
             }
+        }
+        // Validate only after the reference has selected this binding.
+        for (var selection : selections) if (selection.regex())
+            selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables");
+        if (ref instanceof FromRef.Literal literal) {
+            if (literal.ref().equals(binding.binding())) return selections.size() == 1 ? selections.getFirst() : null;
+            if (bare) return new SourceTableSelection(literal.ref(), false);
         }
         var exact = selections.stream()
                 .filter(selection -> graphFromRef(selection.reference(binding.binding())).equals(ref))

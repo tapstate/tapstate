@@ -1444,6 +1444,43 @@ class RenameRulesTest {
         });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"literal", "regex", "open", "empty"})
+    void unionReservationsIncludePhysicalInputsEstablishedByIndependentRoutes(String selection) {
+        var parser = new DslParser();
+        String tables = switch (selection) {
+            case "literal" -> "[orders, customers]";
+            case "regex" -> "['/orders/', '/customers/']";
+            case "open" -> "['/.*/']";
+            default -> "[]";
+        };
+        for (boolean overlap : List.of(true, false)) {
+            var resources = List.of(
+                    parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items]\n"),
+                    parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: " + tables + "\n"),
+                    parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                    parser.parse("""
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: p
+                            source: [src, other]
+                            transforms: [{id: merged, type: union, from: [src.orders, src.items]}]
+                            view: {id: separate, from: other.%s, primary_key: id}
+                            serve: {from: merged, sync: [{source: dst, rename: {map: {orders: combined, items: combined}}}]}
+                            """.formatted(overlap ? "orders" : "customers")));
+            if (selection.equals("empty")) assertThatThrownBy(() -> Workspace.of(resources))
+                    .isInstanceOfSatisfying(DslException.class, error -> {
+                        assertThat(error.code()).isEqualTo(DslError.MISSING_REFERENCE);
+                        assertThat(error.path()).isEqualTo("view.from");
+                    });
+            else if (overlap) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).as(error.getMessage()).isEqualTo(DslError.COMPOSITION);
+                assertThat(error.path()).isEqualTo("serve.sync[0].rename");
+            });
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
     @Test
     void onlyTheSelectedUnionInputsMayShareOneSyncDestination() {
         var spec = rename(Map.of("orders", "combined", "items", "combined"), null, null, null);

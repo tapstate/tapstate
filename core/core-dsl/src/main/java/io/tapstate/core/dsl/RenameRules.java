@@ -160,7 +160,8 @@ public final class RenameRules {
         boolean openSelection = pipeline.sources().stream().anyMatch(ref ->
                 byId.get(ref.id()) instanceof SourceResource source && (source.tables() == null
                         || source.tables().isEmpty() || source.tables().stream().anyMatch(TableRef.Regex.class::isInstance)));
-        var selected = selectedTables(pipeline, declared, steps, byId);
+        var selection = selectedTables(pipeline, declared, steps, byId);
+        var selected = selection.published();
         boolean union = selectedUnion(pipeline, steps) != null;
         var physical = new LinkedHashSet<String>();
         declared.forEach(input -> physical.add(input.table()));
@@ -169,10 +170,10 @@ public final class RenameRules {
         // A Union reserves distinct declared names and duplicate names read by another route.
         var tables = new LinkedHashSet<>(selected);
         if (union) {
-            var declarations = new LinkedHashMap<String, Set<String>>();
-            declared.forEach(input -> declarations.computeIfAbsent(input.source(), ignored -> new LinkedHashSet<>()).add(input.table()));
-            var routed = PipelinePhysicalTables.selectedTables(pipeline, declarations);
-            declared.forEach(input -> {
+            var routed = selection.routed();
+            var reservations = new LinkedHashSet<>(declared);
+            routed.forEach((binding, names) -> names.forEach(name -> reservations.add(new Upstream(binding, name))));
+            reservations.forEach(input -> {
                 boolean selectedName = selected.stream().anyMatch(output -> input.table().equals(output.physical()));
                 boolean selectedOwner = selected.stream().anyMatch(output -> input.table().equals(output.physical())
                         && java.util.Objects.equals(input.source(), output.source()));
@@ -389,13 +390,15 @@ public final class RenameRules {
         }
     }
 
+    private record TableSelection(Set<PublishedTable> published, Map<String, Set<String>> routed) {}
+
     /** Assembly stream identity survives even when its output keeps the fact's physical name. */
-    private static Set<PublishedTable> selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps,
+    private static TableSelection selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps,
             Map<String, Resource> byId) {
         var selected = new LinkedHashSet<PublishedTable>();
         if (!(serveInputs(pipeline) instanceof FromClause.Flow flow)) {
             declared.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), null, input.table())));
-            return selected;
+            return new TableSelection(selected, Map.of());
         }
         var pending = new java.util.ArrayDeque<>(flow.refs());
         var visited = new LinkedHashSet<FromRef>();
@@ -486,7 +489,7 @@ public final class RenameRules {
                 }
             }
         }
-        return selected;
+        return new TableSelection(selected, selectedByBinding);
     }
 
     /** Discovery can still qualify a fact when another selected source uses dynamic table selectors. */

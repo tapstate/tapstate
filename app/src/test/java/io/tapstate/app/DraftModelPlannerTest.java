@@ -29,16 +29,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class DraftModelPlannerTest {
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "source"})
-    void malformedUnrelatedFilterDoesNotBlockSavedOrCandidateJoinModels(String failureKind) {
+    @org.junit.jupiter.params.provider.CsvSource({"filter,join,true", "filter,join,false", "source,join,true", "source,join,false",
+            "filter,nest,true", "filter,nest,false", "source,nest,true", "source,nest,false"})
+    void malformedUnrelatedFilterDoesNotBlockSavedOrCandidateJoinModels(String failureKind, String assemblyKind, boolean qualified) {
         var store = new InMemoryStorePort();
         seed(store, "mysql", "orders", "customers");
         seed(store, "scratch", "events");
+        String fact = qualified ? "mysql.orders" : "orders";
+        String dimension = qualified ? "mysql.customers" : "customers";
+        var body = assemblyKind.equals("join") ? Map.<String, Object>of("from", Map.of("o", fact, "c", dimension),
+                "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id")
+                : Map.<String, Object>of("from", Map.of("o", fact), "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()));
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
                 new PipelineDraft.Node("scratch", "source", "scratch", failureKind.equals("source") ? "/[private-/" : "events", Map.of(), Map.of()),
-                new PipelineDraft.Node("joined", "join", null, null, Map.of("from", Map.of("o", "mysql.orders", "c", "mysql.customers"),
-                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("joined", assemblyKind, null, null, body, Map.of()),
                 new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of("rename", Map.of("prefix", "live_")), Map.of()),
                 failureKind.equals("filter")
                         ? new PipelineDraft.Node("broken", "filter", null, null, Map.of("from", "/[private-/", "expr", "after.id > 0"), Map.of())
