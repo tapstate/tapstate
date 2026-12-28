@@ -1668,6 +1668,41 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void finiteMissingSelectionsOnlyHideLagForPossibleRenameCollisions() {
+        var store = sources();
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: source
+                id: src
+                connector: mongodb
+                mode: cdc
+                config: {uri: "mongodb://localhost/input"}
+                tables: [old_orders, old_items]
+                """));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("old_orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        lag(store, Map.of("old_orders", 7L));
+        for (String target : List.of("custom_lines", "orders")) {
+            pipeline(store, """
+                    serve:
+                      from: src
+                      sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}, map: {old_items: %s}}}]
+                    """.formatted(target));
+            var report = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+            assertThat(report.unresolved()).singleElement().satisfies(problem -> {
+                assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
+                assertThat(problem.params()).containsEntry("table", "old_items");
+            });
+            assertThat(report.items()).singleElement().satisfies(row -> {
+                assertThat(row.location().collection()).isEqualTo("orders");
+                if ("orders".equals(target)) assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                else assertThat(row.status().eventAgeSeconds()).isEqualTo(8);
+            });
+        }
+    }
+
+    @Test
     void pendingSourcesOnTheSameConnectionMayOverlapAnotherSync() {
         var store = sources();
         var parser = new DslParser();

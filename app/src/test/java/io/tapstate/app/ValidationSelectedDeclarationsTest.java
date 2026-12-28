@@ -423,6 +423,18 @@ class ValidationSelectedDeclarationsTest {
                 });
     }
 
+    @Test void unrenamedChainedNestsKeepTheLegacyPhysicalValidationTarget() {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms:
+                  - {id: assembled, type: nest, from: {o: input.orders}, root: {from: o, key: [id]}}
+                  - {id: shipped, type: nest, from: {previous: assembled}, root: {from: previous, key: [id]}}
+                  - {id: priced, type: map, from: shipped, fields: {total: $amount}}
+                serve: {from: priced, sync: [{id: out, source: target}]}
+                """, false), List.of(choice("orders")));
+        assertThat(selected.operatorMappings()).singleElement()
+                .satisfies(mapping -> assertThat(mapping.target().table()).isEqualTo("orders"));
+    }
+
     @Test void chainedPassthroughNestsKeepTheFirstRootPublishedName() {
         var selected = ValidationSelectedDeclarations.preflight(inputs("""
                 transforms:

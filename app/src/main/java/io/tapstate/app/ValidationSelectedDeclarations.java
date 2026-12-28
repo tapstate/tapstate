@@ -108,7 +108,8 @@ final class ValidationSelectedDeclarations {
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
         var nestRoute = nestRoute(output);
         int nestStart = nestStart(nestRoute);
-        if (nestStart >= 0 && nestRoute.size() > nestStart + 1
+        // Without a naming rule existing saved validations compare the physical root table.
+        if (TableRename.active(output.sync().rename()) && nestStart >= 0 && nestRoute.size() > nestStart + 1
                 && nestRoute.get(nestStart + 1).body() instanceof TransformBody.Nest)
             published = nestRoute.get(nestStart).id();
         if (step != null && step.body() instanceof TransformBody.Join join

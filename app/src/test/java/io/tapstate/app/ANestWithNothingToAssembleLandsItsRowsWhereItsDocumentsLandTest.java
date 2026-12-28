@@ -140,6 +140,59 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
     }
 
     @Test
+    void incompatibleNestKeysStayDiagnosedWhenBothRoutesAreCataloged() {
+        var first = rootOnly("old_summary", "id");
+        var rename = new io.tapstate.core.model.RenameSpec(null, null, null, null,
+                new io.tapstate.core.model.RenameSpec.Replacement("old_", ""));
+        for (String secondKey : List.of("id", "cust_no")) {
+            var second = Step.inline("final", FromClause.aliases(Map.of("previous", FromRef.literal("old_summary"))),
+                    new TransformBody.Nest(null, null, new NestRoot("previous", List.of(secondKey), null, null, List.of())), null);
+            for (var order : List.of(List.of("old_summary", "final"), List.of("final", "old_summary"))) {
+                var from = FromClause.list(FromRef.literal(order.getFirst()), FromRef.literal(order.getLast()),
+                        FromRef.literal("other.orders"));
+                var store = seedStore(List.of(first, second), from, List.of("id"), rename);
+                var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+                store.artifacts().save(new SourceResource("other", null, "fake", Map.of("host", "other"), SourceMode.CDC,
+                        List.of(TableRef.literal("orders")), null, null));
+                store.schemas().save(new DiscoveredSourceModel("other", "fake", 0L, new SourceModel(List.of(
+                        new SourceTable("orders", List.of(new SourceField("id", "int")), List.of("id"), List.of())))));
+                var served = new PipelineResource(PIPELINE, null, List.of(SourceRef.spec(SOURCE, true), SourceRef.spec("other", true)),
+                        pipeline.transforms(), null, pipeline.serve(), pipeline.settings(), null);
+                store.artifacts().save(served);
+                assertRefused(store, order.getLast(), order.getFirst());
+                var result = new StoreBackedPipelineOutputNames(store, false).resolve(served);
+                assertThat(result.unresolved()).anySatisfy(problem ->
+                        assertThat(problem.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS.code()));
+                assertThat(result.outputs()).extracting(output -> output.table()).containsExactly("orders");
+            }
+        }
+    }
+
+    @Test
+    void explicitMatchFieldsDoNotReplaceNestLandingDiagnostic() {
+        var prefix = new io.tapstate.core.model.RenameSpec(null, null, "live_", null);
+        var store = seedStore(List.of(rootOnly(STEP, "cust_no")),
+                FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP)), List.of("id"), prefix);
+        store.artifacts().save(new SourceResource("other_target", null, "fake", Map.of("host", "other"), null,
+                null, null, null));
+        var prior = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+        var first = new SyncElement("sync_1", DEST_ID, null, prefix, null, null, null, List.of("id"), null);
+        var second = new SyncElement("sync_2", "other_target", null, prefix, null, null, null, List.of("cust_no"), null);
+        var pipeline = new PipelineResource(PIPELINE, null, prior.sources(), prior.transforms(), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP)),
+                        List.of(first, second), null, null), prior.settings(), null);
+        store.artifacts().save(pipeline);
+        var bound = new AtomicReference<Map<String, TargetTable>>();
+        assertThatThrownBy(() -> new StoreBackedDagSource(store, capturing(bound)).plannedDagFor(PIPELINE, null))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS);
+                    assertThat(failure.args()).containsEntry("pipeline", PIPELINE)
+                            .containsEntry("stream", TABLE).containsEntry("nest", STEP);
+                });
+        assertThat(bound.get()).isNull();
+    }
+
+    @Test
     void renamedDirectAndForwardedRoutesShareOnePhysicalWriterOnlyWithCompatibleKeys() {
         var from = FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP));
         var prefix = new io.tapstate.core.model.RenameSpec(null, null, "live_", null);

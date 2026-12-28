@@ -534,6 +534,88 @@ class StoreBackedDagSourceTargetModelTest {
         }
     }
 
+    @Test
+    void nestRootsKeepResolvedDottedPhysicalNamesAndKeys() {
+        for (String from : List.of("other", "other.src.orders")) {
+            var store = new InMemoryStorePort();
+            var fields = List.of(new SourceField("id", "INT", TapstateType.INT64), new SourceField("external_no", "INT", TapstateType.INT64), new SourceField("sibling_id", "INT", TapstateType.INT64));
+            for (String id : List.of("src", "other")) {
+                var source = new SourceResource(id, null, "mysql", Map.of("host", "h"), SourceMode.CDC, List.of(TableRef.regex(".*")), null, null);
+                store.artifacts().save(source);
+                store.schemas().save(discovered(id, "mysql", new SourceTable(id.equals("src") ? "orders" : "src.orders", fields, List.of(id.equals("src") ? "id" : "sibling_id"), List.of())));
+                String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+                if (store.meta().read(chain).isEmpty()) store.meta().create(chain, null);
+                store.meta().openEpoch(chain);
+            }
+            for (String id : List.of("mongo", ViewTargetResolver.STATE_STORE_SOURCE_ID))
+                store.artifacts().save(new SourceResource(id, null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+            var graph = new PipelineDraft.Graph(List.of(
+                    new PipelineDraft.Node("s", "source", "src", "orders", Map.of(), Map.of("sourceSrs", true)),
+                    new PipelineDraft.Node("o", "source", "other", "src.orders", Map.of(), Map.of("sourceSrs", true)),
+                    new PipelineDraft.Node("f", "filter", null, null, Map.of("from", from, "expr", "after.sibling_id > 0"), Map.of()),
+                    new PipelineDraft.Node("nested", "nest", null, null, Map.of("from", Map.of("root", "f"),
+                            "root", Map.of("from", "root", "key", List.of("sibling_id"), "embed", List.of())), Map.of()),
+                    new PipelineDraft.Node("v", "view", null, null, Map.of("primaryKey", "id"), Map.of()),
+                    new PipelineDraft.Node("t", "target", "mongo", "live_src.orders", Map.of("rename", Map.of("prefix", "live_"),
+                            "matchFieldsByTable", Map.of("live_src.orders", List.of("external_no"), "live_orders", List.of("id"))),
+                            Map.of("retainedTableNames", List.of(Map.of("sourceTable", "src.orders", "targetTable", "live_src.orders"), Map.of("sourceTable", "orders", "targetTable", "live_orders"))))),
+                    List.of(new PipelineDraft.Edge("s-v", "s", "v"), new PipelineDraft.Edge("o-f", "o", "f"), new PipelineDraft.Edge("f-n", "f", "nested"), new PipelineDraft.Edge("n-t", "nested", "t")), new PipelineDraft.Viewport(0, 0, 1));
+            var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                    java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+            for (var pipeline : previewAndPublish(store, draft))
+                assertThat(((ServeBlock.Inline) pipeline.serve()).sync()).anySatisfy(sync -> {
+                    assertThat(sync.source()).isEqualTo("mongo");
+                    assertThat(sync.matchFieldsByTable()).isEqualTo(Map.of("live_src.orders", List.of("external_no")));
+                });
+            var saved = (PipelineResource) store.artifacts().get("flow").orElseThrow();
+            assertThat(((ViewBlock.Inline) saved.view()).from()).isEqualTo(FromRef.literal("src.orders"));
+            var bound = new LinkedHashMap<String, TargetTable>();
+            new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("flow");
+            assertThat(bound.values()).anySatisfy(table -> {
+                assertThat(table.name()).isEqualTo("live_src.orders");
+                assertThat(table.writeKey()).containsExactly("external_no");
+            });
+        }
+    }
+
+    @Test
+    void directNestSourceBindingsUseTheirPhysicalNameForRenamingAndKeys() {
+        for (String from : List.of("src", "src.old_orders", "old_orders")) {
+            for (String mode : List.of("replacement", "map", "plain")) {
+                var store = new InMemoryStorePort();
+                var fields = List.of(new SourceField("id", "INT", TapstateType.INT64), new SourceField("external_no", "INT", TapstateType.INT64));
+                var source = new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC, List.of(TableRef.regex("old_orders")), null, null);
+                store.artifacts().save(source);
+                store.schemas().save(discovered("src", "mysql", new SourceTable("old_orders", fields, List.of("id"), List.of())));
+                String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+                store.meta().create(chain, null); store.meta().openEpoch(chain);
+                store.artifacts().save(new SourceResource("mongo", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+                String expected = mode.equals("plain") ? "old_orders" : "live_orders";
+                var config = new LinkedHashMap<String, Object>();
+                if (mode.equals("replacement")) config.put("rename", Map.of("replace", Map.of("from", "old_", "to", "live_")));
+                if (mode.equals("map")) config.put("tableMappings", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_orders")));
+                config.put("matchFieldsByTable", Map.of(expected, List.of("external_no")));
+                var graph = new PipelineDraft.Graph(List.of(
+                        new PipelineDraft.Node("s", "source", "src", "old_orders", Map.of(), Map.of("sourceSrs", true)),
+                        new PipelineDraft.Node("nested", "nest", null, null, Map.of("from", Map.of("root", from),
+                                "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of())), Map.of()),
+                        new PipelineDraft.Node("t", "target", "mongo", expected, config,
+                                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", expected))))),
+                        List.of(new PipelineDraft.Edge("s-n", "s", "nested"), new PipelineDraft.Edge("n-t", "nested", "t")), new PipelineDraft.Viewport(0, 0, 1));
+                var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+                for (var pipeline : previewAndPublish(store, draft))
+                    assertThat(((ServeBlock.Inline) pipeline.serve()).sync().getFirst().matchFieldsByTable()).as("%s %s", from, mode).isEqualTo(Map.of(expected, List.of("external_no")));
+                var bound = new LinkedHashMap<String, TargetTable>();
+                new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("flow");
+                assertThat(bound.values()).anySatisfy(table -> {
+                    assertThat(table.name()).as("%s %s", from, mode).isEqualTo(expected);
+                    assertThat(table.writeKey()).containsExactly("external_no");
+                });
+            }
+        }
+    }
+
     private static io.tapstate.control.core.PipelineDraftService publicationService(InMemoryStorePort store, PipelineDraft draft) {
         return publicationService(store, draft, org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class));
     }
