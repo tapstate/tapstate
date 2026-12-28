@@ -86,6 +86,70 @@ class PipelineDraftConfigurationTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"table", "tables", "typed"})
+    void invalidDirectCopySelectorsRefuseBeforeRetainedKeysCanBeDetached(String form) throws Exception {
+        var config = form.equals("tables") ? Map.<String, Object>of("tables", List.of("/[private-/"))
+                : form.equals("typed") ? Map.<String, Object>of("tables", List.of(Map.of("table", "[private-", "tableKind", "regex"))) : Map.<String, Object>of();
+        var source = Map.of("id", "input", "type", "source", "sourceId", "shop", "table", "/[private-/", "config", config);
+        var target = Map.of("id", "output", "type", "target", "sourceId", "warehouse", "table", "live_orders", "config",
+                Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("external_no"))),
+                "metadata", Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))));
+        var candidate = Map.<String, Object>of("pipelineId", FLOW, "mode", "dag", "graph", Map.of("nodes", List.of(source, target),
+                "edges", List.of(Map.of("id", "out", "source", "input", "target", "output")),
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+        controller.create(FLOW, candidate);
+        var saved = drafts.get(FLOW).orElseThrow();
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
+                .setCustomHandlerMapping(() -> {
+                    var mapping = new org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping();
+                    mapping.setPathPrefixes(Map.of("/api", org.springframework.web.method.HandlerTypePredicate.forAnnotation(org.springframework.web.bind.annotation.RestController.class)));
+                    return mapping;
+                }).setControllerAdvice(new ApiExceptionHandler(MessageCatalog.bundled())).build();
+        var mapper = new ObjectMapper();
+        for (boolean transientCandidate : List.of(false, true)) {
+            var request = new LinkedHashMap<String, Object>();
+            request.put("revision", 1); request.put("configurationCheck", true);
+            if (transientCandidate) request.put("candidate", candidate);
+            var checked = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/pipelines/" + FLOW + "/draft:preview")
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(request))).andReturn();
+            assertThat(checked.getResponse().getStatus()).as("configuration candidate=%s", transientCandidate).isEqualTo(400);
+            assertThat(mapper.readValue(checked.getResponse().getContentAsString(), Map.class)).containsEntry("code", PipelineDraftError.INVALID.code());
+            assertThat(checked.getResolvedException()).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
+                assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, cause -> {
+                    assertThat(cause.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                    assertThat(cause.args()).containsEntry("reason", "source.tables contains an invalid regex");
+                    assertThat(cause.getCause()).isInstanceOf(java.util.regex.PatternSyntaxException.class);
+                });
+            });
+            assertThat(checked.getResponse().getContentAsString()).doesNotContain("private-", "Unclosed", "PatternSyntaxException");
+            assertThat(drafts.get(FLOW)).contains(saved);
+            assertThat(artifacts.get(FLOW)).isEmpty();
+        }
+        var publication = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/pipelines/" + FLOW + "/draft:publish")
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of("revision", 1)))).andReturn();
+        assertThat(publication.getResponse().getStatus()).isEqualTo(400);
+        assertThat(mapper.readValue(publication.getResponse().getContentAsString(), Map.class)).containsEntry("code", PipelineDraftError.INVALID.code());
+        assertThat(publication.getResponse().getContentAsString()).doesNotContain("private-", "Unclosed");
+        assertThat(drafts.get(FLOW)).contains(saved);
+        assertThat(artifacts.get(FLOW)).isEmpty();
+        var repairedSource = new LinkedHashMap<String, Object>(source);
+        repairedSource.put("table", "/orders/");
+        repairedSource.put("config", Map.of("tables", List.of("/orders/")));
+        var repairedGraph = new LinkedHashMap<>((Map<String, Object>) candidate.get("graph"));
+        repairedGraph.put("nodes", List.of(repairedSource, target));
+        var repaired = new LinkedHashMap<>(candidate);
+        repaired.put("graph", repairedGraph);
+        var accepted = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/pipelines/" + FLOW + "/draft:preview")
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(
+                        Map.of("revision", 1, "configurationCheck", true, "candidate", repaired)))).andReturn();
+        assertThat(accepted.getResponse().getStatus()).isEqualTo(200);
+        assertThat(mapper.readValue(accepted.getResponse().getContentAsString(), Map.class)).containsEntry("findings", List.of());
+        assertThat(drafts.get(FLOW)).contains(saved);
+        assertThat(artifacts.get(FLOW)).isEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"src", "old_orders"})
     void configurationHttpChecksUseTheSameCapturedNestRootAsPreviewAndPublication(String removed) throws Exception {
         checkCapturedNestConfiguration(removed, false, false);

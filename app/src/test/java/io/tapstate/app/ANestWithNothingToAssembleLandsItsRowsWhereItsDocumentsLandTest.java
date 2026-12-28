@@ -219,6 +219,32 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
         assertThat(bound.get()).isNull();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"id,false", "cust_no,false", "id,true", "cust_no,true"})
+    void unresolvedSiblingDoesNotEraseIndependentCatalogRows(String key, boolean filtered) {
+        var from = FromClause.list(FromRef.literal(SOURCE + ".customers"), FromRef.literal(STEP),
+                FromRef.literal(SOURCE + ".orders"), FromRef.literal(SOURCE + ".missing"));
+        var root = rootOnly(STEP, key);
+        var filter = Step.inline("filtered", from, new TransformBody.Filter("after.id > 0"), null);
+        var store = seedStore(filtered ? List.of(root, filter) : List.of(root),
+                filtered ? FromClause.list(FromRef.literal("filtered")) : from, List.of("id"),
+                new io.tapstate.core.model.RenameSpec(null, null, "live_", null));
+        store.artifacts().save(new SourceResource(SOURCE, null, "fake", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.literal(TABLE), TableRef.literal("orders"), TableRef.literal("missing")), null, null));
+        var customers = new SourceTable(TABLE, List.of(new SourceField("id", "int"), new SourceField("cust_no", "string")),
+                List.of("id"), List.of());
+        var orders = new SourceTable("orders", List.of(new SourceField("id", "int")), List.of("id"), List.of());
+        store.schemas().save(new DiscoveredSourceModel(SOURCE, "fake", 1L, new SourceModel(List.of(customers, orders))));
+        var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+        var result = new StoreBackedPipelineOutputNames(store, false).resolve(pipeline);
+        assertThat(result.outputs()).extracting(output -> output.table())
+                .containsExactlyInAnyOrderElementsOf(key.equals("id") ? List.of("live_customers", "live_orders") : List.of("live_orders"));
+        assertThat(result.unresolved()).anySatisfy(issue ->
+                assertThat(issue.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code()));
+        assertThat(result.unresolved().stream().anyMatch(issue ->
+                issue.code().equals(ActuationError.STREAM_LANDS_TWO_WAYS.code()))).isEqualTo(!key.equals("id"));
+    }
+
     @Test
     void renamedDirectAndForwardedRoutesShareOnePhysicalWriterOnlyWithCompatibleKeys() {
         var from = FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP));

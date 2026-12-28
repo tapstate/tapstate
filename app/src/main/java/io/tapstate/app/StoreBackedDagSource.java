@@ -2869,7 +2869,7 @@ final class StoreBackedDagSource implements DagSource {
     private Map<String, TargetTable> publishedTargets(
             PipelineResource pipeline, FromClause from, Set<String> streams,
             Map<String, TargetTable> bases, Set<String> assemblies, Map<String, SourceVertex> sourceVertices,
-            Function<SourceVertex, NodeColumns> sourceColumns) {
+            Function<SourceVertex, NodeColumns> sourceColumns, java.util.function.Consumer<TapstateException> problem) {
         var models = NodeModelDerivation.prepareStreams(pipeline, capturedSources(sourceVertices, ignored -> null),
                 Set.copyOf(pipeline.sourceBindings()));
         Map<String, SourceVertex> sourcesByStream = new LinkedHashMap<>();
@@ -2882,7 +2882,7 @@ final class StoreBackedDagSource implements DagSource {
                 NodeColumns original = assemblies.contains(stream) ? assembledColumns(base)
                         : vertex == null ? null : sourceColumns.apply(vertex);
                 if (original == null) continue;
-                var target = publishedTarget(models, from, stream, base, assemblies.contains(stream), original);
+                var target = publishedTarget(models, from, stream, base, assemblies.contains(stream), original, problem);
                 if (target != null) published.put(stream, target);
             }
         }
@@ -2890,10 +2890,12 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private TargetTable publishedTarget(NodeModelDerivation.StreamModels models, FromClause from, String stream,
-            TargetTable base, boolean assembled, NodeColumns original) {
+            TargetTable base, boolean assembled, NodeColumns original, java.util.function.Consumer<TapstateException> problem) {
         var origin = declaredOutputColumns(base, original);
         var streamModel = models.inputs(stream, origin, from);
-        throwResolutionFailures(streamModel.resolutionFailures());
+        // Catalog reads report unresolved siblings independently, even behind a shared
+        // Filter. Real writers must resolve every input before using a partial model.
+        for (var failure : streamModel.resolutionFailures()) problem.accept(resolutionFailure(failure));
         var inputs = streamModel.inputs();
         if (inputs.isEmpty()) return null;
         NodeColumns produced = inputs.size() == 1 ? inputs.values().iterator().next()
@@ -3020,21 +3022,23 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private static void throwResolutionFailures(List<NodeModelDerivation.ResolutionFailure> failures) {
-        if (failures.isEmpty()) return;
-        NodeModelDerivation.ResolutionFailure failure = failures.getFirst();
-        switch (failure.kind()) {
-            case SOURCE_TABLE_NOT_DISCOVERED -> throw new TapstateException(
+        if (!failures.isEmpty()) throw resolutionFailure(failures.getFirst());
+    }
+
+    private static TapstateException resolutionFailure(NodeModelDerivation.ResolutionFailure failure) {
+        return switch (failure.kind()) {
+            case SOURCE_TABLE_NOT_DISCOVERED -> new TapstateException(
                     ActuationError.SOURCE_TABLE_NOT_DISCOVERED,
                     Map.of("source", failure.sourceId(), "table", failure.table()), null);
-            case SOURCE_TABLE_AMBIGUOUS -> throw new TapstateException(
+            case SOURCE_TABLE_AMBIGUOUS -> new TapstateException(
                     ActuationError.SOURCE_TABLE_AMBIGUOUS,
                     Map.of("table", failure.table(), "sources", String.join(", ", failure.sources())), null);
-            case FROM_REGEX_INVALID -> throw new TapstateException(
+            case FROM_REGEX_INVALID -> new TapstateException(
                     ActuationError.FROM_REGEX_INVALID, Map.of("regex", failure.reference()),
                     new java.util.regex.PatternSyntaxException(failure.detail(), failure.reference(), -1));
-            case FROM_REGEX_EMPTY -> throw new TapstateException(
+            case FROM_REGEX_EMPTY -> new TapstateException(
                     ActuationError.FROM_REGEX_EMPTY, Map.of("regex", failure.reference()), null);
-        }
+        };
     }
 
     private static List<NodeModelDerivation.SourceNode> capturedSources(
@@ -6213,7 +6217,7 @@ final class StoreBackedDagSource implements DagSource {
         }
         if (!remaining.isEmpty()) {
             targets.putAll(publishedTargets(pipeline, from, remaining, targets, assembled.keySet(),
-                    vertices, sourceColumns));
+                    vertices, sourceColumns, error -> { throw error; }));
         }
         Set<String> landed = landing(pipelineId, streams, targets,
                 passedOnStreams(pipeline, sourceKeyByTable, sourceKeysById, vertices, steps));
@@ -7066,7 +7070,7 @@ final class StoreBackedDagSource implements DagSource {
             names.putAll(publishedTargets(pipeline, from, routes, names, assemblies, vertices, vertex -> {
                 var source = inputs.get(vertex.stream());
                 return source == null ? null : NodeColumns.known(SourceSchemaCopy.columnsOf(source));
-            }));
+            }, this::record));
         }
 
         private Set<String> arrivingStreams(String stream) {

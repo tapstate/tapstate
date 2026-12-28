@@ -2087,7 +2087,12 @@ public final class PipelineDraftCompiler {
         Set<String> active = new LinkedHashSet<>();
         List<Pattern> patterns = new ArrayList<>();
         for (String selector : selectors) {
-            addTableSelection(selector, isRegexReference(selector), active, patterns);
+            // Unlike the graph index, this selection decides which saved overrides are detached.
+            if (isRegexReference(selector)) {
+                patterns.add(selectorPattern(SourceTableSelection.scopedTablePattern(selector), "source.tables"));
+            } else {
+                active.add(selector);
+            }
         }
         if (patterns.isEmpty()) return active;
         Set<String> candidates = new LinkedHashSet<>(mapped);

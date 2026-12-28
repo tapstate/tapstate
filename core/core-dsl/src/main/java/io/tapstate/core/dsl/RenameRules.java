@@ -327,7 +327,7 @@ public final class RenameRules {
             if (destination.table() == null || destination.table().isBlank()) return false;
             if (previous == null) return true;
             if (previous.index() != index) return dynamic && previous.dynamic()
-                    && input.sameStream(previous.input())
+                    && previous.key().equals(key)
                     && !TableRename.active(sync.rename()) && !TableRename.active(previous.sync().rename());
             if (input.sameStream(previous.input())) return true;
             if (!TableRename.active(sync.rename()) && previous.key().equals(key)) return true;

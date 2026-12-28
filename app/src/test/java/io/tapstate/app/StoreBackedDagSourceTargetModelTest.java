@@ -3400,6 +3400,48 @@ class StoreBackedDagSourceTargetModelTest {
                 assertThat(tables.values()).extracting(TargetTable::name).containsExactly("orders"));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void plainSyncsForTwoDynamicSourcesSurviveWorkspaceAndBindBothModels(boolean reverseSources, boolean reverseSinks) {
+        var store = new InMemoryStorePort();
+        var ids = reverseSources ? List.of("right", "left") : List.of("left", "right");
+        for (String id : ids) {
+            store.artifacts().save(new SourceResource(id, null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.regex("orders")), null, null));
+            store.schemas().save(discovered(id, "mysql", new SourceTable("orders",
+                    List.of(new SourceField("id", "INT")), List.of("id"), List.of())));
+        }
+        store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+        var first = new SyncElement("first", "dest", null, null, null);
+        var second = new SyncElement("second", "dest", null, null, null);
+        var pipeline = new PipelineResource("p", null, ids.stream().<SourceRef>map(SourceRef::bare).toList(), null, null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal(ids.getFirst() + ".orders"),
+                        FromRef.literal(ids.getLast() + ".orders")),
+                        reverseSinks ? List.of(second, first) : List.of(first, second), null, null), null, null);
+        io.tapstate.core.dsl.Workspace.of(List.of(store.artifacts().get("left").orElseThrow(),
+                store.artifacts().get("right").orElseThrow(), store.artifacts().get("dest").orElseThrow(), pipeline));
+        store.artifacts().save(pipeline);
+        for (String id : ids) {
+            var source = (SourceResource) store.artifacts().get(id).orElseThrow();
+            var chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+            if (store.meta().read(chain).isEmpty()) {
+                store.meta().create(chain, null);
+                store.meta().openEpoch(chain);
+            }
+        }
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var dag = new StoreBackedDagSource(store, mapCapturingBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound).hasSize(2).allSatisfy(models -> {
+            assertThat(models).containsOnlyKeys("left.orders", "right.orders");
+            assertThat(models.values()).allSatisfy(model -> {
+                assertThat(model.name()).isEqualTo("orders");
+                assertThat(model.fields()).extracting(TargetField::name).containsExactly("id");
+            });
+        });
+    }
+
     @Test
     void aSeparateRenameDoesNotInvalidatePreviouslyStoredPlainSyncs() {
         var first = new SyncElement("first", "orders_dest", null, null, null);

@@ -128,10 +128,12 @@ public final class StartCheckEvaluator {
             plan = planner.plan(definition, prior, intent, original);
         } catch (TapstateException coded) {
             // A known invalid destination cannot be resolved by retrying a target probe.
-            boolean invalidRename = (coded.code() == DslError.COMPOSITION || coded.code() == DslError.ILLEGAL_VALUE)
-                    && "serve.sync.rename".equals(coded.args().get("path"));
-            boolean incompatibleLanding = ActuationErrorDefinitions.STREAM_LANDS_TWO_WAYS.code().equals(coded.code().code());
-            if ((invalidRename || incompatibleLanding) && selectedChecks.stream().anyMatch(check -> TargetNotEmptyCheck.ID.equals(check.id()))) {
+            var path = coded.args().get("path");
+            boolean invalidDestination = coded.code() == DslError.COMPOSITION
+                    && ("serve.sync".equals(path) || "serve.sync.rename".equals(path))
+                    || coded.code() == DslError.ILLEGAL_VALUE && "serve.sync.rename".equals(path)
+                    || ActuationErrorDefinitions.STREAM_LANDS_TWO_WAYS.code().equals(coded.code().code());
+            if (invalidDestination && selectedChecks.stream().anyMatch(check -> TargetNotEmptyCheck.ID.equals(check.id()))) {
                 var finding = unavailable(TargetNotEmptyCheck.ID, pipelineId, StartFinding.Behavior.BLOCK,
                         describe(coded), coded.code().code());
                 return new StartEvaluation(pipelineId, intent, contentHash, started, null, List.of(finding));

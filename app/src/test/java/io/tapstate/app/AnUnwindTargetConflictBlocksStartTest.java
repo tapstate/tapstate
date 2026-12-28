@@ -76,8 +76,13 @@ class AnUnwindTargetConflictBlocksStartTest {
             assertThat(refusal).isNotNull();
             assertThat(refusal.report().outcome()).isEqualTo(StartCheckReport.Outcome.BLOCKED);
             var error = blank ? io.tapstate.core.dsl.DslError.ILLEGAL_VALUE : io.tapstate.core.dsl.DslError.COMPOSITION;
-            assertThat(refusal.report().findings()).singleElement().satisfies(finding ->
-                    assertThat(finding.params()).containsEntry("reasonCode", error.code()).containsEntry("reason", error.code()));
+            assertThat(refusal.report().findings()).singleElement().satisfies(finding -> {
+                assertThat(finding.params()).containsEntry("reasonCode", error.code());
+                assertThat(finding.message()).contains("serve.sync.rename", (String) finding.params().get("reason"));
+                if (blank) assertThat(finding.message()).contains("orders", "a non-blank target table name");
+                else assertThat(finding.message()).contains("live_orders", "dest", "without a shared Union");
+                assertThat(finding.actions()).isEmpty();
+            });
             assertThat(store.desired().pipelineIds()).isEmpty();
             assertThat(audit).isEmpty();
         });
@@ -130,6 +135,64 @@ class AnUnwindTargetConflictBlocksStartTest {
             assertThat(refusal.report().outcome()).isEqualTo(StartCheckReport.Outcome.BLOCKED);
             assertThat(refusal.report().findings()).singleElement().satisfies(finding -> {
                 assertThat(finding.params()).containsEntry("reasonCode", ActuationError.STREAM_LANDS_TWO_WAYS.code());
+                assertThat(finding.message()).contains("Pipeline p", "customers", "forwarded", "different keys");
+                assertThat(finding.actions()).isEmpty();
+            });
+            assertThat(store.desired().pipelineIds()).isEmpty();
+            assertThat(audit).isEmpty();
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"compatible", "field", "key"})
+    void renamedUnionMustHaveCompatibleTargetsBeforeStart(String difference) {
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: dest
+                connector: mongodb
+                config: {exists: false}
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: src
+                connector: mysql
+                mode: cdc
+                tables: [old_orders, orders]
+                """));
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}]
+                transforms: [{id: merged, type: union, from: [src.old_orders, src.orders]}]
+                serve: {from: merged, sync: [{id: sink, source: dest, rename: {replace: {from: old_, to: ''}}}]}
+                """);
+        store.artifacts().save(pipeline);
+        var tables = List.of("old_orders", "orders").stream().map(name -> {
+            boolean changed = name.equals("orders");
+            var fields = List.of(new SourceField("id", "int", TapstateType.INT64),
+                    changed && difference.equals("field") ? new SourceField("external", "int", TapstateType.INT64)
+                            : new SourceField("external", "string", TapstateType.STRING));
+            return new SourceTable(name, fields, List.of(changed && difference.equals("key") ? "external" : "id"), List.of());
+        }).toList();
+        store.schemas().save(new DiscoveredSourceModel("src", "mysql", 2L, new SourceModel(tables)));
+        withStart(pipeline, true, service -> {
+            if (difference.equals("compatible")) {
+                var started = service.start("alice", "p", List.of(), null);
+                assertThat(started.report().outcome()).isEqualTo(StartCheckReport.Outcome.READY);
+                assertThat(started.report().plan()).singleElement().satisfies(entry -> assertThat(entry.target().table()).isEqualTo("orders"));
+                assertThat(store.desired().pipelineIds()).containsExactly("p");
+                assertThat(audit).extracting(AuditRecord::operationId).containsExactly("pipeline.start");
+                return;
+            }
+            var refusal = catchThrowableOfType(StartRefusal.class, () -> service.start("alice", "p", List.of(), null));
+            assertThat(refusal).isNotNull();
+            assertThat(refusal.report().outcome()).isEqualTo(StartCheckReport.Outcome.BLOCKED);
+            assertThat(refusal.report().findings()).singleElement().satisfies(finding -> {
+                assertThat(finding.params()).containsEntry("reasonCode", io.tapstate.core.dsl.DslError.COMPOSITION.code());
+                assertThat(finding.message()).contains("serve.sync", "incompatible models for target orders");
                 assertThat(finding.actions()).isEmpty();
             });
             assertThat(store.desired().pipelineIds()).isEmpty();
@@ -215,12 +278,13 @@ class AnUnwindTargetConflictBlocksStartTest {
         var clock = Clock.systemUTC();
         var lifecycle = new PipelineLifecycleService(new ArtifactQueryService(store.artifacts()), store.desired(),
                 new AuditGate(audit::add, clock), store.state()::read);
+        var catalog = io.tapstate.messages.MessageCatalog.bundled();
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             var evaluator = new StartCheckEvaluator(registered
                     ? io.tapstate.control.core.StartChecks.registered(identities)
                     : List.of(new UnwindTargetIdentityCheck(identities)),
                     new StartPlanner(id -> List.of(), store.meta(), dag::writeTargets),
-                    (connection, table) -> TargetProbe.TargetRows.EMPTY, (code, params) -> code.code(),
+                    (connection, table) -> TargetProbe.TargetRows.EMPTY, (code, params) -> catalog.render(code, params).message(),
                     executor, clock, Duration.ofSeconds(10), Duration.ofSeconds(2));
             StartDefinitionWriter definitions = (principal, changed, hash, changes) -> {
                 throw new AssertionError("identity findings must not rewrite the definition");

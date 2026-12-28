@@ -582,6 +582,31 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void twoOpenSourcesKeepPlainWritersAndReserveThemAgainstRenamedSinks(boolean reverseSources, boolean reverseSinks) {
+        var parser = new DslParser();
+        for (String mode : List.of("plain", "renamed", "closed")) {
+            var resources = new ArrayList<Resource>();
+            for (String id : List.of("left", "right")) resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: "
+                    + id + "\nconnector: mysql\nmode: cdc\ntables: " + (mode.equals("closed") ? "[orders]" : "['/orders/']") + "\n"));
+            resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"));
+            String plain = reverseSinks ? "{id: second, source: dst}, {id: first, source: dst}"
+                    : "{id: first, source: dst}, {id: second, source: dst}";
+            String renamed = "{id: renamed, source: dst, rename: {map: {left.orders: orders, right.orders: right_orders}, replace: {from: old_, to: ''}}}";
+            String syncs = !mode.equals("renamed") ? plain : reverseSinks ? renamed + ", " + plain : plain + ", " + renamed;
+            String sources = reverseSources ? "right, left" : "left, right";
+            String inputs = reverseSources ? "right.orders, left.orders" : "left.orders, right.orders";
+            resources.add(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [" + sources
+                    + "]\nserve: {from: [" + inputs + "], sync: [" + syncs + "]}\n"));
+            if (mode.equals("plain")) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+                assertThat(error.path()).startsWith("serve.sync[");
+            });
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"''", "'   '"})
     void literalTablesRejectsBlankMembersAtTheirScalarLocation(String token) {
         var parser = new DslParser();
