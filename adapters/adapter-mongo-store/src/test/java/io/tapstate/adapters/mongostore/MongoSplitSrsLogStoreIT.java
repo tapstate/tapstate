@@ -6,6 +6,8 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandStartedEvent;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
@@ -25,6 +27,7 @@ import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.spi.store.WorkloadOwner;
 import io.tapstate.testsupport.RequiresDocker;
+import org.bson.BsonString;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -39,6 +42,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -203,8 +207,7 @@ class MongoSplitSrsLogStoreIT {
     @Test
     void aBoundsWriteFailureRollsBackTheWholeEventBatchAndItsClaimProof() {
         withCache(f -> {
-            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).insertOne(new Document("_id", "srs-log-bounds:" + OTHER)
-                    .append("largestSequence", 2L).append("trimmedThrough", -1L));
+            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).insertOne(MongoSrsLogBounds.headKey(OTHER).append("largestSequence", 2L));
             SystemCollections.SRS_LOG_BOUNDS.on(f.database()).createIndex(new Document("largestSequence", 1), new IndexOptions().unique(true));
             Document claim = claim(f.database());
             assertThatThrownBy(() -> f.log().storeAll(RING, 1, List.of(record(1, f.fence()), record(2, f.fence())))).isInstanceOf(TapstateException.class);
@@ -268,6 +271,56 @@ class MongoSplitSrsLogStoreIT {
             assertThatThrownBy(() -> f.log().trim(RING, 1, f.fence())).satisfies(MongoSplitSrsLogStoreIT::unreadable);
             assertThat(SystemCollections.SRS_EVENTS.on(f.database()).countDocuments()).isOne();
             assertThat(SystemCollections.SRS_LOG_BOUNDS.on(f.database()).countDocuments()).isZero();
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aRingWithOnlyOneOfItsBoundsDocumentsIsUnreadable(boolean keepHead) {
+        withCache(f -> {
+            f.log().storeAll(RING, 1, List.of(record(1, f.fence()), record(2, f.fence())));
+            var bounds = SystemCollections.SRS_LOG_BOUNDS.on(f.database());
+            bounds.deleteOne(keepHead ? MongoSrsLogBounds.tailKey(RING) : MongoSrsLogBounds.headKey(RING));
+            assertThatThrownBy(() -> f.log().bounds(RING)).satisfies(MongoSplitSrsLogStoreIT::unreadable);
+            assertThatThrownBy(() -> f.log().store(RING, 3, record(3, f.fence()))).satisfies(MongoSplitSrsLogStoreIT::unreadable);
+            assertThatThrownBy(() -> f.log().trim(RING, 1, f.fence())).satisfies(MongoSplitSrsLogStoreIT::unreadable);
+            assertThat(SystemCollections.SRS_EVENTS.on(f.database()).countDocuments()).isEqualTo(2);
+            assertThat(bounds.countDocuments()).isOne();
+        });
+    }
+
+    @Test
+    void anAppendAndATrimOfOneRingWriteDisjointBoundsDocuments() {
+        withCache(f -> {
+            f.log().storeAll(RING, 0, List.of(record(1, f.fence()), record(2, f.fence())));
+            var bounds = SystemCollections.SRS_LOG_BOUNDS.on(f.database());
+            assertThat(bounds.find().map(row -> row.getString("_id")))
+                    .containsExactlyInAnyOrder(MongoSrsLogBounds.headId(RING), MongoSrsLogBounds.tailId(RING));
+            var written = new ConcurrentLinkedQueue<String>();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    var command = event.getCommand();
+                    if (!(command.get(event.getCommandName()) instanceof BsonString target)
+                            || !target.getValue().equals(bounds.getNamespace().getCollectionName())) return;
+                    switch (event.getCommandName()) {
+                        case "update", "delete" -> command.getArray(event.getCommandName() + "s").forEach(statement ->
+                                written.add(statement.asDocument().getDocument("q").getString("_id").getValue()));
+                        case "insert" -> command.getArray("documents").forEach(row ->
+                                written.add(row.asDocument().getString("_id").getValue()));
+                        default -> { }
+                    }
+                }
+            };
+            try (var observed = MongoClients.create(MongoClientSettings.builder()
+                    .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl())).addCommandListener(listener).build())) {
+                var store = log(observed, observed.getDatabase(f.database().getName()));
+                store.store(RING, 2, record(3, f.fence()));
+                assertThat(written).containsOnly(MongoSrsLogBounds.headId(RING));
+                written.clear();
+                store.trim(RING, 1, f.fence());
+                assertThat(written).containsOnly(MongoSrsLogBounds.tailId(RING));
+            }
+            assertThat(f.log().bounds(RING)).isEqualTo(new SrsLogBounds(2, 1, 2, true));
         });
     }
 
@@ -463,9 +516,13 @@ class MongoSplitSrsLogStoreIT {
     void corruptionFailsClosedWithoutLeakingStoredEventOrBoundValues() {
         withCache(f -> {
             f.log().store(RING, 1, record(1, f.fence()));
-            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(new Document(), new Document("$set", new Document("largestSequence", "raw-secret-sentinel")));
+            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(MongoSrsLogBounds.headKey(RING), new Document("$set", new Document("largestSequence", "raw-secret-sentinel")));
             assertThatThrownBy(() -> f.log().bounds(RING)).satisfies(MongoSplitSrsLogStoreIT::unreadable);
-            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(new Document(), new Document("$set", new Document("largestSequence", 1L)));
+            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(MongoSrsLogBounds.headKey(RING), new Document("$set", new Document("largestSequence", 1L)));
+            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(MongoSrsLogBounds.tailKey(RING), new Document("$set", new Document("trimmedThrough", "raw-secret-sentinel")));
+            assertThatThrownBy(() -> f.log().bounds(RING)).satisfies(MongoSplitSrsLogStoreIT::unreadable);
+            assertThatThrownBy(() -> f.log().trimmedThrough(RING)).satisfies(MongoSplitSrsLogStoreIT::unreadable);
+            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(MongoSrsLogBounds.tailKey(RING), new Document("$set", new Document("trimmedThrough", -1L)));
             SystemCollections.SRS_EVENTS.on(f.database()).updateOne(new Document(), new Document("$set", new Document("op", "raw-secret-sentinel")));
             assertThatThrownBy(() -> f.log().readBatch(RING, 1, 1)).satisfies(MongoSplitSrsLogStoreIT::unreadable);
         });
