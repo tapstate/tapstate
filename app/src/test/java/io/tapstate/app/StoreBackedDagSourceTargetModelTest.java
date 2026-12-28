@@ -2081,6 +2081,43 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void aNarrowerFilterPatternRetainsOnlyTheMatchingWritersKey() {
+        var source = new PipelineDraft.Node("src", "source", "orders_src", "/old_.*/",
+                Map.of("tables", List.of("/old_.*/")), Map.of("sourceSrs", true));
+        var filter = new PipelineDraft.Node("kept", "filter", null, null,
+                Map.of("from", "/old_orders/", "expr", "after.id > 0"), Map.of());
+        var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "live_orders",
+                Map.of("writeMode", "upsert", "rename", Map.of("replace", Map.of("from", "old_", "to", "live_")),
+                        "matchFieldsByTable", Map.of("live_orders", List.of("tag"), "live_items", List.of("missing"))),
+                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_orders"),
+                        Map.of("sourceTable", "old_items", "targetTable", "live_items"))));
+        var graph = new PipelineDraft.Graph(List.of(source, filter, target),
+                List.of(new PipelineDraft.Edge("in", "src", "kept"), new PipelineDraft.Edge("out", "kept", "warehouse")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var instant = java.time.Instant.EPOCH;
+        var draft = new PipelineDraft("p", 1, 1, PipelineDraft.Mode.DAG, "p", "", graph, null,
+                null, null, null, instant, instant, "test");
+        var published = (PipelineResource) new DslParser().parse(
+                new CanonicalWriter().write(new PipelineDraftCompiler().compile(draft)));
+        var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        assertThat(sync.matchFieldsByTable()).isEqualTo(Map.of("live_orders", List.of("tag")));
+        var store = discoveredCopy(List.of("old_orders", "old_items"), sync);
+        store.artifacts().save(published);
+        var models = List.of("old_orders", "old_items").stream().map(name -> new SourceTable(name,
+                List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                        new SourceField("tag", "varchar", TapstateType.STRING)), List.of("id"), List.of())).toList();
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 0L, new SourceModel(models)));
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound.values()).singleElement().satisfies(table -> {
+            assertThat(table.name()).isEqualTo("live_orders");
+            assertThat(table.matchFields()).containsExactly("tag");
+        });
+    }
+
+    @Test
     void switchingToASelectorKeepsOnlyTheMatchedWriterOverride() {
         var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "live_orders",
                 Map.of("writeMode", "upsert", "rename", Map.of("replace", Map.of("from", "old_", "to", "live_")),
@@ -2279,6 +2316,17 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void keyedSyncPreservesTheRenameCollisionBeforeWriterBinding() {
+        var keyed = new SyncElement("keyed", "orders_dest", null,
+                new RenameSpec(Map.of("old_orders", "orders"), null, null, null), null,
+                null, null, List.of("id"), null);
+        for (var sinks : List.of(List.of(keyed, stripOld()), List.of(stripOld(), keyed))) {
+            assertRefusedBeforeBinding(discoveredCopy(List.of("old_orders"), sinks.toArray(SyncElement[]::new)),
+                    DslError.COMPOSITION, "orders", "orders_dest");
+        }
+    }
+
+    @Test
     void discoveredReplacementCannotClaimAnotherSyncOnTheSameConnection() {
         var other = new SyncElement("other", "orders_dest", null,
                 new RenameSpec(Map.of("old_orders", "orders"), null, null, null), null);
@@ -2360,7 +2408,7 @@ class StoreBackedDagSourceTargetModelTest {
         return store;
     }
 
-    private static void assertRefusedBeforeBinding(InMemoryStorePort store, DslError code) {
+    private static void assertRefusedBeforeBinding(InMemoryStorePort store, DslError code, String... details) {
         var bound = new LinkedHashMap<String, TargetTable>();
         var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
         var pipeline = StoredArtifacts.requirePipeline(store.artifacts(), "p");
@@ -2369,6 +2417,7 @@ class StoreBackedDagSourceTargetModelTest {
             assertThatThrownBy(attempt::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
                 assertThat(failure.code()).isEqualTo(code);
                 assertThat(failure.args().get("path").toString()).startsWith("serve.sync").endsWith(".rename");
+                if (details.length > 0) assertThat(failure.args().get("detail").toString()).contains(details);
             });
             assertThat(bound).isEmpty();
             for (String id : pipeline.sourceIds()) {

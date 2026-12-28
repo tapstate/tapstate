@@ -21,6 +21,7 @@ import io.tapstate.core.event.Op;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.dsl.PipelineInputs;
+import io.tapstate.core.dsl.PipelinePhysicalTables;
 import io.tapstate.core.dsl.KeyProjection;
 import io.tapstate.core.dsl.NodeColumns;
 import io.tapstate.adapters.transform.JsOutputAnalysis;
@@ -1311,6 +1312,11 @@ final class StoreBackedDagSource implements DagSource {
             var captured = forModelInputs(definitions, inputs);
             var names = captured.outputNameResult(inlined);
             if (!names.unresolved().isEmpty()) {
+                // A catalog can describe partial results. Startup must report a refused
+                // destination with its original code and context before checking keys.
+                if (serve.sync().stream().anyMatch(TargetModelResolver::renamesTables)) {
+                    captured.checkDiscoveredRenames(inlined, captured.sourceVertices(inlined, true));
+                }
                 throw MatchFieldsRules.unavailableOutput(firstNode, null, names.unresolved().getFirst().code());
             }
             for (var output : captured.possibleMatchCollisions(names.outputs())) {
@@ -2432,18 +2438,7 @@ final class StoreBackedDagSource implements DagSource {
             physical.add(vertex.table());
             if (seen.add(vertex.sourceId())) physical.addAll(vertex.dottedNames());
         }
-        var routeInputs = new ArrayList<FromRef>();
-        if (pipeline.transforms() != null) pipeline.transforms().forEach(step -> routeInputs.addAll(refsOf(step.from())));
-        if (pipeline.view() instanceof ViewBlock.Inline view) routeInputs.add(view.from());
-        if (pipeline.view() instanceof ViewBlock.Use view) routeInputs.add(view.from());
-        if (pipeline.serve() instanceof ServeBlock.Inline serve) routeInputs.addAll(refsOf(serve.from()));
-        if (pipeline.serve() instanceof ServeBlock.Use serve) routeInputs.addAll(refsOf(serve.from()));
-        for (var input : routeInputs) {
-            if (!(input instanceof FromRef.Literal literal)) continue;
-            int dot = literal.ref().indexOf('.');
-            if (dot > 0 && pipeline.sourceBindings().contains(literal.ref().substring(0, dot)))
-                physical.add(literal.ref().substring(dot + 1));
-        }
+        PipelinePhysicalTables.forEachExplicitTable(pipeline, physical::add);
         Map<String, List<String>> sources = sourceKeysById(sourceVertices);
         Map<String, String> keys = new LinkedHashMap<>();
         sourceVertices.forEach((key, vertex) -> keys.putIfAbsent(vertex.table(), key));

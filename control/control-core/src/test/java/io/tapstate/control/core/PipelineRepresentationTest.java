@@ -854,6 +854,37 @@ class PipelineRepresentationTest {
     }
 
     @Test
+    void separateViewRoutesReservePhysicalNamesInTheDag() {
+        var rule = new RenameSpec(Map.of("input.orders", "archive"), null, "live_", null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("input")), null,
+                new ViewBlock.Inline("visible", FromRef.literal("input.input.orders"), "id", null),
+                new ServeBlock.Inline(null, FromRef.literal("input.orders"),
+                        List.of(new SyncElement("out", "target", WriteMode.UPSERT, rule, null)), null, null), null, null);
+        assertThat(representation.toView(pipeline, "h".repeat(64),
+                List.of(new PipelineSourceSummary("input", null, "postgres"))).dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode("target:target:live_orders", "target", "live_orders", "target"));
+    }
+
+    @Test
+    void viewTerminalsProjectTheirPhysicalInputNames() {
+        for (boolean reusable : List.of(false, true)) for (String from : List.of("visible", "mapped")) {
+            var rule = new RenameSpec(null, null, "live_", null, new RenameSpec.Replacement("old_", ""));
+            var sink = new SyncElement("out", "target", WriteMode.UPSERT, rule, null);
+            ViewBlock view = reusable ? new ViewBlock.Use("visible", "definition", FromRef.literal("input.old_orders"))
+                    : new ViewBlock.Inline("visible", FromRef.literal("input.old_orders"), "id", null, null);
+            var transforms = List.<Step>of(Step.inline("mapped", FromClause.list(FromRef.literal("visible")),
+                    new TransformBody.Filter("after.id > 0"), null));
+            var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("input")), transforms, view,
+                    new ServeBlock.Inline(null, FromRef.literal(from), List.of(sink), null, null), null, null);
+            assertThat(representation.toView(pipeline, "h".repeat(64),
+                    List.of(new PipelineSourceSummary("input", null, "postgres"))).dag().nodes())
+                    .filteredOn(node -> "target".equals(node.type()))
+                    .containsExactly(new PipelineDagNode("target:target:live_orders", "target", "live_orders", "target"));
+        }
+    }
+
+    @Test
     void qualifiedExceptionsProjectTheSamePhysicalTableAsTheWriter() {
         for (boolean literal : List.of(false, true)) {
             var rule = new RenameSpec(Map.of("input.old_orders", "archive"), null, null, null,

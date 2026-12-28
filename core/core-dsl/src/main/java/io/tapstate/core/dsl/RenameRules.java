@@ -156,6 +156,7 @@ public final class RenameRules {
         var physical = new LinkedHashSet<String>();
         declared.forEach(input -> physical.add(input.table()));
         selected.forEach(input -> physical.add(input.table()));
+        PipelinePhysicalTables.forEachExplicitTable(pipeline, physical::add);
         // A Union also reserves its landing against other declared tables.
         var tables = new LinkedHashSet<>(selected);
         if (union) tables.addAll(declared);

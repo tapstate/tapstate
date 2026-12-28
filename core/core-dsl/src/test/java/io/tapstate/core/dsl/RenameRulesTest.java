@@ -234,6 +234,31 @@ class RenameRulesTest {
     }
 
     @Test
+    void separatePhysicalRoutesPreventAQualifiedMapFromHidingABlankDestination() {
+        for (String route : List.of(
+                "view: {id: visible, from: src.src.orders, primary_key: id}\n",
+                "transforms: [{id: separate, from: src.src.orders, type: filter, expr: 'after.id > 0'}]\n")) {
+            var resources = batch(List.of(), List.of(), List.of("tgt"));
+            resources.removeLast();
+            resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.regex(".*")), null, null));
+            resources.add(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\n"
+                    + route + """
+                    serve:
+                      from: src.orders
+                      sync:
+                        - id: sink
+                          source: tgt
+                          rename:
+                            map: {src.orders: archive}
+                            replace: {from: orders, to: ''}
+                    """));
+            assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+        }
+    }
+
+    @Test
     void nestThroughAScriptValidatesThePublishedStepName() {
         for (String find : List.of("old_", "orders")) {
             var resources = batch(List.of("orders"), List.of(), List.of("tgt"));

@@ -53,7 +53,7 @@ final class PipelineDagProjection {
                     sourceNodes, edges, usedEdgeIds, edgeCounts);
         }
         if (pipeline.serve() instanceof ServeBlock.Inline serve) {
-            addServeTerminals(serve, stepsById, upstreamNodes, sourceSummaries, declared, declarations, sourceNodes, targetNodes,
+            addServeTerminals(pipeline, serve, pipeline.view(), stepsById, upstreamNodes, sourceSummaries, declared, declarations, sourceNodes, targetNodes,
                     edges, usedEdgeIds, edgeCounts);
         }
 
@@ -176,7 +176,9 @@ final class PipelineDagProjection {
     }
 
     private static void addServeTerminals(
+            PipelineResource pipeline,
             ServeBlock.Inline serve,
+            ViewBlock view,
             Map<String, Step> stepsById,
             Map<String, String> upstreamNodes,
             List<PipelineSourceSummary> sourceSummaries,
@@ -190,8 +192,10 @@ final class PipelineDagProjection {
         if (serve.sync() != null) {
             for (SyncElement sync : serve.sync()) {
                 var sourceTables = new LinkedHashSet<PublishedTable>();
-                collectTablesForClause(serve.from(), stepsById, new LinkedHashSet<>(), sourceTables, sourceSummaries, declarations);
+                collectTablesForClause(serve.from(), stepsById, new LinkedHashSet<>(), sourceTables, sourceSummaries, declarations,
+                        TableRename.active(sync.rename()) ? view : null);
                 var physical = new LinkedHashSet<>(declared);
+                io.tapstate.core.dsl.PipelinePhysicalTables.forEachExplicitTable(pipeline, physical::add);
                 sourceTables.forEach(table -> physical.add(table.name()));
                 List<String> targetTables = sourceTables.stream()
                         .map(table -> TableRename.destination(table.name(), table.binding(), sync.rename(), physical))
@@ -283,23 +287,31 @@ final class PipelineDagProjection {
     }
 
     private static void collectTablesForClause(FromClause from, Map<String, Step> stepsById,
-            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations) {
+            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations, ViewBlock view) {
         List<FromRef> refs = switch (from) {
             case FromClause.Flow flow -> flow.refs();
             case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
         };
         for (FromRef reference : refs) {
-            collectTablesForRef(reference, stepsById, visiting, tables, sources, declarations);
+            collectTablesForRef(reference, stepsById, visiting, tables, sources, declarations, view);
         }
     }
 
     private static void collectTablesForRef(FromRef reference, Map<String, Step> stepsById,
-            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations) {
+            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations, ViewBlock view) {
         if (!(reference instanceof FromRef.Literal literal)) {
             tables.add(publishedTable(reference, sources, declarations));
             return;
         }
         String name = literal.ref();
+        if (view != null && viewId(view).equals(name) && visiting.add(name)) {
+            try {
+                collectTablesForRef(viewFrom(view), stepsById, visiting, tables, sources, declarations, view);
+            } finally {
+                visiting.remove(name);
+            }
+            return;
+        }
         Step step = stepsById.get(name);
         if (!(step instanceof Step.Inline inline) || !visiting.add(name)) {
             tables.add(publishedTable(reference, sources, declarations));
@@ -309,7 +321,7 @@ final class PipelineDagProjection {
             switch (inline.body()) {
                 case TransformBody.Aggregate ignored -> {
                     var upstream = new LinkedHashSet<PublishedTable>();
-                    collectTablesForClause(inline.from(), stepsById, visiting, upstream, sources, declarations);
+                    collectTablesForClause(inline.from(), stepsById, visiting, upstream, sources, declarations, view);
                     tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, name));
                 }
                 case TransformBody.Nest nest -> {
@@ -325,7 +337,7 @@ final class PipelineDagProjection {
                         tables.add(fact == null ? new PublishedTable(null, name) : publishedTable(fact, sources, declarations));
                     }
                 }
-                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables, sources, declarations);
+                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables, sources, declarations, view);
             }
         } finally {
             visiting.remove(name);

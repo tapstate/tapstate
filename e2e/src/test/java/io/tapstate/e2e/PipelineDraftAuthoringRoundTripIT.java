@@ -127,6 +127,105 @@ class PipelineDraftAuthoringRoundTripIT {
         }
     }
 
+    @Test
+    void publishingExplicitSelectorsKeepsOnlySelectedMatchKeys(@TempDir Path directory) throws Exception {
+        Path input = Files.createDirectories(directory.resolve("input"));
+        Path output = Files.createDirectories(directory.resolve("output"));
+        List<String> names = List.of("old_orders", "old_items", "old_region.orders", "orders", "input.orders");
+        for (String name : names) FileEndpoints.replaceTable(input.resolve(name + ".csv"), "id,seq\n1,1\n");
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            control.apply(Map.of("input.tap.yml", Workspaces.cdcSourceYaml("input", input, names, Map.of()),
+                    "output.tap.yml", Workspaces.targetYaml("output", output)));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            var fields = Map.of("live_old_orders", List.of("id"), "live_old_items", List.of("id"),
+                    "special", List.of("id"), "live_orders", List.of("id"), "live_input.orders", List.of("id"));
+            var retained = List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"),
+                    Map.of("sourceTable", "old_items", "targetTable", "live_old_items"),
+                    Map.of("sourceTable", "old_region.orders", "targetTable", "special"),
+                    Map.of("sourceTable", "orders", "targetTable", "live_orders"),
+                    Map.of("sourceTable", "input.orders", "targetTable", "live_input.orders"));
+            int index = 0;
+            for (String from : List.of("/old_(orders|region[.]orders)/", "input.orders", "input.input.orders")) {
+                String id = "selected_output_" + index++;
+                var selections = from.startsWith("/") ? List.of("/old_.*/") : List.of("orders", "input.orders");
+                var config = Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", fields,
+                        "tableMappings", List.of(Map.of("sourceTable", "old_region.orders", "targetTable", "special")));
+                var target = Map.of("id", "target", "type", "target", "sourceId", "output", "table", "unused",
+                        "config", config, "metadata", Map.of("retainedTableNames", retained,
+                                "retainedLiteralTables", List.of("old_region.orders")));
+                var graph = Map.of("nodes", List.of(Map.of("id", "source", "type", "source", "sourceId", "input",
+                                "table", selections.getFirst(), "config", Map.of("tables", selections.stream()
+                                        .map(table -> Map.of("table", table)).toList())),
+                        Map.of("id", "kept", "type", "filter", "config", Map.of("from", from, "expr", "after.id != ''")), target),
+                        "edges", List.of(Map.of("id", "s-f", "source", "source", "target", "kept"),
+                                Map.of("id", "f-t", "source", "kept", "target", "target")),
+                        "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+                var draft = control.createPipelineDraft(id, Map.of("pipelineId", id, "mode", "dag", "graph", graph));
+                var expected = from.startsWith("/") ? Map.of("live_old_orders", List.of("id"), "special", List.of("id"))
+                        : Map.of(from.equals("input.orders") ? "live_orders" : "live_input.orders", List.of("id"));
+                var preview = control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:preview",
+                        Map.of("revision", 1), null, 200);
+                var previewed = (PipelineResource) new DslParser().parse((String) ((Map<?, ?>) JsonReader.parse(preview.body())).get("dsl"));
+                assertThat(((ServeBlock.Inline) previewed.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(expected);
+                control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:publish", Map.of("revision", 1), null, 200);
+                var published = (PipelineResource) new DslParser().parse(control.artifact(id).orElseThrow().canonicalForm());
+                assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(expected);
+                var savedGraph = (Map<?, ?>) control.pipelineDraft(id).orElseThrow().get("graph");
+                assertThat(((Map<?, ?>) ((List<?>) savedGraph.get("nodes")).getLast()).get("config")).isEqualTo(config);
+                assertThat(draft.get("revision")).isEqualTo(1L);
+            }
+        }
+    }
+
+    @Test
+    void rejectedFromSelectorsKeepTheDraftAndUseSafeDiagnosticsAtEveryHttpEntry() {
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            String id = "invalid_from_selector";
+            var malformed = selectorDraft(id, "/[private-value/");
+            var saved = control.createPipelineDraft(id, malformed);
+            assertBlockedModel(control, id, null, ControlError.MALFORMED_REQUEST.code());
+            String incompleteId = "selector_candidate_host";
+            var incomplete = Map.<String, Object>of("pipelineId", incompleteId, "mode", "dag", "graph", Map.of(
+                    "nodes", List.of(Map.of("id", "target", "type", "target", "sourceId", "output")),
+                    "edges", List.of(), "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+            var original = control.createPipelineDraft(incompleteId, incomplete);
+            assertBlockedModel(control, incompleteId, selectorDraft(incompleteId, "/[private-value/"),
+                    ControlError.MALFORMED_REQUEST.code());
+            assertBlockedModel(control, incompleteId, null, "incomplete-draft-node");
+            for (String action : List.of("preview", "publish")) {
+                var response = control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:" + action,
+                        Map.of("revision", 1), null, 400);
+                assertThat(response.body()).doesNotContain("private-", "Unclosed", "PatternSyntaxException");
+                var error = new HashMap<Object, Object>((Map<?, ?>) JsonReader.parse(response.body()));
+                assertThat(error).containsEntry("code", PipelineDraftError.INVALID.code())
+                        .containsEntry("params", Map.of("id", id, "reason", "transforms.from contains an invalid regex"));
+                assertThat(control.pipelineDraft(id)).contains(saved);
+                assertThat(control.pipelineDraft(incompleteId)).contains(original);
+                assertThat(control.artifact(id)).isEmpty();
+                assertThat(control.artifact(incompleteId)).isEmpty();
+            }
+        }
+    }
+
+    private static Map<String, Object> selectorDraft(String pipeline, String from) {
+        return Map.of("pipelineId", pipeline, "mode", "dag", "graph", Map.of("nodes", List.of(
+                Map.of("id", "source", "type", "source", "sourceId", "input", "table", "orders"),
+                Map.of("id", "kept", "type", "filter", "config", Map.of("from", from, "expr", "after.id > 0")),
+                Map.of("id", "target", "type", "target", "sourceId", "output", "table", "live_orders",
+                        "config", Map.of("rename", Map.of("prefix", "live_"),
+                                "matchFieldsByTable", Map.of("live_orders", List.of("id"))),
+                        "metadata", Map.of("retainedTableNames", List.of(
+                                Map.of("sourceTable", "orders", "targetTable", "live_orders"))))),
+                "edges", List.of(Map.of("id", "s-f", "source", "source", "target", "kept"),
+                        Map.of("id", "f-t", "source", "kept", "target", "target")),
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+    }
+
     private static void assertBlockedModel(ControlPlane control, String id, Map<String, Object> candidate, String reason) {
         String url = "/api/pipelines/" + id + "/draft:node-models";
         var request = new HashMap<String, Object>();

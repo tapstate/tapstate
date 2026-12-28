@@ -601,6 +601,10 @@ public final class PipelineDraftService {
             return candidate;
         } catch (DslException diagnostic) {
             throw invalidDefinition(pipelineId, diagnostic);
+        } catch (TapstateException diagnostic) {
+            if (diagnostic.code() != ControlError.MALFORMED_REQUEST) throw diagnostic;
+            throw new TapstateException(PipelineDraftError.INVALID,
+                    Map.of("id", pipelineId, REASON, diagnostic.args().get(REASON)), diagnostic);
         } catch (IllegalArgumentException error) {
             throw new TapstateException(PipelineDraftError.INVALID,
                     java.util.Map.of("id", pipelineId,

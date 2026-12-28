@@ -99,6 +99,12 @@ public final class ValidationDeclarations {
             for (Route route : routes) {
                 if (route.table() != null) names.add(route.table());
             }
+            PipelinePhysicalTables.forEachExplicitTable(inspector.pipeline, name -> {
+                if (!names.contains(name)) {
+                    inspector.charge(64L + 2L * name.length());
+                    names.add(name);
+                }
+            });
             physical = Set.copyOf(names);
             this.pending = List.copyOf(pending);
             requiredResourceIds = Set.copyOf(inspector.required);

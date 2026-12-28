@@ -1465,6 +1465,115 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void explicitRegexInputsIntersectSourceSelectorsForRetainedNames() {
+        for (String from : List.of("/old_orders/", "/old_(orders|region[.]orders)/")) {
+            var draft = selectorDraft(List.of("/old_.*/"), from);
+            var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+            var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+            var expected = new java.util.HashMap<String, List<String>>();
+            expected.put("live_old_orders", List.of("id"));
+            if (from.contains("region")) expected.put("special", List.of("external_id"));
+            assertThat(sync.matchFieldsByTable()).isEqualTo(expected);
+            if (from.contains("region")) assertThat(sync.rename().map()).containsEntry("old_region.orders", "special");
+            else assertThat(sync.rename().map()).isNullOrEmpty();
+        }
+    }
+
+    @Test
+    void qualifiedLiteralInputsPrecedeBareDottedPhysicalNames() {
+        for (String from : List.of("mysql.orders", "mysql.mysql.orders")) {
+            var sync = ((ServeBlock.Inline) compiler.compile(selectorDraft(List.of("orders", "mysql.orders"), from)).serve())
+                    .sync().getFirst();
+            String expected = from.equals("mysql.orders") ? "live_orders" : "live_mysql.orders";
+            assertThat(sync.matchFieldsByTable()).containsExactlyEntriesOf(Map.of(expected, List.of("id")));
+        }
+    }
+
+    @Test
+    void nestRootsStopAtScriptsAndFollowOnlySingleInputMapsAndFilters() {
+        for (String kind : List.of("js", "map", "filter")) {
+            Map<String, Object> config = switch (kind) {
+                case "js" -> Map.of("script", "function process(record) { return record; }");
+                case "map" -> Map.of("fields", Map.of("id", "$id"));
+                default -> Map.of("expr", "after.id > 0");
+            };
+            var graph = new PipelineDraft.Graph(List.of(
+                    new PipelineDraft.Node("src", "source", "mysql", "orders", Map.of(), Map.of()),
+                    new PipelineDraft.Node("js_1", kind, null, null, config, Map.of()),
+                    new PipelineDraft.Node("assembled", "nest", null, null, Map.of("from", Map.of("root", "js_1"),
+                            "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of())), Map.of()),
+                    new PipelineDraft.Node("target", "target", "mongo", "ignored", Map.of("rename", Map.of("prefix", "live_"),
+                            "matchFieldsByTable", Map.of("live_orders", List.of("id"), "live_js_1", List.of("id"))),
+                            Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"),
+                                    Map.of("sourceTable", "js_1", "targetTable", "live_js_1"))))),
+                    List.of(new PipelineDraft.Edge("s-j", "src", "js_1"),
+                            new PipelineDraft.Edge("j-n", "js_1", "assembled"),
+                            new PipelineDraft.Edge("n-t", "assembled", "target")), new PipelineDraft.Viewport(0, 0, 1));
+            var sync = ((ServeBlock.Inline) compiler.compile(dagDraft(graph)).serve()).sync().getFirst();
+            assertThat(sync.matchFieldsByTable()).containsExactlyEntriesOf(Map.of(
+                    kind.equals("js") ? "live_js_1" : "live_orders", List.of("id")));
+        }
+    }
+
+    @Test
+    void aMapAboveAScriptKeepsTheOriginalNestRootStepName() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("js_1", "js", null, null,
+                        Map.of("script", "function process(record) { return record; }"), Map.of()),
+                new PipelineDraft.Node("mapped", "map", null, null, Map.of("fields", Map.of("id", "$id")), Map.of()),
+                new PipelineDraft.Node("assembled", "nest", null, null, Map.of("from", Map.of("root", "mapped"),
+                        "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of())), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "ignored", Map.of("rename", Map.of("prefix", "live_"),
+                        "matchFieldsByTable", Map.of("live_orders", List.of("id"), "live_js_1", List.of("id"),
+                                "live_mapped", List.of("id"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"),
+                                Map.of("sourceTable", "js_1", "targetTable", "live_js_1"),
+                                Map.of("sourceTable", "mapped", "targetTable", "live_mapped"))))),
+                List.of(new PipelineDraft.Edge("s-j", "src", "js_1"), new PipelineDraft.Edge("j-m", "js_1", "mapped"),
+                        new PipelineDraft.Edge("m-n", "mapped", "assembled"),
+                        new PipelineDraft.Edge("n-t", "assembled", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var sync = ((ServeBlock.Inline) compiler.compile(dagDraft(graph)).serve()).sync().getFirst();
+        assertThat(sync.matchFieldsByTable()).containsExactlyEntriesOf(Map.of("live_mapped", List.of("id")));
+    }
+
+    @Test
+    void malformedExplicitSelectorsKeepATypedCauseAndSafeFieldContext() {
+        for (Object from : List.of("/[private-value/", List.of("mysql.orders", "/[private-value/"))) {
+            var draft = selectorDraft(List.of("orders"), from);
+            for (Runnable operation : List.<Runnable>of(() -> compiler.compile(draft),
+                    () -> compiler.compileGraphModelBranch(draft, "target"))) {
+                assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                    assertThat(error.args()).containsEntry("reason", "transforms.from contains an invalid regex");
+                    assertThat(error.getCause()).isInstanceOf(java.util.regex.PatternSyntaxException.class);
+                });
+            }
+        }
+    }
+
+    private static PipelineDraft selectorDraft(List<String> names, Object from) {
+        var fields = Map.of("live_old_orders", List.of("id"), "live_old_items", List.of("item_id"),
+                "special", List.of("external_id"), "live_orders", List.of("id"), "live_mysql.orders", List.of("id"));
+        var retained = List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"),
+                Map.of("sourceTable", "old_items", "targetTable", "live_old_items"),
+                Map.of("sourceTable", "old_region.orders", "targetTable", "special"),
+                Map.of("sourceTable", "orders", "targetTable", "live_orders"),
+                Map.of("sourceTable", "mysql.orders", "targetTable", "live_mysql.orders"));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", names.getFirst(), Map.of("tables",
+                        names.stream().map(name -> Map.of("table", name)).toList()), Map.of()),
+                new PipelineDraft.Node("kept", "filter", null, null, Map.of("from", from, "expr", "after.id > 0"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "ignored", Map.of("rename", Map.of("prefix", "live_"),
+                        "tableMappings", List.of(Map.of("sourceTable", "old_region.orders", "targetTable", "special")),
+                        "matchFieldsByTable", fields), Map.of("retainedLiteralTables", List.of("old_region.orders"),
+                                "retainedTableNames", retained))),
+                List.of(new PipelineDraft.Edge("s-f", "source", "kept"), new PipelineDraft.Edge("f-t", "kept", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        return dagDraft(graph);
+    }
+
+    @Test
     void qualifiedExceptionReclaimsItsRetainedPhysicalKey() {
         var fields = Map.of("archive", List.of("id"));
         var draft = renameDraft(Map.of("rename", Map.of(), "tableMappings", List.of(

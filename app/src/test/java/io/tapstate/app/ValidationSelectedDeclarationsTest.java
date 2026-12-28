@@ -77,6 +77,58 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void separateViewRoutesKeepDirectValidationOnThePhysicalTable() {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                view: {id: visible, from: input.input.orders, primary_key: id}
+                serve:
+                  from: input.orders
+                  sync:
+                    - id: out
+                      source: target
+                      rename: {map: {input.orders: archive}, prefix: live_}
+                """, false, List.of(TableRef.regex(".*"))), List.of(choice("orders")));
+        assertThat(selected.mappings()).singleElement().satisfies(item ->
+                assertThat(item.mapping().target().table()).isEqualTo("live_orders"));
+        var store = new InMemoryStorePort();
+        selected.artifacts().list().forEach(store.artifacts()::save);
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("input", "fixture", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new io.tapstate.spi.store.SourceTable("orders", List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of()),
+                        new io.tapstate.spi.store.SourceTable("input.orders", List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of())))));
+        var pipeline = (PipelineResource) store.artifacts().get("flow").orElseThrow();
+        var actual = new StoreBackedDagSource(store).outputNameResult(pipeline).outputs().stream()
+                .filter(output -> output.element().equals("out")).map(output -> output.table()).toList();
+        assertThat(actual).containsExactly("live_orders");
+        var detail = new io.tapstate.control.core.PipelineViewService(
+                new io.tapstate.control.core.ArtifactQueryService(store.artifacts()),
+                new io.tapstate.control.core.PipelineRepresentation()).get("flow");
+        assertThat(detail.dag().nodes()).filteredOn(node -> node.type().equals("target"))
+                .singleElement().satisfies(node -> assertThat(node.label()).isEqualTo(actual.getFirst()));
+    }
+
+    @Test void viewProjectionAgreesWithResolvedSyncNames() {
+        for (String from : List.of("visible", "mapped")) {
+            var inputs = inputs("""
+                    transforms: [{id: mapped, from: visible, type: filter, expr: 'after.id > 0'}]
+                    view: {id: visible, from: input.old_orders, primary_key: id}
+                    serve:
+                      from: %s
+                      sync: [{id: out, source: target, rename: {replace: {from: old_, to: ''}, prefix: live_}}]
+                    """.formatted(from), false, List.of(TableRef.literal("old_orders")));
+            var store = new InMemoryStorePort();
+            inputs.canonicalResources().values().forEach(text -> store.artifacts().save(new DslParser().parse(text)));
+            var pipeline = (PipelineResource) store.artifacts().get("flow").orElseThrow();
+            var actual = new StoreBackedDagSource(store).outputNameResult(pipeline).outputs().stream()
+                    .filter(output -> output.element().equals("out")).map(output -> output.table()).toList();
+            assertThat(actual).containsExactly("live_orders");
+            var detail = new io.tapstate.control.core.PipelineViewService(
+                    new io.tapstate.control.core.ArtifactQueryService(store.artifacts()),
+                    new io.tapstate.control.core.PipelineRepresentation()).get("flow");
+            assertThat(detail.dag().nodes()).filteredOn(node -> node.type().equals("target"))
+                    .singleElement().satisfies(node -> assertThat(node.label()).isEqualTo(actual.getFirst()));
+        }
+    }
+
     @Test void explicitRoutesReserveDottedPhysicalNamesBeforeDiscovery() {
         var selected = ValidationSelectedDeclarations.preflight(inputs("""
                 serve:

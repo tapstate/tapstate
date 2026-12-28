@@ -18,6 +18,58 @@ class ValidationDeclarationsTest {
     private static final ValidationDeclarations.Limits LIMITS = ValidationDeclarations.Limits.defaults();
 
     @Test
+    void separateViewRoutesReservePhysicalNamesForDirectDeclarations() {
+        var resources = definitions();
+        resources.put("src", parse("kind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/.*/']\n"));
+        for (boolean view : java.util.List.of(true, false)) {
+            String route = view ? "view: {id: visible, from: src.src.orders, primary_key: id}\n"
+                    : "transforms: [{id: separate, from: src.src.orders, type: filter, expr: 'after.id > 0'}]\n";
+            var output = inspect(pipeline(route + """
+                    serve:
+                      from: src.orders
+                      sync: [{id: selected, source: target, rename: {map: {src.orders: archive}, prefix: live_}}]
+                    """), resources, ValidationDeclarations.OutputKind.SYNC, "selected");
+            assertThat(output.routes()).singleElement().satisfies(routeValue ->
+                    assertThat(output.destination(routeValue, "orders")).isEqualTo("live_orders"));
+            assertThat(output.requiredResourceIds()).doesNotContain("visible", "separate");
+        }
+    }
+
+    @Test
+    void physicalRouteEvidenceKeepsAliasesAndUnvisitedReusableWiring() {
+        var resources = definitions();
+        resources.put("src", parse("kind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/.*/']\n"));
+        resources.put("serve_definition", parse("""
+                kind: serve
+                id: serve_definition
+                sync: [{id: selected, source: target, rename: {map: {left.orders: archive}, prefix: live_}}]
+                """));
+        var pipeline = (PipelineResource) parse("""
+                kind: pipeline
+                id: pipeline
+                source: [{id: src, as: left}, {id: src, as: right}]
+                view: {id: visible, use: view_definition, from: left.left.orders}
+                serve: {use: serve_definition, from: left.orders}
+                """);
+        var output = inspect(pipeline, resources, ValidationDeclarations.OutputKind.SYNC, "selected");
+        assertThat(output.routes()).singleElement().satisfies(route -> {
+            assertThat(route.binding()).isEqualTo("left");
+            assertThat(output.destination(route, "orders")).isEqualTo("live_orders");
+        });
+        assertThat(output.requiredResourceIds()).contains("serve_definition").doesNotContain("view_definition");
+    }
+
+    @Test
+    void physicalRouteEvidenceRemainsInsideTheMetadataBudget() {
+        var pipeline = pipeline("view: {id: visible, use: view_definition, from: src." + "x".repeat(5000)
+                + "}\nserve: {from: src.orders, sync: [{id: selected, source: target}]}\n");
+        assertThatThrownBy(() -> ValidationDeclarations.inspect(pipeline, definitions(),
+                new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC, "selected"),
+                new ValidationDeclarations.Limits(128, 1024, 128, 32, 8192)))
+                .isInstanceOf(TapstateException.class).hasMessageContaining("TS0300012");
+    }
+
+    @Test
     void selectedSyncExpandsReusableBodiesAndKeepsLocalWiringExecutionAndRename() {
         PipelineResource pipeline = pipeline("""
                 transforms:
