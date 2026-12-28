@@ -136,10 +136,8 @@ public final class RenameRules {
 
     // Older published syncs can explicitly route several tables to a single keyed or keyless writer.
     // Never extend that exception to a newly introduced replacement rule or a generated destination.
-    public static boolean explicitSharedTable(SyncElement sync, String table, String first, String next) {
-        var rule = sync.rename();
-        return rule != null && rule.replace() == null && rule.map() != null
-                && table.equals(rule.map().get(first)) && table.equals(rule.map().get(next));
+    public static boolean explicitSharedTable(SyncElement sync, boolean firstMapped, boolean nextMapped) {
+        return firstMapped && nextMapped && sync.rename() != null && sync.rename().replace() == null;
     }
 
     private static void checkPipeline(PipelineResource pipeline, Map<String, Resource> byId) {
@@ -164,68 +162,67 @@ public final class RenameRules {
                     && input.table().equals(output.physical())))
                 tables.add(new PublishedTable(input.source(), input.table(), null, input.table()));
         });
-        Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
-        var uncertain = new java.util.ArrayList<UncertainClaim>();
+        var claimed = new LinkedHashMap<Destination, Claim>();
+        var uncertain = new java.util.ArrayList<List<Claim>>();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
-            checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
-            var first = new LinkedHashMap<String, String>();
-            var firstStream = new LinkedHashMap<String, PublishedTable>();
+            var rule = element.rename();
+            checkBlankMapEntries(rule, "serve.sync[" + i + "].rename.map");
             for (var input : tables) {
                 if (input.source() == null && pipeline.sourceBindings().stream().anyMatch(binding ->
-                        !TableRename.mappingKey(input.table(), binding, element.rename(), physical).equals(input.table())))
+                        !TableRename.mappingKey(input.table(), binding, rule, physical).equals(input.table())))
                     continue; // Only discovery can decide if this binding-specific exception applies.
-                String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
-                String target = TableRename.apply(key, element.rename(),
-                        input.physical() != null && !input.table().equals(input.physical()));
-                if (!key.equals(input.table()) && !java.util.Objects.equals(target, TableRename.apply(input.table(), element.rename()))
-                        && possiblePhysicalReservation(key, pipeline, byId)) {
-                    uncertain.add(new UncertainClaim(input, element, i, key, target,
-                            TableRename.apply(input.table(), element.rename()), first, firstStream));
-                    continue;
-                }
-
+                String key = TableRename.mappingKey(input.table(), input.source(), rule, physical);
+                boolean generated = input.physical() != null && !input.table().equals(input.physical());
+                var choices = new LinkedHashSet<Claim>();
+                choices.add(new Claim(input, element, i, key, generated));
+                if (!key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId))
+                    choices.add(new Claim(input, element, i, input.table(), generated));
                 if (input.qualificationUnknown()) {
-                    String qualified = TableRename.destination(input.source() + "." + input.physical(),
-                            input.source(), element.rename(), physical, true);
-                    if (!java.util.Objects.equals(target, qualified)) continue;
+                    String name = input.source() + "." + input.physical();
+                    choices.add(new Claim(input, element, i, TableRename.mappingKey(name, input.source(), rule, physical), true));
                 }
-                String previous = first.putIfAbsent(target, key);
-                var previousStream = firstStream.putIfAbsent(target, input);
-                // Forwarded routes can share one arriving stream. Schema-aware planning
-                // still requires their target keys and physical landing to agree.
-                if (previousStream != null && input.sameStream(previousStream)) continue;
-                if (previous != null && (union ? selected.contains(input)
-                        : explicitSharedTable(element, target, previous, key)
-                                || !TableRename.active(element.rename()) && previous.equals(key))) continue;
-                claim(target, input.table(), element, i, claimed);
+                var first = choices.getFirst();
+                // Even the same destination may be explicit in one outcome and generated in another.
+                if (choices.stream().anyMatch(choice -> !choice.destination().equals(first.destination())
+                        || choice.explicit() != first.explicit())) {
+                    uncertain.add(List.copyOf(choices));
+                } else {
+                    checkClaim(first, claimed, union, selected);
+                    claimed.putIfAbsent(first.destination(), first);
+                }
             }
         }
-        for (var candidate : uncertain) {
-            String owner = candidate.element().id() == null ? String.valueOf(candidate.index()) : candidate.element().id();
-            String[] targets = {candidate.target(), candidate.alternative()};
-            String[] keys = {candidate.key(), candidate.input().table()};
-            boolean allBlocked = true;
-            for (int option = 0; option < targets.length; option++) {
-                String target = targets[option];
-                if (target == null || target.isBlank()) continue;
-                String previousOwner = claimed.getOrDefault(candidate.element().source(), Map.of()).get(target);
-                if (previousOwner == null) { allBlocked = false; break; }
-                if (!owner.equals(previousOwner)) continue;
-                var previous = candidate.streams().get(target);
-                if (previous != null && candidate.input().sameStream(previous)
-                        || (union ? selected.contains(candidate.input())
-                                : explicitSharedTable(candidate.element(), target, candidate.first().get(target), keys[option]))) {
-                    allBlocked = false;
-                    break;
-                }
-            }
-            if (allBlocked) claim(candidate.target(), candidate.input().table(), candidate.element(), candidate.index(), claimed);
+        // Evaluate alternatives after all definite claims, independent of declaration order.
+        for (var choices : uncertain) {
+            if (choices.stream().noneMatch(choice -> choice.available(claimed, union, selected)))
+                checkClaim(choices.getFirst(), claimed, union, selected);
         }
     }
 
-    private record UncertainClaim(PublishedTable input, SyncElement element, int index, String key, String target,
-            String alternative, Map<String, String> first, Map<String, PublishedTable> streams) {}
+    private record Destination(String connection, String table) {}
+
+    private record Claim(PublishedTable input, SyncElement sync, int index, String key,
+            Destination destination, boolean explicit) {
+        Claim(PublishedTable input, SyncElement sync, int index, String key, boolean generated) {
+            this(input, sync, index, key,
+                    new Destination(sync.source(), TableRename.apply(key, sync.rename(), generated)),
+                    TableRename.usesMapping(key, sync.rename(), generated));
+        }
+
+        String owner() { return sync.id() == null ? String.valueOf(index) : sync.id(); }
+
+        boolean available(Map<Destination, Claim> claimed, boolean union, Set<PublishedTable> selected) {
+            if (destination.table() == null || destination.table().isBlank()) return false;
+            var previous = claimed.get(destination);
+            if (previous == null) return true;
+            if (previous.index() != index) return false;
+            if (input.sameStream(previous.input())) return true;
+            if (union) return selected.contains(input);
+            return explicitSharedTable(sync, previous.explicit(), explicit)
+                    || !TableRename.active(sync.rename()) && previous.key().equals(key);
+        }
+    }
 
     private static boolean possiblePhysicalReservation(String name, PipelineResource pipeline, Map<String, Resource> byId) {
         var candidates = new LinkedHashMap<String, Set<String>>();
@@ -426,21 +423,15 @@ public final class RenameRules {
         }
     }
 
-    /** Records one element's target name for one source table, refusing a blank name or a second claim. */
-    private static void claim(String target, String table, SyncElement element, int index,
-            Map<String, Map<String, String>> claimed) {
-        String path = "serve.sync[" + index + "]" + (element.rename() == null ? "" : ".rename");
-        if (target == null || target.isBlank()) {
-            throw illegalValue(path, table);
-        }
-        String owner = element.id() != null ? element.id() : String.valueOf(index);
-        String previous = claimed.computeIfAbsent(element.source(), k -> new LinkedHashMap<>())
-                .putIfAbsent(target, owner);
-        if (previous != null) {
-            throw new DslException(DslError.COMPOSITION, path, 0, 0, null, Map.of("detail",
-                    "sync '" + owner + "' writes target table '" + target + "' to '" + element.source()
-                            + "', which sync '" + previous + "' already writes"));
-        }
+    private static void checkClaim(Claim claim, Map<Destination, Claim> claimed,
+            boolean union, Set<PublishedTable> selected) {
+        if (claim.available(claimed, union, selected)) return;
+        String path = "serve.sync[" + claim.index() + "]" + (claim.sync().rename() == null ? "" : ".rename");
+        String target = claim.destination().table();
+        if (target == null || target.isBlank()) throw illegalValue(path, claim.input().table());
+        throw new DslException(DslError.COMPOSITION, path, 0, 0, null, Map.of("detail",
+                "sync '" + claim.owner() + "' writes target table '" + target + "' to '" + claim.sync().source()
+                        + "', which sync '" + claimed.get(claim.destination()).owner() + "' already writes"));
     }
 
     private static DslException illegalValue(String path, String value) {

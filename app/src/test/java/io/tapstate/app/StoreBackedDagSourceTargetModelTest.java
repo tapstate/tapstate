@@ -122,6 +122,45 @@ class StoreBackedDagSourceTargetModelTest {
                 .extracting(TargetField::name).containsExactly("id");
     }
 
+    @Test
+    void capturedRegexSelectionReclaimsTheRetainedWritersNonDefaultKey() {
+        for (String selection : List.of("orders", "/orders/", "/customers/", "/.*/")) {
+            var store = new InMemoryStorePort();
+            var source = new SourceResource("orders_src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.regex(selection.equals("/customers/") ? ".*" : "ord.*")), null, null);
+            store.artifacts().save(source);
+            store.artifacts().save(new SourceResource("orders_dest", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+            var fields = List.of(new SourceField("id", "INT", TapstateType.INT64), new SourceField("order_no", "INT", TapstateType.INT64));
+            store.schemas().save(new DiscoveredSourceModel(source.id(), "mysql", 1L, new SourceModel(List.of("orders", "customers").stream()
+                    .map(name -> new SourceTable(name, fields, List.of("id"), List.of())).toList())));
+            String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+            store.meta().create(chain, null);
+            store.meta().openEpoch(chain);
+            var input = new PipelineDraft.Node("source", "source", "orders_src", selection,
+                    Map.of("tables", List.of(selection)), Map.of("sourceSrs", true));
+            var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "live_orders",
+                    Map.of("writeMode", "upsert", "rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("order_no"))),
+                    Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_orders"))));
+            var graph = new PipelineDraft.Graph(List.of(input, target), List.of(new PipelineDraft.Edge("out", "source", "warehouse")), new PipelineDraft.Viewport(0, 0, 1));
+            var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                    java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+            for (var pipeline : previewAndPublish(store, draft)) {
+                var sync = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst();
+                if (selection.equals("/customers/")) assertThat(sync.matchFieldsByTable()).isNullOrEmpty();
+                else assertThat(sync.matchFieldsByTable()).isEqualTo(Map.of("live_orders", List.of("order_no")));
+            }
+            if (!selection.equals("/customers/")) {
+                var bound = new LinkedHashMap<String, TargetTable>();
+                var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+                dag.validateStart("flow");
+                dag.dagFor("flow");
+                assertThat(bound).containsOnlyKeys("orders");
+                assertThat(bound.get("orders").name()).isEqualTo("live_orders");
+                assertThat(bound.get("orders").matchFields()).containsExactly("order_no");
+            }
+        }
+    }
+
     private static List<PipelineResource> previewAndPublish(InMemoryStorePort store, PipelineDraft draft) {
         var drafts = org.mockito.Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class);
         org.mockito.Mockito.when(drafts.get(draft.pipelineId())).thenReturn(java.util.Optional.of(draft));
@@ -2652,6 +2691,39 @@ class StoreBackedDagSourceTargetModelTest {
         var colliding = List.of("orders", "live_orders");
         assertRefusedBeforeBinding(discoveredCopy(colliding, first, second, third), DslError.COMPOSITION);
         assertRefusedBeforeBinding(discoveredCopy(colliding, third, first, second), DslError.COMPOSITION);
+    }
+
+    @Test
+    void ignoredPhysicalOverridesCannotAuthorizeASharedJoinWriter() {
+        for (String inputs : List.of("shaped, right.items", "right.items, shaped")) {
+            var store = new InMemoryStorePort();
+            for (String id : List.of("right", "left")) {
+                var names = id.equals("right") ? List.of("orders", "items") : List.of("orders");
+                store.artifacts().save(new SourceResource(id, null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                        names.stream().map(TableRef::literal).map(TableRef.class::cast).toList(), null, null));
+                var tables = names.stream().map(name -> new SourceTable(name,
+                        List.of(new SourceField("id", "INT")), List.of("id"), List.of())).toList();
+                store.schemas().save(new DiscoveredSourceModel(id, "mysql", 0L, new SourceModel(tables)));
+            }
+            store.artifacts().save(new SourceResource("dst", null, "mongodb", Map.of("host", "d"), null, null, null, null));
+            store.artifacts().save(new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [right, left]
+                    transforms:
+                      - {id: shaped, type: join, from: {o: right.orders, c: left.orders}, engine: builtin,
+                         sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                    serve:
+                      from: [%s]
+                      sync:
+                        - id: sink
+                          source: dst
+                          rename: {prefix: live_, literalTables: [right.orders], map: {right.orders: live_right.orders, items: live_right.orders}}
+                    """.formatted(inputs)));
+            OpenRingGenerations.forSources(store, "right", "left");
+            assertRefusedBeforeBinding(store, DslError.COMPOSITION, "live_right.orders");
+        }
     }
 
     private static SyncElement stripOld() {

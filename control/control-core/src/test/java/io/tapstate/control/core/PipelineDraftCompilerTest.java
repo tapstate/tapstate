@@ -33,6 +33,25 @@ class PipelineDraftCompilerTest {
     private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
 
     @Test
+    void retainedDynamicKeysNeedCapturedMatchingEvidence() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "/orders/", Map.of("tables", List.of("/orders/")), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of("rename", Map.of("prefix", "live_"),
+                        "matchFieldsByTable", Map.of("live_orders", List.of("order_no"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_orders"))))),
+                List.of(new PipelineDraft.Edge("out", "source", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        var candidate = compiler.compile(draft);
+        for (var names : List.of(java.util.Optional.<java.util.Set<String>>empty(), java.util.Optional.of(java.util.Set.of("customers")),
+                java.util.Optional.of(java.util.Set.of("orders")))) {
+            var selected = PipelineDraftCompiler.resolveRetainedKeys(draft, candidate, null, ignored -> null, ignored -> names);
+            var keys = ((ServeBlock.Inline) selected.serve()).sync().getFirst().matchFieldsByTable();
+            if (names.isPresent() && names.get().contains("orders")) assertThat(keys).isEqualTo(Map.of("live_orders", List.of("order_no")));
+            else assertThat(keys).isNullOrEmpty();
+        }
+    }
+
+    @Test
     void explicitNestRootsIgnoreUnrelatedCanvasIdsInBothNodeOrders() {
         for (boolean reverse : List.of(false, true)) {
             var nodes = new java.util.ArrayList<>(List.of(

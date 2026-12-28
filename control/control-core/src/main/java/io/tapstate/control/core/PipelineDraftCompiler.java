@@ -1958,6 +1958,9 @@ public final class PipelineDraftCompiler {
         var sync = serve.sync().getFirst();
         var reservations = physicalReservations(graph, steps, sync.rename());
         boolean resolved = reservations != PhysicalReservations.NONE;
+        var captured = capturedGraphSelections(graph, discovered);
+        resolved |= captured != graph;
+        graph = captured;
         if (!resolved && steps.values().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return candidate;
         var outputs = graphOutputTables(target, graph, steps);
         for (var alternate : List.copyOf(outputs)) {
@@ -1989,6 +1992,25 @@ public final class PipelineDraftCompiler {
         var narrowed = new ServeBlock.Inline(serve.id(), serve.from(), List.of(selected), serve.query(), serve.push());
         return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(), candidate.transforms(),
                 candidate.view(), narrowed, candidate.settings(), candidate.experimental());
+    }
+
+    private static GraphInputs capturedGraphSelections(GraphInputs graph,
+            java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
+        var nodes = new LinkedHashMap<>(graph.nodes());
+        boolean resolved = false;
+        for (var entry : graph.bindings().entrySet()) {
+            var node = nodes.get(entry.getKey());
+            var selections = optionalSourceSelections(node);
+            if (selections.stream().noneMatch(SourceTableSelection::regex)) continue;
+            var names = discovered.apply(entry.getValue().id());
+            if (names.isEmpty()) continue;
+            var tables = names.get().stream().filter(name -> sourceSelects(selections, name)).sorted().toList();
+            var config = new LinkedHashMap<>(node.config());
+            config.put(FIELD_TABLES, tables);
+            nodes.put(entry.getKey(), new PipelineDraft.Node(node.id(), node.type(), node.sourceId(), null, config, node.metadata()));
+            resolved = true;
+        }
+        return resolved ? new GraphInputs(nodes, graph.inputs(), graph.bindings(), graph.aliasesBySource(), graph.stepNodes(), graph.bindingFailures()) : graph;
     }
 
     private static Set<String> graphPhysicalTables(GraphInputs graph, Map<String, Step.Inline> steps) {
@@ -2155,7 +2177,7 @@ public final class PipelineDraftCompiler {
         }
         PipelineDraft.Node node = nodes.get(nodeId);
         if (FIELD_SOURCE.equals(node.type())) {
-            for (SourceTableSelection selection : sourceTableSelections(node)) {
+            for (SourceTableSelection selection : optionalSourceSelections(node)) {
                 tables.add(new PublishedTable(bindings.get(nodeId).binding(), selection.renameKey()));
             }
             return;

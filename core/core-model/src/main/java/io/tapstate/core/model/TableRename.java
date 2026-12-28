@@ -84,15 +84,16 @@ public final class TableRename {
         return apply(sourceName, rename, false);
     }
 
+    public static boolean usesMapping(String key, RenameSpec rename, boolean generatedQualification) {
+        return rename != null && rename.map() != null && rename.map().containsKey(key)
+                && !(generatedQualification && rename.literalTables() != null && rename.literalTables().contains(key));
+    }
+
     public static String apply(String sourceName, RenameSpec rename, boolean generatedQualification) {
         if (rename == null) {
             return sourceName;
         }
-        Map<String, String> explicit = rename.map();
-        if (explicit != null && explicit.containsKey(sourceName)
-                && !(generatedQualification && rename.literalTables() != null && rename.literalTables().contains(sourceName))) {
-            return explicit.get(sourceName);
-        }
+        if (usesMapping(sourceName, rename, generatedQualification)) return rename.map().get(sourceName);
         RenameSpec.Replacement replace = rename.replace();
         String name = replace == null ? sourceName : sourceName.replace(replace.from(), replace.to());
         RenameCase caseMode = rename.caseMode();

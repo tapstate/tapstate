@@ -352,9 +352,9 @@ final class PipelineDagProjection {
             // forwards it to the terminal. It is never itself a physical table name.
             var source = sources.stream().filter(candidate -> candidate.binding().equals(name)).findFirst();
             var declared = declarations.get(name);
-            if (source.isPresent() && declared != null && !declared.isEmpty()) {
-                declared.forEach(table -> tables.add(new PublishedTable(name, table)));
-            } else tables.add(publishedTable(reference, sources, declarations));
+            if (source.isEmpty()) tables.add(publishedTable(reference, sources, declarations));
+            else if (declared == null || declared.isEmpty()) tables.add(new PublishedTable(name, name, NameKind.SELECTOR));
+            else declared.forEach(table -> tables.add(new PublishedTable(name, table)));
             return;
         }
         try {

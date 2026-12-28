@@ -55,6 +55,35 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PipelineViewServiceTest {
 
     @Test
+    void anUnexpandedBindingIsNeverRenamedAsAPhysicalTable() {
+        for (boolean filtered : List.of(false, true)) {
+            for (String declaration : List.of("", "tables: ['/old_.*/']")) {
+                var store = new ReadOnlyArtifactStore();
+                var parser = new io.tapstate.core.dsl.DslParser();
+                store.seed(parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\n" + declaration));
+                store.seed(parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: src
+                        %s
+                        serve:
+                          from: %s
+                          sync:
+                            - source: target
+                              rename: {prefix: live_, suffix: _v1, case: upper, replace: {from: old_, to: ''}}
+                        """.formatted(filtered ? "transforms: [{id: kept, type: filter, from: src, expr: 'after.id > 0'}]" : "",
+                                filtered ? "kept" : "src")));
+                var view = new PipelineViewService(new ArtifactQueryService(store), new PipelineRepresentation()).get("p");
+                var target = view.dag().nodes().stream().filter(node -> node.type().equals("target")).findFirst().orElseThrow();
+                assertThat(target.label()).isEqualTo("src");
+                assertThat(target.id()).isEqualTo("target:target:src");
+                assertThat(view.dag().edges()).anySatisfy(edge -> assertThat(edge.target()).isEqualTo(target.id()));
+            }
+        }
+    }
+
+    @Test
     void sourceDeclarationOrderKeepsTargetIdentityAndEdgesStableForWholeBindings() {
         for (boolean filtered : List.of(false, true)) {
             for (var names : List.of(List.of("old_orders", "old_items"), List.of("old_items", "old_orders"))) {

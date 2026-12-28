@@ -380,6 +380,42 @@ class RenameRulesTest {
         assertThat(discovered.get("l")).containsExactlyInAnyOrder("customers", "orders");
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"literal", "shared", "blocked", "viable"})
+    void onlyAppliedOverridesAllowLegacySharingAndAllJoinCandidatesMustBeChecked(String mode) {
+        var parser = new DslParser();
+        for (boolean reversed : List.of(false, true)) {
+            boolean dynamic = mode.equals("blocked") || mode.equals("viable");
+            var resources = new ArrayList<Resource>();
+            resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: right\nconnector: mysql\nmode: cdc\ntables: [orders, customers, items, backup]\n"));
+            resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: left\nconnector: mysql\nmode: cdc\ntables: ["
+                    + (dynamic ? "'/ord.*/'" : "orders") + "]\n"));
+            resources.add(parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"));
+            String inputs = dynamic ? "right.items, right.backup" : "right.items";
+            String rule = dynamic ? "replace: {from: right.orders, to: summary}, map: {items: orders, backup: "
+                    + (mode.equals("blocked") ? "summary" : "other") + "}"
+                    : "prefix: live_, map: {right.orders: live_right.orders, items: live_right.orders}"
+                            + (mode.equals("literal") ? ", literalTables: [right.orders]" : "");
+            resources.add(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [right, left]
+                    transforms:
+                      - {id: shaped, type: join, from: {o: right.orders, c: %s}, engine: builtin,
+                         sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                    %s
+                    serve: {from: [%s], sync: [{id: sink, source: dst, rename: {%s}}]}
+                    """.formatted(dynamic ? "right.customers" : "left.orders",
+                            dynamic ? "view: {id: separate, from: left, primary_key: id}" : "",
+                            reversed ? inputs + ", shaped" : "shaped, " + inputs, rule)));
+            if (mode.equals("shared") || mode.equals("viable"))
+                assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            else assertThatThrownBy(() -> Workspace.of(resources)).as(mode).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
     @Test
     void possibleRegexSiblingsDoNotBecomeConfirmedJoinQualifications() {
         for (String from : List.of("right.orders", "orders")) {

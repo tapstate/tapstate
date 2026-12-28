@@ -852,6 +852,97 @@ class DraftModelPlannerTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"missing,false", "orders,false", "order_history,false"})
+    void scopedJoinModelsDistinguishUnavailableSiblingDiscovery(String sibling, boolean restrictSource) {
+        var store = new InMemoryStorePort();
+        if (!sibling.equals("missing")) seed(store, "left", restrictSource ? new String[] {"order_history", "orders"} : new String[] {sibling});
+        store.artifacts().save(new SourceResource("left", null, "mysql", Map.of("host", "test"), SourceMode.CDC,
+                List.of(restrictSource ? TableRef.literal(sibling) : TableRef.regex("ord.*")), null, null));
+        seed(store, "right", "orders", "customers");
+        var expected = sibling.equals("orders") ? "summary" : "orders";
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("left-node", "source", "left", "/ord.*/", Map.of(), Map.of()),
+                new PipelineDraft.Node("right-node", "source", "right", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from", Map.of("o", "right.orders", "c", "right.customers"),
+                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", expected, Map.of(
+                        "rename", Map.of("replace", Map.of("from", "right.orders", "to", "summary")),
+                        "matchFieldsByTable", Map.of(expected, List.of("id"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", expected)))),
+                new PipelineDraft.Node("separate", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("l-v", "left-node", "separate"), new PipelineDraft.Edge("r-j", "right-node", "joined"),
+                        new PipelineDraft.Edge("j-t", "joined", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        for (long revision : List.of(1L, 2L)) {
+            var draft = new PipelineDraft("flow", 1, revision, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                    Instant.EPOCH, Instant.EPOCH, "author");
+            if (sibling.equals("missing")) {
+                assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
+                    assertThat(plan.diagnostic()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code());
+                    assertThat(plan.deriveJson()).isNull();
+                });
+                var branch = new io.tapstate.control.core.PipelineDraftCompiler().compileGraphModelBranch(draft, "target");
+                var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+                assertThatThrownBy(() -> new StoreBackedDagSource(store).forDraftModels(inputs)
+                        .draftModelOutputs("target", branch, inputs, null)).isInstanceOfSatisfying(TapstateException.class,
+                                failure -> {
+                                    assertThat(failure.code()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED);
+                                    assertThat(failure.args()).containsEntry("source", "left");
+                                });
+                continue;
+            }
+            var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(draft);
+            var sync = ((io.tapstate.core.model.ServeBlock.Inline) compiled.serve()).sync().getFirst();
+            assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
+                assertThat(plan.output().table()).isEqualTo(expected);
+                assertThat(plan.diagnostic()).isNull();
+                assertThat(plan.deriveJson().get()).contains("\"id\"");
+            });
+            assertThat(sync.matchFieldsByTable()).containsEntry(expected, List.of("id"));
+            assertThat(new StoreBackedDagSource(store).writeTargets(compiled)).filteredOn(target ->
+                    target.kind() == io.tapstate.control.core.PipelineWriteTargets.WriteTarget.Kind.SYNC)
+                    .extracting(io.tapstate.control.core.PipelineWriteTargets.WriteTarget::table).containsExactly(expected);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"missing", "src.orders", "other_table"})
+    void scopedDottedReservationsDistinguishUnavailableSiblingDiscovery(String sibling) {
+        var store = new InMemoryStorePort();
+        seed(store, "src", "orders");
+        if (!sibling.equals("missing")) seed(store, "other", sibling);
+        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "test"), SourceMode.CDC,
+                List.of(TableRef.regex("src[.]orders|other_table")), null, null));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "src", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("o", "source", "other", "/src[.]orders|other_table/", Map.of(), Map.of()),
+                new PipelineDraft.Node("v", "view", null, null, Map.of("primaryKey", "id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of(
+                        "rename", Map.of("prefix", "live_"), "tableMappings", List.of(
+                                Map.of("sourceTable", "src.orders", "targetTable", "archive"))), Map.of())),
+                List.of(new PipelineDraft.Edge("o-v", "o", "v"), new PipelineDraft.Edge("s-t", "s", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        for (long revision : List.of(1L, 2L)) {
+            var draft = new PipelineDraft("flow", 1, revision, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                    Instant.EPOCH, Instant.EPOCH, "author");
+            if (sibling.equals("missing")) {
+                assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
+                    assertThat(plan.diagnostic()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code());
+                    assertThat(plan.deriveJson()).isNull();
+                });
+                continue;
+            }
+            var expected = sibling.equals("src.orders") ? "live_orders" : "archive";
+            assertThat(new DraftModelPlanner(store).plan(draft, Set.of("target"))).singleElement().satisfies(plan -> {
+                assertThat(plan.diagnostic()).isNull();
+                assertThat(plan.output().table()).isEqualTo(expected);
+            });
+            var pipeline = new io.tapstate.control.core.PipelineDraftCompiler().compile(draft);
+            assertThat(new StoreBackedDagSource(store).writeTargets(pipeline)).anySatisfy(output ->
+                    assertThat(output.table()).isEqualTo(expected));
+        }
+    }
+
     private static void seed(InMemoryStorePort store, String source, String... tables) {
         store.artifacts().save(new SourceResource(source, null, "mysql", Map.of("host", "test"), SourceMode.CDC,
                 java.util.Arrays.stream(tables).<TableRef>map(TableRef::literal).toList(), null, null));

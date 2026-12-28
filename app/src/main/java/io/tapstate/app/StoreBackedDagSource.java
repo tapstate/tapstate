@@ -1000,9 +1000,12 @@ final class StoreBackedDagSource implements DagSource {
             DraftAssemblyRows<NodeModelDerivation.StreamOutput> assemblyRows) {}
 
     private static boolean exposedTable(DraftModelInputs inputs, io.tapstate.core.model.SourceRef ref, String table) {
-        return inputs.get(ref.id()).orElse(null) instanceof SourceResource source
-                && SourceTableSelection.selectsTableName(source, table)
-                && inputs.table(ref.binding(), ref.id(), table) != null;
+        if (!(inputs.get(ref.id()).orElse(null) instanceof SourceResource source)
+                || !SourceTableSelection.selectsTableName(source, table)) return false;
+        if (inputs.model(ref.binding(), source) == null)
+            throw new TapstateException(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED,
+                    Map.of("source", source.id()), null);
+        return inputs.table(ref.binding(), ref.id(), table) != null;
     }
 
     private static Set<String> discoveredQualifications(ModelBranch branch, DraftModelInputs inputs) {
