@@ -1781,18 +1781,34 @@ public final class PipelineDraftCompiler {
         }
         Object retained = target.metadata().get("retainedTableNames");
         Object literals = target.metadata().get("retainedLiteralTables");
-        Set<String> active = retained instanceof List<?> || literals instanceof List<?>
-                ? selectedOutputs(graphOutputTables(target, graph, steps), tableMappings.keySet(), retained) : Set.of();
+        Set<String> selectors = retained instanceof List<?> || literals instanceof List<?>
+                ? graphOutputTables(target, graph, steps) : Set.of();
+        Set<String> active = selectedOutputs(selectors, tableMappings.keySet(), retained);
         // An absent literal named binding.table must not turn into a legacy alias for table.
         if (!tableMappings.isEmpty() && literals instanceof List<?> hidden) {
             for (Object name : hidden) {
-                if (name instanceof String table && table.contains(".") && !active.contains(table)) {
-                    tableMappings.remove(table);
-                }
+                if (!(name instanceof String table) || !table.contains(".")) continue;
+                if (!active.contains(table)) tableMappings.remove(table);
+                else protectLiteral(target, graph, tableMappings, selectors, table);
             }
         }
         var rename = PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings);
         return new GraphTargetNames(rename, detachedTargets(retained, active, rename));
+    }
+
+    // A selector may discover only the unqualified sibling. Pin its generated name in the
+    // compiled map so legacy alias fallback cannot take the dotted literal's exception.
+    private static void protectLiteral(PipelineDraft.Node target, GraphInputs graph, Map<String, String> mappings,
+            Set<String> selectors, String literal) {
+        int dot = literal.indexOf('.');
+        String owner = literal.substring(0, dot);
+        String sibling = literal.substring(dot + 1);
+        if (sibling.isEmpty() || !mappings.containsKey(literal) || mappings.containsKey(sibling)
+                || graph.bindings().values().stream().noneMatch(ref -> owner.equals(ref.id()) || owner.equals(ref.binding()))
+                || !selectedOutputs(selectors, Set.of(sibling), null).contains(sibling)) return;
+        var rules = PipelineRepresentation.graphRename(target.config().get("rename"), Map.of());
+        String generated = TableRename.apply(sibling, rules);
+        if (!generated.equals(mappings.get(literal))) mappings.put(sibling, generated);
     }
 
     /** A retained physical name can still be selected by a pattern after its literal row is removed. */

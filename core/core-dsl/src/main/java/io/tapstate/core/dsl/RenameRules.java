@@ -8,6 +8,7 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRef;
@@ -33,11 +34,8 @@ import java.util.Set;
  *       elements may claim one target name on one connection.</li>
  * </ul>
  *
- * <p>Both are judged over the tables the pipeline's sources <em>declare</em>. A source whose selector is
- * dynamic — a regex, or an omitted {@code tables} meaning every table — has no name set to judge, so only
- * the map entries, which are literal wherever they appear, are checked for it. That is the deliberate limit
- * of a static gate: the runtime universe is not knowable here, and a rule that guessed at it would reject
- * workspaces that are fine.
+ * <p>Check direct literal selections or the tables the pipeline's sources declare. Unknown
+ * selections are checked at discovery. Literal map entries are checked even without a selection.
  */
 public final class RenameRules {
 
@@ -46,14 +44,17 @@ public final class RenameRules {
 
     static void validate(Collection<Resource> batch) {
         Map<String, SourceResource> sources = new LinkedHashMap<>();
+        Map<String, ServeResource> definitions = new LinkedHashMap<>();
         for (Resource r : batch) {
             if (r instanceof SourceResource s) {
                 sources.put(s.id(), s);
+            } else if (r instanceof ServeResource definition) {
+                definitions.put(definition.id(), definition);
             }
         }
         for (Resource r : batch) {
             if (r instanceof PipelineResource p) {
-                checkPipeline(p, sources);
+                checkPipeline(p, sources, definitions);
             }
         }
     }
@@ -63,9 +64,17 @@ public final class RenameRules {
         return selectedUnion(pipeline) != null;
     }
 
+    private static FromClause serveInputs(PipelineResource pipeline) {
+        return switch (pipeline.serve()) {
+            case null -> null;
+            case ServeBlock.Inline inline -> inline.from();
+            case ServeBlock.Use use -> use.from();
+        };
+    }
+
     private static Step selectedUnion(PipelineResource pipeline) {
-        if (!(pipeline.serve() instanceof ServeBlock.Inline serve)
-                || !(serve.from() instanceof FromClause.Flow flow) || flow.refs().size() != 1
+        FromClause from = serveInputs(pipeline);
+        if (!(from instanceof FromClause.Flow flow) || flow.refs().size() != 1
                 || !(flow.refs().getFirst() instanceof FromRef.Literal selected) || pipeline.transforms() == null) return null;
         var steps = new LinkedHashMap<String, Step>();
         pipeline.transforms().forEach(step -> steps.put(step.id(), step));
@@ -134,15 +143,18 @@ public final class RenameRules {
         return selected;
     }
 
-    private static void checkPipeline(PipelineResource pipeline, Map<String, SourceResource> sources) {
-        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
-            return;
-        }
-        Set<String> tables = declaredTables(pipeline, sources);
+    private static void checkPipeline(PipelineResource pipeline, Map<String, SourceResource> sources,
+            Map<String, ServeResource> definitions) {
+        List<SyncElement> sync = switch (pipeline.serve()) {
+            case null -> null;
+            case ServeBlock.Inline inline -> inline.sync();
+            case ServeBlock.Use use -> definitions.containsKey(use.use()) ? definitions.get(use.use()).sync() : null;
+        };
+        if (sync == null) return;
+        Set<String> tables = selectedTables(pipeline, declaredTables(pipeline, sources));
         var union = unionTables(pipeline, tables);
         // Target names already claimed on each target connection, and which sync element claimed them.
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
-        List<SyncElement> sync = serve.sync();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
@@ -153,6 +165,23 @@ public final class RenameRules {
                 claim(target, table, element, i, claimed);
             }
         }
+    }
+
+    private static Set<String> selectedTables(PipelineResource pipeline, Set<String> declared) {
+        if (!(serveInputs(pipeline) instanceof FromClause.Flow flow)
+                || pipeline.transforms() != null && !pipeline.transforms().isEmpty()) return declared;
+        Set<String> selected = new LinkedHashSet<>();
+        for (FromRef ref : flow.refs()) {
+            if (!(ref instanceof FromRef.Literal literal)) return declared;
+            String name = literal.ref();
+            int dot = name.indexOf('.');
+            if (dot > 0 && pipeline.sources().stream().anyMatch(s -> name.startsWith(s.binding() + "."))) {
+                selected.add(name.substring(dot + 1));
+            } else if (declared.contains(name)) {
+                selected.add(name);
+            } else return declared;
+        }
+        return selected;
     }
 
     /** A map entry is literal, so a blank target name in one is wrong whatever the source declares. */

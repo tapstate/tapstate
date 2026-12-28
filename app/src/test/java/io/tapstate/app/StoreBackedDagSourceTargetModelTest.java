@@ -1841,6 +1841,85 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void aPatternDoesNotTurnARetainedDottedLiteralIntoAnAlias() {
+        checkRetainedDottedLiteral(Map.of());
+        checkRetainedDottedLiteral(Map.of("special", List.of("id")));
+    }
+
+    private static void checkRetainedDottedLiteral(Map<String, List<String>> keys) {
+        String dotted = "orders_src.orders";
+        var source = new PipelineDraft.Node("source", "source", "orders_src", "/.*orders/",
+                Map.of("tables", List.of("/.*orders/")), Map.of("sourceSrs", true));
+        var config = new LinkedHashMap<String, Object>();
+        config.put("writeMode", "upsert");
+        config.put("rename", Map.of("prefix", "live_"));
+        config.put("tableMappings", List.of(Map.of("sourceTable", dotted, "targetTable", "special")));
+        if (!keys.isEmpty()) config.put("matchFieldsByTable", keys);
+        var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "/.*orders/", config,
+                Map.of("retainedLiteralTables", List.of(dotted)));
+        var graph = new PipelineDraft.Graph(List.of(source, target),
+                List.of(new PipelineDraft.Edge("out", "source", "warehouse")), new PipelineDraft.Viewport(0, 0, 1));
+        var instant = java.time.Instant.EPOCH;
+        var draft = new PipelineDraft("p", 1, 1, PipelineDraft.Mode.DAG, "p", "", graph, null,
+                null, null, null, instant, instant, "test");
+        var published = (PipelineResource) new DslParser().parse(
+                new CanonicalWriter().write(new PipelineDraftCompiler().compile(draft)));
+        var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        for (var names : List.of(List.of("orders"), List.of("orders", dotted))) {
+            var store = discoveredCopy(names, sync);
+            store.artifacts().save(published);
+            var bound = new LinkedHashMap<String, TargetTable>();
+            var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+            if (!keys.isEmpty() && !names.contains(dotted)) {
+                assertThatThrownBy(() -> dag.validateStart("p")).isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(ActuationError.SYNC_MATCH_TABLE_UNKNOWN));
+                assertThat(bound).isEmpty();
+                continue;
+            }
+            dag.validateStart("p");
+            dag.dagFor("p");
+            assertThat(bound.get("orders").name()).isEqualTo("live_orders");
+            if (names.contains(dotted)) assertThat(bound.get(dotted).name()).isEqualTo("special");
+            else assertThat(bound).containsOnlyKeys("orders");
+        }
+    }
+
+    @Test
+    void explicitSharedMappingCanCoverTheSameTableInTwoSources() {
+        for (boolean keyed : List.of(false, true)) {
+            for (var ids : List.of(List.of("left", "right"), List.of("right", "left"))) {
+                var store = new InMemoryStorePort();
+                for (String id : ids) {
+                    store.artifacts().save(new SourceResource(id, null, "mysql", Map.of("host", "h"),
+                            SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
+                    store.schemas().save(discovered(id, "mysql", new SourceTable("orders",
+                            List.of(new SourceField("id", "INT")), keyed ? List.of("id") : List.of(), List.of())));
+                }
+                store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "u"),
+                        null, null, null, null));
+                var sync = new SyncElement("sync_1", "dest", null,
+                        new RenameSpec(Map.of("orders", "combined"), null, null, null), null, null, null,
+                        keyed ? List.of("id") : null, null);
+                store.artifacts().save(new PipelineResource("p", null, ids.stream().<SourceRef>map(SourceRef::bare).toList(),
+                        null, null, new ServeBlock.Inline(null, FromClause.list(
+                                FromRef.literal(ids.getFirst() + ".orders"), FromRef.literal(ids.getLast() + ".orders")),
+                                List.of(sync), null, null), null, null));
+                OpenRingGenerations.forSources(store, "left", "right");
+                var bound = new LinkedHashMap<String, TargetTable>();
+                var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+                dag.validateStart("p");
+                dag.dagFor("p");
+                assertThat(bound).containsOnlyKeys("left.orders", "right.orders");
+                assertThat(bound.values()).allSatisfy(table -> {
+                    assertThat(table.name()).isEqualTo("combined");
+                    if (keyed) assertThat(table.writeKey()).containsExactly("id");
+                    else assertThat(table.writeKey()).isEmpty();
+                });
+            }
+        }
+    }
+
+    @Test
     void switchingToASelectorKeepsOnlyTheMatchedWriterOverride() {
         var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "live_orders",
                 Map.of("writeMode", "upsert", "rename", Map.of("replace", Map.of("from", "old_", "to", "live_")),

@@ -1366,6 +1366,31 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void invalidDottedLandingCannotSupplyFreshnessForItsHealthySibling() {
+        var store = mixedSourceStore("[orders, src.orders]");
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target, rename: {replace: {from: src.orders, to: ''}}}]
+                """);
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        lag(store, Map.of("src.orders", 77L));
+        var result = query.catalog();
+        assertThat(result.unresolved()).singleElement().satisfies(problem -> {
+            assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
+            assertThat(problem.params()).containsEntry("value", "src.orders");
+        });
+        assertThat(result.items()).singleElement().satisfies(row -> {
+            assertThat(row.location().collection()).isEqualTo("orders");
+            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+        });
+        lag(store, Map.of("orders", 5L, "src.orders", 90L),
+                Map.of("src.orders", new TableSnapshot(2, null, null, false)));
+        assertThat(query.list()).singleElement().satisfies(row ->
+                assertThat(row.status().eventAgeSeconds()).isEqualTo(6L));
+    }
+
+    @Test
     void dottedLiteralAndSiblingHaveIndependentCatalogHealthAndLag() {
         var store = mixedSourceStore("[orders, src.orders]");
         pipeline(store, """

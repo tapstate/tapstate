@@ -983,6 +983,7 @@ public final class DslParser {
         for (int i = 0; i < items.size(); i++) {
             YamlMap s = YamlMap.requireMapping(items.get(i), pathPrefix + "sync[" + i + "]");
             s.requireOnly(SYNC_KEYS);
+            if (s.has("rename")) s.requireUniqueKeys();
             s.requirePresent(REQUIRED_SYNC_KEYS);
             requireKnownOptions(s, NO_ENGINE_OPTIONS);
             String id = s.string("id");
@@ -1019,8 +1020,8 @@ public final class DslParser {
         if (rule == null) {
             return null;
         }
+        rule.requireKnownOperands(Set.of("from", "to"));
         rule.requireUniqueKeys();
-        rule.requireOnly(Set.of("from", "to"));
         String from = rule.requireStringScalar("from");
         if (from.isEmpty()) {
             throw rule.errorAt("from", DslError.ILLEGAL_VALUE,

@@ -35,6 +35,72 @@ import org.junit.jupiter.api.Test;
 class RenameRulesTest {
 
     @Test
+    void repeatedRenameIsLocatedBeforeAnEarlierRuleCanBeDiscarded() {
+        for (boolean inline : List.of(true, false)) {
+            String header = inline
+                    ? "version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\nserve:\n  from: src\n  "
+                    : "version: tapstate/v1\nkind: serve\nid: reusable\n";
+            for (String from : List.of("private-first", "''")) {
+                String document = header + "sync: [{source: dst, rename: {replace: {from: " + from
+                        + ", to: ''}}, rename: {prefix: live_}}]\n";
+                assertThatThrownBy(() -> new DslParser().parse(document))
+                        .isInstanceOfSatisfying(DslException.class, error -> {
+                            assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                            assertThat(error.path()).isEqualTo((inline ? "serve." : "") + "sync[0].rename");
+                            assertThat(error.line()).isEqualTo(inline ? 7 : 4);
+                            assertThat(error.column()).isEqualTo(document.lines().toList().getLast().lastIndexOf("rename:") + 1);
+                            assertThat(error.getMessage()).doesNotContain("private-");
+                        });
+            }
+        }
+    }
+
+    @Test
+    void unknownReplacementFieldsDoNotExposeSubmittedKeys() {
+        String document = replacementPipeline("from: old_, to: '', private-key: private-value");
+        assertThatThrownBy(() -> new DslParser().parse(document))
+                .isInstanceOfSatisfying(DslException.class, error -> {
+                    assertThat(error.code()).isEqualTo(DslError.UNKNOWN_FIELD);
+                    assertThat(error.path()).isEqualTo("serve.sync[0].rename.replace");
+                    assertThat(error.line()).isEqualTo(7);
+                    assertThat(error.column()).isEqualTo(document.lines().toList().getLast().indexOf("private-key") + 1);
+                    assertThat(error.args().toString()).doesNotContain("private-");
+                    assertThat(error.getMessage()).doesNotContain("private-");
+                });
+    }
+
+    @Test
+    void reusableServeRejectsKnownReplacementConflictsBeforeDiscovery() {
+        var strip = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
+        var sink = new SyncElement("a", "tgt", null, strip, null);
+        for (var tables : List.of(List.of("old_orders", "orders"), List.of("old_"), List.of("old_items"))) {
+            var resources = batch(tables, List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new io.tapstate.core.model.ServeResource("shared", null, List.of(sink), null, null, null));
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                    new ServeBlock.Use(null, "shared", new FromClause.Flow(tables.stream()
+                            .<FromRef>map(table -> FromRef.literal("src." + table)).toList())), null, null));
+            if (tables.contains("old_items")) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).isEqualTo(tables.size() == 1 ? DslError.ILLEGAL_VALUE : DslError.COMPOSITION);
+                assertThat(error.path()).isEqualTo("serve.sync[0].rename");
+            });
+        }
+    }
+
+    @Test
+    void aReusableServeOnlyChecksTheSelectedTables() {
+        var strip = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
+        var sink = new SyncElement("a", "tgt", null, strip, null);
+        var resources = batch(List.of("old_orders", "orders"), List.of(sink), List.of("tgt"));
+        resources.removeLast();
+        resources.add(new io.tapstate.core.model.ServeResource("shared", null, List.of(sink), null, null, null));
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                new ServeBlock.Use(null, "shared", FromClause.list(FromRef.literal("src.orders"))), null, null));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
     void literalReplacementRoundTripsAndRequiresExactlyTwoOperands() {
         var parser = new DslParser();
         var writer = new CanonicalWriter();

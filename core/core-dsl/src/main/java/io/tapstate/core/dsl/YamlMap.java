@@ -56,6 +56,15 @@ final class YamlMap {
         }
     }
 
+    /** Locate the submitted key while keeping its text out of the diagnostic and its path. */
+    void requireKnownOperands(Set<String> allowed) {
+        for (var entry : self.getValue()) {
+            if (!allowed.contains(requireScalar(entry.getKeyNode(), path))) {
+                throw error(DslError.UNKNOWN_FIELD, path, entry.getKeyNode(), Map.of("field", "replacement operand"));
+            }
+        }
+    }
+
     /** Rejects any key outside {@code allowed} with code {@link DslError#UNKNOWN_FIELD} (§11.5). */
     void requireOnly(Set<String> allowed) {
         for (String key : values.keySet()) {

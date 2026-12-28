@@ -399,7 +399,7 @@ final class TargetModelResolver {
     // Never extend that exception to a newly introduced replacement rule or a generated destination.
     private static boolean explicitSharedTable(SyncElement sync, String table, String first, String next) {
         var rule = sync.rename();
-        return rule != null && rule.replace() == null && rule.map() != null && !first.equals(next)
+        return rule != null && rule.replace() == null && rule.map() != null
                 && table.equals(rule.map().get(first)) && table.equals(rule.map().get(next));
     }
 

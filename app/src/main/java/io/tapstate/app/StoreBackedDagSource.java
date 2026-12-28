@@ -6561,6 +6561,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, Set<String>> outputStreams = new LinkedHashMap<>();
         Map<String, PipelineOutputNames.NestMeasurement> nestMeasurements = Map.of();
         Set<String> qualifiedTables = Set.of();
+        Set<String> physicalTables = new HashSet<>();
         try {
             if (pipeline.view() instanceof ViewBlock.Inline view) {
                 ViewTargetResolver.ViewTarget target = ViewTargetResolver.resolve(view, viewStoreId());
@@ -6583,6 +6584,8 @@ final class StoreBackedDagSource implements DagSource {
                 if (sync) outputs.addAll(syncOutputNames(pipeline, partial, resources != null, inputs, outputStreams));
                 if (resources != null) {
                     qualifiedTables = qualifiedTables(pipeline, partial);
+                    // Even an invalid landing reserves its physical input measurement.
+                    partial.vertices.values().forEach(vertex -> physicalTables.add(vertex.table()));
                     nestMeasurements = nestMeasurements(pipeline, partial, inputs, outputs, outputStreams);
                 }
             } catch (TapstateException unavailable) {
@@ -6590,7 +6593,7 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         return new PipelineOutputNames.Description(
-                new PipelineOutputNames.Result(outputs, unresolved), inputs, qualifiedTables, nestMeasurements);
+                new PipelineOutputNames.Result(outputs, unresolved), inputs, qualifiedTables, nestMeasurements, physicalTables);
     }
 
     private Map<String, PipelineOutputNames.NestMeasurement> nestMeasurements(PipelineResource pipeline, PartialOutputStreams partial,

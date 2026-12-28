@@ -218,6 +218,27 @@ class ControlApiTest {
     }
 
     @Test
+    void validationDoesNotEchoUnknownReplacementKeys() {
+        String content = """
+                version: tapstate/v1
+                kind: pipeline
+                id: mirror
+                source: src
+                serve:
+                  from: src
+                  sync: [{source: dst, rename: {replace: {from: old_, to: '', private-key: private-value}}}]
+                """;
+        String result = client().post().uri("/api/artifacts:validate")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("drafts", List.of(Map.of("content", content))))
+                .retrieve().body(String.class);
+        assertThat(result).contains("\"valid\":false", "TS0010002", "rename.replace", "\"message\":")
+                .doesNotContain("private-key", "private-value");
+        assertThat(context.getBean(ArtifactStore.class).list()).isEmpty();
+        assertThat(context.getBean(RecordingAuditStore.class).records).isEmpty();
+    }
+
+    @Test
     void artifactBatchCanExplicitlyResolveStoredReferencesWithoutRewritingThem() {
         ApplyResult sources = applyDrafts(SRC_ORA, TGT_MG);
         var drafts = List.of(Map.of("content", PIPELINE));
