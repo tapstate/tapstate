@@ -4321,6 +4321,22 @@ class ScopedPipelineCaptureCoordinatorTest {
         public ConnectionReport testConnection(CaptureConfig config) { throw new AssertionError(); }
         public DiscoveredSchema discoverSchema(CaptureConfig config) { throw new AssertionError(); }
     }
+    @Test void aCompletedSnapshotCannotReuseTheOpeningModelForALateCallback() {
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb")) {
+            f.remainingTables = List.of();
+            var table = new SourceTable("orders", List.of(new SourceField("sample", "INT32")), List.of(), List.of());
+            f.memory.schemas().save(new DiscoveredSourceModel("input", f.source.connector(), 1L, new SourceModel(List.of(table))));
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            run.startCapture("flow", f.snapshot(), f.models());
+            var request = f.preparation.get().request();
+            assertThatThrownBy(() -> f.snapshotCallback.get().prepare(request,
+                    new SourcePosition("late"), Map.of("orders", table)))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.SRS_FULL_PREPARATION_UNPROVEN));
+            verify(f.preparation.get(), never()).prepare(any(), any(), anyMap(), any());
+        }
+    }
+
     @ParameterizedTest @ValueSource(booleans={false,true})
     void snapshotCallbacksUseTheVerifiedSourcePolicyWithoutChangingTheFrozenModel(boolean sampled) {
         try(var f=new Fixture(List.of("input"),8,ReadMode.SNAPSHOT_AND_CDC,Duration.ofSeconds(10),sampled?"mongodb":"fixture")) {
@@ -4467,6 +4483,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         final ExecutionAuthorization authorization=mock(ExecutionAuthorization.class);
         final CaptureOwnership ownership=mock(CaptureOwnership.class);
         final ConnectorProvisioner connectors=mock(ConnectorProvisioner.class);
+        List<String> remainingTables = List.of("orders");
         final AtomicReference<io.tapstate.adapters.pdk.PdkCapturePort.SnapshotPreparer> snapshotCallback=new AtomicReference<>();
         final AtomicReference<SrsSnapshotPreparation> preparation=new AtomicReference<>();
         final ScopedPipelineCaptureCoordinator.BoundedLoads boundedLoads=mock(ScopedPipelineCaptureCoordinator.BoundedLoads.class);
@@ -4594,7 +4611,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 var preparation = mock(SrsSnapshotPreparation.class);
                 this.preparation.set(preparation);
                 when(preparation.request()).thenReturn(new SnapshotPreparation(1, new SourcePosition("seam")));
-                when(preparation.stillOwed()).thenReturn(List.of("orders"));
+                when(preparation.stillOwed()).thenReturn(remainingTables);
                 java.util.function.Function<SrsSnapshotPreparation, CapturePort> ports = call.getArgument(3);
                 ports.apply(preparation);
                 CaptureHandoff output = call.getArgument(4); output.loaded("orders");
