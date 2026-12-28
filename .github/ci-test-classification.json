@@ -1678,6 +1678,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ACapturedBatchIsInsertedIntoTheSrsLogWithoutUpsertsIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A Copy with SRS writes sequences the log does not hold yet as inserts and still delivers the source."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. clearingAPipelineConsumerKeepsTheSharedCheckpointForANewCdcOnlyConsumer, aCdcOnlyPipelineOnAHeldSourceCarriesOnFromTheCheckpointAndNotTheSeam"
