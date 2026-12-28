@@ -22,6 +22,22 @@ public final class TableRename {
     private TableRename() {
     }
 
+    /** A Join retains the fact's qualification when another binding reads the same physical name. */
+    public static boolean qualifiedFact(FromRef ref, FromClause from, java.util.Collection<String> bindings) {
+        if (!(ref instanceof FromRef.Literal fact) || !(from instanceof FromClause.Aliases inputs)) return false;
+        int dot = fact.ref().indexOf('.');
+        if (dot <= 0 || !bindings.contains(fact.ref().substring(0, dot))) return false;
+        String suffix = fact.ref().substring(dot);
+        for (FromRef other : inputs.aliases().values()) {
+            if (other instanceof FromRef.Literal literal && !literal.ref().equals(fact.ref())) {
+                int separator = literal.ref().indexOf('.');
+                if (separator > 0 && literal.ref().substring(separator).equals(suffix)
+                        && bindings.contains(literal.ref().substring(0, separator))) return true;
+            }
+        }
+        return false;
+    }
+
     public static boolean active(RenameSpec rule) {
         return rule != null && (rule.caseMode() != null || rule.replace() != null
                 || (rule.map() != null && !rule.map().isEmpty())

@@ -96,6 +96,9 @@ public final class ValidationDeclarations {
                     if (table instanceof TableRef.Spec spec) names.add(spec.name());
                 }
             }
+            for (Route route : routes) {
+                if (route.table() != null) names.add(route.table());
+            }
             physical = Set.copyOf(names);
             this.pending = List.copyOf(pending);
             requiredResourceIds = Set.copyOf(inspector.required);

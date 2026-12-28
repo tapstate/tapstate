@@ -728,13 +728,30 @@ final class TargetModelResolver {
         return key.equals(target.name()) ? rename(target, rename) : renamedTable(target, rename.map().get(key));
     }
 
+    /** Source identity lookup with separate physical-name evidence for resolved graphs. */
+    static final class SourceOwners extends java.util.AbstractMap<String, String> {
+        private final Map<String, String> owners;
+        private final Set<String> physical;
+
+        SourceOwners(Map<String, String> owners, Set<String> physical) {
+            this.owners = Collections.unmodifiableMap(owners);
+            this.physical = Set.copyOf(physical);
+        }
+
+        @Override public Set<Entry<String, String>> entrySet() { return owners.entrySet(); }
+        @Override public String get(Object key) { return owners.get(key); }
+        @Override public boolean containsKey(Object key) { return owners.containsKey(key); }
+    }
+
     /** Keep writer selection, collision checks and catalog identity on the same mapping entry. */
     static String mappingKey(String stream, String table, RenameSpec rename, Map<String, String> sourceIdByTable) {
         if (rename == null || rename.map() == null || rename.map().containsKey(table)) return table;
         // A literal sibling named binding.table owns that spelling. Qualified stream identities
         // used to distinguish two sources of the same table still select their own legacy aliases.
         String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(table));
-        return TableRename.mappingKey(table, sourceId, rename, stream.equals(table) ? sourceIdByTable.keySet() : Set.of());
+        Set<String> physical = sourceIdByTable instanceof SourceOwners resolved ? resolved.physical
+                : stream.equals(table) ? sourceIdByTable.keySet() : Set.of();
+        return TableRename.mappingKey(table, sourceId, rename, physical);
     }
 
     /** The discovered field a key column names; a key naming no discovered field is a broken source model. */

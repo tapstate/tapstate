@@ -2174,6 +2174,68 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void aLiteralTableCannotSilentlyReplaceAnotherBindingsQualifiedStream() {
+        var store = discoveredCopy(List.of("orders", "orders_src.orders"), stripOld());
+        store.artifacts().save(new SourceResource("right", null, "mysql", Map.of("host", "other"),
+                SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
+        store.schemas().save(discovered("right", "mysql", new SourceTable("orders",
+                List.of(new SourceField("id", "INT")), List.of("id"), List.of())));
+        OpenRingGenerations.forSources(store, "right");
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [orders_src, right]
+                serve:
+                  from: [orders_src.orders, orders_src.orders_src.orders, right.orders]
+                  sync:
+                    - id: sink
+                      source: orders_dest
+                      rename:
+                        map: {orders_src.orders: special, right.orders: right_orders}
+                        literalTables: [orders_src.orders]
+                        prefix: live_
+                """);
+        store.artifacts().save(pipeline);
+        assertRefusedBeforeBinding(store, DslError.COMPOSITION);
+        var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
+        assertThat(result.outputs()).isEmpty();
+        assertThat(result.unresolved()).anySatisfy(error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION.code()));
+    }
+
+    @Test
+    void assembledFactsRespectUnselectedDottedSiblings() {
+        var store = discoveredCopy(List.of("orders", "orders_src.orders", "customers"), stripOld());
+        store.artifacts().save(new SourceResource("orders_src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.literal("orders"), TableRef.literal("orders_src.orders"), TableRef.literal("customers")),
+                null, null));
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: orders_src
+                transforms:
+                  - id: shaped
+                    type: join
+                    from: {o: orders_src.orders, c: orders_src.customers}
+                    engine: builtin
+                    sql: SELECT o.id FROM o LEFT JOIN c ON o.id = c.id
+                serve:
+                  from: shaped
+                  sync: [{id: sink, source: orders_dest, rename: {map: {orders_src.orders: archive}, prefix: live_}}]
+                """);
+        store.artifacts().save(pipeline);
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        assertThat(dag.outputNames(pipeline)).singleElement().satisfies(output -> assertThat(output.table()).isEqualTo("live_orders"));
+        assertThat(new StoreBackedPipelineWriteTargets(store).of(pipeline)).singleElement()
+                .satisfies(output -> assertThat(output.table()).isEqualTo("live_orders"));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound.get("shaped").name()).isEqualTo("live_orders");
+    }
+
+    @Test
     void anUnselectedDeclaredDottedSiblingStillOwnsItsMapping() {
         var sink = new SyncElement("warehouse", "orders_dest", null,
                 new RenameSpec(Map.of("orders_src.orders", "archive"), null, null, null), null);

@@ -225,6 +225,13 @@ public final class RenameRules {
                 if (view != null) pending.add(view);
                 else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
                     selected.add(new Upstream(aggregateOwner(step, bindings, declared, steps, selectors), name));
+                } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
+                    for (var fact : publishedInputs(inline)) {
+                        if (fact instanceof FromRef.Literal literal && TableRename.qualifiedFact(fact, step.from(), bindings)) {
+                            String binding = literal.ref().substring(0, literal.ref().indexOf('.'));
+                            selected.add(new Upstream(binding, literal.ref()));
+                        } else pending.add(fact);
+                    }
                 } else if (step != null) pending.addAll(publishedInputs(step));
                 else selectLiteral(name, bindings, declared, selected, selectors);
             }

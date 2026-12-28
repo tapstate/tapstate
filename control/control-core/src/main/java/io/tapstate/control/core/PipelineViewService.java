@@ -7,6 +7,7 @@ import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.TableRef;
 import io.tapstate.spi.store.IoError;
 
 import java.util.ArrayList;
@@ -135,7 +136,9 @@ public final class PipelineViewService {
             java.util.function.Function<String, StoredResource> sources,
             java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputs) {
         PipelineResource pipeline = pipeline(stored.resource());
-        var view = representation.toView(pipeline, stored.contentHash(), sourceSummaries(pipeline, sources), status);
+        var physical = new LinkedHashSet<String>();
+        var summaries = sourceSummaries(pipeline, sources, physical);
+        var view = representation.toView(pipeline, stored.contentHash(), summaries, status, physical);
         return outputs == null ? view : view.withOutputTargets(outputs.apply(pipeline));
     }
 
@@ -206,11 +209,18 @@ public final class PipelineViewService {
     }
 
     private List<PipelineSourceSummary> sourceSummaries(PipelineResource pipeline,
-            java.util.function.Function<String, StoredResource> sources) {
+            java.util.function.Function<String, StoredResource> sources, Set<String> physical) {
         List<PipelineSourceSummary> summaries = new ArrayList<>(pipeline.sources().size());
         for (SourceRef sourceRef : pipeline.sources()) {
             String sourceId = sourceRef.id();
-            summaries.add(sourceSummary(sourceId, sources.apply(sourceId)));
+            var stored = sources.apply(sourceId);
+            summaries.add(sourceSummary(sourceId, stored));
+            if (stored != null && stored.resource() instanceof SourceResource source && source.tables() != null) {
+                for (var table : source.tables()) {
+                    if (table instanceof TableRef.Literal literal) physical.add(literal.name());
+                    if (table instanceof TableRef.Spec spec) physical.add(spec.name());
+                }
+            }
         }
         return List.copyOf(summaries);
     }

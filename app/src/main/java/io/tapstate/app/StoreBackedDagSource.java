@@ -2424,11 +2424,13 @@ final class StoreBackedDagSource implements DagSource {
             byTable.putIfAbsent(vertex.table(), vertex.sourceId());
             byTable.put(vertex.stream(), vertex.sourceId());
         }
-        // A declared dotted sibling reserves its spelling even when it is not a selected stream.
+        // Only physical names reserve a spelling. Generated stream IDs and assembly IDs
+        // still identify the owning source but must not consume its qualified aliases.
+        var physical = new HashSet<String>();
         var seen = new HashSet<String>();
         for (SourceVertex vertex : sourceVertices.values()) {
-            if (seen.add(vertex.sourceId()))
-                vertex.dottedNames().forEach(name -> byTable.putIfAbsent(name, vertex.sourceId()));
+            physical.add(vertex.table());
+            if (seen.add(vertex.sourceId())) physical.addAll(vertex.dottedNames());
         }
         Map<String, List<String>> sources = sourceKeysById(sourceVertices);
         Map<String, String> keys = new LinkedHashMap<>();
@@ -2445,7 +2447,7 @@ final class StoreBackedDagSource implements DagSource {
                 }
             }
         }
-        return byTable;
+        return new TargetModelResolver.SourceOwners(byTable, physical);
     }
 
     /** Keeps physical table names and stream identities attached to their explicit source selection. */
@@ -2519,6 +2521,16 @@ final class StoreBackedDagSource implements DagSource {
                 SourceVertex::table, java.util.stream.Collectors.counting()));
         vertices.replaceAll((key, vertex) -> counts.get(vertex.table()) > 1
                 ? vertex.qualified() : vertex);
+        // A physical dotted name and a qualified duplicate can otherwise collapse into one stream
+        // before any sink's rename rules run. No writer or catalog row can own that identity.
+        Set<String> streams = new HashSet<>();
+        for (SourceVertex vertex : vertices.values()) {
+            if (!streams.add(vertex.stream())) {
+                throw new TapstateException(io.tapstate.core.dsl.DslError.COMPOSITION,
+                        Map.of("path", "serve.sync.rename", "detail",
+                                "Selected tables share stream identity '" + vertex.stream() + "'"), null);
+            }
+        }
         return vertices;
     }
 
@@ -5733,12 +5745,11 @@ final class StoreBackedDagSource implements DagSource {
     private static String nestTableName(FromRef ref, Map<String, SourceVertex> sourceTables) {
         if (!(ref instanceof FromRef.Literal literal)) return String.valueOf(ref);
         String name = literal.ref();
-        if (sourceTables.containsKey(name)) return name;
         int separator = name.indexOf('.');
         if (separator > 0 && separator + 1 < name.length()) {
             String table = name.substring(separator + 1);
             var candidate = sourceTables.get(table);
-            if (candidate != null && name.substring(0, separator).equals(candidate.sourceId())) return table;
+            if (candidate != null && name.substring(0, separator).equals(candidate.sourceId())) return candidate.stream();
         }
         return name;
     }

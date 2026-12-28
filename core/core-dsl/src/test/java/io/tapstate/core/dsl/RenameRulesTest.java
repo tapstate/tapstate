@@ -234,6 +234,34 @@ class RenameRulesTest {
     }
 
     @Test
+    void qualifiedJoinReplacementUsesThePublishedFactName() {
+        for (String replacement : List.of("summary", "")) {
+            var resources = batch(List.of("orders"), List.of(), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new SourceResource("other", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.literal("orders")), null, null));
+            resources.add(new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [src, other]
+                    transforms:
+                      - id: shaped
+                        type: join
+                        from: {o: other.orders, c: src.orders}
+                        engine: builtin
+                        sql: SELECT o.id FROM o LEFT JOIN c ON o.id = c.id
+                    serve:
+                      from: shaped
+                      sync: [{id: sink, source: tgt, rename: {replace: {from: other.orders, to: '%s'}}}]
+                    """.formatted(replacement)));
+            if (replacement.isEmpty()) assertThatThrownBy(() -> Workspace.of(resources))
+                    .isInstanceOfSatisfying(DslException.class, e -> assertThat(e.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
     void knownNamesFromDifferentDynamicSourcesStillHaveDeterministicDestinations() {
         for (var name : List.of("old_orders", "old_")) {
             var sink = new SyncElement("sink", "tgt", null, new RenameSpec(null, null, null, null,

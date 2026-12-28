@@ -911,6 +911,11 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void qualifiedJoinReplacementReachesTheCatalogAndWriter() {
+        assertQualifiedJoin(", rename: {replace: {from: right.orders, to: summary}}", "summary");
+    }
+
+    @Test
     void qualifiedJoinKeepsItsExistingDefaultWriteAddress() {
         assertQualifiedJoin("", "right.orders");
     }

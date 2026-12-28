@@ -29,6 +29,20 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 
 class ValidationSelectedDeclarationsTest {
+    @Test void explicitRoutesReserveDottedPhysicalNamesBeforeDiscovery() {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                serve:
+                  from: [input.orders, input.input.orders]
+                  sync:
+                    - id: out
+                      source: target
+                      rename: {map: {input.orders: special}, prefix: live_}
+                """, false, List.of(TableRef.regex(".*"))), List.of(choice("orders"),
+                        new ValidationSelectedDeclarations.Choice("other", "out", "input", "input.orders")));
+        assertThat(selected.mappings()).extracting(item -> item.mapping().target().table())
+                .containsExactly("live_orders", "special");
+    }
+
     @Test void qualifiedExceptionsResolveTheSamePhysicalTableAsTheWriter() {
         for (boolean literal : List.of(false, true)) {
             var selected = ValidationSelectedDeclarations.preflight(inputs("""

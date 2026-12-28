@@ -55,6 +55,32 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PipelineViewServiceTest {
 
     @Test
+    void pipelineViewReservesUnselectedDottedPhysicalNames() {
+        var store = new ReadOnlyArtifactStore();
+        var parser = new io.tapstate.core.dsl.DslParser();
+        store.seed(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: src
+                connector: mysql
+                mode: cdc
+                tables: [orders, src.orders, archive]
+                """));
+        store.seed(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: src
+                serve:
+                  from: [orders, archive]
+                  sync: [{id: sink, source: target, rename: {map: {src.orders: archive}}}]
+                """));
+        var service = new PipelineViewService(new ArtifactQueryService(store), new PipelineRepresentation());
+        assertThat(service.get("p").dag().nodes()).filteredOn(node -> "target".equals(node.type()))
+                .singleElement().satisfies(node -> assertThat(node.tableRefs()).containsExactly("orders", "archive"));
+    }
+
+    @Test
     void viewCatalogReportsTheSyncRenamedCollection() {
         ReadOnlyArtifactStore store = new ReadOnlyArtifactStore();
         var parser = new io.tapstate.core.dsl.DslParser();

@@ -23,7 +23,8 @@ import java.util.Set;
 /** Projects normalized DSL wiring to a graph without assigning editor coordinates. */
 final class PipelineDagProjection {
 
-    PipelineDag project(PipelineResource pipeline, List<PipelineSourceSummary> sourceSummaries) {
+    PipelineDag project(PipelineResource pipeline, List<PipelineSourceSummary> sourceSummaries,
+            Set<String> declared) {
         Objects.requireNonNull(pipeline, "pipeline");
         Objects.requireNonNull(sourceSummaries, "sourceSummaries");
         List<Step> transforms = pipeline.transforms() == null ? List.of() : pipeline.transforms();
@@ -52,7 +53,7 @@ final class PipelineDagProjection {
                     sourceNodes, edges, usedEdgeIds, edgeCounts);
         }
         if (pipeline.serve() instanceof ServeBlock.Inline serve) {
-            addServeTerminals(serve, stepsById, upstreamNodes, sourceSummaries, sourceNodes, targetNodes,
+            addServeTerminals(serve, stepsById, upstreamNodes, sourceSummaries, declared, sourceNodes, targetNodes,
                     edges, usedEdgeIds, edgeCounts);
         }
 
@@ -179,6 +180,7 @@ final class PipelineDagProjection {
             Map<String, Step> stepsById,
             Map<String, String> upstreamNodes,
             List<PipelineSourceSummary> sourceSummaries,
+            Set<String> declared,
             Map<String, PipelineDagNode> sourceNodes,
             Map<String, PipelineDagNode> targetNodes,
             List<PipelineDagEdge> edges,
@@ -188,7 +190,7 @@ final class PipelineDagProjection {
             for (SyncElement sync : serve.sync()) {
                 var sourceTables = new LinkedHashSet<PublishedTable>();
                 collectTablesForClause(serve.from(), stepsById, new LinkedHashSet<>(), sourceTables, sourceSummaries);
-                var physical = new LinkedHashSet<String>();
+                var physical = new LinkedHashSet<>(declared);
                 sourceTables.forEach(table -> physical.add(table.name()));
                 List<String> targetTables = sourceTables.stream()
                         .map(table -> TableRename.destination(table.name(), table.binding(), sync.rename(), physical))
@@ -315,7 +317,12 @@ final class PipelineDagProjection {
                 }
                 case TransformBody.Join join -> {
                     FromRef fact = joinFactRef(inline.from(), join.sql());
-                    tables.add(fact == null ? new PublishedTable(null, name) : publishedTable(fact, sources));
+                    if (fact instanceof FromRef.Literal factName && TableRename.qualifiedFact(fact, inline.from(),
+                            sources.stream().map(PipelineSourceSummary::binding).toList())) {
+                        tables.add(new PublishedTable(publishedTable(fact, sources).binding(), factName.ref()));
+                    } else {
+                        tables.add(fact == null ? new PublishedTable(null, name) : publishedTable(fact, sources));
+                    }
                 }
                 default -> collectTablesForClause(inline.from(), stepsById, visiting, tables, sources);
             }
