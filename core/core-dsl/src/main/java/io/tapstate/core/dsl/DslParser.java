@@ -151,7 +151,7 @@ public final class DslParser {
     static final Set<String> BATCH_KEYS = Set.of("max_records", "max_wait");
     private static final String SOFT_DELETE_TOKEN = "soft_delete";
     private static final String FIELDS_TOKEN = "fields";
-    private static final Set<String> RENAME_KEYS = Set.of("map", "case", "prefix", "suffix", "replace");
+    private static final Set<String> RENAME_KEYS = Set.of("map", "case", "prefix", "suffix", "replace", "literalTables");
     private static final Set<String> QUERY_KEYS = Set.of("type", "backend");
     static final Set<String> PUSH_KEYS = Set.of("id", SOURCE_TOKEN, "topic", FORMAT_FIELD, OPTIONS_FIELD);
     private static final Set<String> SETTINGS_KEYS = Set.of(
@@ -1007,13 +1007,14 @@ public final class DslParser {
             return null;
         }
         r.requireOnly(RENAME_KEYS);
-        if (r.has("replace")) r.requireUniqueKeys();
+        if (r.has("replace") || r.has("literalTables")) r.requireUniqueKeys();
         return new RenameSpec(
                 stringMap(r, "map"),
                 enumByYaml(RenameCase.values(), RenameCase::yaml, r, "case"),
                 r.string("prefix"),
                 r.string("suffix"),
-                replacement(r.mapping("replace")));
+                replacement(r.mapping("replace")),
+                r.stringList("literalTables"));
     }
 
     private RenameSpec.Replacement replacement(YamlMap rule) {

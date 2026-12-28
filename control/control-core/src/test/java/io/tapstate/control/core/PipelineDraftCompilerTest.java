@@ -1405,6 +1405,17 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void qualifiedExceptionReclaimsItsRetainedPhysicalKey() {
+        var fields = Map.of("archive", List.of("id"));
+        var draft = renameDraft(Map.of("rename", Map.of(), "tableMappings", List.of(
+                Map.of("sourceTable", "mysql.old_orders", "targetTable", "archive")), "matchFieldsByTable", fields),
+                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "archive"))));
+        var stored = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+        var sync = ((ServeBlock.Inline) stored.serve()).sync().getFirst();
+        assertThat(sync.matchFieldsByTable()).isEqualTo(fields);
+    }
+
+    @Test
     void reselectingBothFormerOwnersDoesNotPublishAnUnusedPhysicalMatchKey() {
         var fields = Map.of("old_orders", List.of("id"));
         Map<String, Object> metadata = Map.of("retainedTableNames", List.of(

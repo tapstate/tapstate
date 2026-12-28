@@ -79,7 +79,9 @@ class SourceIdentityTests(unittest.TestCase):
                         Arguments.of(new RenameSpec(Map.of(), null, null, "_archive"), "ACC_COMPOSITE_archive"),
                         Arguments.of(new RenameSpec(null, RenameCase.PASCAL, null, null), "AccComposite"),
                         Arguments.of(new RenameSpec(null, RenameCase.LOWER, "Raw_", "_v1",
-                            new RenameSpec.Replacement("ACC_", "")), "Raw_composite_v1"));
+                            new RenameSpec.Replacement("ACC_", "")), "Raw_composite_v1"),
+                        Arguments.of(new RenameSpec(Map.of("src.orders", "chosen"), null, null, null, null,
+                            List.of("src.orders")), "orders"));
                 }
             '''
             preamble = 'import io.tapstate.core.model.RenameSpec; import io.tapstate.core.model.RenameCase;'
@@ -87,9 +89,9 @@ class SourceIdentityTests(unittest.TestCase):
             self.assertTrue(inv['complete'], inv['unresolved'])
             string = lambda value: ['null'] if value is None else ['java.lang.String', value]
             enum = lambda value: ['null'] if value is None else ['enum', 'io.tapstate.core.model.RenameCase', value]
-            record = lambda mapping, case, prefix, suffix, rule=None: ['record', 'io.tapstate.core.model.RenameSpec', [
+            record = lambda mapping, case, prefix, suffix, rule=None, literals=None: ['record', 'io.tapstate.core.model.RenameSpec', [
                 ['map', mapping], ['caseMode', enum(case)], ['prefix', string(prefix)], ['suffix', string(suffix)],
-                ['replace', rule if rule is not None else ['null']]]]
+                ['replace', rule if rule is not None else ['null']], ['literalTables', literals or ['null']]]]
             deletion = ['record', 'io.tapstate.core.model.RenameSpec$Replacement',
                         [['from', string('ACC_')], ['to', string('')]]]
             arguments = [
@@ -98,15 +100,18 @@ class SourceIdentityTests(unittest.TestCase):
                 [record(['map', [[string('ACC_COMPOSITE'), string('chosen')]]], 'UPPER', 'ignored_', '_ignored'), string('chosen')],
                 [record(['map', []], None, None, '_archive'), string('ACC_COMPOSITE_archive')],
                 [record(['null'], 'PASCAL', None, None), string('AccComposite')],
-                [record(['null'], 'LOWER', 'Raw_', '_v1', deletion), string('Raw_composite_v1')]]
+                [record(['null'], 'LOWER', 'Raw_', '_v1', deletion), string('Raw_composite_v1')],
+                [record(['map', [[string('src.orders'), string('chosen')]]], None, None, None,
+                        literals=['list', [string('src.orders')]]), string('orders')]]
             self.assertEqual(inv['methods'][0]['argument_digests'], list(map(evidence.argument_digest, arguments)))
-            self.assertEqual(len(set(inv['methods'][0]['argument_digests'])), 6)
+            self.assertEqual(len(set(inv['methods'][0]['argument_digests'])), 7)
             self.assertIn('core/src/main/java/io/tapstate/core/model/RenameSpec.java', inv['sources'])
 
             # A changed constructor or a foreign same-named record has no approved identity contract.
             definition = model / 'RenameSpec.java'
             original = definition.read_text()
             for before, after in [('new LinkedHashMap<>(map)', 'map'),
+                                  ('List.copyOf(literalTables)', 'literalTables'),
                                   ('prefix, suffix, null', 'suffix, prefix, null'),
                                   ('from.isEmpty()', 'from.isBlank()')]:
                 with self.subTest(before=before):

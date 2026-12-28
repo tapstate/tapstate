@@ -2,6 +2,7 @@ package io.tapstate.core.model;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -19,10 +20,16 @@ public record RenameSpec(
         @Doc("Suffix appended to each target table name.")
         String suffix,
         @Doc("Replace every literal, case-sensitive match in the source name before converting case.")
-        Replacement replace) {
+        Replacement replace,
+        @Doc(value = "Dotted map keys that denote physical table names only, never qualified aliases.", key = "literalTables")
+        List<String> literalTables) {
 
     public RenameSpec(Map<String, String> map, RenameCase caseMode, String prefix, String suffix) {
         this(map, caseMode, prefix, suffix, null);
+    }
+
+    public RenameSpec(Map<String, String> map, RenameCase caseMode, String prefix, String suffix, Replacement replace) {
+        this(map, caseMode, prefix, suffix, replace, null);
     }
 
     @Doc("One literal substitution in the source table name.")
@@ -40,5 +47,6 @@ public record RenameSpec(
 
     public RenameSpec {
         map = map == null ? null : Collections.unmodifiableMap(new LinkedHashMap<>(map));
+        literalTables = literalTables == null || literalTables.isEmpty() ? null : List.copyOf(literalTables);
     }
 }

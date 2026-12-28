@@ -682,6 +682,7 @@ public final class PipelineRepresentation {
         value.put("case", rename.caseMode() == null ? null : rename.caseMode().name());
         value.put(PREFIX_KEY, rename.prefix());
         value.put(SUFFIX_KEY, rename.suffix());
+        if (rename.literalTables() != null) value.put("literalTables", rename.literalTables());
         if (rename.replace() != null) {
             value.put(REPLACE_KEY, Map.of("from", rename.replace().from(), "to", rename.replace().to()));
         }
@@ -1018,7 +1019,8 @@ public final class PipelineRepresentation {
                 renameCase(value.get("case")),
                 textOrNull(value.get(PREFIX_KEY), "rename.prefix"),
                 textOrNull(value.get(SUFFIX_KEY), "rename.suffix"),
-                replacement(objectOrNull(value.get(REPLACE_KEY), "rename.replace")));
+                replacement(objectOrNull(value.get(REPLACE_KEY), "rename.replace")),
+                stringsOrNull(value.get("literalTables"), "rename.literalTables"));
     }
 
     // An invalid draft value must not be echoed in preview and publication errors.

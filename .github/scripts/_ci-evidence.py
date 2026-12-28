@@ -683,7 +683,14 @@ def rename_record(definition, declaration, values):
                + copy_map)
     actual = re.sub(r'\s+', '', without_annotations(definition.read_text()))
     old = actual == re.sub(r'\s+', '', legacy)
-    require(declaration['kind'] == 'record' and (old or actual == re.sub(r'\s+', '', current)),
+    marked = (current.replace('import java.util.Map;', 'import java.util.List;import java.util.Map;')
+              .replace(',Replacement replace) {', ',Replacement replace,List<String> literalTables) {')
+              .replace('public record Replacement',
+                       'public RenameSpec(Map<String,String> map,RenameCase caseMode,String prefix,String suffix,Replacement replace) {'
+                       'this(map,caseMode,prefix,suffix,replace,null);}public record Replacement')
+              [:-2] + 'literalTables = literalTables == null || literalTables.isEmpty() ? null : List.copyOf(literalTables);}}')
+    has_literals = actual == re.sub(r'\s+', '', marked)
+    require(declaration['kind'] == 'record' and (old or has_literals or actual == re.sub(r'\s+', '', current)),
             'RenameSpec source constructor contract changed')
     binary = declaration['name']
     replacement = 'io.tapstate.core.model.RenameSpec$Replacement'
@@ -696,9 +703,18 @@ def rename_record(definition, declaration, values):
         fields += ('replace',)
         if len(values) == 4:
             values = [*values, ['null']]
-        elif len(values) == 5:
+        elif len(values) >= 5:
             require(values[4] == ['null'] or values[4][:2] == ['record', replacement],
                     'invalid RenameSpec replacement argument')
+    if has_literals:
+        fields += ('literalTables',)
+        if len(values) == 5:
+            values = [*values, ['null']]
+        elif len(values) == 6 and values[5] != ['null']:
+            require(values[5][0] == 'list' and all(v[0] == 'java.lang.String' for v in values[5][1]),
+                    'invalid RenameSpec literal tables')
+            if not values[5][1]:
+                values = [*values[:5], ['null']]
     require(len(values) == len(fields), 'invalid RenameSpec source constructor arity')
     return ['record', binary, list(zip(fields, values))]
 

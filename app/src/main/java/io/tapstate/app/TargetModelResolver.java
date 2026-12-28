@@ -365,7 +365,17 @@ final class TargetModelResolver {
     static void checkDestinations(PipelineResource pipeline, List<SyncElement> sinks, Set<String> streams,
             Map<String, TargetTable> inputs, Map<String, String> owners,
             java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {
-        record Destination(String connection, String table) {}
+        conflictingDestinations(pipeline, sinks, streams, inputs, owners, resolved, error -> { throw error; });
+    }
+
+    record Destination(String connection, String table) {}
+
+    /** Catalog reads can omit just the conflicting landings. A writer rejects the entire request. */
+    static Set<Destination> conflictingDestinations(PipelineResource pipeline, List<SyncElement> sinks,
+            Set<String> streams, Map<String, TargetTable> inputs, Map<String, String> owners,
+            java.util.function.BiFunction<SyncElement, String, TargetTable> resolved,
+            java.util.function.Consumer<TapstateException> invalid) {
+        var conflicts = new LinkedHashSet<Destination>();
         record Claim(int index, String source, boolean renames) {}
         boolean union = RenameRules.servesUnion(pipeline);
         var claimed = new LinkedHashMap<Destination, Claim>();
@@ -374,6 +384,7 @@ final class TargetModelResolver {
             boolean renames = renamesTables(sink);
             for (String stream : streams) {
                 var model = resolved.apply(sink, stream);
+                if (model == null) continue; // An invalid single name was already diagnosed by the catalog.
                 var destination = new Destination(sink.source(), model.name());
                 var source = mappingKey(stream, inputs.get(stream).name(), sink.rename(), owners);
                 var previous = claimed.putIfAbsent(destination, new Claim(index, source, renames));
@@ -381,13 +392,15 @@ final class TargetModelResolver {
                 // Retain the first claim so a later rename cannot silently overlap either writer.
                 if (previous == null || (!previous.renames() && !renames)) continue;
                 if (previous.index() == index
-                        && (union || RenameRules.explicitSharedTable(pipeline, sink, model.name(), previous.source(), source))) continue;
-                throw new TapstateException(DslError.COMPOSITION,
+                        && (union || RenameRules.explicitSharedTable(sink, model.name(), previous.source(), source))) continue;
+                if (!conflicts.add(destination)) continue;
+                invalid.accept(new TapstateException(DslError.COMPOSITION,
                         Map.of("path", "serve.sync.rename",
                                 "detail", "Multiple streams would write target table '" + model.name()
-                                        + "' on '" + sink.source() + "' without a shared Union"), null);
+                                        + "' on '" + sink.source() + "' without a shared Union"), null));
             }
         }
+        return conflicts;
     }
 
     /**
@@ -724,10 +737,7 @@ final class TargetModelResolver {
         // A literal sibling named binding.table owns that spelling. Qualified stream identities
         // used to distinguish two sources of the same table still select their own legacy aliases.
         String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(table));
-        if (sourceId == null) return table;
-        String qualified = sourceId + "." + table;
-        if (stream.equals(table) && sourceIdByTable.containsKey(qualified)) return table;
-        return rename.map().get(qualified) == null ? table : qualified;
+        return TableRename.mappingKey(table, sourceId, rename, stream.equals(table) ? sourceIdByTable.keySet() : Set.of());
     }
 
     /** The discovered field a key column names; a key naming no discovered field is a broken source model. */

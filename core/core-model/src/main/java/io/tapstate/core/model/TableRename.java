@@ -22,6 +22,16 @@ public final class TableRename {
     private TableRename() {
     }
 
+    /** An authored physical name wins over a legacy binding-qualified alias. */
+    public static String mappingKey(String table, String binding, RenameSpec rename,
+            java.util.Set<String> physical) {
+        if (binding == null || rename == null || rename.map() == null || rename.map().containsKey(table)) return table;
+        String qualified = binding + "." + table;
+        if (!rename.map().containsKey(qualified) || physical.contains(qualified)
+                || rename.literalTables() != null && rename.literalTables().contains(qualified)) return table;
+        return qualified;
+    }
+
     /** The target name for {@code sourceName}, or {@code sourceName} itself when no rule reaches it. */
     public static String apply(String sourceName, RenameSpec rename) {
         if (rename == null) {

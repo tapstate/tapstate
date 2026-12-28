@@ -6708,9 +6708,27 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
         String kind = pipeline.transforms() == null || pipeline.transforms().isEmpty() ? "replica" : "view";
         List<PipelineOutputNames.Output> outputs = new ArrayList<>();
+        Map<SyncElement, Map<String, TargetTable>> resolved = new java.util.IdentityHashMap<>();
+        for (SyncElement sync : serve.sync()) resolved.put(sync, partial.catalogTargets(names, streams, sync, owners));
+        var conflicts = TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), streams, names, owners,
+                (sync, stream) -> resolved.get(sync).get(stream), partial::record);
         for (SyncElement sync : serve.sync()) {
+            // A legacy map can name a qualified join fact as an existing collection. Keep
+            // both historical lag contributors visible even when a new start is refused.
+            Set<String> joined = new HashSet<>();
+            var rule = sync.rename();
+            if (!conflicts.isEmpty() && rule != null && rule.map() != null && !TargetModelResolver.canCollapseNames(rule)
+                    && rule.prefix() == null && rule.suffix() == null) {
+                resolved.get(sync).forEach((stream, model) -> {
+                    if (stepOf(pipeline, stream) instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join
+                            && model.name().equals(names.get(stream).name()) && rule.map().containsValue(model.name()))
+                        joined.add(model.name());
+                });
+            }
             Map<String, String> identities = new LinkedHashMap<>();
-            for (var entry : partial.catalogTargets(names, streams, sync, owners).entrySet()) {
+            for (var entry : resolved.get(sync).entrySet()) {
+                if (!joined.contains(entry.getValue().name())
+                        && conflicts.contains(new TargetModelResolver.Destination(sync.source(), entry.getValue().name()))) continue;
                 String identity = identities.get(entry.getValue().name());
                 if (identity == null) {
                     identity = syncNodeId(sync) + ":" + outputIdentity(sync, entry.getKey(), names, owners, vertices);

@@ -205,6 +205,55 @@ class RenameRulesTest {
                 error -> assertThat(error.code()).isEqualTo(aggregate ? DslError.ILLEGAL_VALUE : DslError.COMPOSITION));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"direct", "inline", "reusable"})
+    void unqualifiedSelectionsAndScriptsRetainTheirInputNames(String mode) {
+        for (String find : List.of("old_", "other_")) {
+            var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement(find, ""));
+            var sinks = List.of(new SyncElement("sink", "tgt", null, rule, null));
+            var resources = batch(List.of(), sinks, List.of("tgt"));
+            resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.regex(".*")), null, null));
+            resources.removeLast();
+            var prefix = "direct".equals(mode) ? "" : "src.";
+            var from = FromClause.list(FromRef.literal(prefix + "old_orders"), FromRef.literal(prefix + "orders"));
+            var script = new io.tapstate.core.model.TransformBody.Js("return event;");
+            boolean direct = "direct".equals(mode);
+            if ("reusable".equals(mode))
+                resources.add(new io.tapstate.core.model.TransformResource("js_body", null, script, null));
+            Step step = "reusable".equals(mode) ? Step.use("js_step", "js_body", from)
+                    : Step.inline("js_step", from, script, null);
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")),
+                    direct ? null : List.of(step), null,
+                    new ServeBlock.Inline(null, direct ? from : FromClause.list(FromRef.literal("js_step")),
+                            sinks, null, null), null, null));
+            if ("old_".equals(find)) assertThatThrownBy(() -> Workspace.of(resources)).as(mode)
+                    .isInstanceOfSatisfying(DslException.class, e -> assertThat(e.code()).isEqualTo(DslError.COMPOSITION));
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
+    void aggregateOutputUsesTheBindingOfItsOnlyInput() {
+        var rule = new RenameSpec(Map.of("src.old_", "archive"), null, null, null, new RenameSpec.Replacement("old_", ""));
+        var sinks = List.of(new SyncElement("sink", "tgt", null, rule, null, io.tapstate.core.model.OnFullLoad.CLEAR));
+        var resources = batch(List.of("orders"), sinks, List.of("tgt"));
+        resources.removeLast();
+        var aggregate = (io.tapstate.core.model.TransformResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: transform
+                id: aggregate_body
+                type: aggregate
+                key: [id]
+                fields: {total: {count: true}}
+                """);
+        Step step = Step.inline("old_", FromClause.list(FromRef.literal("src.orders")), aggregate.body(), null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src")), List.of(step), null,
+                new ServeBlock.Inline(null, FromRef.literal("old_"), sinks, null, null), null, null);
+        resources.add(new DslParser().parse(new CanonicalWriter().write(pipeline)));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
     @Test
     void explicitLegacySharingSurvivesWorkspaceAndCanonicalPublication() {
         for (boolean keyed : List.of(false, true)) {

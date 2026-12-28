@@ -1851,6 +1851,66 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void aReturningQualifiedExceptionPublishesAndBindsItsMatchKey() {
+        var source = new PipelineDraft.Node("source", "source", "orders_src", "orders",
+                Map.of("tables", List.of("orders")), Map.of("sourceSrs", true));
+        var fields = Map.of("archive", List.of("order_no"));
+        var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "archive",
+                Map.of("writeMode", "upsert", "rename", Map.of(), "matchFieldsByTable", fields,
+                        "tableMappings", List.of(Map.of("sourceTable", "orders_src.orders", "targetTable", "archive"))),
+                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "archive"))));
+        var graph = new PipelineDraft.Graph(List.of(source, target),
+                List.of(new PipelineDraft.Edge("out", "source", "warehouse")), new PipelineDraft.Viewport(0, 0, 1));
+        var instant = java.time.Instant.EPOCH;
+        var draft = new PipelineDraft("p", 1, 1, PipelineDraft.Mode.DAG, "p", "", graph, null,
+                null, null, null, instant, instant, "test");
+        var published = (PipelineResource) new DslParser().parse(
+                new CanonicalWriter().write(new PipelineDraftCompiler().compile(draft)));
+        var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        assertThat(sync.matchFieldsByTable()).isEqualTo(fields);
+        var store = discoveredCopy(List.of("orders"), sync);
+        store.artifacts().save(published);
+        store.schemas().save(discovered("orders_src", "mysql", new SourceTable("orders",
+                List.of(new SourceField("id", "INT"), new SourceField("order_no", "INT")), List.of("id"), List.of())));
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound.get("orders").name()).isEqualTo("archive");
+        assertThat(bound.get("orders").matchFields()).containsExactly("order_no");
+    }
+
+    @Test
+    void authoredIdentityAndDottedMappingMayStillShareOneDestination() {
+        for (boolean keyed : List.of(true, false)) {
+            var rule = new RenameSpec(Map.of("orders", "orders", "orders_src.orders", "orders"), null, null, null);
+            var sink = new SyncElement("warehouse", "orders_dest", null, rule, null, null, null,
+                    keyed ? List.of("id") : null, null);
+            var store = discoveredCopy(List.of("orders", "orders_src.orders"), sink);
+            if (!keyed) {
+                var tables = List.of("orders", "orders_src.orders").stream().map(name ->
+                        new SourceTable(name, List.of(new SourceField("id", "INT")), List.of(), List.of())).toList();
+                store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 0L, new SourceModel(tables)));
+            }
+            var bound = new LinkedHashMap<String, TargetTable>();
+            var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+            dag.validateStart("p");
+            dag.dagFor("p");
+            assertThat(bound).containsOnlyKeys("orders", "orders_src.orders");
+            assertThat(bound.values()).allSatisfy(table -> {
+                assertThat(table.name()).isEqualTo("orders");
+                if (keyed) assertThat(table.matchFields()).containsExactly("id");
+                else assertThat(table.writeKey()).isEmpty();
+            });
+        }
+    }
+
+    @Test
+    void absentSiblingCannotIntroduceABlankMapEntry() {
+        checkRetainedDottedLiteral(Map.of(), false, "special", true);
+    }
+
+    @Test
     void generatedSiblingCannotAuthorizeExplicitSharing() {
         checkRetainedDottedLiteral(Map.of(), true);
         checkRetainedDottedLiteral(Map.of("live_orders", List.of("id")), true);
@@ -1863,12 +1923,17 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     private static void checkRetainedDottedLiteral(Map<String, List<String>> keys, boolean collide, String destination) {
+        checkRetainedDottedLiteral(keys, collide, destination, false);
+    }
+
+    private static void checkRetainedDottedLiteral(Map<String, List<String>> keys, boolean collide, String destination,
+            boolean delete) {
         String dotted = "orders_src.orders";
         var source = new PipelineDraft.Node("source", "source", "orders_src", "/.*orders/",
                 Map.of("tables", List.of("/.*orders/")), Map.of("sourceSrs", true));
         var config = new LinkedHashMap<String, Object>();
         config.put("writeMode", "upsert");
-        config.put("rename", Map.of("prefix", "live_"));
+        config.put("rename", delete ? Map.of("replace", Map.of("from", "orders", "to", "")) : Map.of("prefix", "live_"));
         var literal = Map.of("sourceTable", dotted, "targetTable", destination);
         config.put("tableMappings", collide ? List.of(literal,
                 Map.of("sourceTable", "other_orders", "targetTable", "live_orders")) : List.of(literal));
@@ -1883,6 +1948,21 @@ class StoreBackedDagSourceTargetModelTest {
         var published = (PipelineResource) new DslParser().parse(
                 new CanonicalWriter().write(new PipelineDraftCompiler().compile(draft)));
         var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        assertThat(sync.rename().literalTables()).containsExactly(dotted);
+        if (delete) {
+            assertThat(sync.rename().map()).containsExactlyEntriesOf(Map.of(dotted, "special"));
+            var store = discoveredCopy(List.of(dotted), sync);
+            store.artifacts().save(published);
+            var bound = new LinkedHashMap<String, TargetTable>();
+            var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+            dag.validateStart("p");
+            dag.dagFor("p");
+            assertThat(bound.get(dotted).name()).isEqualTo("special");
+            var both = discoveredCopy(List.of(dotted, "orders"), sync);
+            both.artifacts().save(published);
+            assertRefusedBeforeBinding(both, DslError.ILLEGAL_VALUE);
+            return;
+        }
         if (collide) {
             for (var names : List.of(List.of("orders", "other_orders"), List.of("other_orders", "orders", dotted))) {
                 var store = discoveredCopy(names, sync);

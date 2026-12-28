@@ -113,7 +113,8 @@ public final class RenameRules {
     private static List<FromRef> publishedInputs(Step step) {
         if (!(step instanceof Step.Inline inline)) return List.of();
         if (inline.from() instanceof FromClause.Flow inputs) {
-            if (inline.body() instanceof TransformBody.Union || inline.body() instanceof TransformBody.Filter
+            if (inline.body() instanceof TransformBody.Union || inline.body() instanceof TransformBody.Js
+                    || inline.body() instanceof TransformBody.Filter
                     || inline.body() instanceof TransformBody.MapProjection
                     || inline.body() instanceof TransformBody.Unwind && inputs.refs().size() == 1) return inputs.refs();
             return List.of();
@@ -135,24 +136,10 @@ public final class RenameRules {
 
     // Older published syncs can explicitly route several tables to a single keyed or keyless writer.
     // Never extend that exception to a newly introduced replacement rule or a generated destination.
-    public static boolean explicitSharedTable(PipelineResource pipeline, SyncElement sync, String table,
-            String first, String next) {
+    public static boolean explicitSharedTable(SyncElement sync, String table, String first, String next) {
         var rule = sync.rename();
         return rule != null && rule.replace() == null && rule.map() != null
-                && explicitDestination(pipeline, rule, first, table) && explicitDestination(pipeline, rule, next, table);
-    }
-
-    private static boolean explicitDestination(PipelineResource pipeline, RenameSpec rule, String source, String target) {
-        if (!target.equals(rule.map().get(source))) return false;
-        // A retained dotted literal can pin its sibling to its generated name to prevent alias
-        // fallback. That pin does not authorize a second writer, even after a YAML round trip.
-        var generated = new RenameSpec(null, rule.caseMode(), rule.prefix(), rule.suffix());
-        if (!target.equals(TableRename.apply(source, generated))) return true;
-        for (var ref : pipeline.sources()) {
-            if (rule.map().containsKey(ref.binding() + "." + source)
-                    || rule.map().containsKey(ref.id() + "." + source)) return false;
-        }
-        return true;
+                && table.equals(rule.map().get(first)) && table.equals(rule.map().get(next));
     }
 
     private static void checkPipeline(PipelineResource pipeline, Map<String, Resource> byId) {
@@ -178,22 +165,29 @@ public final class RenameRules {
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
             var first = new LinkedHashMap<String, String>();
             for (var input : tables) {
-                String key = mappingKey(input, element.rename(), physical);
+                String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
                 String target = TableRename.apply(key, element.rename());
                 String previous = first.putIfAbsent(target, key);
                 if (previous != null && (union ? selected.contains(input)
-                        : explicitSharedTable(pipeline, element, target, previous, key)
+                        : explicitSharedTable(element, target, previous, key)
                                 || element.rename() == null && previous.equals(key))) continue;
                 claim(target, input.table(), element, i, claimed);
             }
         }
     }
 
-    private static String mappingKey(Upstream input, RenameSpec rule, Set<String> physical) {
-        String table = input.table();
-        if (rule == null || rule.map() == null || rule.map().containsKey(table) || input.source() == null) return table;
-        String qualified = input.source() + "." + table;
-        return !physical.contains(qualified) && rule.map().containsKey(qualified) ? qualified : table;
+    private static String aggregateOwner(Step step, Set<String> bindings, Set<Upstream> declared, Map<String, Step> steps) {
+        Set<String> seen = new LinkedHashSet<>();
+        while (step != null && seen.add(step.id()) && step.from() instanceof FromClause.Flow flow
+                && flow.refs().size() == 1 && flow.refs().getFirst() instanceof FromRef.Literal ref) {
+            step = steps.get(ref.ref());
+            if (step == null) {
+                var inputs = new LinkedHashSet<Upstream>();
+                selectLiteral(ref.ref(), bindings, declared, inputs);
+                if (inputs.size() == 1) return inputs.getFirst().source();
+            }
+        }
+        return null;
     }
 
     /** Trace only published outputs. A binding and its physical name together identify the stream. */
@@ -214,7 +208,7 @@ public final class RenameRules {
                 var step = steps.get(name);
                 if (view != null) pending.add(view);
                 else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
-                    selected.add(new Upstream(null, name));
+                    selected.add(new Upstream(aggregateOwner(step, bindings, declared, steps), name));
                 } else if (step != null) pending.addAll(publishedInputs(step));
                 else selectLiteral(name, bindings, declared, selected);
             }
@@ -229,7 +223,9 @@ public final class RenameRules {
         } else if (bindings.contains(name)) {
             declared.stream().filter(input -> name.equals(input.source())).forEach(selected::add);
         } else {
-            declared.stream().filter(input -> name.equals(input.table())).forEach(selected::add);
+            var matches = declared.stream().filter(input -> name.equals(input.table())).toList();
+            if (matches.isEmpty() && bindings.size() == 1) selected.add(new Upstream(bindings.iterator().next(), name));
+            else selected.addAll(matches);
         }
     }
 

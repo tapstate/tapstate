@@ -605,6 +605,13 @@
         "replace": {
           "description": "Replace every literal, case-sensitive match in the source name before converting case.",
           "$ref": "#/$defs/RenameSpec.Replacement"
+        },
+        "literalTables": {
+          "description": "Dotted map keys that denote physical table names only, never qualified aliases.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false

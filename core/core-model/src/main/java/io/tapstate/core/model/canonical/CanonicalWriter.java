@@ -642,6 +642,7 @@ public final class CanonicalWriter {
         if (r.map() != null && !r.map().isEmpty()) {
             b.freeMap("map", new TreeMap<>(r.map()));
         }
+        b.scalarSeq("literalTables", r.literalTables());
         if (r.replace() != null) {
             B replacement = new B();
             replacement.scalar("from", r.replace().from());

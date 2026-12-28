@@ -1366,6 +1366,24 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void catalogIsolatesConflictingDiscoveredLandings() {
+        var store = mixedSourceStore("[old_orders, orders, customers]");
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}}}]
+                """);
+        lag(store, Map.of("old_orders", 2L, "orders", 6L, "customers", 4L));
+        var result = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+        assertThat(result.unresolved()).singleElement().satisfies(problem ->
+                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
+        assertThat(result.items()).singleElement().satisfies(row -> {
+            assertThat(row.location().collection()).isEqualTo("customers");
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(5L);
+        });
+    }
+
+    @Test
     void invalidDottedLandingCannotSupplyFreshnessForItsHealthySibling() {
         var store = mixedSourceStore("[orders, src.orders]");
         pipeline(store, """

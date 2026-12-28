@@ -1784,33 +1784,22 @@ public final class PipelineDraftCompiler {
         Set<String> selectors = retained instanceof List<?> || literals instanceof List<?>
                 ? graphOutputTables(target, graph, steps) : Set.of();
         Set<String> active = selectedOutputs(selectors, tableMappings.keySet(), retained);
-        // An absent literal named binding.table must not turn into a legacy alias for table.
-        if (!tableMappings.isEmpty() && literals instanceof List<?> hidden) {
+        // Keep provenance through publication. An absent sibling is not a map entry and can
+        // only trigger validation if it is actually selected or discovered.
+        List<String> physical = new ArrayList<>();
+        if (literals instanceof List<?> hidden) {
             for (Object name : hidden) {
-                if (!(name instanceof String table) || !table.contains(".")) continue;
+                if (!(name instanceof String table) || !table.contains(".") || !tableMappings.containsKey(table)) continue;
                 if (!active.contains(table)) tableMappings.remove(table);
-                else protectLiteral(target, graph, tableMappings, selectors, table);
+                else physical.add(table);
             }
         }
         var rename = PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings);
-        return new GraphTargetNames(rename, detachedTargets(retained, active, rename));
-    }
-
-    // A selector may discover only the unqualified sibling. Pin its generated name in the
-    // compiled map so legacy alias fallback cannot take the dotted literal's exception.
-    private static void protectLiteral(PipelineDraft.Node target, GraphInputs graph, Map<String, String> mappings,
-            Set<String> selectors, String literal) {
-        int dot = literal.indexOf('.');
-        String owner = literal.substring(0, dot);
-        String sibling = literal.substring(dot + 1);
-        if (sibling.isEmpty() || !mappings.containsKey(literal) || mappings.containsKey(sibling)
-                || graph.bindings().values().stream().noneMatch(ref -> owner.equals(ref.id()) || owner.equals(ref.binding()))
-                || !selectedOutputs(selectors, Set.of(sibling), null).contains(sibling)) return;
-        var rules = PipelineRepresentation.graphRename(target.config().get("rename"), Map.of());
-        String generated = TableRename.apply(sibling, rules);
-        // Even equal spellings must not turn a generated destination into a
-        // qualified exception when the dotted table is absent at discovery.
-        mappings.put(sibling, generated);
+        if (rename != null && !physical.isEmpty()) {
+            rename = new RenameSpec(rename.map(), rename.caseMode(), rename.prefix(), rename.suffix(), rename.replace(),
+                    physical.stream().distinct().sorted().toList());
+        }
+        return new GraphTargetNames(rename, detachedTargets(retained, active, rename, graph));
     }
 
     /** A retained physical name can still be selected by a pattern after its literal row is removed. */
@@ -1836,7 +1825,7 @@ public final class PipelineDraftCompiler {
     }
 
     /** Keep inactive overrides in the editable draft. Unmarked unknown fields still require validation. */
-    private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename) {
+    private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename, GraphInputs graph) {
         if (!(retained instanceof List<?> entries)) return Set.of();
         Set<String> detached = new HashSet<>();
         for (Object entry : entries) {
@@ -1848,7 +1837,17 @@ public final class PipelineDraftCompiler {
             if (source != null && output != null) detached.add(output);
         }
         for (String table : active) {
-            detached.remove(TableRename.apply(table, rename));
+            if (graph.bindings().size() == 1) {
+                String binding = graph.bindings().values().iterator().next().binding();
+                detached.remove(TableRename.apply(TableRename.mappingKey(table, binding, rename, active), rename));
+                continue;
+            }
+            graph.bindings().forEach((node, ref) -> {
+                var selectors = new LinkedHashSet<String>();
+                sourceTableSelections(graph.nodes().get(node)).forEach(input -> selectors.add(input.renameKey()));
+                if (selectedOutputs(selectors, Set.of(table), null).contains(table))
+                    detached.remove(TableRename.apply(TableRename.mappingKey(table, ref.binding(), rename, active), rename));
+            });
         }
         return Set.copyOf(detached);
     }
