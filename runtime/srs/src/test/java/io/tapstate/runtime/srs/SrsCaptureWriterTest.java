@@ -1056,6 +1056,66 @@ class SrsCaptureWriterTest {
         assertThat(f.published).isEmpty(); assertThat(f.saved).isEmpty(); writer.close();
     }
 
+    @Test void aCachedModelWithAnotherRingCannotAuthorizeCapture() {
+        var f = new Fixture();
+        f.copies = new SrsPublishedModels() {
+            @Override public void remember(SrsModel model) {}
+            @Override public Optional<SrsModel> find(SrsModelKey key) {
+                return Optional.of(new SrsModel(key, "other-ring", f.actual.get(key.table()), 0));
+            }
+            @Override public void close() {}
+        };
+        try (var writer = f.writer()) {
+            writer.prepare(f.actual);
+            assertThatThrownBy(() -> writer.prepare(f.actual))
+                    .satisfies(error -> code(error, IoError.SRS_MODEL_UNAVAILABLE));
+            assertThat(f.modelReads).isZero();
+        }
+    }
+
+    @Test void aMissReloadsOnlyTheEvictedTableAndStopFencesALateResult() throws Exception {
+        var f = new Fixture();
+        var local = new ConcurrentHashMap<SrsModelKey, SrsModel>();
+        f.copies = new SrsPublishedModels() {
+            @Override public void remember(SrsModel model) { local.put(model.key(), model); }
+            @Override public Optional<SrsModel> find(SrsModelKey key) { return Optional.ofNullable(local.get(key)); }
+            @Override public void close() { local.clear(); }
+        };
+        var loading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var worker = Executors.newSingleThreadExecutor(); var writer = f.writer()) {
+            writer.prepare(f.actual);
+            writer.prepare(f.actual);
+            assertThat(f.modelReads).isZero();
+            var key = local.keySet().iterator().next();
+            local.remove(key);
+            writer.prepare(f.actual);
+            writer.prepare(f.actual);
+            assertThat(f.modelReads).isOne();
+            local.remove(key);
+            f.beforeModelRead = () -> {
+                loading.countDown();
+                try {
+                    assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            };
+            var pending = worker.submit(() -> writer.prepare(f.actual));
+            try {
+                assertThat(loading.await(10, TimeUnit.SECONDS)).isTrue();
+                writer.close();
+            } finally {
+                release.countDown();
+            }
+            assertThatThrownBy(() -> pending.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                    .cause().satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+            assertThat(local).isEmpty();
+        }
+    }
+
+    private interface CachedModels extends SrsModelStore, SrsPublishedModels.Provider {}
+
     private static final class Fixture {
         final String chain = "chain-" + UUID.randomUUID(); final AtomicBoolean active = new AtomicBoolean(true);
         final Map<String, SourceTable> actual = Map.of("orders", table("orders"), "quiet", table("quiet"));
@@ -1107,7 +1167,11 @@ class SrsCaptureWriterTest {
                 @Override public ConnectionReport testConnection(CaptureConfig config) { throw new AssertionError(); }
             };
         }
-        final SrsModelStore models = new SrsModelStore() {
+        int modelReads;
+        Runnable beforeModelRead = () -> {};
+        SrsPublishedModels copies;
+        final SrsModelStore models = new CachedModels() {
+            @Override public SrsPublishedModels openPublishedModels() { return copies; }
             @Override public SrsModelStore guardedBy(Runnable guard) { return this; }
             @Override public SrsModel publishObservedInitial(SrsModelKey key, String ring, SourceTable observed,
                     WorkloadClaimFence fence, SourceModelComparison comparison) {
@@ -1120,7 +1184,11 @@ class SrsCaptureWriterTest {
                 return publish(new SrsModel(key, ring, actual, held == null ? log.largestSequence(ring) + 1 : held.ddlSequence()), fence);
             }
             @Override public SrsModel publish(SrsModel model, WorkloadClaimFence fence) { assertThat(fence).isEqualTo(FENCE); published.putIfAbsent(model.key(), model); return published.get(model.key()); }
-            @Override public Optional<SrsModel> load(SrsModelKey key) { return Optional.ofNullable(published.get(key)); }
+            @Override public Optional<SrsModel> load(SrsModelKey key) {
+                modelReads++;
+                beforeModelRead.run();
+                return Optional.ofNullable(published.get(key));
+            }
             @Override public Optional<Map<String, SrsModel>> publishedForNewSnapshot(String chain, Map<String, String> rings) { throw new AssertionError("no latest lookup"); }
             @Override public SrsModel requireEvent(SrsModelKey key, String ring, long seq, WorkloadClaimFence fence) { throw new AssertionError(); }
         };
