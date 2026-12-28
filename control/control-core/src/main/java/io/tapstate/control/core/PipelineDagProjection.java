@@ -315,7 +315,13 @@ final class PipelineDagProjection {
         }
         Step step = stepsById.get(name);
         if (!(step instanceof Step.Inline inline) || !visiting.add(name)) {
-            tables.add(publishedTable(reference, sources, declarations));
+            // A source binding addresses every selected table, including when a Filter
+            // forwards it to the terminal. It is never itself a physical table name.
+            var source = sources.stream().filter(candidate -> candidate.binding().equals(name)).findFirst();
+            var declared = declarations.get(name);
+            if (source.isPresent() && declared != null && !declared.isEmpty()) {
+                declared.forEach(table -> tables.add(new PublishedTable(name, table)));
+            } else tables.add(publishedTable(reference, sources, declarations));
             return;
         }
         try {

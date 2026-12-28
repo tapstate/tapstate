@@ -29,6 +29,47 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 
 class ValidationSelectedDeclarationsTest {
+    @Test void partiallyKnownBindingsStillQualifyJoinFactsForPreflightAndSavedMappings() {
+        for (String viewed : List.of("left.orders", "/left[.]orders/")) {
+            var original = inputs("serve: {from: input.orders, sync: [{id: out, source: target}]}", false);
+            var resources = new LinkedHashMap<String, String>();
+            resources.put("target", original.canonicalResources().get("target"));
+            resources.put("right", "version: tapstate/v1\nkind: source\nid: right\nconnector: fixture\ntables: [orders]\n");
+            resources.put("left", "version: tapstate/v1\nkind: source\nid: left\nconnector: fixture\ntables: [orders, customers]\n");
+            resources.put("flow", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [left, right]
+                    transforms: [{id: joined, from: {o: right.orders, c: left.customers}, type: join,
+                      engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}]
+                    view: {id: separate, from: '%s', primary_key: id}
+                    serve: {from: joined, sync: [{id: out, source: target, rename: {replace: {from: right.orders, to: summary}}}]}
+                    """.formatted(viewed));
+            var hashes = new TreeMap<String, String>();
+            resources.forEach((id, value) -> hashes.put(id, CanonicalHash.of(new DslParser().parse(value))));
+            var input = new ValidationTaskStore.DeclarationInputs(original.selection(), 5, hashes, resources,
+                    original.parentGeneration());
+            var selected = ValidationSelectedDeclarations.preflight(input,
+                    List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "right", "orders")));
+            var mapping = selected.operatorMappings().getFirst();
+            assertThat(mapping.target().table()).isEqualTo("summary");
+            var side = new io.tapstate.core.validation.ValidationOperatorBinding.Side(
+                    io.tapstate.core.validation.ValidationOperatorBinding.Strategy.NATIVE_COUNT, List.of(), "a".repeat(64), "b".repeat(64));
+            var operator = new io.tapstate.core.validation.ValidationOperatorBinding(side, side, List.of(), List.of(),
+                    List.of(new io.tapstate.core.validation.ValidationOperatorBinding.Rule("joined", "join", "1", "c".repeat(64))));
+            var saved = new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                    mapping.source(), mapping.target(), null, operator);
+            assertThat(ValidationDirectMappings.declare(selected.artifacts(), List.of(saved), ignored -> selected.mapping("mapping")))
+                    .singleElement().satisfies(declaration -> assertThat(declaration.mapping().target().table()).isEqualTo("summary"));
+            var wrong = new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                    mapping.source(), new ValidationTaskSpec.Table("out", "target", "target_db", null, "orders", null, null), null, operator);
+            assertThatThrownBy(() -> ValidationDirectMappings.declare(selected.artifacts(), List.of(wrong), ignored -> selected.mapping("mapping")))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("field", "direct.targetTableScope"));
+        }
+    }
+
     @Test void aSeparateViewStillQualifiesTheSelectedJoinFact() {
         var original = inputs("serve: {from: input.orders, sync: [{id: out, source: target}]}", false);
         var resources = new LinkedHashMap<String, String>();

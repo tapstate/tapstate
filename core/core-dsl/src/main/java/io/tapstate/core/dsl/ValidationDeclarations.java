@@ -118,6 +118,14 @@ public final class ValidationDeclarations {
             if (joins.isEmpty()) return Set.of();
             // A separate view can select a duplicate name without contributing a route to this output.
             var declared = new LinkedHashMap<String, Set<String>>();
+            for (var ref : inspector.pipeline.sources()) {
+                if (!(inspector.snapshot.get(ref.id()) instanceof SourceResource source) || source.tables() == null) continue;
+                for (TableRef table : source.tables()) {
+                    String name = table instanceof TableRef.Literal literal ? literal.name()
+                            : table instanceof TableRef.Spec spec ? spec.name() : null;
+                    if (name != null) declared.computeIfAbsent(ref.binding(), ignored -> new LinkedHashSet<>()).add(name);
+                }
+            }
             for (Route route : routes) {
                 if (route.table() != null)
                     declared.computeIfAbsent(route.binding(), ignored -> new LinkedHashSet<>()).add(route.table());

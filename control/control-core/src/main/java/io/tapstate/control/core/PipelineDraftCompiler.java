@@ -1573,13 +1573,19 @@ public final class PipelineDraftCompiler {
     }
 
     /** A selected node's logical output references and optional destination table mapping. */
-    public record ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer) {
+    public record ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer,
+            Set<String> qualifiedTables) {
         public ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename) {
             this(pipeline, outputs, rename, false);
         }
 
+        public ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer) {
+            this(pipeline, outputs, rename, producer, Set.of());
+        }
+
         public ModelBranch {
             outputs = List.copyOf(outputs);
+            qualifiedTables = Set.copyOf(qualifiedTables);
         }
     }
 
@@ -1615,7 +1621,24 @@ public final class PipelineDraftCompiler {
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),
                 List.copyOf(steps.values()), null, null, null, Map.of());
         return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename,
-                !FIELD_SOURCE.equals(selected.type()) && !NODE_TYPE_TARGET.equals(selected.type()));
+                !FIELD_SOURCE.equals(selected.type()) && !NODE_TYPE_TARGET.equals(selected.type()),
+                qualifiedModelTables(graph, steps));
+    }
+
+    private static Set<String> qualifiedModelTables(GraphInputs graph, Map<String, Step.Inline> steps) {
+        Set<String> tables = new LinkedHashSet<>();
+        for (var step : steps.values()) {
+            if (!(step.body() instanceof TransformBody.Join join)
+                    || !(step.from() instanceof FromClause.Aliases aliases)) continue;
+            var fact = aliases.aliases().get(graphJoinFactAlias(step.id(), join.sql()));
+            if (!(fact instanceof FromRef.Literal literal)) continue;
+            for (var entry : graph.bindings().entrySet()) {
+                var selected = sourceSelectionForRef(graph.nodes().get(entry.getKey()), entry.getValue(), fact);
+                if (selected != null && qualifiedGraphFact(literal, selected.renameKey(), graph.nodes(),
+                        graph.inputs(), graph.bindings(), steps)) tables.add(selected.renameKey());
+            }
+        }
+        return Set.copyOf(tables);
     }
 
     private static Map<String, SourceRef> modelBindings(GraphInputs graph, Set<String> walked,
@@ -1713,9 +1736,11 @@ public final class PipelineDraftCompiler {
         try {
             names = graphTargetNames(node, prepared, steps);
         } catch (TapstateException error) {
-            if (error.code() != ControlError.MALFORMED_REQUEST) throw error;
-            // Draft preview and publication wrap invalid input. Model reads use the typed failure directly.
-            throw new IllegalArgumentException("invalid target rename: " + error.args().get(FIELD_REASON), error);
+            if (error.code() != ControlError.MALFORMED_REQUEST
+                    || !(error.args().get(FIELD_REASON) instanceof String reason) || !reason.startsWith("rename"))
+                throw error;
+            // Keep rule validation compatible while structural input failures retain their typed identity.
+            throw new IllegalArgumentException("invalid target rename: " + reason, error);
         }
         String serveId = allocateServeId(graph, prepared.nodes().keySet(), node.id());
         return new ServeBlock.Inline(serveId,
@@ -2090,7 +2115,7 @@ public final class PipelineDraftCompiler {
         };
         FromRef ref = ((FromClause.Aliases) transform.from()).aliases().get(alias);
         boolean nestOutput = "nest".equals(node.type());
-        List<String> upstreamNodes = nestOutput ? List.copyOf(nodes.keySet()) : inputs.getOrDefault(nodeId, List.of());
+        List<String> upstreamNodes = List.copyOf(nodes.keySet());
         for (String candidateId : upstreamNodes) {
             PipelineDraft.Node candidate = nodes.get(candidateId);
             SourceRef binding = bindings.get(candidateId);
@@ -2112,8 +2137,8 @@ public final class PipelineDraftCompiler {
                 return;
             }
         }
-        throw new IllegalArgumentException("graph " + node.type()
-                + " output does not resolve to an upstream table: " + ref);
+        throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                Map.of(FIELD_REASON, "transforms.from does not resolve to a declared assembly input"), null);
     }
 
     private static void collectNestRootTables(String nodeId, Map<String, PipelineDraft.Node> nodes,

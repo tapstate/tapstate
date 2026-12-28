@@ -1424,6 +1424,30 @@ class PipelineDraftCompilerTest {
         assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(fields);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void explicitJoinInputsKeepRetainedKeysWithoutCanvasSourceEdges(boolean connected) {
+        var graphNodes = List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("dimension", "source", "crm", "customers", Map.of(), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from",
+                        Map.of("o", "mysql.orders", "c", "crm.customers"), "engine", "builtin",
+                        "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of(
+                        "rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("id"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders")))));
+        var edges = new java.util.ArrayList<>(List.of(new PipelineDraft.Edge("j-t", "joined", "target")));
+        if (connected) {
+            edges.add(new PipelineDraft.Edge("s-j", "source", "joined"));
+            edges.add(new PipelineDraft.Edge("d-j", "dimension", "joined"));
+        }
+        var draft = dagDraft(new PipelineDraft.Graph(graphNodes, edges, new PipelineDraft.Viewport(0, 0, 1)));
+        assertThat(compiler.compileGraphModelBranch(draft, "target").outputs()).containsExactly(FromRef.literal("joined"));
+        var pipeline = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+        assertThat(((ServeBlock.Inline) pipeline.serve()).sync().getFirst().matchFieldsByTable())
+                .containsExactlyEntriesOf(Map.of("live_orders", List.of("id")));
+    }
+
     @Test
     void aSeparateViewSelectsTheDuplicateNameWhenTheTargetAppearsFirst() {
         var fields = Map.of("summary", List.of("id"));
@@ -1541,10 +1565,14 @@ class PipelineDraftCompilerTest {
                         "engine", "builtin", "sql", "SELECT root.id FROM root LEFT JOIN child ON root.id = child.id");
         nodes.set(2, new PipelineDraft.Node("assembled", type, null, null, excluded, Map.of()));
         var invalid = dagDraft(new PipelineDraft.Graph(nodes, edges, new PipelineDraft.Viewport(0, 0, 1)));
-        assertThatThrownBy(() -> compiler.compileGraphModelBranch(invalid, "target"))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not resolve");
-        assertThatThrownBy(() -> compiler.compile(invalid))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not resolve");
+        for (Runnable operation : List.<Runnable>of(() -> compiler.compileGraphModelBranch(invalid, "target"),
+                () -> compiler.compile(invalid))) {
+            assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                assertThat(error.args()).containsEntry("reason", "transforms.from does not resolve to a declared assembly input");
+                assertThat(error.getMessage()).doesNotContain("unselected", "Literal");
+            });
+        }
     }
 
     @Test

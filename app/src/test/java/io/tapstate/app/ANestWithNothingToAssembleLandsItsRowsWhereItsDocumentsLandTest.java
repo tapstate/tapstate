@@ -97,6 +97,20 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
     }
 
     @Test
+    void renamedDirectAndForwardedRoutesShareOnePhysicalWriterOnlyWithCompatibleKeys() {
+        var from = FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP));
+        var prefix = new io.tapstate.core.model.RenameSpec(null, null, "live_", null);
+        var store = seedStore(List.of(rootOnly(STEP, "id")), from, List.of("id"), prefix);
+        io.tapstate.core.dsl.Workspace.of(store.artifacts().list());
+        AtomicReference<Map<String, TargetTable>> bound = new AtomicReference<>();
+        var planned = new StoreBackedDagSource(store, capturing(bound)).plannedDagFor(PIPELINE, null);
+        assertThat(planned.shape().sinkTargetsOf(SINK)).containsEntry(TABLE, new SinkTarget("live_customers", List.of("id")));
+        assertThat(bound.get()).containsOnlyKeys(TABLE);
+        assertThat(bound.get().get(TABLE).name()).isEqualTo("live_customers");
+        assertRefused(seedStore(List.of(rootOnly(STEP, "cust_no")), from, List.of("id"), prefix), STEP, TABLE);
+    }
+
+    @Test
     void aStreamReachingOneSinkTwoWaysThatLandTheSameWayIsPlanned() {
         DagSource.PlannedDag planned = new StoreBackedDagSource(
                 seedStore(List.of(rootOnly(STEP, "id")), FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP))),
@@ -255,6 +269,11 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
     }
 
     private static InMemoryStorePort seedStore(List<Step> steps, FromClause served, List<String> key) {
+        return seedStore(steps, served, key, null);
+    }
+
+    private static InMemoryStorePort seedStore(List<Step> steps, FromClause served, List<String> key,
+            io.tapstate.core.model.RenameSpec rename) {
         InMemoryArtifactStore artifacts = new InMemoryArtifactStore();
         artifacts.save(new SourceResource(SOURCE, null, "fake", Map.of("host", "h"), SourceMode.CDC,
                 List.of(TableRef.literal(TABLE)), null, null));
@@ -262,7 +281,7 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
         artifacts.save(new PipelineResource(PIPELINE, null, List.of(SourceRef.spec(SOURCE, true)), steps,
                 null,
                 new ServeBlock.Inline(null, served,
-                        List.of(new SyncElement("sync_1", DEST_ID, null, null, null)), null, null),
+                        List.of(new SyncElement("sync_1", DEST_ID, null, rename, null)), null, null),
                 new Settings(null, null, null, null, ReadMode.SNAPSHOT_AND_CDC, "earliest"), null));
 
         InMemoryStorePort store = new InMemoryStorePort(artifacts);

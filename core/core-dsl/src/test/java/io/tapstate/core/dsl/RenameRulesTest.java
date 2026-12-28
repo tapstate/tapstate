@@ -14,6 +14,7 @@ import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.RenameCase;
 import io.tapstate.core.model.RenameSpec;
+import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceMode;
@@ -278,6 +279,75 @@ class RenameRulesTest {
                             error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
             else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
         }
+    }
+
+    @Test
+    void forwardingNestsShareTheDirectStreamWhileAssemblingNestsKeepTheirOwnIdentity() {
+        for (boolean assembling : List.of(false, true)) {
+            for (boolean directFirst : List.of(false, true)) {
+                var resources = batch(List.of("customers", "items"), List.of(), List.of("tgt"));
+                resources.removeLast();
+                resources.add(new DslParser().parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: src
+                        transforms:
+                          - id: pass
+                            type: nest
+                            from: {c: src.customers, i: src.items}
+                            root: {from: c, key: [id], embed: %s}
+                        serve: {from: %s, sync: [{id: sink, source: tgt, rename: {prefix: live_}}]}
+                        """.formatted(assembling ? "[{from: i, on: {id: customer_id}, as: array, path: items, arrayKey: [id]}]" : "[]",
+                                directFirst ? "[src.customers, pass]" : "[pass, src.customers]")));
+                if (assembling) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+                else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            }
+        }
+    }
+
+    @Test
+    void aForwardingNestRetainsItsAggregateArrivingStreamIdentity() {
+        var resources = batch(List.of("customers"), List.of(), List.of("tgt"));
+        resources.removeLast();
+        resources.add(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: src
+                transforms:
+                  - {id: totals, type: aggregate, from: src.customers, key: [id], fields: {count: {count: true}}}
+                  - {id: pass, type: nest, from: {r: totals}, root: {from: r, key: [id], embed: []}}
+                serve: {from: [totals, pass], sync: [{id: sink, source: tgt, on_full_load: clear, rename: {prefix: live_}}]}
+                """));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void partialSelectionsMergeExplicitAliasReferencesWithoutInferringUnknownRegexMatches() {
+        var sources = List.of(SourceRef.of("right", null, Map.of(), "r"), SourceRef.of("left", null, Map.of(), "l"));
+        var join = Step.inline("joined", FromClause.aliases(Map.of("o", FromRef.literal("r.orders"),
+                "c", FromRef.literal("l.customers"))), new TransformBody.Join(io.tapstate.core.model.JoinEngine.BUILTIN,
+                        "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), null);
+        for (String viewed : List.of("orders", "items")) {
+            var pipeline = new PipelineResource("p", null, sources, List.of(join),
+                    new io.tapstate.core.model.ViewBlock.Inline("separate", FromRef.literal("l." + viewed), "id", null),
+                    new ServeBlock.Inline(null, FromRef.literal("joined"), List.of(), null, null), null, null);
+            var selected = PipelinePhysicalTables.selectedTables(pipeline,
+                    Map.of("r", List.of("orders"), "l", List.of("customers")));
+            assertThat(selected.get("l")).containsExactlyInAnyOrder("customers", viewed);
+            assertThat(TableRename.qualifiedFact(FromRef.literal("r.orders"), selected.keySet(), selected))
+                    .isEqualTo(viewed.equals("orders"));
+        }
+        var selected = PipelinePhysicalTables.selectedTables(List.of("r", "l"), List.of(
+                join.from(), FromClause.list(FromRef.regex("l[.]orders"))),
+                Map.of("r", List.of("orders"), "l", List.of("customers")));
+        assertThat(selected.get("l")).containsExactly("customers");
+        var discovered = PipelinePhysicalTables.selectedTables(List.of("r", "l"), List.of(
+                join.from(), FromClause.list(FromRef.regex("l[.]orders"))),
+                Map.of("r", List.of("orders"), "l", List.of("customers", "orders", "ignored")));
+        assertThat(discovered.get("l")).containsExactlyInAnyOrder("customers", "orders");
     }
 
     @Test

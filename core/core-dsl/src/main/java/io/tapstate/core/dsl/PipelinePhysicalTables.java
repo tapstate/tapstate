@@ -45,41 +45,48 @@ public final class PipelinePhysicalTables {
     public static Map<String, Set<String>> selectedTables(Collection<String> bindings,
             Collection<? extends FromClause> clauses,
             Map<String, ? extends Collection<String>> declarations) {
-        var refs = new ArrayList<FromRef>();
+        var literals = new LinkedHashSet<String>();
+        var expressions = new LinkedHashSet<String>();
         for (FromClause from : clauses) {
-            if (from instanceof FromClause.Flow flow) refs.addAll(flow.refs());
-            if (from instanceof FromClause.Aliases aliases) refs.addAll(aliases.aliases().values());
+            Collection<FromRef> refs = from instanceof FromClause.Flow flow ? flow.refs()
+                    : ((FromClause.Aliases) from).aliases().values();
+            for (FromRef ref : refs) {
+                if (ref instanceof FromRef.Literal literal) literals.add(literal.ref());
+                else expressions.add(((FromRef.Regex) ref).pattern());
+            }
+        }
+        var explicit = new LinkedHashMap<String, Set<String>>();
+        for (String token : literals) {
+            int dot = token.indexOf('.');
+            if (dot > 0 && bindings.contains(token.substring(0, dot)))
+                explicit.computeIfAbsent(token.substring(0, dot), ignored -> new LinkedHashSet<>()).add(token.substring(dot + 1));
+        }
+        var patterns = new ArrayList<Pattern>();
+        for (String expression : expressions) {
+            try {
+                patterns.add(Pattern.compile(expression));
+            } catch (PatternSyntaxException invalid) {
+                // The selector's consumer retains its syntax diagnostic.
+            }
         }
         var selected = new LinkedHashMap<String, Set<String>>();
         for (String binding : bindings) {
             var known = declarations.get(binding);
             var candidates = new LinkedHashSet<String>();
             if (known != null) candidates.addAll(known);
-            if (known == null || known.isEmpty()) {
-                for (FromRef ref : refs) {
-                    if (ref instanceof FromRef.Literal literal && literal.ref().startsWith(binding + "."))
-                        candidates.add(literal.ref().substring(binding.length() + 1));
-                }
-            }
+            // A declaration set can describe only one selected output. Explicit routes
+            // elsewhere in the Pipeline still establish additional physical names.
+            candidates.addAll(explicit.getOrDefault(binding, Set.of()));
             var tables = new LinkedHashSet<String>();
-            if (clauses.isEmpty()) tables.addAll(candidates);
-            for (FromRef ref : refs) {
-                if (ref instanceof FromRef.Literal literal) {
-                    String token = literal.ref();
-                    for (String table : candidates) {
-                        if (token.equals(binding) || token.equals(table) || token.equals(binding + "." + table)) tables.add(table);
-                    }
-                } else {
-                    Pattern pattern;
-                    try {
-                        pattern = Pattern.compile(((FromRef.Regex) ref).pattern());
-                    } catch (PatternSyntaxException invalid) {
-                        continue; // The selector's consumer retains its syntax diagnostic.
-                    }
-                    for (String table : candidates) {
-                        if (pattern.matcher(binding).matches() || pattern.matcher(table).matches()
-                                || pattern.matcher(binding + "." + table).matches()) tables.add(table);
-                    }
+            if (clauses.isEmpty() || literals.contains(binding)
+                    || patterns.stream().anyMatch(pattern -> pattern.matcher(binding).matches())) {
+                tables.addAll(candidates);
+            } else {
+                for (String table : candidates) {
+                    String qualified = binding + "." + table;
+                    if (literals.contains(table) || literals.contains(qualified)
+                            || patterns.stream().anyMatch(pattern -> pattern.matcher(table).matches()
+                                    || pattern.matcher(qualified).matches())) tables.add(table);
                 }
             }
             selected.put(binding, Set.copyOf(tables));

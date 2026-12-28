@@ -169,6 +169,7 @@ public final class RenameRules {
             SyncElement element = sync.get(i);
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
             var first = new LinkedHashMap<String, String>();
+            var firstStream = new LinkedHashMap<String, PublishedTable>();
             for (var input : tables) {
                 if (input.source() == null && pipeline.sourceBindings().stream().anyMatch(binding ->
                         !TableRename.mappingKey(input.table(), binding, element.rename(), physical).equals(input.table())))
@@ -176,6 +177,10 @@ public final class RenameRules {
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
                 String target = TableRename.apply(key, element.rename());
                 String previous = first.putIfAbsent(target, key);
+                var previousStream = firstStream.putIfAbsent(target, input);
+                // Forwarded routes can share one arriving stream. Schema-aware planning
+                // still requires their target keys and physical landing to agree.
+                if (previousStream != null && input.sameStream(previousStream)) continue;
                 if (previous != null && (union ? selected.contains(input)
                         : explicitSharedTable(element, target, previous, key)
                                 || !TableRename.active(element.rename()) && previous.equals(key))) continue;
@@ -205,7 +210,13 @@ public final class RenameRules {
         return null;
     }
 
-    private record PublishedTable(String source, String table, String assembly, String physical) {}
+    private record PublishedTable(String source, String table, String assembly, String physical) {
+        boolean sameStream(PublishedTable other) {
+            if (assembly != null) return assembly.equals(other.assembly());
+            return other.assembly() == null && source != null && source.equals(other.source())
+                    && physical != null && physical.equals(other.physical());
+        }
+    }
 
     /** Assembly stream identity survives even when its output keeps the fact's physical name. */
     private static Set<PublishedTable> selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps,
@@ -248,16 +259,17 @@ public final class RenameRules {
                 if (view != null) pending.add(view);
                 else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
                     selected.add(new PublishedTable(aggregateOwner(step, bindings, declared, steps, selectors), name, name, null));
-                } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest) {
+                } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest) {
+                    String assembly = nest.root().embed() == null || nest.root().embed().isEmpty() ? null : step.id();
                     for (var root : publishedInputs(inline)) {
                         FromRef published = nestRootTable(root, steps);
                         if (published instanceof FromRef.Literal literal && steps.containsKey(literal.ref())) {
                             selected.add(new PublishedTable(aggregateOwner(steps.get(literal.ref()), bindings, declared, steps, selectors),
-                                    literal.ref(), step.id(), null));
+                                    literal.ref(), assembly == null ? literal.ref() : assembly, null));
                         } else if (published instanceof FromRef.Literal literal) {
                             var physical = new LinkedHashSet<Upstream>();
                             selectLiteral(literal.ref(), bindings, declared, physical, selectors);
-                            physical.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), step.id(), input.table())));
+                            physical.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), assembly, input.table())));
                         }
                     }
                 } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {

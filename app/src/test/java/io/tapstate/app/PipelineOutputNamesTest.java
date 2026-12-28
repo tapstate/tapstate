@@ -1460,6 +1460,28 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void declaredDottedMeasurementsStayReservedWhileTheSiblingIsMissing() {
+        var store = mixedSourceStore("[orders, src.orders]");
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target, rename: {map: {src.orders: special}, prefix: live_}}]
+                """);
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 2L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of())))));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        lag(store, Map.of("src.orders", 77L), Map.of("src.orders", new TableSnapshot(2, null, null, false)));
+        assertThat(query.list()).singleElement().satisfies(row -> {
+            assertThat(row.location().collection()).isEqualTo("live_orders");
+            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+            assertThat(row.status().eventAgeSeconds()).isNull();
+        });
+        lag(store, Map.of("orders", 5L, "src.orders", 77L));
+        assertThat(query.list()).singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(6L));
+    }
+
+    @Test
     void invalidDottedLandingCannotSupplyFreshnessForItsHealthySibling() {
         var store = mixedSourceStore("[orders, src.orders]");
         pipeline(store, """

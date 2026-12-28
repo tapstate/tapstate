@@ -212,6 +212,63 @@ class PipelineDraftAuthoringRoundTripIT {
         }
     }
 
+    @Test
+    void uncoveredAssemblyInputsKeepTheDraftAndOmitTheSubmittedReference() {
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            String host = "unresolved_candidate";
+            var incomplete = Map.<String, Object>of("pipelineId", host, "mode", "dag", "graph", Map.of(
+                    "nodes", List.of(Map.of("id", "target", "type", "target", "sourceId", "output")),
+                    "edges", List.of(), "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+            var original = control.createPipelineDraft(host, incomplete);
+            for (String type : List.of("join", "nest")) {
+                String id = "unresolved_" + type;
+                var saved = control.createPipelineDraft(id, uncoveredDraft(id, type));
+                for (String action : List.of("preview", "publish")) {
+                    var response = control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:" + action,
+                            Map.of("revision", 1), null, 400);
+                    assertThat(response.body()).doesNotContain("private-", "Literal[");
+                    var error = new HashMap<Object, Object>((Map<?, ?>) JsonReader.parse(response.body()));
+                    String reason = "transforms.from does not resolve to a declared assembly input";
+                    assertThat(error).containsEntry("code", PipelineDraftError.INVALID.code())
+                            .containsEntry("message", "Pipeline draft '" + id + "' cannot be compiled: " + reason + ".")
+                            .containsEntry("params", Map.of("id", id, "reason", reason));
+                    assertThat(control.pipelineDraft(id)).contains(saved);
+                    assertThat(control.artifact(id)).isEmpty();
+                }
+                assertBlockedModel(control, id, null, ControlError.MALFORMED_REQUEST.code());
+                assertBlockedModel(control, host, uncoveredDraft(host, type), ControlError.MALFORMED_REQUEST.code());
+                assertThat(control.pipelineDraft(host)).contains(original);
+                assertThat(control.artifact(host)).isEmpty();
+            }
+        }
+    }
+
+    private static Map<String, Object> uncoveredDraft(String id, String type) {
+        var nodes = new java.util.ArrayList<Map<String, Object>>();
+        var edges = new java.util.ArrayList<Map<String, String>>();
+        nodes.add(Map.of("id", "source", "type", "source", "sourceId", "input", "table", "/old_.*/"));
+        edges.add(Map.of("id", "source-assembly", "source", "source", "target", "assembled"));
+        Map<String, Object> body;
+        if (type.equals("join")) {
+            nodes.add(Map.of("id", "dimension", "type", "source", "sourceId", "crm", "table", "customers"));
+            edges.add(Map.of("id", "dimension-assembly", "source", "dimension", "target", "assembled"));
+            body = Map.of("from", Map.of("o", "input.private-orders", "c", "crm.customers"),
+                    "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id");
+        } else {
+            body = Map.of("from", Map.of("o", "input.private-orders"),
+                    "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of()));
+        }
+        nodes.add(Map.of("id", "assembled", "type", type, "config", body));
+        nodes.add(Map.of("id", "target", "type", "target", "sourceId", "output", "table", "live_old_orders",
+                "config", Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_old_orders", List.of("id"))),
+                "metadata", Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders")))));
+        edges.add(Map.of("id", "assembly-target", "source", "assembled", "target", "target"));
+        return Map.of("pipelineId", id, "mode", "dag", "graph", Map.of("nodes", nodes, "edges", edges,
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+    }
+
     private static Map<String, Object> selectorDraft(String pipeline, String from) {
         return Map.of("pipelineId", pipeline, "mode", "dag", "graph", Map.of("nodes", List.of(
                 Map.of("id", "source", "type", "source", "sourceId", "input", "table", "orders"),

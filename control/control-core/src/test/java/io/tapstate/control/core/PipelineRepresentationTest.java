@@ -901,6 +901,24 @@ class PipelineRepresentationTest {
     }
 
     @Test
+    void sourceBindingTerminalsExpandDeclaredTablesBeforeApplyingNamingRules() {
+        for (boolean filtered : List.of(false, true)) {
+            var sources = List.of(new PipelineSourceSummary("inventory", null, "mysql", true, Map.of(), "src"));
+            var rename = new RenameSpec(Map.of("old_items", "custom_lines"), io.tapstate.core.model.RenameCase.UPPER,
+                    "live_", "_v1", new RenameSpec.Replacement("old_", ""));
+            var filter = Step.inline("kept", FromClause.list(FromRef.literal("src")), new TransformBody.Filter("after.id > 0"), null);
+            var pipeline = new PipelineResource("p", null, List.of(SourceRef.of("inventory", null, Map.of(), "src")),
+                    filtered ? List.of(filter) : List.of(), null, new ServeBlock.Inline("sink",
+                            FromRef.literal(filtered ? "kept" : "src"), List.of(new SyncElement("sink", "target", null, rename, null)),
+                            null, null), null, null);
+            var target = representation.toView(pipeline, "h".repeat(64), sources, null,
+                    java.util.Set.of("old_orders", "old_items"), Map.of("src", java.util.Set.of("old_orders", "old_items")))
+                    .dag().nodes().stream().filter(node -> node.type().equals("target")).findFirst().orElseThrow();
+            assertThat(target.tableRefs()).containsExactlyInAnyOrder("live_ORDERS_v1", "custom_lines");
+        }
+    }
+
+    @Test
     void aSeparateViewControlsQualificationOfTheJoinFactInTheProjectedTarget() {
         for (String viewed : List.of("orders", "items")) {
             var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""

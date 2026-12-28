@@ -1004,7 +1004,7 @@ final class StoreBackedDagSource implements DagSource {
         var pipeline = PipelineInlining.inline(branch.pipeline(), inputs);
         var terminal = new FromClause.Flow(branch.outputs());
         var unresolved = new ArrayList<PipelineOutputNames.Unresolved>();
-        var graph = new PartialOutputStreams(pipeline, unresolved, terminal);
+        var graph = new PartialOutputStreams(pipeline, unresolved, terminal, branch.qualifiedTables());
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
@@ -6615,7 +6615,11 @@ final class StoreBackedDagSource implements DagSource {
                 if (resources != null) {
                     qualifiedTables = qualifiedTables(pipeline, partial);
                     // Even an invalid landing reserves its physical input measurement.
-                    partial.vertices.values().forEach(vertex -> physicalTables.add(vertex.table()));
+                    var reservedBindings = new HashSet<String>();
+                    for (var vertex : partial.vertices.values()) {
+                        physicalTables.add(vertex.table());
+                        if (reservedBindings.add(vertex.sourceId())) physicalTables.addAll(vertex.dottedNames());
+                    }
                     PipelinePhysicalTables.forEachExplicitTable(pipeline, physicalTables::add);
                     nestMeasurements = nestMeasurements(pipeline, partial, inputs, outputs, outputStreams);
                 }
@@ -6818,9 +6822,23 @@ final class StoreBackedDagSource implements DagSource {
         }
 
         private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved, FromClause editTerminal) {
+            this(pipeline, unresolved, editTerminal, Set.of());
+        }
+
+        private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved,
+                FromClause editTerminal, Set<String> qualifiedTables) {
             this.pipeline = pipeline;
             this.unresolved = unresolved;
             vertices = sourceVertices(pipeline, false, failures, editTerminal);
+            if (!qualifiedTables.isEmpty()) {
+                vertices.replaceAll((key, vertex) -> qualifiedTables.contains(vertex.table()) ? vertex.qualified() : vertex);
+                Set<String> streams = new HashSet<>();
+                for (SourceVertex vertex : vertices.values()) {
+                    if (!streams.add(vertex.stream()))
+                        throw new TapstateException(io.tapstate.core.dsl.DslError.COMPOSITION,
+                                Map.of("path", "serve.sync.rename", "detail", "Selected tables share a stream identity"), null);
+                }
+            }
             sourceStreams = vertices.values().stream().map(SourceVertex::stream)
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
             keys = sourceKeyByTable(vertices);
