@@ -316,6 +316,31 @@ class PipelineDraftAuthoringRoundTripIT {
                     "output.tap.yml", Workspaces.targetYaml("output", output)));
             control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
 
+            String blank = "blank_output";
+            var invalid = Map.of("id", "target", "type", "target", "sourceId", "output", "table", "old_orders",
+                    "config", Map.of("rename", Map.of("replace", Map.of("from", "old_orders", "to", ""))));
+            var original = control.createPipelineDraft(blank, namingDraft(blank, List.of("old_orders"), invalid));
+            for (String action : List.of("preview", "publish")) {
+                var response = control.sourceRequest("POST", "/api/pipelines/" + blank + "/draft:" + action,
+                        Map.of("revision", 1), null, 400);
+                var error = new HashMap<Object, Object>((Map<?, ?>) JsonReader.parse(response.body()));
+                String reason = io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code()
+                        + " at serve.sync[0].rename (expected a non-blank target table name)";
+                if (action.equals("preview")) {
+                    assertThat(error).containsEntry("code", PipelineDraftError.INVALID.code())
+                            .containsEntry("message", "Pipeline draft '" + blank + "' cannot be compiled: " + reason + ".")
+                            .containsEntry("params", Map.of("id", blank, "reason", reason));
+                } else {
+                    // Publication reports the underlying workspace diagnostic directly.
+                    assertThat(error).containsEntry("code", io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code())
+                            .containsEntry("params", Map.of("value", "old_orders", "path", "serve.sync[0].rename",
+                                    "expected", "a non-blank target table name"));
+                    assertThat(error.get("message").toString()).contains("expected a non-blank target table name");
+                }
+                assertThat(control.pipelineDraft(blank)).contains(original);
+                assertThat(control.artifact(blank)).isEmpty();
+            }
+
             var rules = Map.of("replace", Map.of("from", "old_", "to", ""), "case", "upper",
                     "prefix", "live_", "suffix", "_v1");
             var config = Map.of("rename", rules, "tableMappings",

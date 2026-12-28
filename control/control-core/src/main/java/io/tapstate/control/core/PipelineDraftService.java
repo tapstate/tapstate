@@ -671,6 +671,11 @@ public final class PipelineDraftService {
         if (hasPath) {
             reason.append(" at ").append(path);
         }
+        // Only carry the known rule expectation into the draft error. The value can be a private source name.
+        if (DslError.ILLEGAL_VALUE.code().equals(diagnostic.code()) && path instanceof String location
+                && location.endsWith(".rename") && "a non-blank target table name".equals(diagnostic.params().get("expected"))) {
+            reason.append(" (expected ").append(diagnostic.params().get("expected")).append(')');
+        }
         if (DslError.UPSERT_NEEDS_KEY.code().equals(diagnostic.code())) {
             Object source = diagnostic.params().get("source");
             Object table = diagnostic.params().get(TABLE);

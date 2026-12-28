@@ -29,6 +29,31 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 
 class ValidationSelectedDeclarationsTest {
+    @Test void aSeparateViewStillQualifiesTheSelectedJoinFact() {
+        var original = inputs("serve: {from: input.orders, sync: [{id: out, source: target}]}", false);
+        var resources = new LinkedHashMap<String, String>();
+        resources.put("target", original.canonicalResources().get("target"));
+        resources.put("right", "version: tapstate/v1\nkind: source\nid: right\nconnector: fixture\ntables: [orders, customers]\n");
+        resources.put("flow", """
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: [left, right]
+                transforms: [{id: joined, from: {o: right.orders, c: right.customers}, type: join,
+                  engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}]
+                view: {id: separate, from: left.orders, primary_key: id}
+                serve: {from: joined, sync: [{id: out, source: target, rename: {replace: {from: right.orders, to: summary}}}]}
+                """);
+        var hashes = new TreeMap<String, String>();
+        resources.forEach((id, value) -> hashes.put(id, CanonicalHash.of(new DslParser().parse(value))));
+        var inputs = new ValidationTaskStore.DeclarationInputs(original.selection(), 5, hashes, resources,
+                original.parentGeneration());
+        var selected = ValidationSelectedDeclarations.preflight(inputs,
+                List.of(new ValidationSelectedDeclarations.Choice("mapping", "out", "right", "orders")));
+        assertThat(selected.operatorMappings()).singleElement().satisfies(mapping ->
+                assertThat(mapping.target().table()).isEqualTo("summary"));
+    }
+
     @Test void qualifiedJoinValidationUsesThePublishedFactName() {
         for (String rename : List.of("", ", rename: {replace: {from: right.orders, to: summary}}",
                 ", rename: {map: {right.orders: archive}}")) {

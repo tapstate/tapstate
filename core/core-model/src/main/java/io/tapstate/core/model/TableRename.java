@@ -38,6 +38,20 @@ public final class TableRename {
         return false;
     }
 
+    /** Qualification is determined by selected physical tables across the whole Pipeline. */
+    public static boolean qualifiedFact(FromRef ref, java.util.Collection<String> bindings,
+            Map<String, ? extends java.util.Collection<String>> selectedByBinding) {
+        if (!(ref instanceof FromRef.Literal fact)) return false;
+        int dot = fact.ref().indexOf('.');
+        if (dot <= 0 || !bindings.contains(fact.ref().substring(0, dot))) return false;
+        String physical = fact.ref().substring(dot + 1);
+        var factTables = selectedByBinding.get(fact.ref().substring(0, dot));
+        if (factTables == null || !factTables.contains(physical)) return false;
+        return selectedByBinding.entrySet().stream()
+                .filter(entry -> bindings.contains(entry.getKey()) && entry.getValue().contains(physical))
+                .limit(2).count() > 1;
+    }
+
     public static boolean active(RenameSpec rule) {
         return rule != null && (rule.caseMode() != null || rule.replace() != null
                 || (rule.map() != null && !rule.map().isEmpty())

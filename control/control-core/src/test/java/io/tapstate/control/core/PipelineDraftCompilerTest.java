@@ -1425,6 +1425,129 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void aSeparateViewSelectsTheDuplicateNameWhenTheTargetAppearsFirst() {
+        var fields = Map.of("summary", List.of("id"));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("left-node", "source", "left", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("right-node", "source", "right", "orders",
+                        Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from",
+                        Map.of("o", "right.orders", "c", "right.customers"), "engine", "builtin",
+                        "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "summary", Map.of(
+                        "rename", Map.of("replace", Map.of("from", "right.orders", "to", "summary")),
+                        "matchFieldsByTable", fields), Map.of("retainedTableNames", List.of(
+                                Map.of("sourceTable", "right.orders", "targetTable", "summary")))),
+                new PipelineDraft.Node("separate", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("l-v", "left-node", "separate"),
+                        new PipelineDraft.Edge("r-j", "right-node", "joined"),
+                        new PipelineDraft.Edge("j-t", "joined", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(dagDraft(graph))));
+        assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(fields);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,true", "true,true", "true,false"})
+    void explicitBindingsAndProducerPatternsKeepActiveRetainedKeys(boolean producerPattern, boolean connected) {
+        var nodes = new java.util.ArrayList<PipelineDraft.Node>();
+        nodes.add(new PipelineDraft.Node("source", "source", "mysql", "/old_.*/",
+                Map.of("tables", List.of(Map.of("table", "old_.*", "tableKind", "regex"))), Map.of()));
+        nodes.add(new PipelineDraft.Node("producer", "filter", null, null,
+                Map.of("from", "mysql.old_orders", "expr", "after.id > 0"), Map.of("stepId", "chosen_orders")));
+        nodes.add(new PipelineDraft.Node("selected", "filter", null, null,
+                Map.of("from", producerPattern ? "/chosen_.*/" : "mysql", "expr", "after.id > 0"), Map.of()));
+        nodes.add(new PipelineDraft.Node("target", "target", "mongo", "ignored", Map.of(
+                "rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of(
+                        "live_old_orders", List.of("order_id"), "live_old_items", List.of("item_id"))),
+                Map.of("retainedTableNames", List.of(
+                        Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"),
+                        Map.of("sourceTable", "old_items", "targetTable", "live_old_items")))));
+        var edges = new java.util.ArrayList<>(List.of(
+                new PipelineDraft.Edge("s-p", "source", "producer"),
+                new PipelineDraft.Edge("f-t", "selected", "target")));
+        if (connected) edges.add(new PipelineDraft.Edge("p-f", "producer", "selected"));
+        var graph = new PipelineDraft.Graph(nodes, edges, new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        var branch = compiler.compileGraphModelBranch(draft, "target");
+        assertThat(branch.rename().prefix()).isEqualTo("live_");
+        if (producerPattern) assertThat(branch.pipeline().transforms()).extracting(Step::id).contains("chosen_orders");
+        var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+        var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        var expected = producerPattern ? Map.of("live_old_orders", List.of("order_id"))
+                : Map.of("live_old_orders", List.of("order_id"), "live_old_items", List.of("item_id"));
+        assertThat(sync.matchFieldsByTable()).as("producer pattern %s", producerPattern).isEqualTo(expected);
+        assertThat(((Step.Inline) published.transforms().getLast()).from())
+                .isEqualTo(FromClause.list(producerPattern ? FromRef.regex("chosen_.*") : FromRef.literal("mysql")));
+    }
+
+    @Test
+    void detachedKeysRespectUnselectedDottedPhysicalDeclarations() {
+        var fields = Map.of("live_orders", List.of("order_id"), "archive", List.of("other_id"));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of("tables",
+                        List.of(Map.of("table", "orders"), Map.of("table", "mysql.orders"))), Map.of()),
+                new PipelineDraft.Node("selected", "filter", null, null,
+                        Map.of("from", "mysql.orders", "expr", "after.id > 0"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "ignored", Map.of(
+                        "rename", Map.of("prefix", "live_"),
+                        "tableMappings", List.of(Map.of("sourceTable", "mysql.orders", "targetTable", "archive")),
+                        "matchFieldsByTable", fields), Map.of("retainedTableNames", List.of(
+                                Map.of("sourceTable", "orders", "targetTable", "live_orders"),
+                                Map.of("sourceTable", "mysql.orders", "targetTable", "archive"))))),
+                List.of(new PipelineDraft.Edge("s-f", "source", "selected"),
+                        new PipelineDraft.Edge("f-t", "selected", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(dagDraft(graph))));
+        var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        assertThat(sync.rename().map()).containsEntry("mysql.orders", "archive");
+        assertThat(sync.rename().literalTables()).isNullOrEmpty();
+        assertThat(sync.matchFieldsByTable()).containsExactlyEntriesOf(Map.of("live_orders", List.of("order_id")));
+        assertThat(TableRename.destination("orders", "mysql", sync.rename(), java.util.Set.of("orders", "mysql.orders")))
+                .isEqualTo("live_orders");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"nest", "join"})
+    void assemblyLiteralsResolveAgainstSourcePatternsWithRetainedKeys(String type) {
+        var nodes = new java.util.ArrayList<PipelineDraft.Node>();
+        nodes.add(new PipelineDraft.Node("source", "source", "mysql", "/old_.*/",
+                Map.of("tables", List.of(Map.of("table", "old_.*", "tableKind", "regex"))), Map.of()));
+        nodes.add(new PipelineDraft.Node("dimension", "source", "crm", "customers", Map.of(), Map.of()));
+        Map<String, Object> body = type.equals("nest")
+                ? Map.of("from", Map.of("root", "mysql.old_orders"),
+                        "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of()))
+                : Map.of("from", Map.of("root", "mysql.old_orders", "child", "crm.customers"),
+                        "engine", "builtin", "sql", "SELECT root.id FROM root LEFT JOIN child ON root.id = child.id");
+        nodes.add(new PipelineDraft.Node("assembled", type, null, null, body, Map.of()));
+        nodes.add(new PipelineDraft.Node("target", "target", "mongo", "ignored",
+                Map.of("rename", Map.of("prefix", "live_"),
+                        "matchFieldsByTable", Map.of("live_old_orders", List.of("id"))),
+                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders")))));
+        var edges = new java.util.ArrayList<>(List.of(new PipelineDraft.Edge("s-a", "source", "assembled"),
+                new PipelineDraft.Edge("a-t", "assembled", "target")));
+        if (type.equals("join")) edges.add(new PipelineDraft.Edge("d-a", "dimension", "assembled"));
+        var draft = dagDraft(new PipelineDraft.Graph(nodes, edges, new PipelineDraft.Viewport(0, 0, 1)));
+        var branch = compiler.compileGraphModelBranch(draft, "target");
+        assertThat(branch.outputs()).containsExactly(FromRef.literal("assembled"));
+        assertThat(branch.rename().prefix()).isEqualTo("live_");
+        var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+        assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFieldsByTable())
+                .containsExactlyEntriesOf(Map.of("live_old_orders", List.of("id")));
+        assertThat(((Step.Inline) published.transforms().getLast()).from())
+                .isInstanceOf(FromClause.Aliases.class);
+        Map<String, Object> excluded = type.equals("nest")
+                ? Map.of("from", Map.of("root", "mysql.unselected"),
+                        "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of()))
+                : Map.of("from", Map.of("root", "mysql.unselected", "child", "crm.customers"),
+                        "engine", "builtin", "sql", "SELECT root.id FROM root LEFT JOIN child ON root.id = child.id");
+        nodes.set(2, new PipelineDraft.Node("assembled", type, null, null, excluded, Map.of()));
+        var invalid = dagDraft(new PipelineDraft.Graph(nodes, edges, new PipelineDraft.Viewport(0, 0, 1)));
+        assertThatThrownBy(() -> compiler.compileGraphModelBranch(invalid, "target"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not resolve");
+        assertThatThrownBy(() -> compiler.compile(invalid))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not resolve");
+    }
+
+    @Test
     void narrowedFilterOmitsDetachedMatchKeysFromUnselectedSiblingTables() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("src", "source", "mysql", "orders", Map.of("tables",

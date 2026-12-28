@@ -13,6 +13,19 @@ import org.junit.jupiter.api.Test;
 class TableRenameTest {
 
     @Test
+    void factQualificationUsesSelectedBindingsAndRequiresTheFactToBeSelected() {
+        var fact = FromRef.literal("right.orders");
+        var bindings = java.util.List.of("left", "right", "unused");
+        assertThat(TableRename.qualifiedFact(fact, bindings,
+                Map.of("right", java.util.Set.of("orders", "customers"), "left", java.util.Set.of("orders")))).isTrue();
+        assertThat(TableRename.qualifiedFact(fact, bindings,
+                Map.of("right", java.util.Set.of("orders", "customers"), "left", java.util.Set.of("items")))).isFalse();
+        assertThat(TableRename.qualifiedFact(fact, bindings,
+                Map.of("right", java.util.Set.of("customers"), "left", java.util.Set.of("orders"),
+                        "unused", java.util.Set.of("orders")))).isFalse();
+    }
+
+    @Test
     void leaves_the_source_name_when_no_rule_reaches_it() {
         assertThat(TableRename.apply("orders", null)).isEqualTo("orders");
         assertThat(TableRename.apply("orders", new RenameSpec(Map.of("other", "x"), null, null, null)))

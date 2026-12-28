@@ -901,6 +901,31 @@ class PipelineRepresentationTest {
     }
 
     @Test
+    void aSeparateViewControlsQualificationOfTheJoinFactInTheProjectedTarget() {
+        for (String viewed : List.of("orders", "items")) {
+            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [right, left]
+                    transforms:
+                      - {id: joined, type: join, from: {o: right.orders, c: right.customers}, engine: builtin,
+                         sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                    view: {id: separate, from: left.%s, primary_key: id}
+                    serve: {from: joined, sync: [{id: sink, source: target, rename: {replace: {from: right.orders, to: summary}}}]}
+                    """.formatted(viewed));
+            var sources = List.of(new PipelineSourceSummary("right", null, "mysql"),
+                    new PipelineSourceSummary("left", null, "mysql"));
+            var declarations = Map.of("right", java.util.Set.of("orders", "customers"),
+                    "left", java.util.Set.of("orders", "items"));
+            var target = representation.toView(pipeline, "h".repeat(64), sources, null,
+                    java.util.Set.of("orders", "customers", "items"), declarations).dag().nodes().stream()
+                    .filter(node -> node.type().equals("target")).findFirst().orElseThrow();
+            assertThat(target.label()).isEqualTo(viewed.equals("orders") ? "summary" : "orders");
+        }
+    }
+
+    @Test
     void dagProjectionMatchesSinkNamingForNonRowPreservingNestAndJoinRoots() {
         List<PipelineSourceSummary> sources = List.of(new PipelineSourceSummary("pg_src", null, "postgres"));
         SyncElement prefixed = new SyncElement("sync_doc", "mongo_dst", WriteMode.UPSERT,

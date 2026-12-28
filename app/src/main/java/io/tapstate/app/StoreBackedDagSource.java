@@ -6616,6 +6616,7 @@ final class StoreBackedDagSource implements DagSource {
                     qualifiedTables = qualifiedTables(pipeline, partial);
                     // Even an invalid landing reserves its physical input measurement.
                     partial.vertices.values().forEach(vertex -> physicalTables.add(vertex.table()));
+                    PipelinePhysicalTables.forEachExplicitTable(pipeline, physicalTables::add);
                     nestMeasurements = nestMeasurements(pipeline, partial, inputs, outputs, outputStreams);
                 }
             } catch (TapstateException unavailable) {

@@ -281,6 +281,52 @@ class RenameRulesTest {
     }
 
     @Test
+    void aSeparateViewQualifiesTheJoinFactOnlyWhenItSelectsTheRepeatedTable() {
+        for (String viewed : List.of("orders", "items")) {
+            var resources = batch(List.of("orders", "customers"), List.of(), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new SourceResource("other", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.literal("orders"), TableRef.literal("items")), null, null));
+            resources.add(new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [src, other]
+                    transforms:
+                      - {id: shaped, type: join, from: {o: src.orders, c: src.customers}, engine: builtin,
+                         sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                    view: {id: separate, from: other.%s, primary_key: id}
+                    serve: {from: shaped, sync: [{id: sink, source: tgt, rename: {replace: {from: src.orders, to: ''}}}]}
+                    """.formatted(viewed)));
+            if (viewed.equals("orders")) assertThatThrownBy(() -> Workspace.of(resources))
+                    .isInstanceOfSatisfying(DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
+    void aDirectTableAndItsJoinOutputCannotMergeByAReplacementRule() {
+        for (boolean union : List.of(false, true)) {
+            var resources = batch(List.of("old_orders", "items"), List.of(), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [src]
+                    transforms:
+                      - {id: assembled, type: join, from: {o: src.old_orders, i: src.items}, engine: builtin,
+                         sql: 'SELECT o.id FROM o LEFT JOIN i ON o.id = i.order_id'}
+                    %sserve: {from: %s, sync: [{id: sink, source: tgt, rename: {replace: {from: old_, to: ''}}}]}
+                    """.formatted(union ? "  - {id: combined, type: union, from: [src.old_orders, assembled]}\n" : "",
+                            union ? "combined" : "[src.old_orders, assembled]")));
+            if (union) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
+    @Test
     void qualifiedJoinReplacementUsesThePublishedFactName() {
         for (String replacement : List.of("summary", "")) {
             var resources = batch(List.of("orders"), List.of(), List.of("tgt"));

@@ -76,6 +76,7 @@ public final class ValidationDeclarations {
         private final Map<String, Step.Inline> steps;
         private final List<Route> routes;
         private final Set<String> physical;
+        private final Set<FromRef> qualifiedInputs;
         private final List<Pending> pending;
         private final Set<String> requiredResourceIds;
         private final Set<String> upstreamSourceIds;
@@ -106,11 +107,33 @@ public final class ValidationDeclarations {
                 }
             });
             physical = Set.copyOf(names);
+            qualifiedInputs = qualifiedJoinInputs(inspector, routes);
             this.pending = List.copyOf(pending);
             requiredResourceIds = Set.copyOf(inspector.required);
             this.upstreamSourceIds = Set.copyOf(upstreamSourceIds);
             accountedMetadataBytes = inspector.bytes;
         }
+        private static Set<FromRef> qualifiedJoinInputs(Inspector inspector, List<Route> routes) {
+            var joins = inspector.steps.values().stream().filter(step -> step.body() instanceof TransformBody.Join).toList();
+            if (joins.isEmpty()) return Set.of();
+            // A separate view can select a duplicate name without contributing a route to this output.
+            var declared = new LinkedHashMap<String, Set<String>>();
+            for (Route route : routes) {
+                if (route.table() != null)
+                    declared.computeIfAbsent(route.binding(), ignored -> new LinkedHashSet<>()).add(route.table());
+            }
+            var selected = PipelinePhysicalTables.selectedTables(inspector.pipeline, declared);
+            var inputs = new LinkedHashSet<FromRef>();
+            for (var join : joins) {
+                if (!(join.from() instanceof FromClause.Aliases aliases)) continue;
+                for (FromRef ref : aliases.aliases().values()) {
+                    if (TableRename.qualifiedFact(ref, selected.keySet(), selected) && inputs.add(ref))
+                        inspector.charge(64L);
+                }
+            }
+            return Set.copyOf(inputs);
+        }
+
         private Inspection(Inspection original, Route route) {
             output = original.output;
             from = original.from;
@@ -121,6 +144,7 @@ public final class ValidationDeclarations {
             steps = Map.copyOf(selected);
             routes = List.of(route);
             physical = original.physical;
+            qualifiedInputs = original.qualifiedInputs;
             pending = original.pending;
             requiredResourceIds = original.requiredResourceIds;
             upstreamSourceIds = Set.of(route.source());
@@ -155,6 +179,7 @@ public final class ValidationDeclarations {
             return TableRename.apply(published, sync.rename());
         }
 
+        public boolean qualifiedJoinInput(FromRef ref) { return ref != null && qualifiedInputs.contains(ref); }
         public Output output() { return output; }
         public FromClause from() { return from; }
         /** The selected or traversed view, or null when the selected path does not visit a view. */

@@ -2081,6 +2081,61 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void bindingAndProducerSelectionsRetainTheWritersMatchKey() {
+        for (String from : List.of("orders_src", "/chosen_.*/", "orders_src.orders")) {
+            boolean dotted = from.equals("orders_src.orders");
+            boolean step = from.startsWith("/");
+            var input = dotted ? List.of("orders", "orders_src.orders") : List.of("old_orders", "old_items");
+            var selectors = dotted ? input : List.of("/old_.*/");
+            var source = new PipelineDraft.Node("src", "source", "orders_src", selectors.getFirst(),
+                    Map.of("tables", selectors), Map.of("sourceSrs", true));
+            var selected = new PipelineDraft.Node("chosen_orders", "filter", null, null,
+                    Map.of("from", "orders_src.old_orders", "expr", "after.id > 0"), Map.of());
+            var filter = new PipelineDraft.Node("kept", "filter", null, null,
+                    Map.of("from", from, "expr", "after.id > 0"), Map.of());
+            String first = dotted ? "orders" : "old_orders";
+            String second = input.getLast();
+            String other = dotted ? "archive" : "live_old_items";
+            var config = new LinkedHashMap<String, Object>();
+            config.put("writeMode", "upsert");
+            config.put("rename", Map.of("prefix", "live_"));
+            config.put("matchFieldsByTable", Map.of("live_" + first, List.of("tag"), other, List.of("tag")));
+            if (dotted) config.put("tableMappings", List.of(Map.of("sourceTable", second, "targetTable", other)));
+            var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "live_" + first, config,
+                    Map.of("retainedTableNames", List.of(Map.of("sourceTable", first, "targetTable", "live_" + first),
+                            Map.of("sourceTable", second, "targetTable", other))));
+            var edges = new ArrayList<PipelineDraft.Edge>();
+            if (step) edges.add(new PipelineDraft.Edge("chosen", "src", "chosen_orders"));
+            edges.add(new PipelineDraft.Edge("in", step ? "chosen_orders" : "src", "kept"));
+            edges.add(new PipelineDraft.Edge("out", "kept", "warehouse"));
+            var graph = new PipelineDraft.Graph(step ? List.of(source, selected, filter, target) : List.of(source, filter, target),
+                    edges, new PipelineDraft.Viewport(0, 0, 1));
+            var instant = java.time.Instant.EPOCH;
+            var draft = new PipelineDraft("p", 1, 1, PipelineDraft.Mode.DAG, "p", "", graph, null,
+                    null, null, null, instant, instant, "test");
+            var published = (PipelineResource) new DslParser().parse(
+                    new CanonicalWriter().write(new PipelineDraftCompiler().compile(draft)));
+            var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+            var wanted = step || dotted ? List.of(first) : input;
+            assertThat(sync.matchFieldsByTable()).as(from).containsOnlyKeys(
+                    wanted.stream().map(table -> "live_" + table).toList());
+            var store = discoveredCopy(input, sync);
+            store.artifacts().save(published);
+            var models = input.stream().map(name -> new SourceTable(name, List.of(
+                    new SourceField("id", "bigint", TapstateType.INT64),
+                    new SourceField("tag", "varchar", TapstateType.STRING)), List.of("id"), List.of())).toList();
+            store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 0L, new SourceModel(models)));
+            var bound = new LinkedHashMap<String, TargetTable>();
+            var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+            dag.validateStart("p");
+            dag.dagFor("p");
+            assertThat(bound.values()).as(from).extracting(TargetTable::name)
+                    .containsExactlyInAnyOrderElementsOf(wanted.stream().map(table -> "live_" + table).toList());
+            assertThat(bound.values()).allSatisfy(table -> assertThat(table.writeKey()).containsExactly("tag"));
+        }
+    }
+
+    @Test
     void aNarrowerFilterPatternRetainsOnlyTheMatchingWritersKey() {
         var source = new PipelineDraft.Node("src", "source", "orders_src", "/old_.*/",
                 Map.of("tables", List.of("/old_.*/")), Map.of("sourceSrs", true));

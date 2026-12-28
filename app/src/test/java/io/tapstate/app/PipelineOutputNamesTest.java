@@ -813,6 +813,13 @@ class PipelineOutputNamesTest {
         assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
                 .isInstanceOfSatisfying(TapstateException.class,
                         error -> assertThat(error.code().code()).isEqualTo("TS0360004"));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        lag(store, Map.of("src.orders", 77L));
+        assertThat(query.list()).singleElement().satisfies(row -> {
+            assertThat(row.location().collection()).isEqualTo("live_orders");
+            assertThat(row.status().eventAgeSeconds()).isNull();
+            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+        });
         store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 2L,
                 new io.tapstate.spi.store.SourceModel(List.of(
                         new io.tapstate.spi.store.SourceTable("orders", List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of()),
@@ -821,6 +828,10 @@ class PipelineOutputNamesTest {
         assertThat(complete.outputs()).extracting(PipelineOutputNames.Output::table)
                 .containsExactly("live_orders", "special");
         assertThat(complete.unresolved()).isEmpty();
+        lag(store, Map.of("orders", 5L, "src.orders", 77L));
+        assertThat(query.list()).hasSize(2).allSatisfy(row ->
+                assertThat(row.status().eventAgeSeconds()).isEqualTo(
+                        row.location().collection().equals("live_orders") ? 6L : 78L));
         assertThat(new StoreBackedPipelineWriteTargets(store).of(pipeline))
                 .extracting(PipelineWriteTargets.WriteTarget::table).containsExactly("live_orders", "special");
     }
@@ -975,12 +986,37 @@ class PipelineOutputNamesTest {
                 """, rename, expected);
     }
 
+    @Test
+    void aViewOnAnotherSourceQualifiesTheJoinFactForTheWriter() {
+        var target = assertQualifiedOutput("""
+                  - id: shaped
+                    type: join
+                    from: {o: right.orders, c: right.customers}
+                    engine: builtin
+                    sql: SELECT o.id FROM o LEFT JOIN c ON o.id = c.id
+                """, ", rename: {replace: {from: right.orders, to: summary}}, match_fields_by_table: {summary: [id]}",
+                "summary", true);
+        assertThat(target.matchFields()).containsExactly("id");
+    }
+
     private static io.tapstate.spi.sink.TargetTable assertQualifiedOutput(String transform, String rename, String expected) {
+        return assertQualifiedOutput(transform, rename, expected, false);
+    }
+
+    private static io.tapstate.spi.sink.TargetTable assertQualifiedOutput(String transform, String rename, String expected,
+            boolean separateView) {
         var store = sources();
+        if (separateView) {
+            store.artifacts().save(new io.tapstate.core.model.SourceResource(
+                    ViewTargetResolver.STATE_STORE_SOURCE_ID, null, "mongodb",
+                    Map.of("uri", "mongodb://localhost/views"), null, null, null, null));
+            transform += "view: {id: separate, from: left.orders, primary_key: id}\n";
+        }
         var parser = new DslParser();
         for (String id : List.of("left", "right")) {
             store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
-                    + "\nconnector: mongodb\ntables: [orders]\n"));
+                    + "\nconnector: mongodb\ntables: "
+                    + (separateView && id.equals("right") ? "[orders, customers]" : "[orders]") + "\n"));
         }
         var pipeline = (PipelineResource) parser.parse("""
                 version: tapstate/v1
@@ -992,17 +1028,19 @@ class PipelineOutputNamesTest {
                   from: shaped
                   sync: [{id: sink, source: target%s}]
                 """.formatted(transform, rename));
-        assertThat(new StoreBackedDagSource(store).outputNames(pipeline)).singleElement()
-                .satisfies(output -> assertThat(output.table()).isEqualTo(expected));
+        assertThat(new StoreBackedDagSource(store).outputNames(pipeline)).hasSize(separateView ? 2 : 1)
+                .anySatisfy(output -> assertThat(output.table()).isEqualTo(expected));
         store.artifacts().save(pipeline);
         for (String source : List.of("left", "right")) {
+            var names = separateView && source.equals("right") ? List.of("orders", "customers") : List.of("orders");
             store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(source, "mongodb", 0L,
-                    new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                    new io.tapstate.spi.store.SourceModel(names.stream().map(name -> new io.tapstate.spi.store.SourceTable(name,
                             List.of(new io.tapstate.spi.store.SourceField("id", "INT", io.tapstate.core.common.TapstateType.INT64, null)),
-                            List.of("id"), List.of())))));
+                            List.of("id"), List.of())).toList())));
         }
-        assertThat(new StoreBackedPipelineWriteTargets(store).of(pipeline)).singleElement()
-                .satisfies(target -> assertThat(target.table()).isEqualTo(expected));
+        var written = new StoreBackedPipelineWriteTargets(store).of(pipeline);
+        if (!separateView) assertThat(written).hasSize(1);
+        assertThat(written).anySatisfy(target -> assertThat(target.table()).isEqualTo(expected));
         OpenRingGenerations.forSources(store, "left", "right");
         Map<String, io.tapstate.spi.sink.TargetTable> bound = new java.util.LinkedHashMap<>();
         var binder = new StoreBackedDagSource.SinkWriterBinder() {
@@ -1024,7 +1062,7 @@ class PipelineOutputNamesTest {
             }
         };
         new StoreBackedDagSource(store, binder).dagFor("joined");
-        assertThat(bound).containsOnlyKeys("shaped");
+        if (!separateView) assertThat(bound).containsOnlyKeys("shaped");
         assertThat(bound.get("shaped").name()).isEqualTo(expected);
         return bound.get("shaped");
     }

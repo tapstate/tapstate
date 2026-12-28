@@ -326,6 +326,21 @@ class PipelineDraftServiceTest {
     }
 
     @Test
+    void blankTargetDiagnosticRetainsOnlyTheSafeExpectationAndCodedCause() {
+        var code = io.tapstate.core.dsl.DslError.ILLEGAL_VALUE;
+        var cause = new TapstateException(code, Map.of("path", "serve.sync[0].rename",
+                "value", "private_orders", "expected", "a non-blank target table name"), null);
+        var failure = PipelineDraftService.invalidDefinition("orders", cause);
+        assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
+        assertThat(failure.getCause()).isSameAs(cause);
+        assertThat(failure.args()).containsEntry("reason", code.code()
+                + " at serve.sync[0].rename (expected a non-blank target table name)");
+        assertThat(PipelineDraftService.validationReason(new ValidationDiagnostic(code.code(),
+                Map.of("path", "serve.sync[0].rename", "expected", "private-text", "value", "private_orders"))))
+                .isEqualTo(code.code() + " at serve.sync[0].rename");
+    }
+
+    @Test
     void malformedTargetRenameKeepsTheDraftAndTheCodedCauseWithoutPublishing() {
         var rules = Map.of("replace", Map.of("from", "", "to", "live_"));
         var graph = new PipelineDraft.Graph(List.of(

@@ -3,6 +3,7 @@ package io.tapstate.control.core;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.MatchFieldsRules;
+import io.tapstate.core.dsl.PipelinePhysicalTables;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FieldRule;
@@ -1665,7 +1666,7 @@ public final class PipelineDraftCompiler {
         Map<String, List<String>> outputs = new LinkedHashMap<>();
         Set<String> visiting = new HashSet<>();
         ViewBlock view = null;
-        ServeBlock serve = null;
+        PipelineDraft.Node target = null;
         for (PipelineDraft.Node node : graph.nodes()) {
             if ("view".equals(node.type())) {
                 if (view != null) {
@@ -1673,15 +1674,17 @@ public final class PipelineDraftCompiler {
                 }
                 view = compileGraphView(node, graphOutputs(node.id(), prepared, outputs, visiting, steps));
             } else if (NODE_TYPE_TARGET.equals(node.type())) {
-                if (serve != null) {
+                if (target != null) {
                     throw new IllegalArgumentException("graph has more than one target node");
                 }
-                serve = compileGraphServe(graph, node, prepared,
-                        graphOutputs(node.id(), prepared, outputs, visiting, steps), steps);
+                target = node;
+                graphOutputs(node.id(), prepared, outputs, visiting, steps);
             } else {
                 graphOutputs(node.id(), prepared, outputs, visiting, steps);
             }
         }
+        // A later view or transform can qualify the fact stream of a Join feeding this target.
+        ServeBlock serve = target == null ? null : compileGraphServe(graph, target, prepared, outputs.get(target.id()), steps);
         return new PipelineResource(draft.pipelineId(), metadata(draft),
                 applySourceStartFrom(sourceRefs(prepared.bindings(), Set.of()), draft),
                 List.copyOf(steps.values()), view, serve, compileSettings(draft), Map.of());
@@ -1799,7 +1802,27 @@ public final class PipelineDraftCompiler {
             rename = new RenameSpec(rename.map(), rename.caseMode(), rename.prefix(), rename.suffix(), rename.replace(),
                     physical.stream().distinct().sorted().toList());
         }
-        return new GraphTargetNames(rename, detachedTargets(retained, active, rename, outputs));
+        Set<String> detached = retained instanceof List<?>
+                ? detachedTargets(retained, active, rename, outputs, graphPhysicalTables(graph, steps)) : Set.of();
+        return new GraphTargetNames(rename, detached);
+    }
+
+    private static Set<String> graphPhysicalTables(GraphInputs graph, Map<String, Step.Inline> steps) {
+        Set<String> physical = new LinkedHashSet<>();
+        for (var nodeId : graph.bindings().keySet()) {
+            physical.addAll(graphInputBinding(graph.nodes().get(nodeId)).literalTables());
+        }
+        Set<String> bindings = graph.bindings().values().stream().map(SourceRef::binding)
+                .collect(java.util.stream.Collectors.toSet());
+        for (var step : steps.values()) {
+            for (var input : graphReferences(step.from())) {
+                if (!(input instanceof FromRef.Literal literal)) continue;
+                int dot = literal.ref().indexOf('.');
+                if (dot > 0 && bindings.contains(literal.ref().substring(0, dot)))
+                    physical.add(literal.ref().substring(dot + 1));
+            }
+        }
+        return physical;
     }
 
     /** A retained physical name can still be selected by a pattern after its literal row is removed. */
@@ -1825,7 +1848,7 @@ public final class PipelineDraftCompiler {
     }
 
     /** Keep inactive overrides in the editable draft. Unmarked unknown fields still require validation. */
-    private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename, Set<PublishedTable> outputs) {
+    private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename, Set<PublishedTable> outputs, Set<String> physical) {
         if (!(retained instanceof List<?> entries)) return Set.of();
         Set<String> detached = new HashSet<>();
         for (Object entry : entries) {
@@ -1838,7 +1861,7 @@ public final class PipelineDraftCompiler {
         }
         for (var output : outputs) {
             for (String table : selectedOutputs(Set.of(output.name()), active, null)) {
-                detached.remove(TableRename.destination(table, output.binding(), rename, active));
+                detached.remove(TableRename.destination(table, output.binding(), rename, physical));
             }
         }
         return Set.copyOf(detached);
@@ -1982,6 +2005,12 @@ public final class PipelineDraftCompiler {
             boolean qualified = ref instanceof FromRef.Literal literal && bindings.values().stream()
                     .anyMatch(source -> literal.ref().startsWith(source.binding() + "."));
             Pattern pattern = ref instanceof FromRef.Regex regex ? selectorPattern(regex.pattern(), "transforms.from") : null;
+            if (pattern != null) {
+                for (var producer : steps.entrySet()) {
+                    if (pattern.matcher(producer.getValue().id()).matches())
+                        collectOutputTables(producer.getKey(), nodes, inputs, bindings, steps, visited, tables, candidates);
+                }
+            }
             for (var entry : bindings.entrySet()) {
                 SourceRef source = entry.getValue();
                 String binding = source.binding();
@@ -1990,6 +2019,10 @@ public final class PipelineDraftCompiler {
                     Pattern selected = selection.regex()
                             ? selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables") : null;
                     if (ref instanceof FromRef.Literal literal) {
+                        if (literal.ref().equals(binding)) {
+                            tables.add(new PublishedTable(binding, selection.renameKey()));
+                            continue;
+                        }
                         String physical = qualified ? literal.ref().substring(binding.length() + 1) : literal.ref();
                         if (selected == null ? selection.table().equals(physical) : selected.matcher(physical).matches())
                             tables.add(new PublishedTable(binding, physical));
@@ -2021,6 +2054,27 @@ public final class PipelineDraftCompiler {
     }
 
 
+    private static boolean qualifiedGraphFact(FromRef.Literal fact, String table, Map<String, PipelineDraft.Node> nodes,
+            Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps) {
+        var declarations = new LinkedHashMap<String, Set<String>>();
+        bindings.forEach((id, binding) -> {
+            if (graphInputBinding(nodes.get(id)).selectsTable(table)) declarations.put(binding.binding(), Set.of(table));
+        });
+        if (declarations.size() < 2) return false;
+        var clauses = new ArrayList<FromClause>();
+        steps.values().forEach(step -> clauses.add(step.from()));
+        for (var node : nodes.values()) {
+            if (!"view".equals(node.type()) && !NODE_TYPE_TARGET.equals(node.type())) continue;
+            for (String id : inputs.getOrDefault(node.id(), List.of())) {
+                var source = bindings.get(id);
+                if (source != null && graphInputBinding(nodes.get(id)).selectsTable(table))
+                    clauses.add(FromClause.list(FromRef.literal(source.binding() + "." + table)));
+            }
+        }
+        var selected = PipelinePhysicalTables.selectedTables(declarations.keySet(), clauses, declarations);
+        return TableRename.qualifiedFact(fact, declarations.keySet(), selected);
+    }
+
     private static void collectNestOrJoinOutputTables(PipelineDraft.Node node, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
             Set<String> visited, Set<PublishedTable> tables, Set<String> candidates) {
@@ -2044,8 +2098,7 @@ public final class PipelineDraftCompiler {
                 SourceTableSelection selection = sourceSelectionForRef(candidate, binding, ref);
                 if (selection != null) {
                     String name = !nestOutput && ref instanceof FromRef.Literal literal
-                            && TableRename.qualifiedFact(ref, transform.from(),
-                                    bindings.values().stream().map(SourceRef::binding).toList())
+                            && qualifiedGraphFact(literal, selection.renameKey(), nodes, inputs, bindings, steps)
                             ? literal.ref() : selection.renameKey();
                     tables.add(new PublishedTable(binding.binding(), name));
                     return;
@@ -2093,9 +2146,19 @@ public final class PipelineDraftCompiler {
 
     private static SourceTableSelection sourceSelectionForRef(PipelineDraft.Node source, SourceRef binding,
             FromRef ref) {
-        return sourceTableSelections(source).stream()
+        var selections = sourceTableSelections(source);
+        var exact = selections.stream()
                 .filter(selection -> graphFromRef(selection.reference(binding.binding())).equals(ref))
                 .findFirst().orElse(null);
+        if (exact != null) return exact;
+        if (ref instanceof FromRef.Literal literal && literal.ref().startsWith(binding.binding() + ".")) {
+            String physical = literal.ref().substring(binding.binding().length() + 1);
+            if (selections.stream().anyMatch(selection -> selection.regex()
+                    && selectorPattern(SourceTableSelection.scopedTablePattern(selection.table()), "source.tables")
+                            .matcher(physical).matches()))
+                return new SourceTableSelection(physical, false);
+        }
+        return null;
     }
 
     private static String graphJoinFactAlias(String nodeId, String sql) {
@@ -2174,9 +2237,16 @@ public final class PipelineDraftCompiler {
         if (!node.config().containsKey("from")) return Set.of();
         var producers = new LinkedHashSet<String>();
         for (var input : graphReferences(from)) {
-            if (!(input instanceof FromRef.Literal literal)) continue;
-            String producer = graph.stepNodes().get(literal.ref());
-            if (producer != null) producers.add(producer);
+            if (input instanceof FromRef.Literal literal) {
+                String producer = graph.stepNodes().get(literal.ref());
+                if (producer != null) producers.add(producer);
+            } else if (input instanceof FromRef.Regex regex) {
+                Pattern pattern = selectorPattern(regex.pattern(), "transforms.from");
+                graph.stepNodes().forEach((id, producer) -> {
+                    if (isGraphTransform(graph.nodes().get(producer)) && pattern.matcher(id).matches())
+                        producers.add(producer);
+                });
+            }
         }
         return producers;
     }

@@ -155,11 +155,15 @@ public final class RenameRules {
         boolean union = selectedUnion(pipeline, steps) != null;
         var physical = new LinkedHashSet<String>();
         declared.forEach(input -> physical.add(input.table()));
-        selected.forEach(input -> physical.add(input.table()));
+        selected.forEach(input -> { if (input.physical() != null) physical.add(input.physical()); });
         PipelinePhysicalTables.forEachExplicitTable(pipeline, physical::add);
         // A Union also reserves its landing against other declared tables.
         var tables = new LinkedHashSet<>(selected);
-        if (union) tables.addAll(declared);
+        if (union) declared.forEach(input -> {
+            if (selected.stream().noneMatch(output -> java.util.Objects.equals(output.source(), input.source())
+                    && input.table().equals(output.physical())))
+                tables.add(new PublishedTable(input.source(), input.table(), null, input.table()));
+        });
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
@@ -201,11 +205,16 @@ public final class RenameRules {
         return null;
     }
 
-    /** Trace only published outputs. A binding and its physical name together identify the stream. */
-    private static Set<Upstream> selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps,
+    private record PublishedTable(String source, String table, String assembly, String physical) {}
+
+    /** Assembly stream identity survives even when its output keeps the fact's physical name. */
+    private static Set<PublishedTable> selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps,
             Map<String, Resource> byId) {
-        if (!(serveInputs(pipeline) instanceof FromClause.Flow flow)) return declared;
-        var selected = new LinkedHashSet<Upstream>();
+        var selected = new LinkedHashSet<PublishedTable>();
+        if (!(serveInputs(pipeline) instanceof FromClause.Flow flow)) {
+            declared.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), null, input.table())));
+            return selected;
+        }
         var pending = new java.util.ArrayDeque<>(flow.refs());
         var visited = new LinkedHashSet<FromRef>();
         var bindings = new LinkedHashSet<>(pipeline.sourceBindings());
@@ -214,35 +223,59 @@ public final class RenameRules {
             if (byId.get(ref.id()) instanceof SourceResource source && source.tables() != null)
                 selectors.put(ref.binding(), source.tables());
         }
+        var declarations = new LinkedHashMap<String, Set<String>>();
+        declared.forEach(input -> declarations.computeIfAbsent(input.source(), ignored -> new LinkedHashSet<>()).add(input.table()));
+        PipelinePhysicalTables.forEachExplicitTable(pipeline, table -> {
+            for (var entry : selectors.entrySet()) {
+                if (entry.getValue().stream().anyMatch(selector -> selector instanceof TableRef.Literal literal
+                        ? literal.name().equals(table) : selector instanceof TableRef.Spec spec
+                                ? spec.name().equals(table) : maySelect(selector, table)))
+                    declarations.computeIfAbsent(entry.getKey(), ignored -> new LinkedHashSet<>()).add(table);
+            }
+        });
+        var selectedByBinding = PipelinePhysicalTables.selectedTables(pipeline, declarations);
         while (!pending.isEmpty()) {
             var ref = pending.removeFirst();
             if (!visited.add(ref)) continue;
             if (ref instanceof FromRef.Regex regex) {
-                selectMatching(regex.pattern(), declared, selected, steps.keySet(), pending);
+                var physical = new LinkedHashSet<Upstream>();
+                selectMatching(regex.pattern(), declared, physical, steps.keySet(), pending);
+                physical.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), null, input.table())));
             } else {
                 String name = ((FromRef.Literal) ref).ref();
                 FromRef view = viewInput(pipeline, name);
                 var step = steps.get(name);
                 if (view != null) pending.add(view);
                 else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
-                    selected.add(new Upstream(aggregateOwner(step, bindings, declared, steps, selectors), name));
+                    selected.add(new PublishedTable(aggregateOwner(step, bindings, declared, steps, selectors), name, name, null));
                 } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest) {
                     for (var root : publishedInputs(inline)) {
                         FromRef published = nestRootTable(root, steps);
                         if (published instanceof FromRef.Literal literal && steps.containsKey(literal.ref())) {
-                            selected.add(new Upstream(aggregateOwner(steps.get(literal.ref()), bindings, declared, steps, selectors),
-                                    literal.ref()));
-                        } else pending.add(published);
+                            selected.add(new PublishedTable(aggregateOwner(steps.get(literal.ref()), bindings, declared, steps, selectors),
+                                    literal.ref(), step.id(), null));
+                        } else if (published instanceof FromRef.Literal literal) {
+                            var physical = new LinkedHashSet<Upstream>();
+                            selectLiteral(literal.ref(), bindings, declared, physical, selectors);
+                            physical.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), step.id(), input.table())));
+                        }
                     }
                 } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
                     for (var fact : publishedInputs(inline)) {
-                        if (fact instanceof FromRef.Literal literal && TableRename.qualifiedFact(fact, step.from(), bindings)) {
-                            String binding = literal.ref().substring(0, literal.ref().indexOf('.'));
-                            selected.add(new Upstream(binding, literal.ref()));
-                        } else pending.add(fact);
+                        if (fact instanceof FromRef.Literal literal) {
+                            var physical = new LinkedHashSet<Upstream>();
+                            selectLiteral(literal.ref(), bindings, declared, physical, selectors);
+                            boolean qualified = TableRename.qualifiedFact(fact, bindings, selectedByBinding);
+                            physical.forEach(input -> selected.add(new PublishedTable(input.source(),
+                                    qualified ? literal.ref() : input.table(), step.id(), input.table())));
+                        }
                     }
                 } else if (step != null) pending.addAll(publishedInputs(step));
-                else selectLiteral(name, bindings, declared, selected, selectors);
+                else {
+                    var physical = new LinkedHashSet<Upstream>();
+                    selectLiteral(name, bindings, declared, physical, selectors);
+                    physical.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), null, input.table())));
+                }
             }
         }
         return selected;

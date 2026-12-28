@@ -193,7 +193,8 @@ final class PipelineDagProjection {
             for (SyncElement sync : serve.sync()) {
                 var sourceTables = new LinkedHashSet<PublishedTable>();
                 collectTablesForClause(serve.from(), stepsById, new LinkedHashSet<>(), sourceTables, sourceSummaries, declarations,
-                        TableRename.active(sync.rename()) ? view : null);
+                        TableRename.active(sync.rename()) ? view : null,
+                        io.tapstate.core.dsl.PipelinePhysicalTables.selectedTables(pipeline, declarations));
                 var physical = new LinkedHashSet<>(declared);
                 io.tapstate.core.dsl.PipelinePhysicalTables.forEachExplicitTable(pipeline, physical::add);
                 sourceTables.forEach(table -> physical.add(table.name()));
@@ -287,18 +288,18 @@ final class PipelineDagProjection {
     }
 
     private static void collectTablesForClause(FromClause from, Map<String, Step> stepsById,
-            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations, ViewBlock view) {
+            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations, ViewBlock view, Map<String, Set<String>> selectedTables) {
         List<FromRef> refs = switch (from) {
             case FromClause.Flow flow -> flow.refs();
             case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
         };
         for (FromRef reference : refs) {
-            collectTablesForRef(reference, stepsById, visiting, tables, sources, declarations, view);
+            collectTablesForRef(reference, stepsById, visiting, tables, sources, declarations, view, selectedTables);
         }
     }
 
     private static void collectTablesForRef(FromRef reference, Map<String, Step> stepsById,
-            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations, ViewBlock view) {
+            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources, Map<String, Set<String>> declarations, ViewBlock view, Map<String, Set<String>> selectedTables) {
         if (!(reference instanceof FromRef.Literal literal)) {
             tables.add(publishedTable(reference, sources, declarations));
             return;
@@ -306,7 +307,7 @@ final class PipelineDagProjection {
         String name = literal.ref();
         if (view != null && viewId(view).equals(name) && visiting.add(name)) {
             try {
-                collectTablesForRef(viewFrom(view), stepsById, visiting, tables, sources, declarations, view);
+                collectTablesForRef(viewFrom(view), stepsById, visiting, tables, sources, declarations, view, selectedTables);
             } finally {
                 visiting.remove(name);
             }
@@ -321,7 +322,7 @@ final class PipelineDagProjection {
             switch (inline.body()) {
                 case TransformBody.Aggregate ignored -> {
                     var upstream = new LinkedHashSet<PublishedTable>();
-                    collectTablesForClause(inline.from(), stepsById, visiting, upstream, sources, declarations, view);
+                    collectTablesForClause(inline.from(), stepsById, visiting, upstream, sources, declarations, view, selectedTables);
                     tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, name));
                 }
                 case TransformBody.Nest nest -> {
@@ -330,14 +331,14 @@ final class PipelineDagProjection {
                 }
                 case TransformBody.Join join -> {
                     FromRef fact = joinFactRef(inline.from(), join.sql());
-                    if (fact instanceof FromRef.Literal factName && TableRename.qualifiedFact(fact, inline.from(),
-                            sources.stream().map(PipelineSourceSummary::binding).toList())) {
+                    if (fact instanceof FromRef.Literal factName && TableRename.qualifiedFact(fact,
+                            sources.stream().map(PipelineSourceSummary::binding).toList(), selectedTables)) {
                         tables.add(new PublishedTable(publishedTable(fact, sources, declarations).binding(), factName.ref()));
                     } else {
                         tables.add(fact == null ? new PublishedTable(null, name) : publishedTable(fact, sources, declarations));
                     }
                 }
-                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables, sources, declarations, view);
+                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables, sources, declarations, view, selectedTables);
             }
         } finally {
             visiting.remove(name);

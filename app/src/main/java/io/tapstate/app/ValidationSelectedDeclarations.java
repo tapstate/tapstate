@@ -111,8 +111,7 @@ final class ValidationSelectedDeclarations {
             try {
                 String alias = io.tapstate.core.sql.SqlFrontEnd.factSource(join.sql()).declared();
                 FromRef fact = aliases.aliases().get(alias);
-                var bindings = output.routes().stream().map(ValidationDeclarations.Route::binding).toList();
-                if (fact instanceof FromRef.Literal literal && TableRename.qualifiedFact(fact, step.from(), bindings))
+                if (fact instanceof FromRef.Literal literal && output.qualifiedJoinInput(fact))
                     published = literal.ref();
             } catch (io.tapstate.core.sql.SqlFrontEndException unresolved) {
                 // The Join preflight retains the specific SQL refusal.
