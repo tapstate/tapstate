@@ -518,17 +518,33 @@ jobs:
             jq -ser --arg source "$SOURCE_SHA" --arg lane "$NIGHTLY_LANE" --arg mode "$CONNECTOR_INPUT_MODE" '
               def field: type == "string" and length > 0 and (test("[\\r\\n]") | not);
               def invalid: error("Invalid connector shard plan");
+              def populated: type == "array" and length > 0;
+              def distinct: length == (unique | length);
+              def identity:
+                if type == "object" and (.module | field) and (.class | field)
+                   and (.example == null or (.example | field)) and (.method == null or (.method | field))
+                then [.module, .kind, .class, .example, .method] else invalid end;
+              # Only legacy unscoped selector lists lack assignment metadata.
+              def legacy: $lane == "" and (has("shards") or has("schema") or has("selection") or has("cohort_hash") | not);
+              def consistent:
+                (.expected | map(identity)) as $expected |
+                ($expected | distinct) and
+                (if legacy
+                 then true
+                 else (.shards | populated) and all(.shards[];
+                        type == "object" and (.id | field) and (.tests | populated))
+                   and (.shards | map(.id) | distinct)
+                   and all(.expected[]; .kind | field)
+                   and ($expected | sort) == ([.shards[].tests[] | identity] | sort)
+                 end);
               if length != 1 or (.[0] | type) != "object" then invalid else .[0] end |
               (if has("connector_input_mode") then .connector_input_mode else "upstream" end) as $plan_mode |
               if .source_sha != $source or .nightly_lane != (if $lane == "" then null else $lane end) or $plan_mode != $mode
               then error("Connector shard plan does not match the tested source, lane and input mode")
-              elif (.expected | type) != "array" or (.expected | length) == 0 then invalid
-              else .expected | map(
-                if type == "object" and (.module | field) and (.class | field)
-                   and (.example == null or (.example | field)) and (.method == null or (.method | field))
-                then "- Not covered: " + .module + "/" + ([.class, .example, .method] | map(select(. != null)) | join("#"))
-                else invalid end
-              ) | join("\n")
+              elif (.expected | populated) and consistent then
+                .expected | map("- Not covered: " + .module + "/" +
+                  ([.class, .example, .method] | map(select(. != null)) | join("#"))) | join("\n")
+              else invalid
               end
             ' "$RUNNER_TEMP/connector-shards.json"
           } >> "$GITHUB_STEP_SUMMARY"

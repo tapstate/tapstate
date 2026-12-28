@@ -319,9 +319,14 @@ with TemporaryDirectory() as tmp:
         assert result.returncode == 1, result
         assert result.stdout.strip() == f'::error::Connector shard plan unavailable (connector-plan: {status}).'
         assert not list(work.iterdir())
+    def assignments(tests):
+        return [dict(id='one', tests=tests[1:]), dict(id='two', tests=tests[:1])]
+
+    method = {'module': 'e2e', 'kind': 'it', 'class': 'sample.OtherIT', 'method': 'runCase'}
+    scoped = [dict(test, kind='it') for test in selectors]
     for lane in ('basic', 'feature'):
         plan_data = dict(source_sha=revision, nightly_lane=lane,
-                         connector_input_mode='upstream', expected=selectors)
+                         connector_input_mode='upstream', expected=scoped, shards=assignments(scoped))
         plan.write_text(json.dumps(plan_data))
         env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=str(summary), SOURCE_SHA=revision,
                    NIGHTLY_LANE=lane, CONNECTOR_INPUT_MODE='upstream')
@@ -359,8 +364,21 @@ with TemporaryDirectory() as tmp:
             (complete[:-1], 'parse error'),
             (complete + '\n' + complete[:-1], 'parse error'),
             (complete + '\n' + complete, invalid),
-            (payload(expected=[selectors[0], 17]), invalid),
-            (payload(expected=[selectors[0], dict(selectors[1], method=False)]), invalid),
+            (payload(expected=[scoped[0], 17]), invalid),
+            (payload(expected=[scoped[0], dict(scoped[1], method=False)]), invalid),
+            (payload(expected=scoped + [method]), invalid),
+            (payload(shards=assignments(scoped + [method])), invalid),
+            (payload(shards=assignments(scoped + scoped[:1])), invalid),
+            (payload(expected=scoped * 2, shards=assignments(scoped * 2)), invalid),
+            (payload(shards=[dict(id='one', tests=[test]) for test in scoped]), invalid),
+            (payload(shards=[dict(id='one', tests=scoped), dict(id='two', tests=[])]), invalid),
+            (payload(shards=[dict(id='one', tests=scoped), dict(id='two')]), invalid),
+            (payload(shards=[]), invalid),
+            (payload(shards=None), invalid),
+            (json.dumps({k: v for k, v in plan_data.items() if k != 'shards'}), invalid),
+            *((payload(shards=assignments([scoped[0], dict(scoped[1], **change)])), invalid)
+              for change in ({'class': 'sample.OtherIT'}, dict(kind='test'), dict(module='other'),
+                             dict(example='other'), dict(method='other'))),
         ):
             plan.write_text(data)
             result = subprocess.run(['bash', '-e', '-c', blocked_script], cwd=work, env=mismatch_env,
@@ -374,8 +392,7 @@ with TemporaryDirectory() as tmp:
 
         prefix = lane + '-1-'
         scoped_plan = prefix + 'connector-shard-plan'
-        method = {'module': 'e2e', 'class': 'sample.OtherIT', 'method': 'runCase'}
-        data = json.dumps(dict(plan_data, expected=selectors + [method]))
+        data = payload(expected=scoped + [method], shards=assignments(scoped + [method]))
         calls, annotation = collect(prefix, {scoped_plan: data}, cancelled=True)
         assert calls == [scoped_plan] and annotation == '::error::' + cancelled_message
         assert summary.read_text().splitlines() == [
@@ -412,6 +429,8 @@ with TemporaryDirectory() as tmp:
         ({}, 'release', False),
         ({'connector_input_mode': 'upstream'}, 'release', False),
         ({'connector_input_mode': 'release'}, 'release', True),
+        ({'expected': scoped, 'shards': assignments(scoped)}, 'upstream', True),
+        ({'connector_input_mode': 'release', 'expected': scoped, 'shards': assignments(scoped)}, 'release', True),
     ):
         plan.write_text(json.dumps(dict(legacy, **fields)))
         case_env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=str(summary),
