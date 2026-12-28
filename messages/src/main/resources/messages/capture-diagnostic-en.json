@@ -78,5 +78,9 @@
   "TS0350020": {
     "message": "Shared capture `{chain}` received a change for `{table}` without a positive source event time.",
     "solution": "Check the connector event time configuration and resume the shared capture from its retained position."
+  },
+  "TS0350021": {
+    "message": "Change ring `{ring}` did not answer a read within {seconds}s, so the source stopped.",
+    "solution": "Check that this member and the change log store respond, then start the pipeline again."
   }
 }

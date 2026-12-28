@@ -93,7 +93,13 @@ public enum CaptureError implements TapstateErrorCode {
     SRS_RESUME_WINDOW_EXPIRED(CaptureErrorDefinitions.SRS_RESUME_WINDOW_EXPIRED),
 
     /** A private reader has yet to prove its saved position during a match-field change. */
-    RETAINED_READER_TIMEOUT(CaptureErrorDefinitions.RETAINED_READER_TIMEOUT);
+    RETAINED_READER_TIMEOUT(CaptureErrorDefinitions.RETAINED_READER_TIMEOUT),
+
+    /**
+     * A read of a run from a change ring did not answer within its bound. {@code ring} names the ring,
+     * {@code seconds} the bound. Unlike a refusal, the cluster accepted the read; it just never answered.
+     */
+    SRS_RING_READ_TIMEOUT(CaptureErrorDefinitions.SRS_RING_READ_TIMEOUT);
 
     private final ProductErrorDefinition definition;
 

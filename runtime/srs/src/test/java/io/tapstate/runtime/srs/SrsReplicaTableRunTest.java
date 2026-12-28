@@ -1,5 +1,6 @@
 package io.tapstate.runtime.srs;
 
+import com.hazelcast.ringbuffer.ReadResultSet;
 import com.hazelcast.ringbuffer.Ringbuffer;
 import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
@@ -437,6 +438,25 @@ class SrsReplicaTableRunTest {
         private Fixture(SrsReplicaControl control) { store = new Control(control); }
         private void change(long sequence, SrsItem item) { changes.put(sequence, item); }
 
+        /** A hot run read from {@code first} to the tail, at most {@code max} records, each counted as a hot read. */
+        private ReadResultSet<SrsItem> readMany(long first, int max) {
+            var available = new ArrayList<>(changes.tailMap(first).entrySet());
+            var run = available.subList(0, Math.min(max, available.size()));
+            run.forEach(entry -> hotReads.add(entry.getKey()));
+            return new ReadResultSet<>() {
+                @Override public int readCount() { return run.size(); }
+                @Override public SrsItem get(int index) { return run.get(index).getValue(); }
+                @Override public long getSequence(int index) { return run.get(index).getKey(); }
+                @Override public int size() { return run.size(); }
+                @Override public long getNextSequenceToReadFrom() {
+                    return run.isEmpty() ? first : run.getLast().getKey() + 1;
+                }
+                @Override public Iterator<SrsItem> iterator() {
+                    return run.stream().map(Map.Entry::getValue).iterator();
+                }
+            };
+        }
+
         private SrsReplicaTableRun run(long catchUpThrough) {
             return run(catchUpThrough, OWNER);
         }
@@ -449,6 +469,7 @@ class SrsReplicaTableRunTest {
                         case "headSequence" -> hotHead;
                         case "tailSequence" -> changes.isEmpty() ? -1L : changes.lastKey();
                         case "readOne" -> { long sequence = (Long) args[0]; hotReads.add(sequence); yield changes.get(sequence); }
+                        case "readManyAsync" -> CompletableFuture.completedFuture(readMany((Long) args[0], (Integer) args[2]));
                         default -> throw new UnsupportedOperationException(method.getName());
                     });
             SrsLogStore log = new SrsLogStore() {

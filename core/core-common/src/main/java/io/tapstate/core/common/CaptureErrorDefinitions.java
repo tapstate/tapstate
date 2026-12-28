@@ -48,6 +48,8 @@ public final class CaptureErrorDefinitions {
 
     public static final ProductErrorDefinition RETAINED_READER_TIMEOUT =
             DEFINITIONS.define(14, Severity.ERROR, Set.of("pipeline", "source", "seconds"));
+    public static final ProductErrorDefinition SRS_RING_READ_TIMEOUT =
+            DEFINITIONS.define(21, Severity.ERROR, Set.of("ring", "seconds"));
 
     private CaptureErrorDefinitions() {}
 
