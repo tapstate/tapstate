@@ -7156,10 +7156,18 @@ final class StoreBackedDagSource implements DagSource {
                         possibleKeys, possibleSources, possible, steps);
                 Map<String, TargetTable> models = outputModelsWithoutColumns(pipeline, possible, streams);
                 Map<String, String> owners = sourceIdByTable(pipeline, possible, streams);
-                for (var output : TargetModelResolver.renameAll(models, streams, sync.rename(), owners).entrySet()) {
-                    if (!output.getValue().name().equals(target)) continue;
+                for (String stream : streams) {
+                    // A blank name has no destination. The actual catalog pass reports its diagnostic.
+                    try {
+                        if (!TargetModelResolver.renameForStream(stream, models.get(stream), sync.rename(), owners)
+                                .name().equals(target)) continue;
+                    } catch (TapstateException invalid) {
+                        if (invalid.code() == io.tapstate.core.dsl.DslError.ILLEGAL_VALUE
+                                && "serve.sync.rename".equals(invalid.args().get("path"))) continue;
+                        throw invalid;
+                    }
                     Set<String> roots = new LinkedHashSet<>();
-                    if (!collectStreams(pipeline, FromRef.literal(output.getKey()), possibleKeys, possibleSources,
+                    if (!collectStreams(pipeline, FromRef.literal(stream), possibleKeys, possibleSources,
                             possible, steps, roots, new HashSet<>(), StreamWalk.OUTPUT_ROOTS, ignored -> true)) return true;
                     if (roots.contains(missingStream)) return true;
                 }

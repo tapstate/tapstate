@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
@@ -88,6 +89,40 @@ class ValidationDeclarationsTest {
                 new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC, "selected"),
                 new ValidationDeclarations.Limits(3, 1024, 128, 32, LIMITS.metadataBytes())))
                 .isInstanceOf(TapstateException.class).hasMessageContaining("validation.declarations.resources");
+    }
+
+    @Test
+    void malformedSiblingSelectorRefusesQualificationBeforeComparisonAndKeepsItsCause() {
+        var resources = definitions();
+        resources.put("right", source("right"));
+        String malformed = "private-selector[";
+        resources.put("left", new io.tapstate.core.model.SourceResource("left", null, "mysql", null, null,
+                java.util.List.of(io.tapstate.core.model.TableRef.regex(malformed)), null, null));
+        var pipeline = (PipelineResource) parse("""
+                kind: pipeline
+                id: pipeline
+                source: [right, left]
+                transforms: [{id: joined, type: join, from: {o: right.orders, c: right.orders}, engine: builtin,
+                  sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}]
+                view: {id: unrelated, from: left, primary_key: id}
+                serve: {from: joined, sync: [{id: selected, source: target}]}
+                """);
+        assertThatThrownBy(() -> inspect(pipeline, resources, ValidationDeclarations.OutputKind.SYNC, "selected"))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                    assertThat(error.args()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                            "node", "selected", "field", "tables", "rule", "validation.source-selector"));
+                    assertThat(error.getMessage()).doesNotContain(malformed);
+                    assertThat(error.getCause()).isInstanceOfSatisfying(java.util.regex.PatternSyntaxException.class,
+                            cause -> assertThat(cause.getPattern()).isEqualTo(malformed));
+                });
+        resources.put("left", new io.tapstate.core.model.SourceResource("left", null, "mysql", null, null,
+                java.util.List.of(io.tapstate.core.model.TableRef.regex("customers")), null, null));
+        var recovered = inspect(pipeline, resources, ValidationDeclarations.OutputKind.SYNC, "selected");
+        assertThat(recovered.qualifiedJoinInput(FromRef.literal("right.orders"))).isFalse();
+        assertThat(recovered.upstreamSourceIds()).containsExactly("right");
+        assertThat(recovered.routes()).allSatisfy(route ->
+                assertThat(recovered.destination(route, "orders")).isEqualTo("orders"));
     }
 
     @Test

@@ -1049,6 +1049,68 @@ class RenameRulesTest {
                 failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"src,false", "src,true", "/old_.*/,false", "/old_.*/,true"})
+    void requiredDynamicInputsParticipateInWholeBindingAndRegexRenameChecks(String served, boolean collision) {
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/.*/']\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: src
+                        transforms: [{id: separate, from: src.old_orders, type: filter, expr: 'after.id > 0'}]
+                        view: {id: visible, from: src.%s, primary_key: id}
+                        serve: {from: %s, sync: [{source: dst, rename: {%s}}]}
+                        """.formatted(collision ? "old_items" : "old_", served,
+                                collision ? "replace: {from: old_, to: ''}, map: {old_items: orders}"
+                                        : "replace: {from: old_, to: ''}")));
+        assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+            assertThat(error.code()).isEqualTo(collision ? DslError.COMPOSITION : DslError.ILLEGAL_VALUE);
+            assertThat(error.path()).isEqualTo("serve.sync[0].rename");
+            if (!collision) assertThat(error.args()).containsEntry("value", "old_")
+                    .containsEntry("expected", "a non-blank target table name");
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"src", "/old_.*/"})
+    void unknownDynamicReplacementRemainsADiscoveryCheck(String served) {
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/.*/']\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: src
+                        serve: {from: %s, sync: [{source: dst, rename: {replace: {from: old_, to: ''}}}]}
+                        """.formatted(served)));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void aPlainUnionIgnoresAnUnselectedDuplicateDeclaration() {
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: [orders, customers]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: [src, other]
+                        transforms: [{id: merged, type: union, from: [src.orders, src.items]}]
+                        view: {id: separate, from: other.customers, primary_key: id}
+                        serve: {from: merged, sync: [{source: dst}]}
+                        """));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
     @Test
     void onlyTheSelectedUnionInputsMayShareOneSyncDestination() {
         var spec = rename(Map.of("orders", "combined", "items", "combined"), null, null, null);

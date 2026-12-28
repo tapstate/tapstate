@@ -318,9 +318,9 @@ public final class RenameRules {
             if (previous == null) return true;
             if (previous.index() != index) return false;
             if (input.sameStream(previous.input())) return true;
+            if (!TableRename.active(sync.rename()) && previous.key().equals(key)) return true;
             if (union) return selected.contains(input) && selected.contains(previous.input());
-            return explicitSharedTable(sync, previous.explicit(), explicit)
-                    || !TableRename.active(sync.rename()) && previous.key().equals(key);
+            return explicitSharedTable(sync, previous.explicit(), explicit);
         }
     }
 
@@ -389,12 +389,15 @@ public final class RenameRules {
         var declarations = new LinkedHashMap<String, Set<String>>();
         declared.forEach(input -> declarations.computeIfAbsent(input.source(), ignored -> new LinkedHashSet<>()).add(input.table()));
         var selectedByBinding = PipelinePhysicalTables.selectedTables(pipeline, declarations);
+        // Explicit routes establish physical inputs even when Source declarations are dynamic.
+        var established = new LinkedHashSet<>(declared);
+        selectedByBinding.forEach((binding, tables) -> tables.forEach(table -> established.add(new Upstream(binding, table))));
         while (!pending.isEmpty()) {
             var ref = pending.removeFirst();
             if (!visited.add(ref)) continue;
             if (ref instanceof FromRef.Regex regex) {
                 var physical = new LinkedHashSet<Upstream>();
-                selectMatching(regex.pattern(), declared, physical, steps.keySet(), pending);
+                selectMatching(regex.pattern(), established, physical, steps.keySet(), pending);
                 physical.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), null, input.table())));
             } else {
                 String name = ((FromRef.Literal) ref).ref();
@@ -412,7 +415,7 @@ public final class RenameRules {
                                     literal.ref(), assembly == null ? literal.ref() : assembly, null));
                         } else if (published instanceof FromRef.Literal literal) {
                             var physical = new LinkedHashSet<Upstream>();
-                            selectLiteral(literal.ref(), bindings, declared, physical, selectors);
+                            selectLiteral(literal.ref(), bindings, established, physical, selectors);
                             physical.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), assembly, input.table())));
                         }
                     }
@@ -420,7 +423,7 @@ public final class RenameRules {
                     for (var fact : publishedInputs(inline)) {
                         if (fact instanceof FromRef.Literal literal) {
                             var physical = new LinkedHashSet<Upstream>();
-                            selectLiteral(literal.ref(), bindings, declared, physical, selectors);
+                            selectLiteral(literal.ref(), bindings, established, physical, selectors);
                             boolean qualified = TableRename.qualifiedFact(fact, bindings, selectedByBinding);
                             physical.forEach(input -> selected.add(new PublishedTable(input.source(),
                                     qualified ? literal.ref() : input.table(), step.id(), input.table(),
@@ -430,7 +433,7 @@ public final class RenameRules {
                 } else if (step != null) pending.addAll(publishedInputs(step));
                 else {
                     var physical = new LinkedHashSet<Upstream>();
-                    selectLiteral(name, bindings, declared, physical, selectors);
+                    selectLiteral(name, bindings, established, physical, selectors);
                     physical.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), null, input.table())));
                 }
             }

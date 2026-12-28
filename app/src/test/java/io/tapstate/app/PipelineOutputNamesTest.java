@@ -1736,6 +1736,87 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void aBlankSiblingDoesNotHideLagForADisjointMissingTable() {
+        var store = mixedSourceStore("[old_items, '/old_.*/']");
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of("old_", "old_orders").stream()
+                        .map(name -> new io.tapstate.spi.store.SourceTable(name,
+                                List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()))
+                        .toList())));
+        lag(store, Map.of("old_orders", 7L));
+        for (String target : List.of("items", "orders")) {
+            pipeline(store, """
+                    serve:
+                      from: src
+                      sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}, map: {old_items: %s}}}]
+                    """.formatted(target));
+            var report = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+            assertThat(report.unresolved()).anySatisfy(problem -> {
+                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
+                assertThat(problem.params()).containsEntry("path", "serve.sync.rename").containsEntry("value", "old_");
+            }).anySatisfy(problem -> {
+                assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
+                assertThat(problem.params()).containsEntry("table", "old_items");
+            });
+            assertThat(report.items()).singleElement().satisfies(row -> {
+                assertThat(row.location().collection()).isEqualTo("orders");
+                if ("orders".equals(target)) assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                else assertThat(row.status().eventAgeSeconds()).isEqualTo(8);
+            });
+        }
+    }
+
+    @Test
+    void qualifiedDottedInputsHaveIndependentMeasurements() {
+        var store = sources();
+        var parser = new DslParser();
+        for (String source : List.of("src", "peer")) {
+            store.artifacts().save(parser.parse("""
+                    version: tapstate/v1
+                    kind: source
+                    id: %s
+                    connector: mongodb
+                    mode: cdc
+                    tables: [orders, src.orders]
+                    """.formatted(source)));
+            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(source, "mongodb", 0L,
+                    new io.tapstate.spi.store.SourceModel(List.of("orders", "src.orders").stream()
+                            .map(name -> new io.tapstate.spi.store.SourceTable(name,
+                                    List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()))
+                            .toList())));
+        }
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, peer]
+                serve:
+                  from: [src, peer]
+                  sync:
+                    - id: sink
+                      source: target
+                      rename:
+                        map: {peer.orders: peer_orders, src.src.orders: literal, peer.src.orders: peer_literal}
+                """));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        var ages = Map.of("src.orders", 7L, "peer.orders", 16L, "src.src.orders", 24L, "peer.src.orders", 31L);
+        var expected = Map.of("orders", 8L, "peer_orders", 17L, "literal", 25L, "peer_literal", 32L);
+        lag(store, ages);
+        assertThat(query.catalog().unresolved()).isEmpty();
+        assertThat(query.list()).hasSize(4).allSatisfy(row ->
+                assertThat(row.status().eventAgeSeconds()).isEqualTo(expected.get(row.location().collection())));
+        lag(store, ages, Map.of("src.orders", new TableSnapshot(2, 4L, 50, false),
+                "peer.orders", new TableSnapshot(1, 4L, 25, false),
+                "src.src.orders", new TableSnapshot(3, 4L, 75, false),
+                "peer.src.orders", new TableSnapshot(1, 5L, 20, false)));
+        var progress = Map.of("orders", 50, "peer_orders", 25, "literal", 75, "peer_literal", 20);
+        assertThat(query.list()).hasSize(4).allSatisfy(row -> {
+            assertThat(row.status().reason()).isEqualTo("snapshot-loading");
+            assertThat(row.status().percent()).isEqualTo(progress.get(row.location().collection()));
+        });
+    }
+
+    @Test
     void finiteMissingSelectionsOnlyHideLagForPossibleRenameCollisions() {
         var store = sources();
         store.artifacts().save(new DslParser().parse("""

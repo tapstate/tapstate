@@ -2420,7 +2420,9 @@ public final class PipelineDraftCompiler {
             if (binding != null) {
                 if (nestOutput && ref instanceof FromRef.Literal literal && literal.ref().equals(binding.binding())
                         && capturedScope.containsKey(candidateId)) {
-                    collectOutputTables(candidateId, nodes, inputs, bindings, steps, visited, tables, candidates, capturedScope);
+                    // An explicit binding reads the captured Source scope rather than the canvas selector.
+                    for (String name : capturedScope.get(candidateId))
+                        tables.add(new PublishedTable(binding.binding(), name));
                     return;
                 }
                 SourceTableSelection selection = sourceSelectionForRef(candidate, binding, ref, nodes, bindings, steps);

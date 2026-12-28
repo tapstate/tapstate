@@ -616,8 +616,9 @@ class StoreBackedDagSourceTargetModelTest {
         }
     }
 
-    @Test
-    void dynamicNestRootBindingsRetainKeysFromTheCapturedPhysicalSelection() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"/ord.*/", "/order_history/"})
+    void dynamicNestRootBindingsRetainKeysFromTheCapturedPhysicalSelection(String canvas) {
         for (boolean filtered : List.of(false, true)) {
             for (boolean aliased : List.of(false, true)) {
                 var store = new InMemoryStorePort();
@@ -631,7 +632,7 @@ class StoreBackedDagSourceTargetModelTest {
                 var metadata = new LinkedHashMap<String, Object>();
                 metadata.put("sourceSrs", true);
                 if (aliased) metadata.put("sourceAlias", binding);
-                nodes.add(new PipelineDraft.Node("s", "source", "src", "/ord.*/", Map.of(), metadata));
+                nodes.add(new PipelineDraft.Node("s", "source", "src", canvas, Map.of(), metadata));
                 if (filtered) nodes.add(new PipelineDraft.Node("f", "filter", null, null,
                         Map.of("from", binding, "expr", "after.id > 0"), Map.of()));
                 nodes.add(new PipelineDraft.Node("nested", "nest", null, null,
@@ -652,7 +653,7 @@ class StoreBackedDagSourceTargetModelTest {
                 store.meta().create(chain, null); store.meta().openEpoch(chain);
                 for (var pipeline : previewAndPublish(store, draft))
                     assertThat(((ServeBlock.Inline) pipeline.serve()).sync().getFirst().matchFieldsByTable())
-                            .as("filtered=%s aliased=%s", filtered, aliased).isEqualTo(Map.of("live_orders", List.of("external_no")));
+                            .as("canvas=%s filtered=%s aliased=%s", canvas, filtered, aliased).isEqualTo(Map.of("live_orders", List.of("external_no")));
                 var bound = new LinkedHashMap<String, TargetTable>();
                 new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("flow");
                 assertThat(bound.values()).singleElement().satisfies(table -> {
