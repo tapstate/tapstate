@@ -1080,7 +1080,7 @@ final class PipelineConnectorExecutions {
         if (!legacy) requireInheritedSettings(scope, authored, node, ref, origin);
     }
 
-    private static void requireInheritedSettings(PipelineIntentScope scope, Node authored, Node node,
+    static void requireInheritedSettings(PipelineIntentScope scope, Node authored, Node node,
             ConnectorRef ref, RequiredNoteOrigin origin) {
         if (node != authored && (!ConnectorNoteOrigin.inheritsNodeSettings(
                 node.connectorId(), ref, node.settings(), authored.nodeConfig())

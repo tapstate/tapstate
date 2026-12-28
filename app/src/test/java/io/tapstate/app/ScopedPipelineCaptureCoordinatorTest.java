@@ -4015,12 +4015,14 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"recovery", "default", "authored", "unbound-default", "reproducible-default"})
+    @ValueSource(strings = {"recovery", "default", "authored", "unbound-default", "reproducible-default",
+            "unsupported-default", "unsupported-reproducible-default"})
     void retainedPlanningUsesTheSnapshotOnTheVersionedRecoveryMember(String scenario) {
         var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
                 mock(SrsLogStore.class), mock(SrsConsumerStore.class));
-        boolean reproducible = scenario.equals("reproducible-default");
-        boolean unbound = reproducible || scenario.equals("unbound-default");
+        boolean unsupported = scenario.startsWith("unsupported-");
+        boolean reproducible = scenario.endsWith("reproducible-default");
+        boolean unbound = unsupported || reproducible || scenario.equals("unbound-default");
         try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb", stores, true, !unbound)) {
             when(f.sources.srs(any(), any())).thenReturn(stores);
             var sample = new SourceTable("orders", List.of(new SourceField("current", "STRING(100)")), List.of(), List.of());
@@ -4031,7 +4033,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             boolean normalized = scenario.endsWith("default");
             if (unbound) {
                 var refWithOption = new ConnectorRef(List.of(), "io.tapdata.mongodb.MongodbConnector", "2.0.8", null,
-                        "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", "a".repeat(64), false);
+                        unsupported ? null : "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", "a".repeat(64), false);
                 when(f.connectors.resolve("mongodb")).thenReturn(refWithOption);
                 when(f.connectors.resolve("mongodb", refWithOption.contentHash())).thenReturn(refWithOption);
             }
@@ -4079,7 +4081,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var pass = mock(PipelineConvergencePass.class);
             when(pass.scope()).thenReturn(SCOPE);
             when(pass.claim()).thenReturn(PIPELINE);
-            if (handoff) {
+            if (handoff && !unsupported) {
                 var planned = f.coordinator.retainedPlanningModels(pass, f.snapshot(), f.models(), guard -> false);
                 assertThat(planned.modelForBinding("input", f.source).tables()).containsExactly(pinned);
                 assertThat(stores.consumers().progress(context)).contains(progress);
@@ -4102,6 +4104,21 @@ class ScopedPipelineCaptureCoordinatorTest {
             var recovery = new NativePipelineRecovery(configuration, new CachePreparation("operation", auth), f.memory,
                     preparer, f.connectors, mock(io.tapstate.runtime.engine.Engine.class), f.coordinator, f.authorization,
                     () -> {}, () -> true, f.pipelines);
+            if (unsupported) {
+                when(recoveries.readForCaptureStartup("flow")).thenReturn(Optional.empty());
+                assertThatThrownBy(() -> recovery.inspectCaptured(pass,
+                        ReadOnlyArtifactSnapshot.capture(f.memory.artifacts()), f.models()))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                            assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                                    "source", "input", "capture", SourceCaptureIdentity.sharedCapture(base), "pipelines", "flow"));
+                        });
+                assertThat(stores.consumers().find(context.key())).contains(member);
+                assertThat(stores.consumers().progress(context)).contains(progress);
+                verify(stores.consumers(), never()).detach(any(), anyLong(), any());
+                verify(stores.consumers(), never()).attach(any(), anyLong(), anySet(), any(), nullable(SourceBindingIdentity.class));
+                return;
+            }
             var plan = recovery.inspectCaptured(pass, ReadOnlyArtifactSnapshot.capture(f.memory.artifacts()), f.models()).models();
             assertThat(plan.modelForBinding("input", f.source).tables()).containsExactly(pinned);
             when(preparer.verifyRetainedSourcesAndInspectSinks(eq(SCOPE), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(PIPELINE), any()))

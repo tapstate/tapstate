@@ -283,10 +283,16 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (held != null && !held.sha256().equals(origin.artifactHash())) throw refused();
         // An ordinary handoff has a discriminator that cannot be inferred from its hash.
         var artifact = connectors.resolveRetained(notes, token, origin);
-        if (held == null) authored |= LegacySharedCapture.authored(resolution, original.canonicalChainId(),
-                origin, artifact, reference.nodeConfig());
-        if (!origin.artifactHash().equals(artifact.contentHash())
-                || !io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(),
+        if (!origin.artifactHash().equals(artifact.contentHash()) || !source.connector().equals(origin.connectorId()))
+            throw refused();
+        if (held == null && legacy.isPresent() && LegacySharedCapture.defaultHandoff(original.canonicalChainId(),
+                authoredChain, canonical, origin, artifact, resolution.config().settings(), reference.nodeConfig())) {
+            var node = StoreBackedDagSource.captureConnectorNode(pipeline, reference, source, resolution, false);
+            PipelineConnectorExecutions.requireInheritedSettings(scope, node, node.subscription(), artifact, origin);
+        } else if (held == null) {
+            authored |= LegacySharedCapture.authored(resolution, original.canonicalChainId(), origin, artifact, reference.nodeConfig());
+        }
+        if (!io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(),
                         io.tapstate.core.model.PipelineSourceConfig.settings(reference, source),
                         authored ? reference.nodeConfig() : resolution.config().nodeConfig()))
             throw refused();
