@@ -586,6 +586,29 @@ class RenameRulesTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void bareDynamicOwnersKeepPlainWritersAndReserveRenamedLandings(boolean reversed) {
+        var parser = new DslParser();
+        for (boolean overlap : List.of(false, true)) {
+            String plain = reversed ? "{id: second, source: dst}, {id: first, source: dst}"
+                    : "{id: first, source: dst}, {id: second, source: dst}";
+            String renamed = "{id: renamed, source: dst, rename: {map: {orders: orders}, replace: {from: old_, to: ''}}}";
+            var resources = List.of(
+                    parser.parse("version: tapstate/v1\nkind: source\nid: a\nconnector: mysql\nmode: cdc\ntables: ['/orders|archive/']\n"),
+                    parser.parse("version: tapstate/v1\nkind: source\nid: b\nconnector: mysql\nmode: cdc\ntables: ['/orders|other/']\n"),
+                    parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                    parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [" + (reversed ? "b, a" : "a, b")
+                            + "]\nserve: {from: [orders, b.other], sync: ["
+                            + (overlap ? reversed ? renamed + ", " + plain : plain + ", " + renamed : plain) + "]}\n"));
+            if (overlap) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+                assertThat(error.path()).startsWith("serve.sync[");
+            });
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void plainDynamicSyncsRemainCompatibleWithoutDroppingTheirClaims(boolean reversed) {
         var parser = new DslParser();
         for (String third : List.of("none", "safe", "overlap", "mixed", "mixedOverlap", "static")) {
@@ -1377,8 +1400,9 @@ class RenameRulesTest {
         assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
     }
 
-    @Test
-    void aPlainUnionIgnoresAnUnselectedDuplicateDeclaration() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aPlainUnionIgnoresAnUnselectedDuplicateDeclaration(boolean mapped) {
         var parser = new DslParser();
         var resources = List.of(
                 parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items]\n"),
@@ -1391,9 +1415,33 @@ class RenameRulesTest {
                         source: [src, other]
                         transforms: [{id: merged, type: union, from: [src.orders, src.items]}]
                         view: {id: separate, from: other.customers, primary_key: id}
-                        serve: {from: merged, sync: [{source: dst}]}
-                        """));
+                        serve: {from: merged, sync: [{source: dst%s}]}
+                        """.formatted(mapped ? ", rename: {map: {orders: combined, items: combined}}" : "")));
         assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"other.orders", "other", "'/other[.]orders/'", "distinct"})
+    void mappedUnionReservesDuplicateNamesReadByOtherRoutesAndDistinctDeclarations(String route) {
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: [orders, customers"
+                        + (route.equals("distinct") ? ", combined" : route.equals("other") ? ", '/orders/'" : "") + "]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: [src, other]
+                        transforms: [{id: merged, type: union, from: [src.orders, src.items]}]
+                        view: {id: separate, from: %s, primary_key: id}
+                        serve: {from: merged, sync: [{source: dst, rename: {map: {orders: combined, items: combined}}}]}
+                        """.formatted(route.equals("distinct") ? "other.customers" : route)));
+        assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+            assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+            assertThat(error.path()).isEqualTo("serve.sync[0].rename");
+        });
     }
 
     @Test

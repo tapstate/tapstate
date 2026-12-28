@@ -29,6 +29,55 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class DraftModelPlannerTest {
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "source"})
+    void malformedUnrelatedFilterDoesNotBlockSavedOrCandidateJoinModels(String failureKind) {
+        var store = new InMemoryStorePort();
+        seed(store, "mysql", "orders", "customers");
+        seed(store, "scratch", "events");
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of("tables", List.of("orders", "customers")), Map.of()),
+                new PipelineDraft.Node("scratch", "source", "scratch", failureKind.equals("source") ? "/[private-/" : "events", Map.of(), Map.of()),
+                new PipelineDraft.Node("joined", "join", null, null, Map.of("from", Map.of("o", "mysql.orders", "c", "mysql.customers"),
+                        "engine", "builtin", "sql", "SELECT o.id FROM o LEFT JOIN c ON o.id = c.id"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "live_orders", Map.of("rename", Map.of("prefix", "live_")), Map.of()),
+                failureKind.equals("filter")
+                        ? new PipelineDraft.Node("broken", "filter", null, null, Map.of("from", "/[private-/", "expr", "after.id > 0"), Map.of())
+                        : new PipelineDraft.Node("broken", "target", "mongo", "bad_events", Map.of("rename", Map.of("prefix", "bad_")), Map.of())),
+                List.of(new PipelineDraft.Edge("s-j", "source", "joined"), new PipelineDraft.Edge("j-t", "joined", "target"),
+                        new PipelineDraft.Edge("s-b", "scratch", "broken")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("isolated_join", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null,
+                null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        var planner = new DraftModelPlanner(store);
+        var models = new MemoryDraftModelStore();
+        var service = new io.tapstate.control.core.DraftNodeModels(() -> models, planner::plan);
+        new io.tapstate.control.core.DraftModelRefresh(models, current -> planner.plan(current, null), java.time.Clock.systemUTC()).refresh(draft);
+        for (boolean candidate : List.of(false, true)) {
+            var answer = candidate ? service.candidate(draft, Set.of("target", "broken"), "candidate", null)
+                    : service.saved(draft, Set.of("target", "broken"), null, null);
+            assertThat(answer.outputs()).filteredOn(item -> item.nodeId().equals("target")).singleElement().satisfies(item -> {
+                assertThat(item.phase()).isEqualTo(io.tapstate.spi.store.DraftModelStore.Phase.READY);
+                assertThat(item.diagnostic()).isNull();
+                assertThat(item.table()).isEqualTo("live_orders");
+                assertThat(item.model()).isNotNull();
+                assertThat(item.model().toString()).contains("id");
+            });
+            assertThat(answer.outputs()).filteredOn(item -> item.nodeId().equals("broken")).singleElement().satisfies(item -> {
+                assertThat(item.phase()).isEqualTo(io.tapstate.spi.store.DraftModelStore.Phase.BLOCKED);
+                assertThat(item.diagnostic()).isEqualTo(io.tapstate.control.core.ControlError.MALFORMED_REQUEST.code());
+                assertThat(item.model()).isNull();
+                assertThat(item.toString()).doesNotContain("private-", "Unclosed");
+            });
+        }
+        assertThatThrownBy(() -> new io.tapstate.control.core.PipelineDraftCompiler().compileGraphModelBranch(draft, "broken"))
+                .isInstanceOfSatisfying(TapstateException.class, refusal -> {
+                    assertThat(refusal.code()).isEqualTo(io.tapstate.control.core.ControlError.MALFORMED_REQUEST);
+                    assertThat(refusal.args()).containsEntry("reason", (failureKind.equals("filter") ? "transforms.from" : "source.tables") + " contains an invalid regex");
+                    assertThat(refusal.getCause()).isInstanceOf(java.util.regex.PatternSyntaxException.class);
+                    assertThat(refusal.getMessage()).doesNotContain("private-", "Unclosed");
+                });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
     void physicalOverrideShadowsOnlyItsOwnQualifiedReservation(boolean shadowed) {
         var store = new InMemoryStorePort(); seed(store, "src", "orders");

@@ -166,13 +166,20 @@ public final class RenameRules {
         declared.forEach(input -> physical.add(input.table()));
         selected.forEach(input -> { if (input.physical() != null) physical.add(input.physical()); });
         PipelinePhysicalTables.forEachExplicitTable(pipeline, physical::add);
-        // A Union also reserves its landing against other declared tables.
+        // A Union reserves distinct declared names and duplicate names read by another route.
         var tables = new LinkedHashSet<>(selected);
-        if (union) declared.forEach(input -> {
-            if (selected.stream().noneMatch(output -> java.util.Objects.equals(output.source(), input.source())
-                    && input.table().equals(output.physical())))
-                tables.add(new PublishedTable(input.source(), input.table(), null, input.table()));
-        });
+        if (union) {
+            var declarations = new LinkedHashMap<String, Set<String>>();
+            declared.forEach(input -> declarations.computeIfAbsent(input.source(), ignored -> new LinkedHashSet<>()).add(input.table()));
+            var routed = PipelinePhysicalTables.selectedTables(pipeline, declarations);
+            declared.forEach(input -> {
+                boolean selectedName = selected.stream().anyMatch(output -> input.table().equals(output.physical()));
+                boolean selectedOwner = selected.stream().anyMatch(output -> input.table().equals(output.physical())
+                        && java.util.Objects.equals(input.source(), output.source()));
+                if (!selectedOwner && (!selectedName || routed.getOrDefault(input.source(), Set.of()).contains(input.table())))
+                    tables.add(new PublishedTable(input.source(), input.table(), null, input.table()));
+            });
+        }
         var claimed = new LinkedHashMap<Destination, Claim>();
         var uncertain = new LinkedHashMap<Decision, Map<String, List<Outcomes>>>();
         var owners = new LinkedHashMap<PublishedTable, List<String>>();
@@ -182,9 +189,9 @@ public final class RenameRules {
             checkBlankMapEntries(rule, "serve.sync[" + i + "].rename.map");
             for (var input : tables) {
                 var bindings = owners.computeIfAbsent(input, table -> possibleOwners(table, pipeline, byId));
-                boolean dynamic = input.source() != null && (openSelection
-                        || input.physical() != null && !declared.contains(new Upstream(input.source(), input.physical())));
                 for (String binding : bindings) {
+                    boolean dynamic = binding != null && (openSelection
+                            || input.physical() != null && !declared.contains(new Upstream(binding, input.physical())));
                     String key = TableRename.mappingKey(input.table(), binding, rule, physical);
                     boolean generated = input.physical() != null && !input.table().equals(input.physical())
                             && !input.table().equals(input.source());

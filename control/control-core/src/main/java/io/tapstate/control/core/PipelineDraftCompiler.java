@@ -2509,14 +2509,25 @@ public final class PipelineDraftCompiler {
                             if (aliases.size() == 1) token = aliases.getFirst().binding() + token.substring(prefix.length());
                         }
                     }
-                    references.add(graphFromRef(token));
+                    var reference = graphFromRef(token);
+                    if (reference instanceof FromRef.Regex regex) {
+                        try {
+                            Pattern.compile(regex.pattern());
+                        } catch (java.util.regex.PatternSyntaxException unfinished) {
+                            // Unselected draft branches provide evidence only for valid selectors.
+                            // Selected branches are validated through their compiled steps instead.
+                            continue;
+                        }
+                    }
+                    references.add(reference);
                 }
                 if (!references.isEmpty()) clauses.add(new FromClause.Flow(references));
                 continue;
             }
             for (String id : inputs.getOrDefault(node.id(), List.of())) {
                 var source = bindings.get(id);
-                if (source != null && sourceSelects(optionalSourceSelections(nodes.get(id)), table))
+                // Qualification evidence must not validate an unrelated draft branch.
+                if (source != null && graphInputBinding(nodes.get(id)).selectsTable(table))
                     clauses.add(FromClause.list(FromRef.literal(source.binding() + "." + table)));
             }
         }

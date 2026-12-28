@@ -3479,6 +3479,40 @@ class StoreBackedDagSourceTargetModelTest {
         });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void bareDynamicOwnersResolveBeforeBindingTwoPlainWriters(boolean reversed) {
+        var store = new InMemoryStorePort();
+        var parser = new DslParser();
+        var a = (SourceResource) parser.parse("version: tapstate/v1\nkind: source\nid: a\nconnector: mysql\nmode: cdc\nconfig: {host: a}\ntables: ['/orders|archive/']\n");
+        var b = (SourceResource) parser.parse("version: tapstate/v1\nkind: source\nid: b\nconnector: mysql\nmode: cdc\nconfig: {host: b}\ntables: ['/orders|other/']\n");
+        var dst = new SourceResource("dst", null, "mongodb", Map.of("uri", "u"), null, null, null, null);
+        for (var source : List.of(a, b)) {
+            store.artifacts().save(source);
+            store.schemas().save(discovered(source.id(), "mysql", new SourceTable(source == a ? "orders" : "other",
+                    List.of(new SourceField("id", "INT", TapstateType.INT64)), List.of("id"), List.of())));
+            String chain = SourceCaptureResolution.of(source, SourceDiscovery.model(store, source)).chainId().value();
+            store.meta().create(chain, null);
+            store.meta().openEpoch(chain);
+        }
+        store.artifacts().save(dst);
+        String plain = reversed ? "{id: second, source: dst}, {id: first, source: dst}"
+                : "{id: first, source: dst}, {id: second, source: dst}";
+        var pipeline = (PipelineResource) parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: ["
+                + (reversed ? "b, a" : "a, b") + "]\nserve: {from: [orders, b.other], sync: [" + plain + "]}\n");
+        io.tapstate.core.dsl.Workspace.of(List.of(a, b, dst, pipeline));
+        store.artifacts().save(pipeline);
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var dag = new StoreBackedDagSource(store, mapCapturingBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound).hasSize(2).allSatisfy(models -> {
+            assertThat(models.values()).extracting(TargetTable::name).containsExactlyInAnyOrder("orders", "other");
+            assertThat(models.values()).allSatisfy(model ->
+                    assertThat(model.fields()).extracting(TargetField::name).containsExactly("id"));
+        });
+    }
+
     @Test
     void aSeparateRenameDoesNotInvalidatePreviouslyStoredPlainSyncs() {
         var first = new SyncElement("first", "orders_dest", null, null, null);
