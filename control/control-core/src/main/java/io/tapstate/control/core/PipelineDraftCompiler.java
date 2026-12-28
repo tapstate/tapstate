@@ -2185,7 +2185,10 @@ public final class PipelineDraftCompiler {
                     ref = flow.refs().getFirst();
                 }
             } else if (step.body() instanceof TransformBody.Filter || step.body() instanceof TransformBody.MapProjection) {
-                pending.addAll(graph.inputs().getOrDefault(node, List.of()));
+                var configured = graph.nodes().get(node);
+                pending.addAll(configured.config().containsKey("from")
+                        ? explicitProducers(configured, step.from(), graph)
+                        : graph.inputs().getOrDefault(node, List.of()));
             }
         }
         return roots;
@@ -2195,19 +2198,23 @@ public final class PipelineDraftCompiler {
     // captured physical table explicitly so the writer need not guess which convention applies.
     private static PipelineResource qualifyDraftNestRoots(PipelineResource candidate, Set<String> roots,
             GraphInputs graph, java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
+        var physical = new LinkedHashMap<String, String>();
+        for (var binding : graph.bindings().values()) {
+            if (!roots.contains(binding.binding())) continue;
+            var scope = discovered.apply(binding.id()).orElse(Set.of());
+            if (scope.size() != 1) throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                    Map.of(FIELD_REASON, "target table requires exactly one upstream source table"), null);
+            physical.put(binding.binding(), scope.iterator().next());
+        }
         var transforms = new ArrayList<Step>();
         for (var step : candidate.transforms()) {
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest
                     && inline.from() instanceof FromClause.Aliases aliases
                     && aliases.aliases().get(nest.root().from()) instanceof FromRef.Literal root
                     && roots.contains(root.ref())) {
-                var binding = graph.bindings().values().stream().filter(b -> b.binding().equals(root.ref())).findFirst().orElseThrow();
-                var scope = discovered.apply(binding.id()).orElse(Set.of());
-                if (scope.size() == 1) {
-                    var refs = new LinkedHashMap<>(aliases.aliases());
-                    refs.put(nest.root().from(), FromRef.literal(root.ref() + "." + scope.iterator().next()));
-                    step = new Step.Inline(inline.id(), FromClause.aliases(refs), nest, inline.execution(), inline.experimental());
-                }
+                var refs = new LinkedHashMap<>(aliases.aliases());
+                refs.put(nest.root().from(), FromRef.literal(root.ref() + "." + physical.get(root.ref())));
+                step = new Step.Inline(inline.id(), FromClause.aliases(refs), nest, inline.execution(), inline.experimental());
             }
             transforms.add(step);
         }

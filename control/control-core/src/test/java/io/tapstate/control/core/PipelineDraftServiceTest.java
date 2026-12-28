@@ -380,6 +380,8 @@ class PipelineDraftServiceTest {
                     TapstateException diagnostic = failure;
                     if (preview) {
                         assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
+                        assertThat(failure.args()).containsEntry("reason", ControlError.MALFORMED_REQUEST.code()
+                                + ": source.tables contains an invalid regex");
                         assertThat(failure.getMessage()).doesNotContain("private-value", "Unclosed");
                         assertThat(failure.getCause()).isInstanceOf(TapstateException.class);
                         diagnostic = (TapstateException) failure.getCause();

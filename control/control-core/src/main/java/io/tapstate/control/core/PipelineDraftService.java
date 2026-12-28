@@ -661,6 +661,13 @@ public final class PipelineDraftService {
             "field", "level", "other");
 
     static String validationReason(ValidationDiagnostic diagnostic) {
+        // Other malformed-request reasons can contain user input. Only copy fixed preparation diagnostics.
+        if (ControlError.MALFORMED_REQUEST.code().equals(diagnostic.code())
+                && diagnostic.params().get(REASON) instanceof String safe
+                && ("source.tables contains an invalid regex".equals(safe)
+                    || "target table requires exactly one upstream source table".equals(safe))) {
+            return diagnostic.code() + ": " + safe;
+        }
         Object detail = diagnostic.params().get("detail");
         if (detail instanceof String message && !message.isBlank()) {
             return diagnostic.code() + ": " + message;

@@ -509,6 +509,28 @@ class RenameRulesTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"src, src, true", "src, old_orders, false", "src.old_orders, src, false", "src.old_orders, old_orders, true"})
+    void directNestValidatesTheAuthoredAddress(String root, String find, boolean invalid) {
+        var resources = batch(List.of("old_orders"), List.of(), List.of("tgt"));
+        resources.removeLast();
+        // Whole binding references need an open declaration for reference closure.
+        resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.literal("old_orders"), TableRef.regex("old_.*")), null, null));
+        resources.add(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: src
+                transforms:
+                  - {id: nested, type: nest, from: {r: %s}, root: {from: r, key: [id], embed: []}}
+                serve: {from: nested, sync: [{id: sink, source: tgt, rename: {replace: {from: %s, to: ''}}}]}
+                """.formatted(root, find)));
+        if (invalid) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+        else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
     @Test
     void forwardingNestsShareTheDirectStreamWhileAssemblingNestsKeepTheirOwnIdentity() {
         for (boolean assembling : List.of(false, true)) {

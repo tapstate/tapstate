@@ -179,7 +179,8 @@ public final class RenameRules {
                 var bindings = owners.computeIfAbsent(input, table -> possibleOwners(table, pipeline, byId));
                 for (String binding : bindings) {
                     String key = TableRename.mappingKey(input.table(), binding, rule, physical);
-                    boolean generated = input.physical() != null && !input.table().equals(input.physical());
+                    boolean generated = input.physical() != null && !input.table().equals(input.physical())
+                            && !input.table().equals(input.source());
                     var normal = new Claim(input, element, i, key, generated);
                     var reserved = !key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId)
                             ? new Claim(input, element, i, input.table(), generated) : normal;
@@ -441,7 +442,11 @@ public final class RenameRules {
                         } else if (published instanceof FromRef.Literal literal) {
                             var physical = new LinkedHashSet<Upstream>();
                             selectLiteral(literal.ref(), bindings, established, physical, selectors);
-                            physical.forEach(input -> selected.add(new PublishedTable(input.source(), input.table(), assembly, input.table())));
+                            // Only a direct Nest binding keeps the binding as its authored landing.
+                            // A Filter or Map in between already lands on the physical table.
+                            boolean direct = root.equals(published) && bindings.contains(literal.ref());
+                            physical.forEach(input -> selected.add(new PublishedTable(input.source(),
+                                    direct ? literal.ref() : input.table(), assembly, input.table())));
                         }
                     }
                 } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
