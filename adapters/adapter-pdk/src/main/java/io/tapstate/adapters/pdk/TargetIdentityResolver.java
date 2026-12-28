@@ -3,6 +3,7 @@ package io.tapstate.adapters.pdk;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetIndex;
 import io.tapstate.spi.sink.TargetTable;
+import io.tapstate.spi.sink.UnwindIdentity;
 import java.util.List;
 import java.util.Set;
 import java.util.function.UnaryOperator;
@@ -40,18 +41,23 @@ public final class TargetIdentityResolver {
         List<String> effectiveWriteKey = matchFields != null ? matchFields : projectedKey;
         String problem = matchingProblem(input, facts, field, preserved, projectedKey, effectiveWriteKey);
         if (problem != null) return blocked(problem, input, field, preserved, projectedKey);
+        boolean nonUniqueMatch = input.matchFields() != null && !input.uniqueMatchKey();
+        return new TargetIdentityPlan(TargetIdentityPlan.AUTOMATIC, "generated-target-identity",
+                renameColumns(input, rename, null, matchFields),
+                field, preserved, projectedKey,
+                !nonUniqueMatch && !facts.flexibleColumns(),
+                !nonUniqueMatch && facts.flexibleColumns());
+    }
+
+    static TargetTable renameColumns(TargetTable input, UnaryOperator<String> rename,
+            UnwindIdentity unwind, List<String> matchFields) {
         List<TargetField> fields = input.fields().stream().map(column -> new TargetField(
                 rename.apply(column.name()), column.type(), column.primaryKey(), column.inferredType(),
                 column.numericType(), column.stringType())).toList();
         List<TargetIndex> indexes = input.indexes().stream().map(index -> new TargetIndex(
                 index.fields().stream().map(rename).toList(), index.unique(), index.constrainsEveryRow())).toList();
-        boolean nonUniqueMatch = input.matchFields() != null && !input.uniqueMatchKey();
-        return new TargetIdentityPlan(TargetIdentityPlan.AUTOMATIC, "generated-target-identity",
-                new TargetTable(input.name(), fields, indexes, null, matchFields, input.matchOriginHash(),
-                        input.uniqueMatchKey(), input.createMatchIndex()),
-                field, preserved, projectedKey,
-                !nonUniqueMatch && !facts.flexibleColumns(),
-                !nonUniqueMatch && facts.flexibleColumns());
+        return new TargetTable(input.name(), fields, indexes, unwind, matchFields, input.matchOriginHash(),
+                input.uniqueMatchKey(), input.createMatchIndex());
     }
 
     /** Reconciles actual destination contracts while leaving unused expansion settings alone. */
