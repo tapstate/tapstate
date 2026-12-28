@@ -58,7 +58,9 @@ public final class DirectDrainSource implements TapConnector {
     }
 
     @Override public void init(TapConnectionContext context) {}
-    @Override public void stop(TapConnectionContext context) {}
+    @Override public void stop(TapConnectionContext context) {
+        if (context.getConnectionConfig().getObject("stopping") instanceof Runnable stopping) stopping.run();
+    }
     @Override public int tableCount(TapConnectionContext context) { return 1; }
     @Override public ConnectionOptions connectionTest(TapConnectionContext context, Consumer<TestItem> consumer) {
         return ConnectionOptions.create();

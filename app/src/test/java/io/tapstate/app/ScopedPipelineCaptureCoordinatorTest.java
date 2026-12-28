@@ -404,6 +404,151 @@ class ScopedPipelineCaptureCoordinatorTest {
         return member;
     }
 
+    @Test void firstSharedOffsetInFlightRetainsItsCheckpointThroughDrain(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var resolving = new StartupBarrier();
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(),
+                "resolving", (Runnable) resolving::pause), List.of("orders"));
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, "capture"), OWNER, 4, 0, 1);
+        var tables = Set.of("orders");
+        var opened = new SrsChainState("chain", "capture", null, 1, tables, tables, 0, null, null, 0, 0);
+        var chains = mock(SrsChainStore.class, RETURNS_SELF);
+        var models = mock(SrsModelStore.class, RETURNS_SELF);
+        var log = mock(SrsLogStore.class);
+        var stores = new SrsStores(chains, models, log, mock(SrsConsumerStore.class));
+        var member = sharedStartupMember("chain", fence, models, log);
+        when(chains.checkpoint(eq("chain"), eq(0L), any(), eq(fence))).thenAnswer(call -> {
+            SrsCaptureCheckpoint checkpoint = call.getArgument(2);
+            assertThat(checkpoint.position().order()).isEqualTo(SourceOrder.snapshotRow(1));
+            assertThat(checkpoint.position().token()).isNotBlank();
+            return Optional.of(new SrsChainState("chain", "capture", null, 1, tables, tables, 1, checkpoint, Instant.EPOCH, 0, 0));
+        });
+        var host = new PdkCapturePort.HostShutdown();
+        var health = new CaptureHealth();
+        try (var writer = new SrsCaptureWriter(BUSINESS, opened, fence, stores, member, () -> {});
+                var port = new PdkCapturePort(id -> ref).withStreamPreparation(writer::prepare)) {
+            host.bindFirstSharedEpoch(port);
+            try (var subscription = writer.start(port, config, CaptureStart.present(), health)) {
+                assertThat(resolving.drain(host)).as("first shared offset in flight").isTrue();
+                assertThat(health.failure()).isEmpty();
+                verify(chains).checkpoint(eq("chain"), eq(0L), any(), eq(fence));
+                verify(log, never()).declareCdcCapabilities(anyString(), anyLong(), any(), anyMap());
+                assertThat(directory.resolve("first-returned")).doesNotExist();
+                assertThat(directory.resolve("flush")).doesNotExist();
+            }
+        }
+    }
+
+    @Test void cancelledFirstOffsetDoesNotHideTheOriginalPluginStopFailure(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var parked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var reader = new AtomicReference<Thread>();
+        var stops = new AtomicInteger();
+        var cause = new IllegalStateException("first stop refused");
+        Runnable stop = () -> {
+            if (stops.incrementAndGet() == 1) throw cause;
+            release.countDown();
+        };
+        Runnable resolve = () -> {
+            reader.set(Thread.currentThread());
+            parked.countDown();
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            while (release.getCount() > 0) {
+                try {
+                    if (!release.await(end - System.nanoTime(), TimeUnit.NANOSECONDS)) throw new AssertionError("missing retry");
+                } catch (InterruptedException ignored) {
+                    // Only the original plugin's successful stop unblocks this source.
+                }
+            }
+        };
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(),
+                "resolving", resolve, "stopping", stop), List.of("orders"));
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC); var port = new PdkCapturePort(id -> ref)) {
+            f.coordinator.withOrderlyCaptureShutdown(host);
+            var held = ownedShared(f, true);
+            host.bindFirstSharedEpoch(port);
+            var listener = mock(CaptureStartedListener.class);
+            var source = port.cdc(config, CaptureStart.present(), listener);
+            doAnswer(call -> { source.close(); return null; }).when(held.tail()).close();
+            doAnswer(call -> {
+                assertThat(reader.get().isAlive()).isFalse();
+                return null;
+            }).when(f.ownership).release(held.claim());
+            try {
+                assertThat(parked.await(3, TimeUnit.SECONDS)).isTrue();
+                assertDrainTimeout(() -> f.coordinator.closeForOrderlyStop(
+                        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350)));
+                verify(held.tail(), never()).finishCheckpointing();
+                assertThatThrownBy(f.coordinator::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    assertThat(failure.getCause()).isSameAs(cause);
+                });
+                verify(f.ownership, never()).release(held.claim());
+                assertThat(stops).hasValue(1);
+                f.coordinator.close();
+                verify(f.ownership).release(held.claim());
+                assertThat(stops).hasValue(2);
+                verifyNoInteractions(listener);
+                assertThat(directory.resolve("flush")).doesNotExist();
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void firstSharedAnchorCannotStartAfterDrainOrCommitAfterExpiry(boolean alreadyResolving,
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var gate = new StartupBarrier();
+        var resolutions = new AtomicInteger();
+        Runnable resolve = () -> {
+            resolutions.incrementAndGet();
+            if (alreadyResolving) gate.pause();
+        };
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(),
+                "resolving", resolve), List.of("orders"));
+        var listener = mock(CaptureStartedListener.class);
+        var observer = mock(CapturePort.CdcCapabilitiesObserver.class);
+        try (var port = new PdkCapturePort(id -> ref)) {
+            host.bindFirstSharedEpoch(port);
+            if (!alreadyResolving) host.drain().get(3, TimeUnit.SECONDS);
+            try (var source = port.cdc(config, CaptureStart.present(), listener, observer)) {
+                if (alreadyResolving) {
+                    CompletableFuture<Void> drain;
+                    try {
+                        assertThat(gate.parked.await(3, TimeUnit.SECONDS)).isTrue();
+                        host.setDrainDeadline(System.nanoTime());
+                        drain = host.drain();
+                    } finally {
+                        gate.release.countDown();
+                    }
+                    gate.worker.get().join(3000);
+                    assertThat(gate.worker.get().isAlive()).isFalse();
+                    assertThat(drain).isNotDone();
+                    host.stop(System.nanoTime());
+                    drain.get(3, TimeUnit.SECONDS);
+                    host.setCloseDeadline(null);
+                }
+            }
+            assertThat(resolutions).hasValue(alreadyResolving ? 1 : 0);
+            verifyNoInteractions(listener, observer);
+            assertThat(directory.resolve("flush")).doesNotExist();
+        }
+    }
+
     @Test void ordinaryCloseWaitsForCancelledSharedStartupBeforeFinalCheckpoint(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
         var host = new PdkCapturePort.HostShutdown();

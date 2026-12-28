@@ -219,6 +219,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     private Function<String, RetryPolicy> readRetries = operation -> RetrySettingsStore.DEFAULT.disabled();
     private boolean boundedDeliveries;
     private HostShutdown hostShutdown;
+    private boolean firstSharedEpoch;
     private java.util.function.Predicate<String> replayableSnapshot = table -> false;
     private Set<String> replicaCoveredSnapshotTables = Set.of();
     private Runnable beforeSnapshotRows = () -> {};
@@ -349,6 +350,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
     private PdkCapturePort withPortSettings(PdkCapturePort configured) {
         configured.hostShutdown = hostShutdown;
+        configured.firstSharedEpoch = firstSharedEpoch;
         configured.closingStreams = closingStreams;
         configured.streamInterrupted = streamInterrupted;
         configured.streamRecovered = streamRecovered;
@@ -774,11 +776,23 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     /** Tapstate host shutdown only. Normal subscription cancellation retains its own interrupt policy. */
     public static final class HostShutdown {
         private final Map<CdcDelivery, Runnable> readers = new LinkedHashMap<>();
-        private boolean stopping;
+        private volatile boolean stopping;
+        private volatile Long drainDeadline;
         private volatile Long deadline;
 
         public void bind(PdkCapturePort port) {
             port.hostShutdown = this;
+            port.firstSharedEpoch = false;
+        }
+
+        /** An original shared epoch has no previously durable position to reopen. */
+        public void bindFirstSharedEpoch(PdkCapturePort port) {
+            bind(port);
+            port.firstSharedEpoch = true;
+        }
+
+        public void setDrainDeadline(long limit) {
+            drainDeadline = limit;
         }
 
         synchronized void register(CdcDelivery delivery, Runnable stop) {
@@ -1068,6 +1082,24 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         private volatile boolean closed;
 
         private CompletableFuture<Void> draining;
+        // A resolver can be revoked without waiting for plugin exit. A writer cannot.
+        private boolean resolvingAnchor;
+
+        synchronized boolean reserveAnchor(HostShutdown host) {
+            if (closed || draining != null || host.stopping) return false;
+            resolvingAnchor = true;
+            return true;
+        }
+
+        synchronized void abandonAnchor() {
+            resolvingAnchor = false;
+            completeDrain();
+        }
+
+        private void completeDrain() {
+            if (draining != null && !resolvingAnchor && active.isEmpty()) draining.complete(null);
+        }
+
         private static final String CAPTURE_CLOSED = "the change capture was closed";
         // Match only refusals issued by this delivery, even when the source also uses cancellation.
         private CancellationException drainStarted;
@@ -1081,7 +1113,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 draining = new CompletableFuture<>();
                 drainStarted = new CancellationException("the host started draining capture callbacks");
             }
-            if (active.isEmpty()) draining.complete(null);
+            completeDrain();
             return draining;
         }
 
@@ -1099,6 +1131,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 return false;
             }
             closed = true;
+            abandonAnchor();
             registered.complete(null);
             // Wake a listener blocked on downstream capacity, including connector-owned delivery threads.
             active.forEach(Thread::interrupt);
@@ -1118,12 +1151,21 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         }
 
         void accept(Runnable batch) {
+            accept(batch, null);
+        }
+
+        private boolean accept(Runnable batch, HostShutdown reservedAnchor) {
             if (staging != null && staging.isHeldByCurrentThread())
                 throw new IllegalStateException("a connector reentered its own bounded delivery");
             Thread current = Thread.currentThread();
             synchronized (this) {
                 // A normal return could let the source commit an undelivered batch.
-                if (draining != null) {
+                if (reservedAnchor != null) {
+                    Long limit = reservedAnchor.drainDeadline;
+                    // On expiry leave the reservation pending until the host requests cancellation.
+                    if (closed || !resolvingAnchor || limit != null && limit - System.nanoTime() <= 0) return false;
+                    resolvingAnchor = false;
+                } else if (draining != null) {
                     var cancelled = new CancellationException(CAPTURE_CLOSED);
                     cancelled.initCause(drainStarted);
                     throw cancelled;
@@ -1139,10 +1181,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 if (closed) {
                     throw new CancellationException(CAPTURE_CLOSED);
                 }
+                return true;
             } finally {
                 synchronized (this) {
                     active.remove(current);
-                    if (active.isEmpty() && draining != null) draining.complete(null);
+                    completeDrain();
                     notifyAll();
                     if (closed) {
                         // Our listener wake-up must not prevent a connector's finally block doing I/O.
@@ -1793,9 +1836,24 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 // Resuming uses the verified replay position and reports the original durable anchor.
                 // Every other start asks the connector to name a position for the present or the given
                 // instant, keeping a null offset out of schema-only recovery.
-                Object startOffset = replay != null ? replay : startOffset(connector, startAt);
-                if (delivery.closed) return null;
-                startupCallback(delivery, () -> notifyStreamStarted(connector, listener, resumePosition, startOffset));
+                Object startOffset;
+                if (firstSharedEpoch && start instanceof CaptureStart.Present && listener instanceof CaptureStartedListener started) {
+                    if (!delivery.reserveAnchor(hostShutdown)) return null;
+                    Optional<SourcePosition> anchor;
+                    try {
+                        startOffset = startOffset(connector, startAt);
+                        if (delivery.closed) return null;
+                        anchor = position(connector, startOffset);
+                    } catch (Throwable failure) {
+                        delivery.abandonAnchor();
+                        throw failure;
+                    }
+                    if (!delivery.accept(() -> anchor.ifPresent(started::onStart), hostShutdown)) return null;
+                } else {
+                    startOffset = replay != null ? replay : startOffset(connector, startAt);
+                    if (delivery.closed) return null;
+                    startupCallback(delivery, () -> notifyStreamStarted(connector, listener, resumePosition, startOffset));
+                }
                 Map<String, PdkRowSchema> declared = declaredTypes(tables);
                 var callbackFailure = new AtomicReference<Throwable>();
                 StreamReadConsumer consumer = streamConsumer(connector, declared, listener,

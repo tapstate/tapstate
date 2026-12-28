@@ -2918,7 +2918,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var physical=new Physical(owner);owner.physical=physical;
         var captured = new AtomicReference<io.tapstate.core.common.FailureFact>();
         boolean lockedStartup = Thread.holdsLock(this);
-        var open = tailOpener(physical, opening, config, captured, lockedStartup);
+        var open = tailOpener(physical, opening, config, captured, lockedStartup, first != null);
         try {
             java.util.function.Supplier<NativeSrsCaptureRunUnit.Tail> startLog =
                     () -> startNativeTail(physical, opening, opened, config, start, open, first);
@@ -2952,12 +2952,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     private java.util.function.Function<io.tapstate.runtime.srs.SrsCaptureWriter, CapturePort> tailOpener(
             Physical physical, ConfiguredCaptureRun opening, CaptureConfig config,
-            AtomicReference<FailureFact> captured, boolean lockedStartup) {
+            AtomicReference<FailureFact> captured, boolean lockedStartup, boolean firstSharedEpoch) {
         var owner = physical.owner;
         return writer -> {
             CapturePort port=ports.open(opening,config,physical.guard,null,actual -> writer.prepare(actual,opening.preparedModelComparison(config,stores.notes(),connectors,physical.guard)));
             if (port instanceof PdkCapturePort pdk) {
-                if (hostShutdownReaders != null) hostShutdownReaders.bind(pdk);
+                if (hostShutdownReaders != null) {
+                    if (firstSharedEpoch) hostShutdownReaders.bindFirstSharedEpoch(pdk);
+                    else hostShutdownReaders.bind(pdk);
+                }
                 pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies).withBoundedDeliveries(boundedPdkDeliveries)
                         .withStreamRecovery(physical::interrupted, physical::recovered, owner.retry::inProgress);
                 if (lockedStartup) pdk.withDeferredPreflightClose(SrsBaselineModelMismatch.class::isInstance);
@@ -3943,6 +3946,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             try {
                 if (readers != null) {
                     var failure = cleanup(null, () -> {
+                        readers.setDrainDeadline(deadline);
                         pendingHostDrain = readers.drain();
                         ShutdownAwait.future(pendingHostDrain, deadline);
                     });
