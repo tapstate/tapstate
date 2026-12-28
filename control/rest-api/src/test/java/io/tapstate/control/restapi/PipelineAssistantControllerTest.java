@@ -141,6 +141,26 @@ class PipelineAssistantControllerTest {
         }
     }
 
+    @Test void validatedAliasedProjectionMustGuardMaterializedNulls() throws Exception {
+        var saved = List.of(Map.of("id", "project", "type", "map", "fields", Map.of("client",
+                "=has(after.customer) ? {'name': after.customer.name} : dyn(null)")));
+        for (String expression : List.of("after.client.name", "has(after.client) ? after.client.name : ''",
+                "after.client != null ? after.client.name : ''")) {
+            var rule = Map.of("outputField", "customerName", "ruleType", "compute", "value", "=" + expression);
+            var change = Map.<String,Object>of("id", "next", "type", "map", "enabled", true,
+                    "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(rule))));
+            var result = validateOrderChange("snapshot_and_cdc", saved, change);
+            boolean valid = expression.contains("!= null");
+            assertThat(result).as(expression).containsEntry("valid", valid);
+            if (!valid) {
+                assertThat(result).doesNotContainKey("candidateWizard");
+                var diagnostics = AssistantWizardJson.list(AssistantWizardJson.object(result.get("validation")).get("diagnostics"));
+                assertThat(AssistantWizardJson.object(diagnostics.getFirst()))
+                        .containsEntry("code", ControlError.AI_INVALID_PROPOSAL.code());
+            }
+        }
+    }
+
     private Map<String, Object> validateOrderChange(
             String readMode, List<?> saved, Map<String, Object> change) throws Exception {
         var mapper = JsonMapper.builder().build();

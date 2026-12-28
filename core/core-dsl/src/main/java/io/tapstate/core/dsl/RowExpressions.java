@@ -701,7 +701,23 @@ public final class RowExpressions {
     public static Optional<List<String>> directObjectProjection(String expr, String field, boolean nullable) {
         var result = VALUE.compile(expr);
         if (result.hasError()) return Optional.empty();
-        var root = checked(result).getExpr();
+        return directObjectProjection(checked(result).getExpr(), field, nullable);
+    }
+
+    /** Safety and recognized nullable output shape from one checked value expression. */
+    public record ValueMemberReads(boolean unsafe, boolean nullableProjection) {}
+
+    public static ValueMemberReads valueMemberReads(
+            String expression, Set<String> arrays, Set<String> optional, Set<String> nullable) {
+        var ast = valueAst(expression);
+        boolean unsafe = unsafeMemberRead(ast, arrays, optional, nullable);
+        boolean projected = !unsafe && (optional.stream()
+                .anyMatch(field -> directObjectProjection(ast.getExpr(), field, false).isPresent())
+                || nullable.stream().anyMatch(field -> directObjectProjection(ast.getExpr(), field, true).isPresent()));
+        return new ValueMemberReads(unsafe, projected);
+    }
+
+    private static Optional<List<String>> directObjectProjection(CelExpr root, String field, boolean nullable) {
         if (root.getKind() != CelExpr.ExprKind.Kind.CALL
                 || !guardsObjectProjection(root.call(), field, nullable)) return Optional.empty();
         root = root.call().args().get(1);

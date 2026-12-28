@@ -125,29 +125,19 @@ final class AssistantModelEvidence {
                     nullable.removeAll(reads.presentAfter());
                 }
             } else if (MAP.equals(step.type())) {
-                if (!validMapReads(step, arrays, optional, nullable)) return false;
                 var projected = new HashSet<String>();
-                step.fields().forEach((name, value) -> {
-                    if ((optional.contains(name) || nullable.contains(name))
-                            && value instanceof String expression && expression.startsWith("=")
-                            && RowExpressions.directObjectProjection(expression.substring(1), name, nullable.contains(name)).isPresent())
-                        projected.add(name);
-                });
+                for (var rule : step.fields().entrySet()) {
+                    if (!(rule.getValue() instanceof String expression) || !expression.startsWith("=")) continue;
+                    var reads = RowExpressions.valueMemberReads(expression.substring(1), arrays, optional, nullable);
+                    if (reads.unsafe()) return false;
+                    if (reads.nullableProjection()) projected.add(rule.getKey());
+                }
                 moveColumns(step, arrays);
                 moveColumns(step, optional);
                 moveColumns(step, nullable);
                 projected.remove(step.softDelete());
                 nullable.addAll(projected);
             } else break;
-        }
-        return true;
-    }
-
-    private static boolean validMapReads(
-            PipelineDraft.Transform step, Set<String> arrays, Set<String> optional, Set<String> nullable) {
-        for (var value : step.fields().values()) {
-            if (!(value instanceof String expression) || !expression.startsWith("=")) continue;
-            if (RowExpressions.unsafeValueMemberRead(expression.substring(1), arrays, optional, nullable)) return false;
         }
         return true;
     }

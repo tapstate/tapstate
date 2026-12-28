@@ -176,6 +176,26 @@ class MapTransformTest {
         assertThat(guarded.transform(deletion).getFirst().after()).containsEntry("customerName", "");
     }
 
+    @Test
+    void aliasedObjectProjectionMaterializesNullForAnUnmatchedCustomer() {
+        var project = map(fields("client", FieldRule.computed(
+                "has(after.customer) ? {'name': after.customer.name} : dyn(null)")));
+        var unmatched = project.transform(Envelope.insert(1L, "orders", Map.of("id", 10086), null)).getFirst();
+        assertThat(unmatched.after()).containsEntry("client", null);
+        var read = map(fields("clientName", FieldRule.computed("after.client.name")));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> read.transform(unmatched))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED);
+                    assertThat(failure.getCause()).isNotNull();
+                });
+        var guarded = map(fields("clientName", FieldRule.computed(
+                "after.client != null ? after.client.name : ''")));
+        assertThat(guarded.transform(unmatched).getFirst().after()).containsEntry("clientName", "");
+        var matched = project.transform(Envelope.insert(2L, "orders",
+                Map.of("id", 10086, "customer", Map.of("name", "Ada")), null)).getFirst();
+        assertThat(guarded.transform(matched).getFirst().after()).containsEntry("clientName", "Ada");
+    }
+
     private static TransformPort map(LinkedHashMap<String, FieldRule> fields) {
         return StatelessTransforms.map(MapSpec.from(new TransformBody.MapProjection(fields)));
     }
