@@ -64,11 +64,17 @@ jobs:
       - name: CI change-scope controls
         if: steps.scope.outputs.docs-only != 'true'
         run: python3 .github/scripts/ci-change-scope-smoke.py
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/setup-ci-java
         if: steps.scope.outputs.docs-only != 'true'
         with:
-          distribution: temurin
           java-version: '21.0.13+9.0.LTS'
+      - name: Warm the ARM64 image cache when available
+        if: steps.scope.outputs.docs-only != 'true'
+        continue-on-error: true
+        uses: ./.github/actions/setup-ci-java
+        with:
+          java-version: '21.0.13+9.0.LTS'
+          warm-arm64: 'true'
       - name: Compare error contracts with independent history
         if: steps.scope.outputs.docs-only != 'true'
         env:
@@ -145,10 +151,9 @@ jobs:
       - name: Verify dependencies from the original attempt
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt != 1) }}
         run: bash .github/scripts/connector-maven-inputs.sh verify
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/setup-ci-java
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
-          distribution: temurin
           java-version: '21.0.13+9.0.LTS'
       - name: Verify exact Java build
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
@@ -201,10 +206,9 @@ jobs:
         with:
           name: managed-mongo-test-input
           path: ${{ runner.temp }}/managed-mongo/
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/setup-ci-java
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
-          distribution: temurin
           java-version: '21.0.13+9.0.LTS'
       - name: Verify exact Java build
         if: needs.shard-plan.outputs.docs-only != 'true'
@@ -428,10 +432,9 @@ jobs:
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
           python-version: '3.12'
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/setup-ci-java
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
-          distribution: temurin
           java-version: '21.0.13+9.0.LTS'
       - name: Verify exact Java build
         if: needs.shard-plan.outputs.docs-only != 'true'
@@ -914,7 +917,7 @@ jobs:
           shellcheck -s sh deploy/quickstart/quickstart.sh
           shellcheck deploy/quickstart/quickstart-smoke.sh install/_event-sink.sh
           shellcheck deploy/quickstart/quickstart-smoke-test.sh deploy/quickstart/local-op-test.sh
-          shellcheck deploy/docker/image-smoke.sh deploy/docker/image-smoke-test.sh deploy/docker/image-smoke-fixture-test.sh
+          shellcheck deploy/docker/image-smoke.sh deploy/docker/image-smoke-test.sh deploy/docker/image-smoke-fixture-test.sh deploy/docker/image-health-smoke.sh
           shellcheck deploy/docker/dockerfile-smoke.sh
           shellcheck deploy/docker/dockerfile-smoke-test.sh
           shellcheck scripts/prepare-web-assets.sh
@@ -1024,10 +1027,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/setup-ci-java
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
-          distribution: temurin
           java-version: '21.0.13+9.0.LTS'
       - name: Validate shared delivery evidence tooling
         if: needs.shard-plan.outputs.docs-only != 'true'
@@ -1273,10 +1275,9 @@ jobs:
       - name: dockerfile smoke (the boot-jar glob must not resolve two candidates silently)
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash deploy/docker/dockerfile-smoke.sh
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/setup-ci-java
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
-          distribution: temurin
           java-version: "21.0.13+9.0.LTS"
       - name: Verify exact Java build
         if: needs.shard-plan.outputs.docs-only != 'true'

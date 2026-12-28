@@ -34,6 +34,9 @@ MAVEN_ARGS = ('          MAVEN_ARGS: >-\n'
               '            -Dtapstate.it.jvmArgs=-Djava.io.tmpdir=${{ runner.temp }}/test-tmp')
 
 
+JDK_CHECKSUM = r"""        printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum -c -"""
+
+
 def check(workflows, contexts, inputs):
     assert not re.search(r'^(?: {2}| {6})MAVEN_ARGS:', workflows['ci.yml'], re.M), \
         'Docker API configuration must not enter unrelated job or connector environments'
@@ -54,9 +57,23 @@ def check(workflows, contexts, inputs):
         'matrix IDs must come from the actual emitted plan'
     build = ci.get('build', '')
     assert build, 'required check build must exist'
-    versions = [re.findall(r"java-version:\s*['\"]([^'\"]+)['\"]", ci.get(role, '')) for role in ('shard-plan', 'snapshot-lock', 'test-shards', 'build', 'image-smoke')]
-    assert all(len(value) == 1 for value in versions) and len({value[0] for value in versions}) == 1, \
-        'contract, test, build and image jobs must use the same Java version'
+    versions = set()
+    for role in ('shard-plan', 'snapshot-lock', 'test-shards', 'build', 'catalog-scripts', 'image-smoke'):
+        block = ci[role]
+        expected = 2 if role == 'shard-plan' else 1
+        assert block.count('uses: ./.github/actions/setup-ci-java') == expected and 'actions/setup-java@' not in block, \
+            f'{role} must use verified JDK archives'
+        pins = re.findall(r"java-version:\s*['\"]([^'\"]+)['\"]", block)
+        assert len(pins) == expected, f'{role} needs a version for every JDK archive'
+        versions.update(pins)
+    assert len(versions) == 1, 'all CI jobs must use the same Java version'
+    java_action = inputs['.github/actions/setup-ci-java/action.yml']
+    version = next(iter(versions))
+    assert f'{version}/X64)' in java_action and f'{version}/ARM64)' in java_action, \
+        'the pinned Java version must be supported by the verified archive action'
+    assert 0 <= java_action.find('curl -fsSL') < java_action.find('\n' + JDK_CHECKSUM + '\n') < min(
+        java_action.find('uses: actions/cache/save@'), java_action.find('uses: actions/setup-java@')
+    ), 'verify the downloaded JDK before caching or installing it'
     maven_setup = 'run: bash .github/scripts/setup-ci-maven.sh'
     first_maven_steps = {
         'snapshot-lock': 'name: Resolve and seal this run',
@@ -276,7 +293,8 @@ workflows = {p.name: p.read_text() for p in root.glob('*.yml')}
 repository = root.parents[1]
 inputs = {name: (repository / name).read_text()
           for name in ('pom.xml', 'app/pom.xml', 'deploy/docker/image-smoke.sh',
-                       'app/src/test/java/io/tapstate/app/CloudClusterContextCarriesTheCurrentEgressAddressIT.java')}
+                       'app/src/test/java/io/tapstate/app/CloudClusterContextCarriesTheCurrentEgressAddressIT.java',
+                       '.github/actions/setup-ci-java/action.yml')}
 # Snapshot of the protected branch's context names; the live list can be supplied as argv[1].
 contexts = Path(sys.argv[2]).read_text().splitlines() if sys.argv[2] else [
     'build', 'no-cjk', 'no-agent-footprint', 'sonarqube', 'e2e-admission',
@@ -294,6 +312,7 @@ for original, replacement in [
     ('python3 .github/scripts/ci-snapshot-lock-smoke.py', 'echo snapshot-smoke-removed'),
     ('artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}', 'artifact-id: unrelated'),
     ('same-run-first-attempt: ${{ github.run_attempt == 1 }}', 'same-run-first-attempt: true'),
+    ('uses: ./.github/actions/setup-ci-java', 'uses: actions/setup-java@v4'),
     ("java-version: '21.0.13+9.0.LTS'", "java-version: '21.0.12+8.0.LTS'"),
     ('Verify exact Java build', 'Missing exact Java build'),
     ('bash .github/scripts/setup-ci-maven.sh', 'echo missing-maven-setup'),
@@ -402,6 +421,19 @@ except AssertionError:
     mutations += 1
 else:
     raise AssertionError('renaming the Cloud context integration test escaped CI-shape validation')
+for original, replacement in [
+    (JDK_CHECKSUM, '        true'),
+    ('21.0.13+9.0.LTS/X64)', '21.0.12+8.0.LTS/X64)'),
+    ('21.0.13+9.0.LTS/ARM64)', '21.0.12+8.0.LTS/ARM64)'),
+]:
+    mutated_action = {**inputs, '.github/actions/setup-ci-java/action.yml':
+                      inputs['.github/actions/setup-ci-java/action.yml'].replace(original, replacement, 1)}
+    try:
+        check(workflows, contexts, mutated_action)
+    except AssertionError:
+        mutations += 1
+        continue
+    raise AssertionError(f'unsafe Java archive mutation escaped: {replacement}')
 for original, replacement in [
     ('&& github.ref_type == \'branch\'', ''),
     ('  workflow_call:', '  unused_call:'),

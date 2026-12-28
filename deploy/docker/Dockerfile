@@ -135,6 +135,23 @@ FROM runtime-base AS onprem-base
 LABEL org.opencontainers.image.source="https://github.com/tapstate/tapstate" \
       io.tapstate.distribution="onprem"
 
+# Keep process-local state in a runtime volume. The sticky directory permits an explicitly overridden
+# container user to publish the record, and the volume remains writable with a read-only rootfs.
+USER root
+RUN install -d -m 1777 -o tapstate -g tapstate /run/tapstate
+VOLUME ["/run/tapstate"]
+USER tapstate
+ENV TAPSTATE_OP_IMAGE=true
+ENV TAPSTATE_RUNTIME_STATE_DIR=/run/tapstate
+
+# Match the publishing process's Linux start time (stat field 22) before using its bound port.
+HEALTHCHECK --interval=5s --timeout=3s --start-period=60s --retries=24 \
+  CMD state_dir="${TAPSTATE_RUNTIME_STATE_DIR:-/run/tapstate}"; port=$(awk 'NR != 1 || $0 !~ /^[1-9][0-9]* [0-9]+ [1-9][0-9]*$/ || $3 > 65535 {exit 1} \
+    { if ((getline stat < ("/proc/" $1 "/stat")) != 1) exit 1; \
+      sub(/^.*\) /, "", stat); split(stat, fields); if (fields[20] != $2) exit 1; print $3 } \
+    END {if (NR != 1) exit 1}' "$state_dir/health") \
+    && curl -fsS "http://127.0.0.1:$port/healthz" || exit 1
+
 FROM onprem-base AS onprem-release
 LABEL org.opencontainers.image.licenses="NOASSERTION"
 COPY --from=onprem_connectors /connectors/ /opt/tapstate/connectors/

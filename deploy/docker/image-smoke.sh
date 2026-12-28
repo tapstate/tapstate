@@ -328,6 +328,9 @@ if docker run -d --name "$SERVER" --network "$NET" \
       --mongo "mongodb://$MONGO:27017/{database}?directConnection=true" \
       --username smoke-admin --password smoke-password
     check "native setup and first-admin handoff reach the normal login entry" true
+    # Run a fresh check after the separate installation --authorize JVM has exited.
+    probe="$(docker inspect -f '{{index .Config.Healthcheck.Test 1}}' "$SERVER")"
+    check "first-admin authorization preserves the running server probe" docker exec "$SERVER" sh -ec "$probe"
     host_port="$(docker port "$SERVER" 8080/tcp | sed 's/.*://')"
     base_url="http://$host_ip:$host_port"
     token="$(curl -fsS "$base_url/auth/login" -H 'Content-Type: application/json' \
@@ -359,6 +362,9 @@ if is_running "$SERVER"; then
 else
   red "  FAIL: container was not running to stop (boot check failed above)"; FAIL=$((FAIL + 1))
 fi
+
+check "image health follows a changed HTTP port across restart" \
+  bash "$REPO_ROOT/deploy/docker/image-health-smoke.sh" "$IMAGE"
 
 bold "3. unsupported --role is rejected with the coded diagnostic and a non-zero exit"
 # No store needed: role validation is fail-fast, before the context (and any store contact) starts.

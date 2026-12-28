@@ -2,6 +2,8 @@ package io.tapstate.app;
 
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoCacheDomain.PipelineTerminalAnalytics;
+import io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore;
 import io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore.Execution;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
@@ -20,6 +22,7 @@ import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.PipelineRunAttempt.Terminal;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -45,6 +48,7 @@ import org.slf4j.LoggerFactory;
 final class NativePipelineRunProgressPublisher implements PipelineRunProgressEvents, AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(NativePipelineRunProgressPublisher.class);
     private record EventKey(PipelineIntentScope scope, WorkloadClaimFence claim, Object fact) {}
+    private record RunningKey(PipelineIntentScope scope, WorkloadClaimFence claim, long revision, java.util.UUID attempt) {}
     private record BindingKey(PipelineIntentScope scope, WorkloadClaimFence claim) {}
     private record Binding(long startRevision, PipelineRunProgress.Mode mode, Instant planReady, Instant connectorsReady) {
         PipelineRunProgress applyTo(PipelineRunProgress progress, boolean terminal) {
@@ -55,6 +59,8 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         }
     }
     private static final int MAX_RETAINED = 2048;
+    private static final String STARTING = "starting";
+    private static final String FAILURE_PHASE = "failure_phase";
 
     private final MongoCacheDomain cache;
     private final CacheBusinessScope scope;
@@ -75,6 +81,8 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             Thread.ofPlatform().daemon().name("tapstate-run-progress").factory());
     private final Semaphore slots = new Semaphore(256);
     private final Set<Object> pending = ConcurrentHashMap.newKeySet();
+    // Repeated RUNNING samples must not compete with other pipelines for the milestone cache.
+    private final Map<String, RunningKey> reportedRunning = new ConcurrentHashMap<>();
     private final LinkedHashMap<Object, Boolean> recorded = new LinkedHashMap<>(128, 0.75f, true);
     private final LinkedHashMap<BindingKey, Binding> pendingBindings = new LinkedHashMap<>();
     private boolean prepared;
@@ -98,25 +106,33 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     }
 
     @Override public void retainPipelines(Set<String> pipelineIds) {
-        if (outcomes != null) outcomes.retain(pipelineIds);
+        if (outcomes != null) {
+            reportedRunning.keySet().retainAll(pipelineIds);
+            cache.retainPipelineObservations(pipelineIds);
+            outcomes.retain(pipelineIds);
+        }
     }
 
     @Override public void observeTransitions(PipelineIntentScope pipeline, ScopedPipelineStateStore store) {
-        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint, Map::of));
+        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint, () -> unknownPhase(checkpoint)));
     }
 
     @Override public void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
         if (outcomes == null) return;
         store.observeCheckpoints((checkpoint, failure) -> reportTerminal(intent.scope(), checkpoint,
-                        () -> terminalParameters(intent, checkpoint, failure)),
-                checkpoint -> reportTerminal(intent.scope(), checkpoint, () -> replayedFailureParameters(intent.scope(), checkpoint)));
+                        () -> terminalParameters(intent, checkpoint, store, failure, false)),
+                checkpoint -> reportTerminal(intent.scope(), checkpoint, () -> terminalParameters(intent, checkpoint, store, null, true)));
     }
 
     @Override public void requested(PipelineIntentSnapshot intent) {
+        requested(intent, Map.of());
+    }
+
+    private void requested(PipelineIntentSnapshot intent, Map<String, Object> source) {
         var attempt = intent.runAttempt();
         if (outcomes == null || attempt == null || attempt.stoppedAfterFailure()
                 || intent.desired().targetState() != PipelineState.RUNNING) return;
-        outcomes.start(intent.scope(), attempt, () -> CloudProductOutcomes.taskAttempt(attempt, sourceDimensionsFor(intent), null));
+        outcomes.start(intent.scope(), attempt, source);
     }
 
     @Override public boolean tracksTaskAttempts() {
@@ -126,65 +142,108 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     @Override public void rejectedStart(PipelineIntentSnapshot intent, String code, Instant at) {
         var attempt = intent.runAttempt();
         if (outcomes == null || attempt == null) return;
-        requested(intent);
         outcomes.rejectedStart(intent.scope(), attempt, at, () -> {
-            var parameters = new LinkedHashMap<>(CloudProductOutcomes.taskFailureDimensions(code));
+            var source = sourceDimensionsFor(intent);
+            requested(intent, source);
+            var parameters = new LinkedHashMap<>(source);
+            parameters.putAll(CloudProductOutcomes.taskFailureDimensions(code));
             parameters.put("failure_stage", "execution_start");
-            return CloudProductOutcomes.taskAttempt(attempt, parameters, at);
+            parameters.put(FAILURE_PHASE, STARTING);
+            return CloudProductOutcomes.startResult(attempt, parameters, at);
         });
     }
 
-    private Map<String, Object> terminalParameters(PipelineIntentSnapshot intent, CheckpointDoc checkpoint, ObservationFailure failure) {
-        var parameters = new LinkedHashMap<>(sourceDimensionsFor(intent));
-        if (failure != null) parameters.putAll(CloudProductOutcomes.taskFailureDimensions(failure.code()));
-        var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
-        var attempt = intent.runAttempt();
-        return CloudProductOutcomes.taskAttempt(attempt == null || attempt.stoppedAfterFailure() ? null : attempt,
-                Map.copyOf(parameters), failedAt);
+    private Map<String, Object> terminalParameters(PipelineIntentSnapshot intent, CheckpointDoc checkpoint,
+            ScopedPipelineStateStore store, ObservationFailure failure, boolean replay) {
+        var pipeline = intent.scope();
+        var fact = replay ? terminalEvidence(pipeline, checkpoint, store, true)
+                : liveTerminal(intent, checkpoint, store, failure);
+        if (fact == null) return unknownPhase(checkpoint);
+        var attempt = fact.attempt();
+        boolean sameAttempt = attempt != null && attempt.equals(intent.runAttempt());
+        Map<String, Object> source = !replay || sameAttempt ? sourceDimensionsFor(intent) : Map.of();
+        var at = checkpoint.touchTime();
+        boolean failed = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED;
+        if (attempt != null) reportStartup(pipeline, fact, source, at, failed, replay);
+        var parameters = new LinkedHashMap<>(source);
+        parameters.putAll(CloudProductOutcomes.taskFailureDimensions(fact.errorCode()));
+        if (failed) parameters.put(FAILURE_PHASE, fact.failurePhase());
+        return failed && attempt != null && STARTING.equals(fact.failurePhase())
+                ? CloudProductOutcomes.startResult(attempt, parameters, at)
+                : CloudProductOutcomes.taskAttempt(attempt, parameters, failed ? at : null);
     }
 
-    private Map<String, Object> replayedFailureParameters(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
-        try {
-            var persisted = cache.pipelineTerminalAnalytics(pipeline, checkpoint, active);
-            if (persisted.isEmpty()) return Map.of();
-            var terminal = persisted.orElseThrow();
-            var attempt = terminal.attempt();
-            if (attempt != null) {
-                outcomes.start(pipeline, attempt, () -> CloudProductOutcomes.taskAttempt(attempt, Map.of(), null));
+    private void reportStartup(PipelineIntentScope pipeline, Terminal fact, Map<String, Object> source,
+            Instant at, boolean failed, boolean replay) {
+        if (replay) outcomes.start(pipeline, fact.attempt(), source);
+        var running = fact.startedRunningAt();
+        // Completion proves the job ran. Never place its startup after the terminal checkpoint.
+        if (running == null && !failed) running = at;
+        if (running != null) outcomes.startedRunning(pipeline, fact.attempt(), running.isAfter(at) ? at : running, source);
+        if (!failed && !replay) outcomes.activate(pipeline, at);
+    }
+
+    private Terminal liveTerminal(PipelineIntentSnapshot intent, CheckpointDoc checkpoint,
+            ScopedPipelineStateStore store, ObservationFailure failure) {
+        var attempt = intent.runAttempt();
+        String code = failure == null ? null : failure.code();
+        if (attempt == null || attempt.stoppedAfterFailure()) return new PipelineTerminalAnalytics(null, code);
+        var fact = terminalEvidence(intent.scope(), checkpoint, store, false);
+        return fact != null && attempt.equals(fact.attempt())
+                ? new PipelineTerminalAnalytics(attempt, code, fact.failurePhase(), fact.startedRunningAt())
+                : new PipelineTerminalAnalytics(attempt, code);
+    }
+
+    private Terminal terminalEvidence(PipelineIntentScope pipeline, CheckpointDoc checkpoint,
+            ScopedPipelineStateStore store, boolean replay) {
+        // Retry once while a live checkpoint is current. Replay can defer to normal receipt retries.
+        for (int read = 0; read < 2; read++) {
+            try {
+                var captured = store.terminalFor(checkpoint);
+                return captured != null ? captured : cache.pipelineTerminalAnalytics(pipeline, checkpoint, active).orElse(null);
+            } catch (RuntimeException unavailable) {
+                if (!(unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE)) {
+                    LOG.debug("Could not verify the terminal checkpoint for analytics");
+                    return null;
+                }
+                if (replay) throw unavailable;
             }
-            var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
-            return CloudProductOutcomes.taskAttempt(attempt, CloudProductOutcomes.taskFailureDimensions(terminal.errorCode()), failedAt);
-        } catch (RuntimeException unavailable) {
-            LOG.debug("Could not verify the persisted task error code for analytics");
-            if (unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
-                throw unavailable;
-            }
-            return Map.of();
         }
+        return null;
+    }
+
+    private static Map<String, Object> unknownPhase(CheckpointDoc checkpoint) {
+        return StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? Map.of(FAILURE_PHASE, "unknown") : Map.of();
     }
 
     private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint, Supplier<Map<String, Object>> parameters) {
         switch (StateJson.parse(checkpoint.stateJson())) {
-            case COMPLETED -> outcomes.terminal(pipeline, "task_run_success", checkpoint.epoch(), checkpoint.touchTime(), parameters);
-            case FAILED -> outcomes.terminal(pipeline, "task_run_failed", checkpoint.epoch(), checkpoint.touchTime(), parameters);
+            case COMPLETED -> outcomes.terminal(pipeline, "pipeline_run_completed", checkpoint.epoch(), checkpoint.touchTime(), parameters);
+            case FAILED -> outcomes.terminal(pipeline, "pipeline_run_failed", checkpoint.epoch(), checkpoint.touchTime(), parameters);
             default -> { }
         }
     }
 
     private Map<String, Object> sourceDimensionsFor(PipelineIntentSnapshot intent) {
+        var attempt = intent.runAttempt();
+        if (attempt != null && !attempt.stoppedAfterFailure()
+                && attempt.dimensions().sourceType() != null && attempt.dimensions().connectorType() != null) return Map.of();
         try {
             return intents.executionBindings(intent.scope())
                     .filter(current -> current.intentRevision() == intent.intentRevision())
                     .map(PipelineIntentStore.ExecutionBindings::bindings)
-                    .filter(bindings -> bindings.scope().equals(intent.scope()))
-                    .filter(bindings -> bindings.handoff() == null
-                            || bindings.handoff().phase() == ConnectorRunBindings.Phase.PUBLISHED)
-                    .map(CloudProductOutcomes::executionSourceDimensions)
+                    .map(bindings -> sourceDimensionsFor(intent, bindings))
                     .orElseGet(Map::of);
         } catch (RuntimeException unavailable) {
             LOG.debug("Could not verify connection types for task analytics");
             return Map.of();
         }
+    }
+
+    private static Map<String, Object> sourceDimensionsFor(PipelineIntentSnapshot intent, ConnectorRunBindings bindings) {
+        if (!bindings.scope().equals(intent.scope()) || bindings.handoff() != null
+                && bindings.handoff().phase() != ConnectorRunBindings.Phase.PUBLISHED) return Map.of();
+        return CloudProductOutcomes.executionSourceDimensions(bindings);
     }
 
     @Override public long startRevision(PipelineIntentSnapshot intent) {
@@ -201,15 +260,30 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         boolean reached = event.edge() == Edge.REACHED;
         boolean engineStage = event.stage() == PipelineRunStage.ENGINE_RUNNING
                 || event.stage() == PipelineRunStage.INITIAL_LOAD_COMPLETED;
-        Object key = reached ? new EventKey(event.intent().scope(), event.claim(),
-                List.of(event.intent().intentRevision(), event.stage())) : event;
         // A live Jet completion proves the job ran but gives no RUNNING transition time.
         // Timestamp that observation for analytics before queuing it; keep the progress milestone time unknown.
-        Instant activationObservedAt = reached && event.stage() == PipelineRunStage.ENGINE_RUNNING
+        Instant observed = reached && event.stage() == PipelineRunStage.ENGINE_RUNNING
                 ? Objects.requireNonNullElseGet(event.at(), Instant::now) : null;
+        Object key = eventKey(event, observed);
+        if (key instanceof RunningKey running) {
+            if (running.equals(reportedRunning.get(running.scope().pipelineId()))) return;
+            observed = Objects.requireNonNullElse(cache.observePipelineRunning(
+                    running.scope(), running.claim(), event.intent().runAttempt(), observed), observed);
+        }
+        Instant activationObservedAt = observed;
         offer(key, reached, engineStage ? 4 : 0,
                 () -> update(event.intent(), event.claim(), event.startRevision(),
                         engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false, activationObservedAt));
+    }
+
+    private Object eventKey(Event event, Instant observedAt) {
+        if (event.edge() != Edge.REACHED) return event;
+        var intent = event.intent();
+        var attempt = intent.runAttempt();
+        if (outcomes != null && observedAt != null && attempt != null && !attempt.stoppedAfterFailure()) {
+            return new RunningKey(intent.scope(), event.claim(), intent.intentRevision(), attempt.attemptId());
+        }
+        return new EventKey(intent.scope(), event.claim(), List.of(intent.intentRevision(), event.stage()));
     }
 
     @Override public void bind(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long startRevision,
@@ -299,7 +373,24 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             prepared = true;
         }
         var store = cache.pipelineRunProgress(intent.scope(), claim, active);
-        long capturedStart = originalStart > 0 ? originalStart : binding == null ? 0 : binding.startRevision();
+        long start = resolveStart(store, current, originalStart, binding, anchor);
+        if (start == 0) return false;
+        // If the asynchronous startup write was dropped or failed, a subsequent fact can retry it.
+        // The binding is only taken from the exact original claim and the transaction proves that claim.
+        // A terminal observation records the prepared timestamps without reopening the execution or clearing its failure stage.
+        var mode = binding == null || terminal ? execution : Execution.BIND;
+        UnaryOperator<PipelineRunProgress> transition = binding == null ? change
+                : previous -> change.apply(binding.applyTo(previous, terminal));
+        if (!writeProgress(intent, store, activatedAt, start, mode, transition, current.bindings())) return false;
+        if (binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
+        if (outcomes != null && activatedAt != null) outcomes.activate(intent.scope(), activatedAt);
+        return true;
+    }
+
+    private static long resolveStart(MongoCachePipelineRunProgressStore store,
+            PipelineIntentStore.ExecutionBindings current, long originalStart, Binding binding, long anchor) {
+        long capturedStart = originalStart;
+        if (capturedStart <= 0) capturedStart = binding == null ? 0 : binding.startRevision();
         long start = capturedStart > 0 ? capturedStart : anchor;
         if (capturedStart == 0 && current.bindings().handoff() == null) {
             // An execution can open a real connector without retaining an artifact handoff.
@@ -310,29 +401,24 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             }
         }
         if (start <= 0 || start > current.intentRevision()
-                || current.bindings().handoff() != null && anchor != start) return false;
-        // If the asynchronous startup write was dropped or failed, a subsequent fact can retry it.
-        // The binding is only taken from the exact original claim and the transaction proves that claim.
-        // A terminal observation records the prepared timestamps without reopening the execution or clearing its failure stage.
-        boolean written = store.update(start, NativePipelineRunProgressQuery.accepted(intent.scope(), start, null, 3),
-                binding == null || terminal ? execution : Execution.BIND,
-                binding == null ? change : previous -> change.apply(binding.applyTo(previous, terminal)));
-        if (written && binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
-        if (written && outcomes != null && activatedAt != null) {
-            var parameters = activationParameters(intent);
-            if (parameters.isEmpty()) {
-                outcomes.activate(intent.scope(), activatedAt);
-            } else {
-                outcomes.activate(intent.scope(), activatedAt, () -> parameters);
-            }
-        }
-        return written;
+                || current.bindings().handoff() != null && anchor != start) return 0;
+        return start;
     }
 
-    private static Map<String, Object> activationParameters(PipelineIntentSnapshot intent) {
+    private boolean writeProgress(PipelineIntentSnapshot intent, MongoCachePipelineRunProgressStore store,
+            Instant activatedAt, long start, Execution mode, UnaryOperator<PipelineRunProgress> transition,
+            ConnectorRunBindings bindings) {
+        var seed = NativePipelineRunProgressQuery.accepted(intent.scope(), start, null, 3);
         var attempt = intent.runAttempt();
-        return attempt != null && attempt.analyticsActorId() != null
-                ? Map.of("analytics_actor_id", attempt.analyticsActorId()) : Map.of();
+
+        if (outcomes != null && activatedAt != null && attempt != null && !attempt.stoppedAfterFailure()) {
+            var update = store.confirmStartup(start, seed, mode, transition, attempt, activatedAt);
+            if (update.confirmed() != null) {
+                outcomes.startedRunning(intent.scope(), attempt, update.confirmed(), sourceDimensionsFor(intent, bindings));
+            }
+            return update.accepted();
+        }
+        return store.update(start, seed, mode, transition);
     }
 
     private void offer(Object key, boolean remember, int retries, BooleanSupplier operation) {
@@ -351,10 +437,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 boolean retry = false;
                 try {
                     if (operation.getAsBoolean()) {
-                        if (remember) synchronized (recorded) {
-                            recorded.put(key, true);
-                            if (recorded.size() > MAX_RETAINED) recorded.pollFirstEntry();
-                        }
+                        if (remember) remember(key);
                     } else retry = true;
                 } catch (RuntimeException unavailable) {
                     retry = unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE;
@@ -367,6 +450,17 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             }, delay, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException closed) {
             release(key);
+        }
+    }
+
+    private void remember(Object key) {
+        if (key instanceof RunningKey running) {
+            reportedRunning.put(running.scope().pipelineId(), running);
+            return;
+        }
+        synchronized (recorded) {
+            recorded.put(key, true);
+            if (recorded.size() > MAX_RETAINED) recorded.pollFirstEntry();
         }
     }
 

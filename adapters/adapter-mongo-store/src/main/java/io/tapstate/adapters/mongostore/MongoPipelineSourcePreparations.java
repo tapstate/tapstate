@@ -73,6 +73,28 @@ final class MongoPipelineSourcePreparations {
         return Collections.unmodifiableSet(changed);
     }
 
+    // Older generations can have an attached shared reader without CONFIG connector bindings.
+    static void verifyAttachedCaptures(ClientSession session, MongoDatabase database, PipelineIntentScope scope,
+            CacheBusinessScope business, Map<String, String> identities) {
+        var records = new MongoSrsConsumerRecords(business);
+        var query = new Document("pipelineId", scope.pipelineId()).append("_id.cacheIncarnation", scope.cacheIncarnation())
+                .append("stateGeneration", scope.stateGeneration()).append("detached", false)
+                .append("sourceId", new Document("$in", List.copyOf(identities.keySet())));
+        for (var row : SystemCollections.SRS_CONSUMERS.on(database).find(session, query)) {
+            var member = records.membership(row).context().key();
+            var root = SystemCollections.SRS_CHAINS.on(database).find(session, new Document("_id", member.miningChainId())
+                    .append("cacheIncarnation", scope.cacheIncarnation())).projection(new Document("captureId", 1)).first();
+            if (root == null || !(root.get("captureId") instanceof String id)) throw identityUnproven(scope);
+            var key = new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.CAPTURE, id);
+            var claim = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session,
+                    new Document("_id", MongoWorkloadClaimStore.id(key))).projection(new Document("capturePreparation", 1)).first();
+            if (claim == null) throw identityUnproven(scope);
+            var capture = MongoCaptureCachePreparations.requirePreparation(claim, key, business);
+            if (!member.miningChainId().equals(capture.chainId())
+                    || !capture.sourceIdentityHash().equals(identities.get(member.sourceId()))) throw identityUnproven(scope);
+        }
+    }
+
     static Map<String, DirectChannelPreparation> directBySource(PipelinePreparationInputs inputs) {
         var bySource = new TreeMap<String, DirectChannelPreparation>();
         inputs.directChannels().forEach(channel -> bySource.put(channel.context().sourceId(), channel));

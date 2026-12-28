@@ -182,6 +182,89 @@ class SrsCaptureWriterTest {
         }
     }
 
+    private static SrsFreshFullPreparation failedPublication(SrsCaptureWriter writer, RuntimeException failure, boolean beforeCommit) {
+        return new SrsFreshFullPreparation() {
+            @Override public SrsChainState originalChain() { return writer.opened(); }
+            @Override public boolean publicationExcluded() { return beforeCommit; }
+            @Override public SrsFreshFullReceipt publish(long epoch, String position, Map<String, SourceTable> actual, Instant at) {
+                throw failure;
+            }
+        };
+    }
+
+    @Test void anOldEpochReadCannotDisproveAnOutstandingCommit() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var callback = new AtomicReference<CaptureListener>();
+        try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
+            var changed = new HashMap<>(f.actual);
+            changed.put("orders", new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of()));
+            var lost = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "commit outcome unknown"), null);
+            assertThatThrownBy(() -> writer.replace(failedPublication(writer, lost, false), 3, "cut", changed, Instant.EPOCH)).isSameAs(lost);
+            assertThat(f.chains.load(f.chain).orElseThrow().epoch()).isEqualTo(2);
+            assertThat(writer.superseded()).isTrue();
+            assertThatThrownBy(() -> source.acknowledge(new SourcePosition("after-cut")))
+                    .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+            f.opened = f.firstEpoch(3, f.chain, "capture", f.actual.keySet(), null);
+            f.saved.clear();
+            assertThatThrownBy(() -> callback.get().onBatch(List.of(), Optional.of(new SourcePosition("late"))))
+                    .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+        }
+    }
+
+    @Test void anUncertainReplacementFencesTheWriterWhenItsEpochCannotBeReadBack() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var callback = new AtomicReference<CaptureListener>();
+        try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
+            var changed = new HashMap<>(f.actual);
+            changed.put("orders", new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of()));
+            var lost = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "lost response"), null);
+            var publication = failedPublication(writer, lost, false);
+            assertThatThrownBy(() -> writer.replace(publication, 4, "cut", changed, Instant.EPOCH))
+                    .satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThatThrownBy(() -> writer.replace(publication, 3, "cut", Map.of("orders", changed.get("orders")), Instant.EPOCH))
+                    .satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThatThrownBy(() -> writer.replace(publication, 3, "cut", f.actual, Instant.EPOCH))
+                    .satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThat(f.loadCalls).isZero();
+            f.readFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "epoch read unavailable"), null);
+            assertThatThrownBy(() -> writer.replace(publication, 3, "cut", changed, Instant.EPOCH))
+                    .isSameAs(lost).hasSuppressedException(f.readFailure);
+            assertThat(writer.superseded()).isTrue();
+            assertThatThrownBy(() -> callback.get().onBatch(List.of(Envelope.insert(2, "orders", Map.of("id", 2), null)),
+                    Optional.of(new SourcePosition("late")))).satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+        }
+    }
+
+    @Test void aRefusedReplacementKeepsTheSameWriterAppendingAndCheckpointing() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var callback = new AtomicReference<CaptureListener>();
+        try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
+            var changed = new HashMap<>(f.actual);
+            changed.put("orders", new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of()));
+            assertThat(writer.differsFrom(f.actual)).isFalse();
+            assertThat(writer.differsFrom(changed)).isTrue();
+            var refusal = new TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN, Map.of("chain", "test"), null);
+            var lost = failedPublication(writer, refusal, true);
+            assertThatThrownBy(() -> writer.replace(lost, 3, "new-cut", changed, Instant.EPOCH)).isSameAs(refusal);
+            callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)),
+                    Optional.of(new SourcePosition("still-live")));
+            writer.flushCheckpoint();
+            assertThat(f.saved.getLast().position()).isEqualTo(new ChainPosition(new SourceOrder(2, 1), "still-live"));
+            assertThat(writer.superseded()).isFalse();
+            // A lost reply after an epoch change must fence the old writer instead.
+            f.opened = f.firstEpoch(3, f.chain, "capture", f.actual.keySet(), null);
+            f.saved.clear();
+            assertThatThrownBy(() -> writer.replace(lost, 3, "new-cut", changed, Instant.EPOCH)).isSameAs(refusal);
+            assertThat(writer.superseded()).isTrue();
+            assertThatThrownBy(() -> callback.get().onBatch(List.of(Envelope.insert(2, "orders", Map.of("id", 2), null)),
+                    Optional.of(new SourcePosition("late")))).satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+            assertThat(f.saved).isEmpty();
+        }
+    }
+
     @Test void actualModelsPrecedeEventsAndCheckpointIncludesQuietTablesAndActualPerTableSequences() {
         var f = new Fixture(); var writer = f.writer(); var callback = new AtomicReference<CaptureListener>();
         try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
@@ -520,7 +603,135 @@ class SrsCaptureWriterTest {
         assertThat(f.published).isEqualTo(before); assertThat(f.saved).isEmpty();
     }
 
-    @Test void aPendingFullUsesItsFixedModelsAndCannotCheckpointAtStreamOnStart() {
+    @Test void aReplacementKeepsTheSampledPositionReplayableUntilRefusal() {
+        verifyRecoverableRefusal(IoError.SRS_FULL_PREPARATION_UNPROVEN);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = IoError.class, names = {"SRS_FULL_PREPARATION_CAPACITY", "SRS_MODEL_CAPACITY"})
+    void aCapacityRefusalKeepsTheCurrentWriterAndItsReleases(IoError capacity) {
+        verifyRecoverableRefusal(capacity);
+    }
+
+    @Test void aStoppedPipelineDoesNotRetireTheIndependentSource() {
+        verifyRecoverableRefusal(IoError.PIPELINE_INTENT_FENCED);
+    }
+
+    private static void verifyRecoverableRefusal(IoError code) {
+        var f = new Fixture();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var callback = new AtomicReference<CaptureListener>();
+        var live = new AtomicReference<SrsCaptureWriter>();
+        var replayable = ConcurrentHashMap.<String>newKeySet();
+        f.ack = replayable::remove;
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member)) {
+            var tail = unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.present(), writer -> {
+                live.set(writer);
+                return f.port(writer, callback, true);
+            }, () -> {});
+            var refusal = new TapstateException(code, switch (code) {
+                case PIPELINE_INTENT_FENCED -> Map.of();
+                case SRS_FULL_PREPARATION_UNPROVEN -> Map.of("chain", f.chain);
+                default -> Map.of("chain", f.chain, "bytes", 1024);
+            }, null);
+            var attempt = tail.replaceOnPublication(failedPublication(live.get(), refusal, true));
+            // The snapshot samples its seam before the old tail checkpoints the next change.
+            replayable.add("after-seam");
+            callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)),
+                    Optional.of(new SourcePosition("after-seam")));
+            live.get().flushCheckpoint();
+            assertThat(f.saved.getLast().position().token()).isEqualTo("after-seam");
+            tail.acknowledgements().handOverQuietly();
+            assertThat(replayable).contains("after-seam");
+            var changed = new HashMap<>(f.actual);
+            changed.put("orders", new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of()));
+            assertThatThrownBy(() -> attempt.publish(3, "cut", changed, Instant.EPOCH)).isSameAs(refusal);
+            assertThat(tail.cancelReplacement(attempt)).isFalse();
+            tail.acknowledgements().handOverQuietly();
+            assertThat(replayable).isEmpty();
+            assertThatThrownBy(() -> attempt.publish(3, "late", changed, Instant.EPOCH))
+                    .satisfies(error -> code(error, IoError.SRS_FULL_PREPARATION_UNPROVEN)).isNotSameAs(refusal);
+            replayable.add("still-live");
+            callback.get().onBatch(List.of(Envelope.insert(2, "orders", Map.of("id", 2), null)),
+                    Optional.of(new SourcePosition("still-live")));
+            live.get().flushCheckpoint();
+            assertThat(f.saved.getLast().position().token()).isEqualTo("still-live");
+            tail.acknowledgements().handOverQuietly();
+            assertThat(replayable).isEmpty();
+            assertThat(tail.health().consecutiveAcknowledgeFailures()).isZero();
+        }
+    }
+
+    @Test void cancellationWaitsForTheDurableOutcomeOfAnOutstandingPublication() throws Exception {
+        var f = new Fixture();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var callback = new AtomicReference<CaptureListener>();
+        var entered = new CountDownLatch(1);
+        var commit = new CountDownLatch(1);
+        var lost = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "lost response"), null);
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member);
+                var workers = Executors.newFixedThreadPool(2)) {
+            var tail = unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.present(),
+                    writer -> f.port(writer, callback, true), () -> {});
+            var publication = new SrsFreshFullPreparation() {
+                @Override public SrsChainState originalChain() { return f.opened; }
+                @Override public SrsFreshFullReceipt publish(long epoch, String position, Map<String, SourceTable> actual, Instant at) {
+                    entered.countDown();
+                    try { assertThat(commit.await(5, TimeUnit.SECONDS)).isTrue(); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new AssertionError(interrupted); }
+                    f.opened = f.firstEpoch(epoch, f.chain, "capture", f.actual.keySet(), null);
+                    f.saved.clear();
+                    throw lost;
+                }
+            };
+            var attempt = tail.replaceOnPublication(publication);
+            assertThat(tail.cancelReplacement(publication)).isFalse();
+            assertThatThrownBy(() -> tail.replaceOnPublication(publication)).isInstanceOfSatisfying(
+                    TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(CaptureError.STILL_ENDING));
+            var changed = new HashMap<>(f.actual);
+            changed.put("orders", new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of()));
+            var result = workers.submit(() -> attempt.publish(3, "new-cut", changed, Instant.EPOCH));
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            var cancelling = new CountDownLatch(1);
+            var cancelled = workers.submit(() -> {
+                cancelling.countDown();
+                return tail.cancelReplacement(attempt);
+            });
+            try {
+                assertThat(cancelling.await(3, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> cancelled.get(100, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+            } finally { commit.countDown(); }
+            assertThatThrownBy(() -> result.get(3, TimeUnit.SECONDS)).hasCause(lost);
+            assertThat(cancelled.get(3, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> callback.get().onBatch(List.of(), Optional.of(new SourcePosition("late"))))
+                    .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+        }
+    }
+
+    @Test void aQuietReplacementDefersAcknowledgementsUntilItsFirstCheckpoint() {
+        var f = pendingFull();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var callback = new AtomicReference<CaptureListener>();
+        var live = new AtomicReference<SrsCaptureWriter>();
+        var told = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        f.ack = told::add;
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member)) {
+            var tail = unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.resume(new SourcePosition("fixed-new-cut")),
+                    writer -> {
+                        live.set(writer);
+                        return f.port(writer, callback, true);
+                    }, () -> {});
+            tail.acknowledgements().handOverQuietly();
+            assertThat(told).isEmpty();
+            assertThat(tail.health().consecutiveAcknowledgeFailures()).isZero();
+            callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("actual-batch")));
+            live.get().flushCheckpoint();
+            tail.acknowledgements().handOverQuietly();
+            assertThat(told).containsExactly("actual-batch");
+        }
+    }
+
+    private static Fixture pendingFull() {
         var f = new Fixture(); var oldRefs = new TreeMap<String, SrsTableCheckpoint>(); var newRefs = new TreeMap<String, SrsModelKey>();
         for (String name : f.actual.keySet()) {
             var old = new SrsModelKey(f.chain, name, "cache", 1, 0);
@@ -535,6 +746,12 @@ class SrsCaptureWriterTest {
                 UUID.randomUUID().toString(), "f".repeat(64), "input"), 2, newRefs);
         f.opened = new SrsChainState(f.chain, "capture", null, 2, f.actual.keySet(), f.actual.keySet(), 1, checkpoint, Instant.EPOCH, 1, 1,
                 new SourceResumeOverride("fixed-new-cut", 1, Instant.EPOCH), full);
+        return f;
+    }
+
+    @Test void aPendingFullUsesItsFixedModelsAndCannotCheckpointAtStreamOnStart() {
+        var f = pendingFull();
+        var checkpoint = f.opened.checkpoint();
         var writer = f.writer(); var callback = new AtomicReference<CaptureListener>();
         try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.resume(new SourcePosition("fixed-new-cut")), new CaptureHealth())) {
             assertThat(f.saved).isEmpty();
@@ -909,6 +1126,7 @@ class SrsCaptureWriterTest {
         };
         final List<SrsCaptureCheckpoint> indexed = new ArrayList<>();
         boolean failIndex;
+        RuntimeException readFailure;
         final SrsChainStore chains = new SrsChainStore() {
             @Override public SrsChainStore guardedBy(Runnable guard) { return this; }
             @Override public Optional<SrsChainState> checkpointWithIndex(String id, long expected,
@@ -922,7 +1140,11 @@ class SrsCaptureWriterTest {
                 assertThat(id).isEqualTo(chain); assertThat(fence).isEqualTo(FENCE); assertThat(expected).isEqualTo(opened.checkpointRevision() + saved.size());
                 if (conflict) return Optional.empty(); saved.add(value); return Optional.of(state(expected + 1, value));
             }
-            @Override public Optional<SrsChainState> load(String chain) { loadCalls++; return Optional.of(saved.isEmpty() ? opened : state(opened.checkpointRevision()+saved.size(),saved.getLast())); }
+            @Override public Optional<SrsChainState> load(String chain) {
+                loadCalls++;
+                if (readFailure != null) throw readFailure;
+                return Optional.of(saved.isEmpty() ? opened : state(opened.checkpointRevision()+saved.size(),saved.getLast()));
+            }
             @Override public SrsChainState prepare(String c, String r, WorkloadClaimFence f) { throw new AssertionError(); }
             @Override public SrsChainState requestTables(String c, Set<String> t, WorkloadClaimFence f) { throw new AssertionError(); }
             @Override public OptionalLong openEpoch(String c, long e, WorkloadClaimFence f) { throw new AssertionError(); }

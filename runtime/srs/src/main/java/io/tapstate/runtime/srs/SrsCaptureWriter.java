@@ -62,6 +62,8 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private boolean capabilitiesDeclared;
     private boolean capabilitiesReady;
     private boolean streamPrepared;
+    private SourceModelComparison streamComparison;
+    private volatile boolean superseded;
     private long revision;
     private long batchOrder;
     private final boolean batchCheckpoints;
@@ -188,10 +190,51 @@ public final class SrsCaptureWriter implements AutoCloseable {
         }
         requireActive();
         if (completeSelection && started.get()) {
+            streamComparison = comparison;
             streamPrepared = true;
             declareCapabilities();
         }
     }
+
+    synchronized boolean differsFrom(Map<String, SourceTable> expected) {
+        ready();
+        return expected.entrySet().stream().anyMatch(entry -> {
+            var held = published.get(entry.getKey());
+            return held != null && !streamComparison.acceptsObservation(held.table(), entry.getValue());
+        });
+    }
+
+    // Serialize the cut with append and checkpoint flush. On refusal the old writer remains usable.
+    synchronized SrsFreshFullReceipt replace(SrsFreshFullPreparation replacement, long epoch, String position,
+            Map<String, SourceTable> actual, java.time.Instant at) {
+        ready();
+        if (epoch != opened.epoch() + 1 || !actual.keySet().equals(published.keySet()) || !differsFrom(actual))
+            throw unproven();
+        try {
+            var receipt = replacement.publish(epoch, position, actual, at);
+            retireWriter();
+            return receipt;
+        } catch (RuntimeException | Error failure) {
+            // A snapshot read can still see the old epoch while a commit is in flight.
+            // Only a definite preparation refusal and an unchanged epoch allow further releases.
+            try {
+                var current = chains.load(chainId);
+                if (!replacement.publicationExcluded()
+                        || current.filter(state -> state.epoch() == opened.epoch()).isEmpty()) retireWriter();
+            } catch (RuntimeException unavailable) {
+                retireWriter();
+                if (failure != unavailable) failure.addSuppressed(unavailable);
+            }
+            throw failure;
+        }
+    }
+
+    private void retireWriter() {
+        superseded = true;
+        close();
+    }
+
+    boolean superseded() { return superseded; }
 
     private String validatePreparedTables(
             Map<String, SourceTable> actual, SourceModelComparison comparison) {

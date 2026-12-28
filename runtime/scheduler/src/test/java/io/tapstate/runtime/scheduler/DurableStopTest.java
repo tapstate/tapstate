@@ -126,8 +126,10 @@ class DurableStopTest {
         retain(1, false);
         var older = cache.retained.permit();
 
-        assertThat(converge(intent(PipelineState.RUNNING)).status()).isEqualTo(ConvergeStatus.CONVERGED);
+        var start = trackedStart();
+        assertThat(converge(start).status()).isEqualTo(ConvergeStatus.CONVERGED);
 
+        assertThat(cache.admitted).isEqualTo(start.runAttempt());
         assertThat(calls).containsExactly("reserve", "bind", "close", "acquire", "complete", "release", "replace", "start");
         assertThat(config.acquired).hasSize(1).first().satisfies(permit -> {
             assertThat(permit).isNotEqualTo(older);
@@ -170,7 +172,7 @@ class DurableStopTest {
     @Test
     void anOrdinaryClusterResumeKeepsItsAcceptedOriginalBeforeTeardown() {
         cache.checkpoint = checkpoint(PipelineState.PAUSED, 3);
-        var resumeIntent = intent(PipelineState.RUNNING);
+        var resumeIntent = trackedStart();
         var member = new ClusterMembershipStore.NativeMember("node", "boot", "member", "address");
         runtime.resume = new ResumeMetrics.Transition(ResumeMetrics.Action.REBUILD, 2, 12L, List.of());
         runtime.pending = new PendingPipelineResume(4, 2, resumeIntent.desired(), CLAIM, "revision", 1,
@@ -178,6 +180,7 @@ class DurableStopTest {
 
         assertThat(converge(resumeIntent).status()).isEqualTo(ConvergeStatus.RECOVERING);
 
+        assertThat(cache.admitted).isEqualTo(resumeIntent.runAttempt());
         assertThat(calls).containsExactly("prepareResume", "acceptResume", "continueResume");
         assertThat(cache.retained).isNull();
         assertThat(config.acquired).isEmpty();
@@ -249,6 +252,11 @@ class DurableStopTest {
         var state = new ScopedPipelineStateStore(intent, () -> CLAIM, new PipelineStoreViews() {
             @Override public StateStore pipelineStates(PipelineIntentScope scope) { return cache; }
             @Override public StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable active) {
+                return pipelineStates(scope, claim, active, null);
+            }
+            @Override public StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence claim,
+                    Runnable active, PipelineRunAttempt attempt) {
+                cache.writerAttempt = attempt;
                 assertThat(scope).isEqualTo(SCOPE);
                 assertThat(claim).isEqualTo(CLAIM);
                 return cache;
@@ -274,6 +282,10 @@ class DurableStopTest {
     }
 
     private static StopPermit permit(long revision) { return new StopPermit(revision, 4, UUID.randomUUID()); }
+    private static PipelineIntentSnapshot trackedStart() {
+        return new PipelineIntentSnapshot(SCOPE, 2, new DesiredState(ID, PipelineState.RUNNING, "revision"),
+                PipelineRunAttempt.started(NOW, null));
+    }
     private static PipelineIntentSnapshot intent(PipelineState target) {
         return new PipelineIntentSnapshot(SCOPE, 2, new DesiredState(ID, target, "revision"));
     }
@@ -285,6 +297,8 @@ class DurableStopTest {
         private CheckpointDoc checkpoint = checkpoint(PipelineState.RUNNING, 3);
         private StopReservation retained;
         private ResumeMetrics.Transition continuation;
+        private PipelineRunAttempt writerAttempt;
+        private PipelineRunAttempt admitted;
         private PendingPipelineResume pending;
         private boolean fenced;
 
@@ -294,6 +308,7 @@ class DurableStopTest {
         }
         @Override public CasOutcome acceptResume(String id, long epoch, Instant at, ResumeMetrics.Transition metrics,
                 PendingPipelineResume resume) {
+            admitted = writerAttempt;
             calls.add("acceptResume");
             assertThat(epoch).isEqualTo(checkpoint.epoch());
             assertThat(metrics).isEqualTo(runtime.resume);
@@ -331,6 +346,7 @@ class DurableStopTest {
             return true;
         }
         @Override public CasOutcome startAfterStop(String id, StopReservation expected, Instant at) {
+            admitted = writerAttempt;
             calls.add("replace");
             assertThat(expected).isEqualTo(retained);
             assertThat(expected.completed()).isTrue();

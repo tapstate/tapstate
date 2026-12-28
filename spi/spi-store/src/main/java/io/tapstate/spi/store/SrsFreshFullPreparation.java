@@ -3,9 +3,12 @@ package io.tapstate.spi.store;
 import java.time.Instant;
 import java.util.Map;
 
-/** One store-owned frozen inspection. Publication cannot adopt later membership or root revisions. */
+/** Store-owned inspection. Only live replacement may follow writer progress. Membership stays frozen. */
 public interface SrsFreshFullPreparation {
     SrsChainState originalChain();
+    /** After a failed publish, true only if this preparation could not have committed a successor. */
+    default boolean publicationExcluded() { return false; }
+
     SrsFreshFullReceipt publish(long snapshotEpoch, String sourcePosition,
                                Map<String, SourceTable> actualTables, Instant preparedAt);
 }
