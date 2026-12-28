@@ -445,8 +445,14 @@ class NativeSrsManagementIT {
             assertThat(replica.find(new Document("_id", "occupied")).first()).isNotNull();
 
             input.updateOne(new Document("_id", 1L), new Document("$set", new Document("payload", "moved")));
+            // The earlier insert can advance the replica after its first READY response.
+            var events = SystemCollections.SRS_EVENTS.on(fixture.cache());
+            var move = await().atMost(BOUND).until(() -> events.find(new Document("after.payload", "moved")).first(),
+                    java.util.Objects::nonNull);
+            long sequence = move.get("_id", Document.class).getLong("seq");
             var moved = await().atMost(BOUND).until(() -> fixture.get(path), status ->
-                    "READY".equals(status.get("state")) && acknowledged(status) > acknowledged(original));
+                    "READY".equals(status.get("state")) && acknowledged(status) == sequence);
+            assertThat(acknowledged(moved)).isGreaterThan(acknowledged(original));
             assertThat(replica.find(new Document("_id", "moved")).first()).containsEntry("obsolete", "retire");
             assertThat(replica.find(new Document("_id", TABLE)).first()).isNull();
 

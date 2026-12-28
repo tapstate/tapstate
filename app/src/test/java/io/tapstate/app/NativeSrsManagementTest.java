@@ -340,7 +340,10 @@ class NativeSrsManagementTest {
             return;
         }
         if (initialVersion || Set.of("undiscovered", "stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
-            assertThat(edit.get()).hasValueSatisfying(view -> assertThat(view.state()).isEqualTo(DISABLED));
+            assertThat(edit.get()).hasValueSatisfying(view -> {
+                assertThat(view.state()).isEqualTo(DISABLED);
+                assertThat(view.rebuildOnEnable()).isEqualTo(pendingChange);
+            });
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }

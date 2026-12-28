@@ -442,7 +442,7 @@ final class NativeSrsManagement implements SrsManagementViews {
         var store = configuration.srsReplicaSettings();
         if (store.compareAndSave(id, revision, false, previous.rowKey()).isEmpty()) throw ThreeLayerStorePort.refused();
         return Optional.of(new Replica(id.table(), id.binding(), ReplicaState.DISABLED, previous.rowKey(), expectedVersion,
-                acknowledged(control), control.catchUpThrough(), false, control.collection(), null, readers.size(),
+                acknowledged(control), control.catchUpThrough(), pendingChange, control.collection(), null, readers.size(),
                 List.of(), null, control.generation(), store.configurationRevision()));
     }
 
