@@ -9,6 +9,7 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.DeleteManyModel;
+import com.mongodb.client.model.InsertOneModel;
 import com.mongodb.client.model.UpdateOneModel;
 import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.model.WriteModel;
@@ -202,6 +203,7 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
         if (split && firstSeq < 0) throw new IllegalArgumentException("SRS sequence must be non-negative");
         WorkloadClaimFence fence = original.getFirst().captureFence();
         List<WriteModel<Document>> writes = new ArrayList<>(original.size() + 1);
+        List<Document> documents = new ArrayList<>(original.size());
         long lastSeq = Math.addExact(firstSeq, original.size() - 1L);
         long seq = firstSeq;
         for (SrsLogRecord record : original) {
@@ -210,10 +212,12 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
                 throw new IllegalArgumentException("one SRS log batch must carry one workload claim fence");
             }
             Document key = key(ring, seq++);
+            Document document = toDocument(key, record);
+            documents.add(document);
             // A literal replacement pipeline preserves replacement semantics while keeping these
             // statements in the same driver UPDATE batch as the monotonic bounds update below.
             writes.add(new UpdateOneModel<>(new Document("_id", key),
-                    List.of(new Document("$replaceWith", new Document("$literal", toDocument(key, record)))),
+                    List.of(new Document("$replaceWith", new Document("$literal", document))),
                     new UpdateOptions().upsert(true)));
         }
         if (split) {
@@ -221,10 +225,10 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
             boolean useEvidence = capabilities != null && fence != null && reader.epoch() > 0
                     && !reader.equals(disabledEvidence.get(fence.key()));
             try {
-                appendSplit(ring, firstSeq, lastSeq, original, writes, reader, useEvidence, null);
+                appendSplit(ring, firstSeq, lastSeq, original, writes, documents, reader, useEvidence, null);
             } catch (EvidenceWriteRejected stopped) {
                 disableEvidence(reader, stopped.original);
-                appendSplit(ring, firstSeq, lastSeq, original, writes, reader, false, stopped);
+                appendSplit(ring, firstSeq, lastSeq, original, writes, documents, reader, false, stopped);
             }
             return;
         }
@@ -380,7 +384,8 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
     }
 
     private void appendSplit(String ring, long firstSeq, long lastSeq, List<SrsLogRecord> original,
-            List<WriteModel<Document>> writes, EvidenceReader reader, boolean useEvidence, EvidenceWriteRejected firstFailure) {
+            List<WriteModel<Document>> writes, List<Document> documents, EvidenceReader reader, boolean useEvidence,
+            EvidenceWriteRejected firstFailure) {
         WorkloadClaimFence fence = reader.fence();
         boolean localAppend = firstFailure == null && lease.ownsAppend(fence);
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
@@ -413,16 +418,15 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
                 long at = firstSeq;
                 for (SrsLogRecord record : original) ranges.get(new ProvenModel(ring, identity(record))).requireAt(at++, ring, record);
             }
-            var eventWrites = collection.bulkWrite(session, writes, new BulkWriteOptions().ordered(true));
-            boolean allNew = eventWrites.getUpserts().size() == original.size();
+            var eventWrites = writeEvents(session, ring, firstSeq, lastSeq, writes, documents);
+            boolean allNew = eventWrites.upserted() == original.size();
             if (firstFailure != null && !allNew) throw firstFailure.original;
             appendSplitBounds(session, ring, firstSeq, lastSeq, fence, localAppend);
-            if (daily != null && !eventWrites.getUpserts().isEmpty()) {
-                appendDailyCount(session, ring, eventWrites.getUpserts().size(),
-                        firstSeq == 0 && eventWrites.getUpserts().getFirst().getIndex() == 0);
+            if (daily != null && eventWrites.upserted() > 0) {
+                appendDailyCount(session, ring, eventWrites.upserted(), firstSeq == 0 && eventWrites.firstUpserted());
             }
             boolean firstAttempt = attempts.getAndIncrement() == 0;
-            boolean identical = eventWrites.getMatchedCount() == original.size() && eventWrites.getModifiedCount() == 0;
+            boolean identical = eventWrites.matched() == original.size() && eventWrites.modified() == 0;
             // Disabling new coverage cannot authorize a replacement to inherit older coverage.
             if (capabilities != null && fence != null && reader.epoch() > 0 && !identical && (useEvidence || !allNew)) {
                 try {
@@ -445,6 +449,32 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
             ranges.putAll(proven);
             provenModels.set(new ProvenModels(fence, published, Map.copyOf(ranges)));
         });
+    }
+
+    /** What writing a batch of events did: how many it created, whether the first one, and how many it replaced. */
+    private record EventWrites(int upserted, boolean firstUpserted, int matched, int modified) {}
+
+    /**
+     * Writes the batch's events in the append transaction. When the snapshot holds none of the batch's sequences, every
+     * statement would be an upsert that inserts, so the events are inserted directly, which is cheaper per event on the
+     * server. A concurrent writer of the same sequences makes the insert fail with a write conflict, which the
+     * transaction retries, or with a duplicate key error, which fails the append. Otherwise the literal replacement
+     * upserts tell new, identical and replaced events apart.
+     */
+    private EventWrites writeEvents(ClientSession session, String ring, long firstSeq, long lastSeq,
+            List<WriteModel<Document>> writes, List<Document> documents) {
+        var range = new Document("_id", new Document("$gte", key(ring, firstSeq)).append("$lte", key(ring, lastSeq)));
+        if (collection.find(session, range).projection(new Document("_id", 1)).first() == null) {
+            List<WriteModel<Document>> inserts = new ArrayList<>(documents.size());
+            for (Document document : documents) inserts.add(new InsertOneModel<>(document));
+            // An ordered, acknowledged bulk write in a transaction inserts every document or throws.
+            collection.bulkWrite(session, inserts, new BulkWriteOptions().ordered(true));
+            return new EventWrites(documents.size(), true, 0, 0);
+        }
+        var result = collection.bulkWrite(session, writes, new BulkWriteOptions().ordered(true));
+        return new EventWrites(result.getUpserts().size(),
+                !result.getUpserts().isEmpty() && result.getUpserts().getFirst().getIndex() == 0,
+                result.getMatchedCount(), result.getModifiedCount());
     }
 
     private static boolean definiteEvidenceRejection(com.mongodb.MongoException failure) {
