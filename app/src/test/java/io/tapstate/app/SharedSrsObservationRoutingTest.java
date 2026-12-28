@@ -574,10 +574,10 @@ class SharedSrsObservationRoutingTest {
         }
     }
     @ParameterizedTest
-    @ValueSource(strings = {"unrelated", "binding-changed-during-read", "cache-ahead-of-config", "selection-changed"})
+    @ValueSource(strings = {"unrelated", "binding-changed-during-read", "cache-ahead-of-config", "selection-changed", "unbound", "unbound-selection-changed"})
     void theAuthoredSharedRouteReportsTheRetainedDirectAckUntilHandoff(String change) {
         var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 2);
-        var retainedTable = change.equals("selection-changed") ? "inventory" : "orders";
+        var retainedTable = change.endsWith("selection-changed") ? "inventory" : "orders";
         var original = DirectChannelPreparation.of(scope, source, SourceRef.spec("input", false),
                 ReadMode.SNAPSHOT_AND_CDC, null, Set.of(retainedTable));
         var bindings = configuration.intents().connectorBindings();
@@ -585,12 +585,38 @@ class SharedSrsObservationRoutingTest {
                 new PipelineNode(scope.pipelineId(), "input"), PipelineNode.Purpose.CAPTURE, scope.stateGeneration()), 1);
         var direct = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, source.connector(),
                 "1.0", "a".repeat(64), directNotes, null, null);
-        when(bindings.load(scope)).thenReturn(Optional.of(new ConnectorRunBindings(scope, 1, List.of(direct), null)));
+        if (change.startsWith("unbound")) {
+            var target = new RequiredNoteScope(RequiredNoteOwner.forNode(scope.bindingVersion(),
+                    new PipelineNode(scope.pipelineId(), "sync"), PipelineNode.Purpose.SYNC, scope.stateGeneration()), 1);
+            var sink = new ConnectorRunBindings.Binding("sync", PipelineNode.Purpose.SYNC, source.connector(),
+                    "1.0", "a".repeat(64), target, null, null);
+            when(bindings.load(scope)).thenReturn(Optional.of(new ConnectorRunBindings(scope, 1, List.of(sink), null)));
+            String chain = SourceCaptureIdentity.versionedSharedChain(canonical, direct.sha256(), null);
+            var old = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, chain,
+                    SourceCaptureIdentity.sharedCapture(chain), preparation.sourceIdentityHash(), UUID.randomUUID().toString());
+            when(captures.read(BUSINESS, old.captureId())).thenReturn(Optional.of(old));
+            var member = legacyMember(old);
+            when(consumers.forPipeline(scope)).thenReturn(List.of(member));
+            when(consumers.findMembership(member.context().key())).thenReturn(Optional.of(member));
+            var notes = mock(RequiredNoteStore.class);
+            when(configuration.requiredNotes()).thenReturn(notes);
+            when(notes.guardedBy(any())).thenReturn(notes);
+            var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, chain), 1);
+            when(notes.open(token.owner())).thenReturn(token);
+            when(notes.originIfPresent(token)).thenReturn(Optional.of(
+                    io.tapstate.adapters.pdk.ConnectorNoteOrigin.capture(source.connector(), direct.sha256(), source.config())));
+            var ack = new ChainPosition(new SourceOrder(1, 2), "dormant-shared");
+            when(consumers.observationCursor(member.context())).thenReturn(Optional.of(new ConsumerOffset(
+                    member.context().key().consumerId(), Map.of("orders", 2L), ack, List.of(), null, 0,
+                    Map.of("orders", ack), ConsumerProgressKind.SRS)));
+        } else {
+            when(bindings.load(scope)).thenReturn(Optional.of(new ConnectorRunBindings(scope, 1, List.of(direct), null)));
+        }
         var retainedChannels = change.equals("cache-ahead-of-config") ? List.<DirectChannelPreparation>of() : List.of(original);
         when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(new PipelinePreparationInputs(
                 "a".repeat(64), Map.of("input", "b".repeat(64)), Map.of("input", Set.of(retainedTable)), retainedChannels));
         var positions = new StoreBackedSinkPositions(port);
-        if (retainedChannels.isEmpty() || change.equals("selection-changed")) {
+        if (retainedChannels.isEmpty() || change.endsWith("selection-changed")) {
             assertThatThrownBy(() -> positions.apply("flow")).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
             verify(cache, never()).directChannels(any(), any());

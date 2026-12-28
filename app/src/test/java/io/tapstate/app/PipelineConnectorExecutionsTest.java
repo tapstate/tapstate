@@ -541,6 +541,38 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
+    void aDormantSharedMemberCannotDowngradeAnUnboundDirectReader() {
+        var f = new Fixture();
+        var resource = new SourceResource(SOURCE.id(), null, CONNECTOR, SOURCE.settings(), SourceMode.CDC,
+                List.of(TableRef.literal("orders")), new Srs("orders", null, null, null, true), null);
+        var direct = new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR, SOURCE.settings(),
+                null, Map.of(), null, null, SOURCE.id(), Set.of("orders"), null, resource);
+        f.directSources = Set.of(direct.id());
+        var original = shared(SOURCE, CHAIN, OLD_HASH);
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        var prepared = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS,
+                CHAIN, original.captureId(), SourceCaptureIdentity.physical(CONNECTOR, SOURCE.settings()), UUID.randomUUID().toString());
+        when(f.capture.read(scope, original.captureId())).thenReturn(Optional.of(prepared));
+        when(f.notes.origin(original.notes())).thenReturn(origin(SOURCE, OLD_HASH));
+        var member = f.member(CHAIN);
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
+        var effective = List.of(privateBinding(TARGET, NEW_HASH));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, effective,
+                new Handoff(2, Phase.REQUESTED, List.of(), List.of()))));
+        var token = privateBinding(direct, OLD_HASH).notes();
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(origin(direct, OLD_HASH)));
+        when(f.notes.prepareOrigin(token, origin(direct, OLD_HASH))).thenReturn(origin(direct, OLD_HASH));
+        when(f.bindings.prepare(eq(START), any())).thenAnswer(call -> state(1, effective,
+                new Handoff(2, Phase.PREPARED, call.getArgument(1), List.of())));
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(direct), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        verify(f.bindings).prepare(START, List.of(privateBinding(direct, NEW_HASH)));
+        verify(f.notes, never()).prepareOrigin(any(), any());
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
+    @Test
     void legacySharedBindingComesFromThisPipelinesOriginalAttachedMember() {
         var f = new Fixture();
         var original = shared(SOURCE, CHAIN, OLD_HASH);

@@ -365,10 +365,10 @@ final class ThreeLayerStorePort implements StorePort {
 
     record StartArtifact(String hash, LegacySharedCapture.Retained retained) {}
 
-    boolean startRetainsDirectRoute(PipelineIntentScope scope, String binding) {
+    Optional<DirectChannelPreparation> retainedDirectRoute(PipelineIntentScope scope, String binding) {
         active();
         return bound.cache().retainedSourceRoutes(scope, this::active).directChannels().stream()
-                .anyMatch(channel -> binding.equals(channel.context().sourceId()));
+                .filter(channel -> binding.equals(channel.context().sourceId())).findFirst();
     }
 
     Optional<StartArtifact> startRetainedArtifact(PipelineIntentScope scope, SourceCaptureResolution selected,
@@ -1345,16 +1345,18 @@ final class ThreeLayerStorePort implements StorePort {
 
     Optional<SinkObservationRoute> sinkObservationRoute(PipelineIntentScope original,
             io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical) {
-        var binding = captureBinding(original, canonical);
-        if (binding != null && binding.captureId() == null) {
-            // Authoring can request shared reading before the original direct route hands over.
-            var tables = Set.copyOf(canonical.tables());
-            // An old channel's global ACK cannot serve a different table selection.
-            var direct = bound.cache().retainedSourceRoutes(original, this::active).directChannels().stream()
-                    .filter(channel -> canonical.sourceId().equals(channel.context().sourceId()) && tables.equals(channel.tables()))
-                    .map(DirectChannelPreparation::context)
-                    .findFirst().orElseThrow(ThreeLayerStorePort::refused);
-            return Optional.of(new SinkObservationRoute(null, direct));
+        var roster = configuration.intents().connectorBindings().load(original);
+        var binding = roster.flatMap(state -> state.find(canonical.sourceId(),
+                io.tapstate.core.model.PipelineNode.Purpose.CAPTURE)).orElse(null);
+        if (binding != null ? binding.captureId() == null : roster.filter(state -> !state.effective().isEmpty()).isPresent()) {
+            // A partial roster can omit CAPTURE while the direct channel still owns the confirmed position.
+            var direct = retainedDirectRoute(original, canonical.sourceId());
+            if (direct.isPresent()) {
+                var channel = direct.orElseThrow();
+                if (!channel.tables().equals(Set.copyOf(canonical.tables()))) throw refused();
+                return Optional.of(new SinkObservationRoute(null, channel.context()));
+            }
+            if (binding != null) throw refused();
         }
         Supplier<SrsStores> stores = () -> bound.cache().srs(business(), this::active);
         var prepared = sharedDescriptor(original, source, canonical, binding,
