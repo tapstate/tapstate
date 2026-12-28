@@ -22,6 +22,17 @@ public final class TableRename {
     private TableRename() {
     }
 
+    public static boolean active(RenameSpec rule) {
+        return rule != null && (rule.caseMode() != null || rule.replace() != null
+                || (rule.map() != null && !rule.map().isEmpty())
+                || (rule.prefix() != null && !rule.prefix().isEmpty())
+                || (rule.suffix() != null && !rule.suffix().isEmpty()));
+    }
+
+    public static String destination(String table, String binding, RenameSpec rename, java.util.Set<String> physical) {
+        return apply(mappingKey(table, binding, rename, physical), rename);
+    }
+
     /** An authored physical name wins over a legacy binding-qualified alias. */
     public static String mappingKey(String table, String binding, RenameSpec rename,
             java.util.Set<String> physical) {

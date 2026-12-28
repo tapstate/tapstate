@@ -350,10 +350,7 @@ final class TargetModelResolver {
     }
 
     static boolean renamesTables(SyncElement sync) {
-        var rule = sync.rename();
-        return rule != null && (canCollapseNames(rule) || (rule.map() != null && !rule.map().isEmpty())
-                || (rule.prefix() != null && !rule.prefix().isEmpty())
-                || (rule.suffix() != null && !rule.suffix().isEmpty()));
+        return TableRename.active(sync.rename());
     }
 
     /** Unlike affixes, case conversion and replacement can collapse distinct source names. */

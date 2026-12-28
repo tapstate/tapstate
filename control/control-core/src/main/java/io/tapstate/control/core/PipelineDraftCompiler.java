@@ -1781,9 +1781,9 @@ public final class PipelineDraftCompiler {
         }
         Object retained = target.metadata().get("retainedTableNames");
         Object literals = target.metadata().get("retainedLiteralTables");
-        Set<String> selectors = retained instanceof List<?> || literals instanceof List<?>
+        Set<PublishedTable> outputs = retained instanceof List<?> || literals instanceof List<?>
                 ? graphOutputTables(target, graph, steps) : Set.of();
-        Set<String> active = selectedOutputs(selectors, tableMappings.keySet(), retained);
+        Set<String> active = selectedOutputs(outputNames(outputs), tableMappings.keySet(), retained);
         // Keep provenance through publication. An absent sibling is not a map entry and can
         // only trigger validation if it is actually selected or discovered.
         List<String> physical = new ArrayList<>();
@@ -1799,7 +1799,7 @@ public final class PipelineDraftCompiler {
             rename = new RenameSpec(rename.map(), rename.caseMode(), rename.prefix(), rename.suffix(), rename.replace(),
                     physical.stream().distinct().sorted().toList());
         }
-        return new GraphTargetNames(rename, detachedTargets(retained, active, rename, graph));
+        return new GraphTargetNames(rename, detachedTargets(retained, active, rename, outputs));
     }
 
     /** A retained physical name can still be selected by a pattern after its literal row is removed. */
@@ -1825,7 +1825,7 @@ public final class PipelineDraftCompiler {
     }
 
     /** Keep inactive overrides in the editable draft. Unmarked unknown fields still require validation. */
-    private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename, GraphInputs graph) {
+    private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename, Set<PublishedTable> outputs) {
         if (!(retained instanceof List<?> entries)) return Set.of();
         Set<String> detached = new HashSet<>();
         for (Object entry : entries) {
@@ -1836,25 +1836,25 @@ public final class PipelineDraftCompiler {
             // destination can reclaim a retained override, even when all owners return.
             if (source != null && output != null) detached.add(output);
         }
-        for (String table : active) {
-            if (graph.bindings().size() == 1) {
-                String binding = graph.bindings().values().iterator().next().binding();
-                detached.remove(TableRename.apply(TableRename.mappingKey(table, binding, rename, active), rename));
-                continue;
+        for (var output : outputs) {
+            for (String table : selectedOutputs(Set.of(output.name()), active, null)) {
+                detached.remove(TableRename.destination(table, output.binding(), rename, active));
             }
-            graph.bindings().forEach((node, ref) -> {
-                var selectors = new LinkedHashSet<String>();
-                sourceTableSelections(graph.nodes().get(node)).forEach(input -> selectors.add(input.renameKey()));
-                if (selectedOutputs(selectors, Set.of(table), null).contains(table))
-                    detached.remove(TableRename.apply(TableRename.mappingKey(table, ref.binding(), rename, active), rename));
-            });
         }
         return Set.copyOf(detached);
     }
 
-    private static Set<String> graphOutputTables(PipelineDraft.Node target, GraphInputs graph,
+    private record PublishedTable(String binding, String name) {}
+
+    private static Set<String> outputNames(Set<PublishedTable> outputs) {
+        Set<String> names = new LinkedHashSet<>();
+        outputs.forEach(output -> names.add(output.name()));
+        return names;
+    }
+
+    private static Set<PublishedTable> graphOutputTables(PipelineDraft.Node target, GraphInputs graph,
             Map<String, Step.Inline> steps) {
-        Set<String> tables = new LinkedHashSet<>();
+        Set<PublishedTable> tables = new LinkedHashSet<>();
         for (String input : graph.inputs().getOrDefault(target.id(), List.of())) {
             collectOutputTables(input, graph.nodes(), graph.inputs(), graph.bindings(), steps, new HashSet<>(), tables);
         }
@@ -1869,7 +1869,7 @@ public final class PipelineDraftCompiler {
         if (target.table() == null || target.table().isBlank()) {
             return null;
         }
-        Set<String> inputTables = graphOutputTables(target, graph, steps);
+        Set<String> inputTables = outputNames(graphOutputTables(target, graph, steps));
         if (inputTables.size() != 1) {
             throw new IllegalArgumentException("target table requires exactly one upstream source table: " + target.id());
         }
@@ -1924,19 +1924,25 @@ public final class PipelineDraftCompiler {
 
     private static void collectOutputTables(String nodeId, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
-            Set<String> visited, Set<String> tables) {
+            Set<String> visited, Set<PublishedTable> tables) {
         if (!visited.add(nodeId)) {
             return;
         }
         PipelineDraft.Node node = nodes.get(nodeId);
         if (FIELD_SOURCE.equals(node.type())) {
             for (SourceTableSelection selection : sourceTableSelections(node)) {
-                tables.add(selection.renameKey());
+                tables.add(new PublishedTable(bindings.get(nodeId).binding(), selection.renameKey()));
             }
             return;
         }
         if (TRANSFORM_AGGREGATE.equals(node.type())) {
-            tables.add(graphStepId(node));
+            var upstream = new LinkedHashSet<PublishedTable>();
+            var path = new HashSet<String>();
+            path.add(nodeId);
+            for (String input : inputs.getOrDefault(nodeId, List.of())) {
+                collectOutputTables(input, nodes, inputs, bindings, steps, path, upstream);
+            }
+            tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, graphStepId(node)));
             return;
         }
         if ("nest".equals(node.type()) || "join".equals(node.type())) {
@@ -1950,7 +1956,7 @@ public final class PipelineDraftCompiler {
 
     private static void collectNestOrJoinOutputTables(PipelineDraft.Node node, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
-            Set<String> visited, Set<String> tables) {
+            Set<String> visited, Set<PublishedTable> tables) {
         String nodeId = node.id();
         Step.Inline transform = steps.get(nodeId);
         if (transform == null) {
@@ -1970,7 +1976,7 @@ public final class PipelineDraftCompiler {
             if (binding != null) {
                 SourceTableSelection selection = sourceSelectionForRef(candidate, binding, ref);
                 if (selection != null) {
-                    tables.add(selection.renameKey());
+                    tables.add(new PublishedTable(binding.binding(), selection.renameKey()));
                     return;
                 }
                 continue;

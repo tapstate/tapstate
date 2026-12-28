@@ -96,7 +96,7 @@ final class ValidationReplay implements AutoCloseable {
                 resources.add(port);
                 operations.add(new Operation(body, jsonExpansions.contains(step.id()), port::transform));
             }
-            outputFields=output.sync().matchFieldsForTable(io.tapstate.core.model.TableRename.apply(source,output.sync().rename())).orElse(List.copyOf(keys));
+            outputFields=output.sync().matchFieldsForTable(output.destination(output.routes().getFirst(), source)).orElse(List.copyOf(keys));
             projectedParentFields = List.copyOf(keys.subList(0, primary.size()));
             // A post-expansion parent rename must leave every declared locator intact.
             if (parentAtExpansion != null && !parentAtExpansion.equals(projectedParentFields)

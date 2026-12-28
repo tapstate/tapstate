@@ -3,6 +3,7 @@ package io.tapstate.core.dsl;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
@@ -55,7 +56,10 @@ public final class ValidationDeclarations {
         }
     }
 
-    public record Route(String source, String table, FromRef selector, List<Step.Inline> steps) {
+    public record Route(String source, String table, FromRef selector, List<Step.Inline> steps, String binding) {
+        public Route(String source, String table, FromRef selector, List<Step.Inline> steps) {
+            this(source, table, selector, steps, source);
+        }
         public Route { steps = List.copyOf(steps); }
     }
 
@@ -71,6 +75,7 @@ public final class ValidationDeclarations {
         private final SyncElement sync;
         private final Map<String, Step.Inline> steps;
         private final List<Route> routes;
+        private final Set<String> physical;
         private final List<Pending> pending;
         private final Set<String> requiredResourceIds;
         private final Set<String> upstreamSourceIds;
@@ -83,6 +88,15 @@ public final class ValidationDeclarations {
             sync = inspector.sync;
             steps = Map.copyOf(inspector.steps);
             this.routes = List.copyOf(routes);
+            var names = new LinkedHashSet<String>();
+            for (String id : upstreamSourceIds) {
+                if (!(inspector.snapshot.get(id) instanceof SourceResource source) || source.tables() == null) continue;
+                for (TableRef table : source.tables()) {
+                    if (table instanceof TableRef.Literal literal) names.add(literal.name());
+                    if (table instanceof TableRef.Spec spec) names.add(spec.name());
+                }
+            }
+            physical = Set.copyOf(names);
             this.pending = List.copyOf(pending);
             requiredResourceIds = Set.copyOf(inspector.required);
             this.upstreamSourceIds = Set.copyOf(upstreamSourceIds);
@@ -97,6 +111,7 @@ public final class ValidationDeclarations {
             for (var step : route.steps()) selected.put(step.id(), step);
             steps = Map.copyOf(selected);
             routes = List.of(route);
+            physical = original.physical;
             pending = original.pending;
             requiredResourceIds = original.requiredResourceIds;
             upstreamSourceIds = Set.of(route.source());
@@ -113,10 +128,22 @@ public final class ValidationDeclarations {
             Route selected = null;
             var destinations = new LinkedHashSet<String>();
             for (var route : routes) {
-                if (route.table() == null || !destinations.add(TableRename.apply(route.table(), sync.rename()))) return this;
+                if (route.table() == null || !destinations.add(destination(route, route.table()))) return this;
                 if (route.source().equals(source) && route.table().equals(table)) selected = route;
             }
             return selected == null ? this : new Inspection(this, selected);
+        }
+
+        public String destination(Route route, String table) {
+            return TableRename.destination(table, route.binding(), sync.rename(), physical);
+        }
+
+        public String destination(String source, String table, String published) {
+            for (Route route : routes) {
+                if (route.source().equals(source) && (route.table() == null || route.table().equals(table)))
+                    return destination(route, published);
+            }
+            return TableRename.apply(published, sync.rename());
         }
 
         public Output output() { return output; }
@@ -192,7 +219,7 @@ public final class ValidationDeclarations {
             List<Route> routes = new ArrayList<>();
             for (Wiring.InspectedRoute route : wiring.routes()) {
                 charge(256L + 32L * route.steps().size());
-                routes.add(new Route(route.upstream().source(), route.upstream().table(), route.selector(), expanded(route.steps())));
+                routes.add(new Route(route.upstream().source(), route.upstream().table(), route.selector(), expanded(route.steps()), route.binding()));
             }
             List<Pending> pending = new ArrayList<>();
             for (Wiring.PendingReference reference : wiring.pending()) {

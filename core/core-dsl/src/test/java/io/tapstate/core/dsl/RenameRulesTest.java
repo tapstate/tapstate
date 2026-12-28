@@ -234,7 +234,51 @@ class RenameRulesTest {
     }
 
     @Test
-    void aggregateOutputUsesTheBindingOfItsOnlyInput() {
+    void knownNamesFromDifferentDynamicSourcesStillHaveDeterministicDestinations() {
+        for (var name : List.of("old_orders", "old_")) {
+            var sink = new SyncElement("sink", "tgt", null, new RenameSpec(null, null, null, null,
+                    new RenameSpec.Replacement("old_", "")), null);
+            var resources = batch(List.of(), List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.regex("old_.*")), null, null));
+            resources.add(new SourceResource("second", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.regex("orders")), null, null));
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src"), SourceRef.bare("second")),
+                    null, null, new ServeBlock.Inline(null, FromClause.list(FromRef.literal(name),
+                            FromRef.literal("orders")), List.of(sink), null, null), null, null));
+            assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, failure ->
+                    assertThat(failure.code()).isEqualTo(name.equals("old_") ? DslError.ILLEGAL_VALUE : DslError.COMPOSITION));
+        }
+    }
+
+    @Test
+    void inactiveRulesKeepTheUnrenamedSharedPhysicalName() {
+        for (String yaml : List.of("", ", rename: {}", ", rename: {prefix: ''}", ", rename: {prefix: x}")) {
+            var parser = new DslParser();
+            var pipeline = parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [src, second]
+                    serve:
+                      from: [src.orders, second.orders]
+                      sync: [{id: sink, source: tgt%s}]
+                    """.formatted(yaml));
+            var resources = batch(List.of("orders"), List.of(), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new SourceResource("second", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                    List.of(TableRef.literal("orders")), null, null));
+            resources.add(parser.parse(new CanonicalWriter().write(pipeline)));
+            if (yaml.contains("prefix: x")) assertThatThrownBy(() -> Workspace.of(resources))
+                    .isInstanceOfSatisfying(DslException.class, e -> assertThat(e.code()).isEqualTo(DslError.COMPOSITION));
+            else assertThatCode(() -> Workspace.of(resources)).as(yaml).doesNotThrowAnyException();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aggregateOutputUsesTheBindingOfItsOnlyInput(boolean regex) {
         var rule = new RenameSpec(Map.of("src.old_", "archive"), null, null, null, new RenameSpec.Replacement("old_", ""));
         var sinks = List.of(new SyncElement("sink", "tgt", null, rule, null, io.tapstate.core.model.OnFullLoad.CLEAR));
         var resources = batch(List.of("orders"), sinks, List.of("tgt"));
@@ -247,7 +291,7 @@ class RenameRulesTest {
                 key: [id]
                 fields: {total: {count: true}}
                 """);
-        Step step = Step.inline("old_", FromClause.list(FromRef.literal("src.orders")), aggregate.body(), null);
+        Step step = Step.inline("old_", FromClause.list(regex ? FromRef.regex("orders") : FromRef.literal("src.orders")), aggregate.body(), null);
         var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src")), List.of(step), null,
                 new ServeBlock.Inline(null, FromRef.literal("old_"), sinks, null, null), null, null);
         resources.add(new DslParser().parse(new CanonicalWriter().write(pipeline)));

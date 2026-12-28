@@ -2292,7 +2292,12 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private record SourceVertex(
-            String pipelineId, String sourceId, String artifactId, String table, SourceCaptureResolution resolution, String stream) {
+            String pipelineId, String sourceId, String artifactId, String table, SourceCaptureResolution resolution, String stream,
+            Set<String> dottedNames) {
+        SourceVertex qualified() {
+            return new SourceVertex(pipelineId, sourceId, artifactId, table, resolution, sourceId + "." + table, dottedNames);
+        }
+
         String consumerId() {
             return SrsConsumerId.of(pipelineId, sourceId).value();
         }
@@ -2419,6 +2424,12 @@ final class StoreBackedDagSource implements DagSource {
             byTable.putIfAbsent(vertex.table(), vertex.sourceId());
             byTable.put(vertex.stream(), vertex.sourceId());
         }
+        // A declared dotted sibling reserves its spelling even when it is not a selected stream.
+        var seen = new HashSet<String>();
+        for (SourceVertex vertex : sourceVertices.values()) {
+            if (seen.add(vertex.sourceId()))
+                vertex.dottedNames().forEach(name -> byTable.putIfAbsent(name, vertex.sourceId()));
+        }
         Map<String, List<String>> sources = sourceKeysById(sourceVertices);
         Map<String, String> keys = new LinkedHashMap<>();
         sourceVertices.forEach((key, vertex) -> keys.putIfAbsent(vertex.table(), key));
@@ -2507,9 +2518,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, Long> counts = vertices.values().stream().collect(java.util.stream.Collectors.groupingBy(
                 SourceVertex::table, java.util.stream.Collectors.counting()));
         vertices.replaceAll((key, vertex) -> counts.get(vertex.table()) > 1
-                ? new SourceVertex(vertex.pipelineId(), vertex.sourceId(), vertex.artifactId(), vertex.table(), vertex.resolution(),
-                        vertex.sourceId() + "." + vertex.table())
-                : vertex);
+                ? vertex.qualified() : vertex);
         return vertices;
     }
 
@@ -2539,9 +2548,14 @@ final class StoreBackedDagSource implements DagSource {
         SourceCaptureResolution resolution = selected.orElseThrow();
         if (editTerminal == null && storePort instanceof ThreeLayerStorePort) resolution = resolution.forNativeScope(pipeline);
         String binding = ref.binding();
+        Set<String> dotted = new LinkedHashSet<>();
+        if (source.tables() != null) for (TableRef selector : source.tables()) {
+            if (selector instanceof TableRef.Literal literal && literal.name().contains(".")) dotted.add(literal.name());
+            if (selector instanceof TableRef.Spec spec && spec.name().contains(".")) dotted.add(spec.name());
+        }
         for (String table : resolution.tables()) {
             String key = resolution.tables().size() == 1 ? binding : binding + "." + table;
-            vertices.put(key, new SourceVertex(pipeline.id(), binding, sourceId, table, resolution, table));
+            vertices.put(key, new SourceVertex(pipeline.id(), binding, sourceId, table, resolution, table, dotted));
         }
     }
 
@@ -5864,7 +5878,7 @@ final class StoreBackedDagSource implements DagSource {
             else {
                 var resolution=vertex.resolution().onPhysicalChain(source.canonicalChainId(),source.run().miningChainId());
                 bindings.require(vertex.sourceId(),resolution.chainId().value(),vertex.table());
-                result.put(key,new SourceVertex(vertex.pipelineId(),vertex.sourceId(),vertex.artifactId(),vertex.table(),resolution,vertex.stream()));
+                result.put(key,new SourceVertex(vertex.pipelineId(),vertex.sourceId(),vertex.artifactId(),vertex.table(),resolution,vertex.stream(),vertex.dottedNames()));
             }
         });
         return java.util.Collections.unmodifiableMap(result);
@@ -6713,16 +6727,26 @@ final class StoreBackedDagSource implements DagSource {
         var conflicts = TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), streams, names, owners,
                 (sync, stream) -> resolved.get(sync).get(stream), partial::record);
         for (SyncElement sync : serve.sync()) {
-            // A legacy map can name a qualified join fact as an existing collection. Keep
-            // both historical lag contributors visible even when a new start is refused.
             Set<String> joined = new HashSet<>();
             var rule = sync.rename();
             if (!conflicts.isEmpty() && rule != null && rule.map() != null && !TargetModelResolver.canCollapseNames(rule)
                     && rule.prefix() == null && rule.suffix() == null) {
-                resolved.get(sync).forEach((stream, model) -> {
-                    if (stepOf(pipeline, stream) instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join
-                            && model.name().equals(names.get(stream).name()) && rule.map().containsValue(model.name()))
-                        joined.add(model.name());
+                // Only a previously shared pair in this sync can contribute historical Join lag.
+                var claims = resolved.get(sync).entrySet().stream().collect(java.util.stream.Collectors.groupingBy(
+                        entry -> entry.getValue().name()));
+                claims.forEach((table, pair) -> {
+                    if (pair.size() != 2 || serve.sync().stream().anyMatch(other -> other != sync
+                            && other.source().equals(sync.source()) && resolved.get(other).values().stream()
+                                    .anyMatch(target -> table.equals(target.name())))) return;
+                    for (var entry : pair) {
+                        String stream = entry.getKey();
+                        if (!(stepOf(pipeline, stream) instanceof Step.Inline inline)
+                                || !(inline.body() instanceof TransformBody.Join)
+                                || !table.equals(names.get(stream).name())) continue;
+                        String mapped = (entry == pair.getFirst() ? pair.getLast() : pair.getFirst()).getKey();
+                        String key = TargetModelResolver.mappingKey(mapped, names.get(mapped).name(), rule, owners);
+                        if (table.equals(rule.map().get(key))) joined.add(table);
+                    }
                 });
             }
             Map<String, String> identities = new LinkedHashMap<>();
@@ -6738,7 +6762,9 @@ final class StoreBackedDagSource implements DagSource {
                 if (includeInputs) {
                     outputStreams.computeIfAbsent(identity, ignored -> new LinkedHashSet<>()).add(entry.getKey());
                     SourceVertex direct = vertices.values().stream().filter(vertex -> vertex.stream().equals(entry.getKey())).findFirst().orElse(null);
-                    Set<PipelineInputs.Input> reached = partial.unresolvedTargetPossible(sync, entry.getValue().name()) ? Set.of() : direct == null
+                    Set<PipelineInputs.Input> reached = serve.sync().stream().anyMatch(other ->
+                            other.source().equals(sync.source()) && partial.unresolvedTargetPossible(other, entry.getValue().name()))
+                            ? Set.of() : direct == null
                             ? inputLineage(pipeline, partial, FromClause.list(FromRef.literal(entry.getKey())))
                             : Set.of(new PipelineInputs.Input(direct.artifactId(), direct.table()));
                     inputs.merge(identity, reached, (previous, next) -> {
@@ -6927,12 +6953,11 @@ final class StoreBackedDagSource implements DagSource {
             // This symbolic vertex is request-local name evidence, never a runnable capture binding.
             String marker = source + "." + table;
             Map<String, SourceVertex> possible = new LinkedHashMap<>(vertices);
-            possible.put(marker, new SourceVertex(pipeline.id(), source, pipeline.sourceReference(source).id(), table, null, marker));
+            possible.put(marker, new SourceVertex(pipeline.id(), source, pipeline.sourceReference(source).id(), table, null, marker, Set.of()));
             Map<String, Long> counts = possible.values().stream().collect(java.util.stream.Collectors.groupingBy(
                     SourceVertex::table, java.util.stream.Collectors.counting()));
             possible.replaceAll((key, vertex) -> counts.get(vertex.table()) > 1
-                    ? new SourceVertex(vertex.pipelineId(), vertex.sourceId(), vertex.artifactId(), vertex.table(), vertex.resolution(),
-                            vertex.sourceId() + "." + vertex.table()) : vertex);
+                    ? vertex.qualified() : vertex);
             Map<String, String> possibleKeys = sourceKeyByTable(possible);
             Map<String, List<String>> possibleSources = sourceKeysById(possible);
             pipeline.sourceBindings().forEach(id -> possibleSources.putIfAbsent(id, List.of()));

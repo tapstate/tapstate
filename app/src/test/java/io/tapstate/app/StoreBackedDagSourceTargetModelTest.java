@@ -1851,6 +1851,47 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void retainedAggregateMatchFieldsFollowThePublishedNameAcrossBindings() {
+        var source = new PipelineDraft.Node("source", "source", "orders_src", "orders", Map.of(), Map.of("sourceSrs", true));
+        var other = new PipelineDraft.Node("other", "source", "items_src", "items", Map.of(), Map.of("sourceSrs", true));
+        var aggregate = new PipelineDraft.Node("group", "aggregate", null, null,
+                Map.of("key", List.of("id"), "groupBy", Map.of("region", "$region"),
+                        "fields", Map.of("order_count", Map.of("count", true))),
+                Map.of("editorKind", "transform", "stepId", "orders_by_region"));
+        var fields = Map.of("live_orders_by_region", List.of("region"));
+        var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "live_orders_by_region",
+                Map.of("writeMode", "upsert", "onFullLoad", "clear", "rename", Map.of("prefix", "live_"),
+                        "matchFieldsByTable", fields),
+                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders_by_region",
+                        "targetTable", "live_orders_by_region"))));
+        var graph = new PipelineDraft.Graph(List.of(source, other, aggregate, target),
+                List.of(new PipelineDraft.Edge("in", "source", "group"), new PipelineDraft.Edge("out", "group", "warehouse"),
+                        new PipelineDraft.Edge("other_out", "other", "warehouse")), new PipelineDraft.Viewport(0, 0, 1));
+        var instant = java.time.Instant.EPOCH;
+        var draft = new PipelineDraft("p", 1, 1, PipelineDraft.Mode.DAG, "p", "", graph, null,
+                null, null, null, instant, instant, "test");
+        var published = (PipelineResource) new DslParser().parse(
+                new CanonicalWriter().write(new PipelineDraftCompiler().compile(draft)));
+        var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        assertThat(sync.matchFieldsByTable()).isEqualTo(fields);
+        var store = seededPipeline(sync);
+        store.artifacts().save(published);
+        store.artifacts().save(new SourceResource("items_src", null, "mysql", Map.of("host", "other"),
+                SourceMode.CDC, List.of(TableRef.literal("items")), null, null));
+        OpenRingGenerations.forSources(store, "items_src");
+        store.schemas().save(discovered("orders_src", "mysql", new SourceTable("orders",
+                List.of(new SourceField("id", "INT"), new SourceField("region", "INT")), List.of("id"), List.of())));
+        store.schemas().save(discovered("items_src", "mysql", new SourceTable("items",
+                List.of(new SourceField("id", "INT")), List.of("id"), List.of())));
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound.get("orders_by_region").name()).isEqualTo("live_orders_by_region");
+        assertThat(bound.get("orders_by_region").matchFields()).containsExactly("region");
+    }
+
+    @Test
     void aReturningQualifiedExceptionPublishesAndBindsItsMatchKey() {
         var source = new PipelineDraft.Node("source", "source", "orders_src", "orders",
                 Map.of("tables", List.of("orders")), Map.of("sourceSrs", true));
@@ -2130,6 +2171,31 @@ class StoreBackedDagSourceTargetModelTest {
         assertThat(bound).hasSize(2);
         assertThat(bound.stream().flatMap(targets -> targets.values().stream()).map(TargetTable::name))
                 .containsExactlyInAnyOrder("orders", "live_orders", "live_orders", "live_live_orders");
+    }
+
+    @Test
+    void anUnselectedDeclaredDottedSiblingStillOwnsItsMapping() {
+        var sink = new SyncElement("warehouse", "orders_dest", null,
+                new RenameSpec(Map.of("orders_src.orders", "archive"), null, null, null), null);
+        var store = discoveredCopy(List.of("orders", "orders_src.orders", "archive"), sink);
+        store.artifacts().save(new SourceResource("orders_src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.literal("orders"), TableRef.literal("orders_src.orders"), TableRef.literal("archive")),
+                null, null));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: orders_src
+                serve:
+                  from: [orders, archive]
+                  sync: [{id: warehouse, source: orders_dest, rename: {map: {orders_src.orders: archive}}}]
+                """));
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound).containsOnlyKeys("orders", "archive");
+        assertThat(bound.get("orders").name()).isEqualTo("orders");
     }
 
     @Test

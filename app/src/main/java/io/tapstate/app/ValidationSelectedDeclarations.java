@@ -81,7 +81,7 @@ final class ValidationSelectedDeclarations {
             boolean view=inspection.output().kind()==ValidationDeclarations.OutputKind.VIEW;
             var target=StoredArtifacts.requireSource(artifacts,view?original.managedSource():inspection.sync().source());
             String destination=view?ViewTargetResolver.resolve(inspection.view(),target.id()).collection()
-                    :syncTable(inspection, choice.table());
+                    :syncTable(inspection, choice.sourceId(), choice.table());
             var mapping=new ValidationTaskSpec.Mapping(choice.mappingId(),view?ValidationTaskSpec.OutputKind.VIEW:ValidationTaskSpec.OutputKind.SYNC,
                     choice.outputId(),table(source.id(),source,choice.table()),table(choice.outputId(),target,destination),null);
             if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {
@@ -103,10 +103,10 @@ final class ValidationSelectedDeclarations {
         }
         return new ValidationSelectedDeclarations(original,artifacts,mappings,byMapping,operators);
     }
-    static String syncTable(ValidationDeclarations.Inspection output, String physicalTable) {
+    static String syncTable(ValidationDeclarations.Inspection output, String source, String physicalTable) {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
-        return TableRename.apply(published, output.sync().rename());
+        return output.destination(source, physicalTable, published);
     }
 
     private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {

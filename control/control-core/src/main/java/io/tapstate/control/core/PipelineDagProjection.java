@@ -186,10 +186,13 @@ final class PipelineDagProjection {
             Map<String, Integer> edgeCounts) {
         if (serve.sync() != null) {
             for (SyncElement sync : serve.sync()) {
-                List<String> sourceTables = tablesForTerminal(serve.from(), stepsById);
+                var sourceTables = new LinkedHashSet<PublishedTable>();
+                collectTablesForClause(serve.from(), stepsById, new LinkedHashSet<>(), sourceTables, sourceSummaries);
+                var physical = new LinkedHashSet<String>();
+                sourceTables.forEach(table -> physical.add(table.name()));
                 List<String> targetTables = sourceTables.stream()
-                        .map(table -> TableRename.apply(table, sync.rename()))
-                        .toList();
+                        .map(table -> TableRename.destination(table.name(), table.binding(), sync.rename(), physical))
+                        .distinct().toList();
                 String targetTable = targetTables.getFirst();
                 String targetNodeId = targetNodeId(sync.source(), targetTable);
                 targetNodes.putIfAbsent(targetNodeId,
@@ -268,70 +271,76 @@ final class PipelineDagProjection {
         return "view:" + id;
     }
 
-    private static List<String> tablesForTerminal(FromClause from, Map<String, Step> stepsById) {
-        Set<String> tables = new LinkedHashSet<>();
-        collectTablesForClause(from, stepsById, new LinkedHashSet<>(), tables);
-        return List.copyOf(tables);
+    private record PublishedTable(String binding, String name) {}
+
+    private static PublishedTable publishedTable(FromRef ref, List<PipelineSourceSummary> sources) {
+        var resolved = resolveSourceTable(ref, sources);
+        return resolved == null ? new PublishedTable(null, referenceLabel(ref))
+                : new PublishedTable(resolved.source().binding(), resolved.table());
     }
 
     private static void collectTablesForClause(FromClause from, Map<String, Step> stepsById,
-            Set<String> visiting, Set<String> tables) {
+            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources) {
         List<FromRef> refs = switch (from) {
             case FromClause.Flow flow -> flow.refs();
             case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
         };
         for (FromRef reference : refs) {
-            collectTablesForRef(reference, stepsById, visiting, tables);
+            collectTablesForRef(reference, stepsById, visiting, tables, sources);
         }
     }
 
     private static void collectTablesForRef(FromRef reference, Map<String, Step> stepsById,
-            Set<String> visiting, Set<String> tables) {
+            Set<String> visiting, Set<PublishedTable> tables, List<PipelineSourceSummary> sources) {
         if (!(reference instanceof FromRef.Literal literal)) {
-            tables.add(tableForTerminal(reference));
+            tables.add(publishedTable(reference, sources));
             return;
         }
         String name = literal.ref();
         Step step = stepsById.get(name);
         if (!(step instanceof Step.Inline inline) || !visiting.add(name)) {
-            tables.add(tableForTerminal(reference));
+            tables.add(publishedTable(reference, sources));
             return;
         }
         try {
             switch (inline.body()) {
-                case TransformBody.Aggregate ignored -> tables.add(name);
+                case TransformBody.Aggregate ignored -> {
+                    var upstream = new LinkedHashSet<PublishedTable>();
+                    collectTablesForClause(inline.from(), stepsById, visiting, upstream, sources);
+                    tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, name));
+                }
                 case TransformBody.Nest nest -> {
                     FromRef root = aliasRef(inline.from(), nest.root().from());
-                    tables.add(root == null ? name : nestRootTable(root, stepsById));
+                    tables.add(root == null ? new PublishedTable(null, name) : publishedTable(nestRootTable(root, stepsById), sources));
                 }
                 case TransformBody.Join join -> {
                     FromRef fact = joinFactRef(inline.from(), join.sql());
-                    tables.add(fact == null ? name : tableForTerminal(fact));
+                    tables.add(fact == null ? new PublishedTable(null, name) : publishedTable(fact, sources));
                 }
-                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables);
+                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables, sources);
             }
         } finally {
             visiting.remove(name);
         }
     }
 
-    private static String nestRootTable(FromRef root, Map<String, Step> stepsById) {
+    private static FromRef nestRootTable(FromRef root, Map<String, Step> stepsById) {
         FromRef current = root;
         Set<String> seen = new LinkedHashSet<>();
         while (current instanceof FromRef.Literal literal) {
             Step step = stepsById.get(literal.ref());
             if (step == null) {
-                return tableForTerminal(current);
+                return current;
             }
             if (!seen.add(literal.ref()) || !(step instanceof Step.Inline inline)
                     || !(inline.body() instanceof TransformBody.MapProjection
                             || inline.body() instanceof TransformBody.Filter)
                     || !(inline.from() instanceof FromClause.Flow flow) || flow.refs().size() != 1) {
-                return tableForTerminal(root);
+                return root;
             }
             current = flow.refs().getFirst();
         }
-        return tableForTerminal(root);
+        return root;
     }
 
     private static FromRef aliasRef(FromClause from, String alias) {
@@ -344,15 +353,6 @@ final class PipelineDagProjection {
         } catch (RuntimeException ignored) {
             return null;
         }
-    }
-
-    private static String tableForTerminal(FromRef reference) {
-        if (reference instanceof FromRef.Literal literal) {
-            String value = literal.ref();
-            int separator = value.indexOf('.');
-            return separator < 0 ? value : value.substring(separator + 1);
-        }
-        return referenceLabel(reference);
     }
 
     private static SourceTable resolveSourceTable(FromRef reference, List<PipelineSourceSummary> sourceSummaries) {

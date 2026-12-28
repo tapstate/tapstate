@@ -3,7 +3,6 @@ package io.tapstate.app;
 import io.tapstate.adapters.pdk.PdkValidationCounts;
 import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.model.FieldRule;
-import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.WriteMode;
 import io.tapstate.core.validation.ValidationError;
@@ -86,7 +85,7 @@ final class ValidationInputPlan {
         var left = output.routes().getFirst().steps();
         var right = output.routes().getLast().steps();
         if (!left.getLast().id().equals(right.getLast().id()) || left.getFirst().id().equals(right.getFirst().id())
-                || !TableRename.apply(mapping.source().table(), output.sync().rename()).equals(mapping.target().table())
+                || !output.destination(output.routes().getFirst(), mapping.source().table()).equals(mapping.target().table())
                 || !ValidationOperatorCompiler.hasOrderedUnionInputs(scope, inputs, output, confirmed, true)) return null;
         var first = ((TransformBody.MapProjection) left.getFirst().body()).fields();
         var second = ((TransformBody.MapProjection) right.getFirst().body()).fields();
@@ -126,7 +125,7 @@ final class ValidationInputPlan {
 
         var sources = new HashSet<List<String>>();
         for (var route : output.routes()) {
-            if (!TableRename.apply(route.table(), output.sync().rename()).equals(target.table())) return null;
+            if (!output.destination(route, route.table()).equals(target.table())) return null;
             sources.add(List.of(route.source(), route.table()));
         }
         for (var input : inputs.subList(0, branches)) {

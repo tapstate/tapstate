@@ -854,6 +854,22 @@ class PipelineRepresentationTest {
     }
 
     @Test
+    void qualifiedExceptionsProjectTheSamePhysicalTableAsTheWriter() {
+        for (boolean literal : List.of(false, true)) {
+            var rule = new RenameSpec(Map.of("input.old_orders", "archive"), null, null, null,
+                    new RenameSpec.Replacement("old_", ""), literal ? List.of("input.old_orders") : null);
+            var sink = new SyncElement("out", "target", WriteMode.UPSERT, rule, null);
+            var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("input")), null, null,
+                    new ServeBlock.Inline(null, FromRef.literal("input.old_orders"), List.of(sink), null, null), null, null);
+            var sources = List.of(new PipelineSourceSummary("input", null, "postgres"));
+            String expected = literal ? "orders" : "archive";
+            assertThat(representation.toView(pipeline, "h".repeat(64), sources).dag().nodes())
+                    .filteredOn(node -> "target".equals(node.type()))
+                    .containsExactly(new PipelineDagNode("target:target:" + expected, "target", expected, "target"));
+        }
+    }
+
+    @Test
     void dagProjectionMatchesSinkNamingForNonRowPreservingNestAndJoinRoots() {
         List<PipelineSourceSummary> sources = List.of(new PipelineSourceSummary("pg_src", null, "postgres"));
         SyncElement prefixed = new SyncElement("sync_doc", "mongo_dst", WriteMode.UPSERT,

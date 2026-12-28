@@ -1508,6 +1508,74 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void pendingSourcesOnTheSameConnectionMayOverlapAnotherSync() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: unknown
+                connector: mongodb
+                tables: ["/customer_.*_arch/"]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: other
+                connector: mongodb
+                config: {uri: "mongodb://localhost/other"}
+                """));
+        lag(store, Map.of("src.orders", 7L));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        for (var connection : List.of("other", "target")) {
+            store.artifacts().save(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: [src, unknown]
+                    serve:
+                      from: [src.orders, unknown]
+                      sync:
+                        - {id: sink, source: target, rename: {prefix: customer_}}
+                        - {id: other_sink, source: %s, rename: {replace: {from: _arch, to: ''}}}
+                    """.formatted(connection)));
+            assertThat(query.list()).filteredOn(row -> row.location().collection().equals("customer_orders"))
+                    .singleElement().satisfies(row -> {
+                        if ("other".equals(connection)) assertThat(row.status().eventAgeSeconds()).isEqualTo(8);
+                        else assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                    });
+        }
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customer_lines_arch",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        assertThat(query.list()).filteredOn(row -> row.location().collection().equals("customer_orders"))
+                .singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(8));
+    }
+
+    @Test
+    void anUnusedMapEntryCannotExemptACrossSyncJoinConflict() {
+        var store = sources();
+        pipeline(store, """
+                transforms:
+                  - id: assembled
+                    type: join
+                    from: {o: src.orders, c: src.customers}
+                    engine: builtin
+                    sql: SELECT o.id FROM o LEFT JOIN c ON o.id = c.id
+                serve:
+                  from: assembled
+                  sync:
+                    - {id: sink, source: target, rename: {map: {other: orders}}}
+                    - {id: duplicate, source: target}
+                """);
+        lag(store, Map.of("src.orders", 7L));
+        var report = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+        assertThat(report.unresolved()).anySatisfy(problem ->
+                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
+        assertThat(report.items()).isEmpty();
+    }
+
+    @Test
     void anUnavailableDisjointBranchDoesNotHideAProvenOutputButPossibleCollisionsDo() {
         var store = sources();
         var parser = new DslParser();

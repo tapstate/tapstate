@@ -29,6 +29,25 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 
 class ValidationSelectedDeclarationsTest {
+    @Test void qualifiedExceptionsResolveTheSamePhysicalTableAsTheWriter() {
+        for (boolean literal : List.of(false, true)) {
+            var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                    serve:
+                      from: input.old_orders
+                      sync:
+                        - id: out
+                          source: target
+                          rename:
+                            map: {input.old_orders: archive}
+                            replace: {from: old_, to: ''}
+                            %s
+                    """.formatted(literal ? "literalTables: [input.old_orders]" : ""), false,
+                    List.of(TableRef.literal("old_orders"))), List.of(choice("old_orders")));
+            assertThat(selected.mappings().getFirst().mapping().target().table())
+                    .isEqualTo(literal ? "orders" : "archive");
+        }
+    }
+
     @Test void prefixedGatherCannotFallBackToCountingParents() {
         for (String prefix : List.of("type: filter, expr: 'after.id > 0'", "type: map, fields: {price: $amount}")) {
             var selected = ValidationSelectedDeclarations.preflight(inputs("""

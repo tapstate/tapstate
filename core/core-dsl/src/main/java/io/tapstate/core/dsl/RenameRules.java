@@ -151,7 +151,7 @@ public final class RenameRules {
         if (sync == null || sync.isEmpty()) return;
         var steps = steps(pipeline, byId);
         var declared = declaredTables(pipeline, byId);
-        var selected = selectedTables(pipeline, declared, steps);
+        var selected = selectedTables(pipeline, declared, steps, byId);
         boolean union = selectedUnion(pipeline, steps) != null;
         var physical = new LinkedHashSet<String>();
         declared.forEach(input -> physical.add(input.table()));
@@ -165,38 +165,54 @@ public final class RenameRules {
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
             var first = new LinkedHashMap<String, String>();
             for (var input : tables) {
+                if (input.source() == null && pipeline.sourceBindings().stream().anyMatch(binding ->
+                        !TableRename.mappingKey(input.table(), binding, element.rename(), physical).equals(input.table())))
+                    continue; // Only discovery can decide if this binding-specific exception applies.
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
                 String target = TableRename.apply(key, element.rename());
                 String previous = first.putIfAbsent(target, key);
                 if (previous != null && (union ? selected.contains(input)
                         : explicitSharedTable(element, target, previous, key)
-                                || element.rename() == null && previous.equals(key))) continue;
+                                || !TableRename.active(element.rename()) && previous.equals(key))) continue;
                 claim(target, input.table(), element, i, claimed);
             }
         }
     }
 
-    private static String aggregateOwner(Step step, Set<String> bindings, Set<Upstream> declared, Map<String, Step> steps) {
+    private static String aggregateOwner(Step step, Set<String> bindings, Set<Upstream> declared,
+            Map<String, Step> steps, Map<String, List<TableRef>> selectors) {
         Set<String> seen = new LinkedHashSet<>();
         while (step != null && seen.add(step.id()) && step.from() instanceof FromClause.Flow flow
-                && flow.refs().size() == 1 && flow.refs().getFirst() instanceof FromRef.Literal ref) {
-            step = steps.get(ref.ref());
-            if (step == null) {
-                var inputs = new LinkedHashSet<Upstream>();
-                selectLiteral(ref.ref(), bindings, declared, inputs);
-                if (inputs.size() == 1) return inputs.getFirst().source();
+                && flow.refs().size() == 1) {
+            var inputs = new LinkedHashSet<Upstream>();
+            if (flow.refs().getFirst() instanceof FromRef.Regex regex) {
+                var matchedSteps = new java.util.ArrayDeque<FromRef>();
+                selectMatching(regex.pattern(), declared, inputs, steps.keySet(), matchedSteps);
+                if (!matchedSteps.isEmpty()) return null;
+            } else {
+                String name = ((FromRef.Literal) flow.refs().getFirst()).ref();
+                step = steps.get(name);
+                if (step != null) continue;
+                selectLiteral(name, bindings, declared, inputs, selectors);
             }
+            return inputs.size() == 1 ? inputs.getFirst().source() : null;
         }
         return null;
     }
 
     /** Trace only published outputs. A binding and its physical name together identify the stream. */
-    private static Set<Upstream> selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps) {
+    private static Set<Upstream> selectedTables(PipelineResource pipeline, Set<Upstream> declared, Map<String, Step> steps,
+            Map<String, Resource> byId) {
         if (!(serveInputs(pipeline) instanceof FromClause.Flow flow)) return declared;
         var selected = new LinkedHashSet<Upstream>();
         var pending = new java.util.ArrayDeque<>(flow.refs());
         var visited = new LinkedHashSet<FromRef>();
         var bindings = new LinkedHashSet<>(pipeline.sourceBindings());
+        var selectors = new LinkedHashMap<String, List<TableRef>>();
+        for (var ref : pipeline.sources()) {
+            if (byId.get(ref.id()) instanceof SourceResource source && source.tables() != null)
+                selectors.put(ref.binding(), source.tables());
+        }
         while (!pending.isEmpty()) {
             var ref = pending.removeFirst();
             if (!visited.add(ref)) continue;
@@ -208,15 +224,16 @@ public final class RenameRules {
                 var step = steps.get(name);
                 if (view != null) pending.add(view);
                 else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
-                    selected.add(new Upstream(aggregateOwner(step, bindings, declared, steps), name));
+                    selected.add(new Upstream(aggregateOwner(step, bindings, declared, steps, selectors), name));
                 } else if (step != null) pending.addAll(publishedInputs(step));
-                else selectLiteral(name, bindings, declared, selected);
+                else selectLiteral(name, bindings, declared, selected, selectors);
             }
         }
         return selected;
     }
 
-    private static void selectLiteral(String name, Set<String> bindings, Set<Upstream> declared, Set<Upstream> selected) {
+    private static void selectLiteral(String name, Set<String> bindings, Set<Upstream> declared, Set<Upstream> selected,
+            Map<String, List<TableRef>> selectors) {
         int dot = name.indexOf('.');
         if (dot > 0 && bindings.contains(name.substring(0, dot))) {
             selected.add(new Upstream(name.substring(0, dot), name.substring(dot + 1)));
@@ -224,8 +241,21 @@ public final class RenameRules {
             declared.stream().filter(input -> name.equals(input.source())).forEach(selected::add);
         } else {
             var matches = declared.stream().filter(input -> name.equals(input.table())).toList();
-            if (matches.isEmpty() && bindings.size() == 1) selected.add(new Upstream(bindings.iterator().next(), name));
-            else selected.addAll(matches);
+            if (!matches.isEmpty()) selected.addAll(matches);
+            else {
+                var candidates = bindings.stream().filter(binding -> !selectors.containsKey(binding)
+                        || selectors.get(binding).stream().anyMatch(selector -> maySelect(selector, name))).toList();
+                selected.add(new Upstream(candidates.size() == 1 ? candidates.getFirst() : null, name));
+            }
+        }
+    }
+
+    private static boolean maySelect(TableRef selector, String name) {
+        if (!(selector instanceof TableRef.Regex regex)) return false;
+        try {
+            return name.matches(regex.pattern());
+        } catch (java.util.regex.PatternSyntaxException invalid) {
+            return true; // Leave malformed selectors to their own diagnostic.
         }
     }
 
