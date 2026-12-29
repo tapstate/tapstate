@@ -41,6 +41,7 @@ import org.junit.jupiter.api.Timeout;
 import org.testcontainers.containers.MongoDBContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.InstanceOfAssertFactories.MAP;
 
 @RequiresDocker
 class ValidationAdmissionKeepsPipelineObservationIT {
@@ -107,8 +108,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                 server.awaitObservationWorkersIdle();
                 int value = 0;
                 for (var operation : operations) {
-                    write(source, ids, ++value);
-                    awaitTarget(target, ids, value);
+                    writeAndAwaitEachTable(source, target, ids, ++value);
                     var prior = reading(observations).orElseThrow().getDate("observedAt");
                     server.forgetCombinedObservation(PIPELINE);
                     Map<String, Object> start;
@@ -129,8 +129,9 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                                 + ", reason=" + progress.get().get("reason"));
                         long after = revisions.find().first().getLong("revision");
                         assertThat(after).isGreaterThan(before);
-                        write(source, ids, ++value);
-                        awaitTarget(target, ids, value);
+                        var baseline = held.confirmed();
+                        writeAndAwaitEachTable(source, target, ids, ++value);
+                        held.awaitAdvancement(baseline);
                         held.release.countDown();
                         var positions = held.sample.get(WAIT.toSeconds(), TimeUnit.SECONDS);
                         assertThat(positions).containsKeys(TABLES.toArray(String[]::new));
@@ -148,8 +149,8 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                     assertThat(result).containsEntry("terminal", "COMPLETED");
                     assertThat((List<?>) result.get("mappings")).hasSize(TABLES.size());
                     assertThat((List<?>) result.get("tableFailures")).isEmpty();
-                    write(source, ids, ++value);
-                    awaitTarget(target, ids, value);
+                    assertOrdersHealth(http, endpoint, token, operation, start);
+                    writeAndAwaitEachTable(source, target, ids, ++value);
                     assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
                     assertThat(control.pipelineControllerOf(PIPELINE)).contains(owner);
                     assertThat(control.executionGenerationOf(PIPELINE)).contains(execution);
@@ -158,6 +159,25 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                 source.drop();
                 target.drop();
             }
+        }
+    }
+
+    private static void assertOrdersHealth(HttpClient http, URI endpoint, String token,
+                                           Map<String, Object> operation, Map<String, Object> start) {
+        var health = request(http, endpoint, token, "/api/views/health?pipeline=" + PIPELINE
+                + "&view=" + PIPELINE + ":out:orders&task=" + operation.get("task"), null);
+        var history = (List<?>) health.get("history");
+        assertThat(history).hasSize(1);
+        var row = (Map<?, ?>) history.getFirst();
+        assertThat(row.get("reference")).asInstanceOf(MAP).containsEntry("run", start.get("run"));
+        assertThat(row).asInstanceOf(MAP).containsEntry("mapping", "orders");
+        if ("task_full_column".equals(operation.get("task"))) {
+            // CDC may change the value between reads, but the single order key stays present.
+            assertThat(row.get("aggregates")).asInstanceOf(MAP)
+                    .containsEntry("expectedRoots", "1")
+                    .containsEntry("presentExpectedRoots", "1");
+        } else {
+            assertThat(row.get("aggregates")).isNull();
         }
     }
 
@@ -243,7 +263,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
     @Test @Timeout(105)
     void aStaleValidationScheduleOpensAFaultWithoutAdmittingARun() throws Exception {
         RealConnectorGate.require("mongodb");
-        verifyScheduledCount(null);
+        verifyScheduledCount(null, false);
     }
 
     @Test @Timeout(150)
@@ -253,11 +273,17 @@ class ValidationAdmissionKeepsPipelineObservationIT {
         try (var source = new MongoDBContainer(SharedMongo.IMAGE)
                 .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
             source.start();
-            verifyScheduledCount(source.getReplicaSetUrl("slow_source"));
+            verifyScheduledCount(source.getReplicaSetUrl("slow_source"), false);
         }
     }
 
-    private static void verifyScheduledCount(String slowSource) throws Exception {
+    @Test @Timeout(120)
+    void reclaimedScheduledCountIsSkippedWithoutConsumingASequence() throws Exception {
+        RealConnectorGate.require("mongodb");
+        verifyScheduledCount(null, true);
+    }
+
+    private static void verifyScheduledCount(String slowSource, boolean reclaim) throws Exception {
         try (var storage = PreparedNativeStore.create()) {
             prepareValidation(storage);
             String targetName = "validation_target_" + UUID.randomUUID().toString().replace("-", "");
@@ -311,6 +337,23 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                         "historyLimit", 10, "schedule", schedule, "scheduleEnabled", true));
                 assertThat(saved).containsEntry("outcome", "APPLIED");
                 String taskPath = "/api/pipelines/" + PIPELINE + "/validation-tasks/" + task;
+                if (reclaim) {
+                    var reclaimed = new AtomicBoolean();
+                    try (var barrier = server.awaitValidationReclamation(reclaimed)) {
+                        var row = Await.answered("the first scheduled count result", Duration.ofSeconds(70), () ->
+                                Optional.of(request(http, endpoint, token, taskPath, null))
+                                        .filter(value -> value.get("scheduleObservation") instanceof Map<?, ?> observation
+                                                && observation.get("lastDue") != null));
+                        assertThat(reclaimed).isTrue();
+                        assertThat(row).containsEntry("nextStartSequence", "1").containsEntry("permission", null);
+                        var observation = (Map<?, ?>) row.get("scheduleObservation");
+                        assertThat(observation.get("state")).isEqualTo("SKIPPED_LATE");
+                        assertThat(observation.get("reason")).isNull();
+                        assertThat(observation.get("run")).isNull();
+                        assertThat(observation.get("sequence")).isNull();
+                    }
+                    return;
+                }
                 if (slowSource != null) {
                     verifySlowCount(http, endpoint, token, taskPath, slowSource);
                     return;
@@ -425,12 +468,20 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                 .sort(new Document("observedAt", -1)).first());
     }
 
-    private static void write(MongoDatabase source, Map<String, ObjectId> ids, int value) {
-        ids.forEach((table, id) -> source.getCollection(table).updateOne(new Document("_id", id), new Document("$set", new Document("value", value))));
+    private static void writeAndAwaitEachTable(MongoDatabase source, MongoDatabase target,
+                                               Map<String, ObjectId> ids, int value) {
+        // Only the last event of a connector batch carries its resume token. Separate the three
+        // writes so every table has a token to sample across the validation admission.
+        for (var table : TABLES) {
+            var id = ids.get(table);
+            source.getCollection(table).updateOne(new Document("_id", id), new Document("$set", new Document("value", value)));
+            awaitTarget(target, Map.of(table, id), value);
+        }
+        awaitTarget(target, ids, value);
     }
 
     private static void awaitTarget(MongoDatabase target, Map<String, ObjectId> ids, int value) {
-        Await.until("CDC delivery to all three targets", WAIT, () -> ids.entrySet().stream().allMatch(entry ->
+        Await.until("CDC delivery to " + ids.keySet(), WAIT, () -> ids.entrySet().stream().allMatch(entry ->
                 target.getCollection(entry.getKey()).find(new Document("_id", entry.getValue()).append("value", value)).first() != null),
                 () -> "expected value " + value);
     }
@@ -442,7 +493,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
         private final Object publisher;
         private final java.lang.reflect.Field positions;
         private final java.lang.reflect.Field measurements;
-        private final Object originalPositions;
+        private final Function<String, Map<String, String>> originalPositions;
         private final Object originalMeasurements;
 
         @SuppressWarnings("unchecked")
@@ -452,16 +503,15 @@ class ValidationAdmissionKeepsPipelineObservationIT {
             measurements = io.tapstate.runtime.scheduler.ObservationPublisher.class.getDeclaredField("captureMeasurements");
             positions.setAccessible(true);
             measurements.setAccessible(true);
-            originalPositions = positions.get(publisher);
+            originalPositions = (Function<String, Map<String, String>>) positions.get(publisher);
             originalMeasurements = measurements.get(publisher);
-            var delegate = (Function<String, Map<String, String>>) originalPositions;
             var measured = (BiFunction<String, Instant, CaptureMeasurements>) originalMeasurements;
             var collections = Class.forName("io.tapstate.adapters.mongostore.MongoCommandObservation").getDeclaredField("COLLECTIONS");
             collections.setAccessible(true);
             var commands = (ThreadLocal<BiConsumer<String, String>>) collections.get(null);
             var armed = new AtomicBoolean(true);
             positions.set(publisher, (Function<String, Map<String, String>>) id -> {
-                if (!id.equals(PIPELINE) || !armed.compareAndSet(true, false)) return delegate.apply(id);
+                if (!id.equals(PIPELINE) || !armed.compareAndSet(true, false)) return originalPositions.apply(id);
                 var previous = commands.get();
                 int[] reads = {0};
                 commands.set((name, collection) -> {
@@ -477,7 +527,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                     }
                 });
                 try {
-                    var result = delegate.apply(id);
+                    var result = originalPositions.apply(id);
                     sample.complete(result);
                     return result;
                 } catch (RuntimeException | Error failure) {
@@ -491,6 +541,19 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                 var result = measured.apply(id, at);
                 return id.equals(PIPELINE) ? new CaptureMeasurements(result.snapshot(), result.runSnapshot(), result.initialLoad(), Optional.empty()) : result;
             });
+        }
+
+        Map<String, String> confirmed() {
+            return originalPositions.apply(PIPELINE);
+        }
+
+        void awaitAdvancement(Map<String, String> before) {
+            // Target visibility can precede the durable per-table acknowledgements read by the publisher.
+            Await.until("confirmed positions for all three updates", WAIT, () -> {
+                var current = confirmed();
+                return TABLES.stream().allMatch(table -> current.containsKey(table)
+                        && !current.get(table).equals(before.get(table)));
+            }, () -> "confirmed tables: " + confirmed().keySet());
         }
 
         @Override public void close() throws IllegalAccessException {

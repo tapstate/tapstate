@@ -1157,7 +1157,7 @@
       "prerequisites": [
         "The original CACHE scope, complete target roster, preparation operation and Pipeline claim remain authoritative. Check the complete ordered explicit key and origin digest before capture and again in the roster transaction. Legacy inferred keys omit both facts. Never infer missing historical origins from a changed definition. Input keys, original modelHash, policy, fullLoad, phase, revisions and result are unchanged.",
         "A strict row formatVersion 2 additionally retains targetModel exactly {formatVersion:1, canonical: BSON Binary subtype 0}. Canonical bytes are the unchanged ordered UTF-16 modelHash preimage; decode and exact re-encoding, name/key and SHA-256 checks bind it to both the row input and original claim manifest. No PDK objects, credentials, connection settings or row values are retained.",
-        "First publication freezes every input and original model body in the same actual CACHE client/session transaction competing on the original Pipeline claim. Complete BSON rows are at most 1048576 bytes and the canonical bodies for one PipelineIntentScope total at most 8388608 bytes; all limits are checked before any publication or backfill.",
+        "First publication freezes every input and original model body in the same actual CACHE client/session transaction competing on the original Pipeline claim. Complete BSON rows are at most 16777216 bytes and the canonical bodies for one PipelineIntentScope total at most 8388608 bytes; all limits are checked before any publication or backfill.",
         "An existing formatVersion 1 row may gain a body only from a candidate whose complete canonical hash exactly equals the original input and manifest hash. The same fenced CACHE transaction preserves original operation, input, revision, phase, claim and result; an unknown PREPARING attempt never becomes READY or grants another destructive target call.",
         "Changed observations may consume an existing v2 body only under the same captured authoring pipeline/source inputs and verified sampling-source origin. The original complete target roster, target key, policy and mode still match; original hash/receipt proofs are not replaced by observation compatibility.",
         "Known missing or corrupt rows/bodies, unknown formats, unmatched legacy candidates, broken closure, changed authoring or lost fences refuse. No latest-model guess, automatic full, state clearing, target widening or replacement source model is authorized. Runtime expression, conversion, key and connector-write/error/settlement rules remain.",
@@ -4089,7 +4089,7 @@
     {
       "id": "mongo.cache.srs_chains",
       "resourceVersion": 4,
-      "proposalVersion": 9,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4107,7 +4107,7 @@
       ],
       "recovery": "srs-chain-retention",
       "consistency": "srs-chain-retention",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity. One policy version and authority mode per current physical chain, and one current effective day count per relevant table under that chain. No policy history or per-run rows.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage scales with retained table versions and epochs under the existing pin and trim rules. Each body must fit a MongoDB document and no aggregate chain byte limit applies. Only one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity. One policy version and authority mode per current physical chain, and one current effective day count per relevant table under that chain. No policy history or per-run rows.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
@@ -4120,7 +4120,7 @@
     {
       "id": "mongo.cache.srs_models",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4136,7 +4136,7 @@
       ],
       "recovery": "shared-srs-replacement-srs_models",
       "consistency": "shared-srs-cache",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage scales with retained table versions and epochs under the existing pin and trim rules. Each body must fit a MongoDB document and no aggregate chain byte limit applies. Only one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -4170,7 +4170,7 @@
     {
       "id": "mongo.cache.srs_model_contexts",
       "resourceVersion": 1,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4186,7 +4186,7 @@
       ],
       "recovery": "shared-srs-replacement-srs_model_contexts",
       "consistency": "shared-srs-cache",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage scales with retained table versions and epochs under the existing pin and trim rules. Each body must fit a MongoDB document and no aggregate chain byte limit applies. Only one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java"
@@ -4224,7 +4224,7 @@
     {
       "id": "mongo.cache.srs_consumer_offsets",
       "resourceVersion": 1,
-      "proposalVersion": 8,
+      "proposalVersion": 9,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4242,7 +4242,7 @@
       ],
       "recovery": "versioned-srs-offsets",
       "consistency": "versioned-srs-offsets",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing bounded per-consumer and per-table progress records. One candidate progress record per switching source; no cumulative handoff history. Keep the existing BSON variants, one progress record per existing consumer context and current coverage; retain prior route evidence without growing a token history.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage scales with retained table versions and epochs under the existing pin and trim rules. Each body must fit a MongoDB document and no aggregate chain byte limit applies. Only one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing bounded per-consumer and per-table progress records. One candidate progress record per switching source; no cumulative handoff history. Keep the existing BSON variants, one progress record per existing consumer context and current coverage; retain prior route evidence without growing a token history.",
       "evidence": [
         "e2e/src/test/java/io/tapstate/e2e/KeepingStopAfterPartialSharedSnapshotIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -4958,7 +4958,7 @@
     {
       "id": "mongo.cache.sink_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4974,7 +4974,7 @@
       ],
       "recovery": "original-target-model-v2",
       "consistency": "cache",
-      "growth": "One original canonical target preparation body per scope/purpose/node/target; include a 64-hex digest per explicit selection in the original input and claim roster; complete BSON row at most 1 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain. The layout is held once in the claim. Switching updates only existing receipt inputs.",
+      "growth": "One original canonical target preparation body per scope/purpose/node/target; include a 64-hex digest per explicit selection in the original input and claim roster; complete BSON row at most 16 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain. The layout is held once in the claim. Switching updates only existing receipt inputs.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkPreparationStoreIT.java"
@@ -5871,14 +5871,14 @@
     {
       "id": "mongo.config.validation_reports",
       "resourceVersion": 3,
-      "proposalVersion": 19,
+      "proposalVersion": 20,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_reports"
       ],
-      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Report snapshots read comparison formats 1 through 3 with their original fingerprints. The original report snapshot supplies the scope and version for interpreting roots even after the authored definition changes. No new snapshot is admitted for writing during the compatibility phase. Report snapshots retain the independently bound relation physical key when it differs from the embedded member key. An optional list of up to 64 additional union sources pins each physical table, key, artifact and read strategy. Only nonempty lists extend the fingerprint within the original byte limits. Versioned Nest rules may bind multiple physical inputs to one array path within the existing 64-relation bound. Each relation pins its own table, physical key and model. The ordered rule digests bind the projection to the original definition. Single-source records retain their original interpretation and fingerprint. The optional terminal stopReason mirrors only the original retired run. Only an isolated installation with compatible history writers may add it on the first mirror. A previously absent reason stays unknown on replay. Explicitly conflicting reasons are rejected. Absent legacy causes remain unknown. Stopped FULL observations are visible only after a confirmed problem limit. Atomic FULL admission and report birth include the handoff reservation in the same CONFIG transaction when prepared. Comparison format 3 can pin a complete batch read for a COUNT side without an ordering requirement. Readers must understand BATCH_SCAN before isolated writes can enable it. Existing strategies and fingerprints are unchanged. A terminal mirror may retain generatedRootIdsV1, an optional bitmap over the original FULL_COLUMN mapping order recording actual use of the target-generated root _id value exemption. Only isolated deployments with compatible readers may add it. If history mirrors the status first, the original execution may supply the evidence with its reading window for the same sealed terminal. A retry preserves existing evidence. Absence is unknown and never inferred from current models. For a sealed STOPPED or FAILED FULL report only, the original execution may append terminalMetadata.drainedAt after processor exit, reader release and successful allocation release. The field is an optional ISO-8601 instant bound to the exact admission. It is never inferred from the terminal state or an observation window. Direct completed full-column comparisons may retain a stable-window receipt or a distinct monitorWindowV1 for an unchanged live CDC execution with zero observed differences. The latter stores the observation interval, checked roots, job, execution and unchanged cumulative source and target counters. It does not establish a common snapshot. Only the original reader supplies the evidence with its window on the exact sealed report. A replay preserves it. Absence means unknown.",
+      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Report snapshots read comparison formats 1 through 3 with their original fingerprints. The original report snapshot supplies the scope and version for interpreting roots even after the authored definition changes. No new snapshot is admitted for writing during the compatibility phase. Report snapshots retain the independently bound relation physical key when it differs from the embedded member key. An optional list of up to 64 additional union sources pins each physical table, key, artifact and read strategy. Only nonempty lists extend the fingerprint within the original byte limits. Versioned Nest rules may bind multiple physical inputs to one array path within the existing 64-relation bound. Each relation pins its own table, physical key and model. The ordered rule digests bind the projection to the original definition. Single-source records retain their original interpretation and fingerprint. The optional terminal stopReason mirrors only the original retired run. Only an isolated installation with compatible history writers may add it on the first mirror. A previously absent reason stays unknown on replay. Explicitly conflicting reasons are rejected. Absent legacy causes remain unknown. Stopped FULL observations are visible only after a confirmed problem limit. Atomic FULL admission and report birth include the handoff reservation in the same CONFIG transaction when prepared. Comparison format 3 can pin a complete batch read for a COUNT side without an ordering requirement. Readers must understand BATCH_SCAN before isolated writes can enable it. Existing strategies and fingerprints are unchanged. A terminal mirror may retain generatedRootIdsV1, an optional bitmap over the original FULL_COLUMN mapping order recording actual use of the target-generated root _id value exemption. Only isolated deployments with compatible readers may add it. If history mirrors the status first, the original execution may supply the evidence with its reading window for the same sealed terminal. A retry preserves existing evidence. Absence is unknown and never inferred from current models. For a sealed STOPPED or FAILED FULL report only, the original execution may append terminalMetadata.drainedAt after processor exit, reader release and successful allocation release. The field is an optional ISO-8601 instant bound to the exact admission. It is never inferred from the terminal state or an observation window. Direct completed full-column comparisons may retain a stable-window receipt or a distinct monitorWindowV1 for an unchanged live CDC execution with zero observed differences. The latter stores the observation interval, checked roots, job, execution and unchanged cumulative source and target counters. It does not establish a common snapshot. Only the original reader supplies the evidence with its window on the exact sealed report. A replay preserves it. Absence means unknown. An optional aggregateSummaries array stores version 1 exact root counts per direct FULL_COLUMN mapping. Only the original open publication epoch may append the result after the mapping finishes, mutually exclusive with a table failure. Identical retries preserve a single entry. Only a sealed, completed report with its read window may supply measurements. Absent entries are unknown and never reconstructed from retained findings.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationResultStore",
         "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
@@ -5889,7 +5889,7 @@
       ],
       "recovery": "validation-report-product-codes",
       "consistency": "validation-config-r3",
-      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps. The initial report row is limited to 512 KiB, the retained header to 2 MiB and each complete report to 64 MiB, including root results. The optional validation alert floor is one positive Int64 on the exact original run report, written once under the original admission identity and retained until the existing report retention removes that run. A replay never creates the report. Reports without this optional fact remain readable. The additional fact is bounded inside the existing report header and total size limits. Generated identifier evidence is at most 128 bytes for 1024 original mappings within the existing 80 KiB terminal metadata budget. The single optional drain instant is included in that same budget. Within the configured limit, reserve a place for the current open task's exact STOPPED or FAILED FULL report, including a pending terminal mirror, until superseded or closed. Other entries retain their end-time and run-ID ordering. At most one receipt of at most 512 bytes inside the existing terminal budget.",
+      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps. The initial report row is limited to 512 KiB, the retained header to 2 MiB and each complete report to 64 MiB, including root results. The optional validation alert floor is one positive Int64 on the exact original run report, written once under the original admission identity and retained until the existing report retention removes that run. A replay never creates the report. Reports without this optional fact remain readable. The additional fact is bounded inside the existing report header and total size limits. Generated identifier evidence is at most 128 bytes for 1024 original mappings within the existing 80 KiB terminal metadata budget. The single optional drain instant is included in that same budget. Within the configured limit, reserve a place for the current open task's exact STOPPED or FAILED FULL report, including a pending terminal mirror, until superseded or closed. Other entries retain their end-time and run-ID ordering. At most one receipt of at most 512 bytes inside the existing terminal budget. At most one fixed set of Int64 counters per mapping ordinal, up to 1024 entries. Actual encoded aggregate bytes count toward the existing 2 MiB header and 64 MiB report limits. Open writes reserve capacity for the terminal mirror including conservative accounting by older writers that treat the optional aggregate as external result bytes.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/NativeValidationCommandsIT.java",
         "app/src/test/java/io/tapstate/app/NativeValidationOwnerReservationsIT.java",
@@ -6279,6 +6279,59 @@
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
         "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"
+      ]
+    },
+    {
+      "id": "temporary.connector-model-cache",
+      "resourceVersion": 1,
+      "proposalVersion": 2,
+      "kind": "TEMPORARY_FILES",
+      "layer": "TEMPORARY",
+      "database": "LOCAL",
+      "physicalNames": [
+        "${java.io.tmpdir}/tapstate-pdk-models-*/"
+      ],
+      "responsibility": "Private source observations, row decoding schemas and run-scoped logical and physical target models. Mutable target descriptors remain writer-specific. Only the original connector discovery and execution-scoped plan or verified original target receipt may refill a miss. Never a checkpoint or receipt proof.",
+      "writers": [
+        "io.tapstate.adapters.pdk.PdkRuntimeModels"
+      ],
+      "readers": [
+        "io.tapstate.adapters.pdk.PdkRuntimeModels"
+      ],
+      "recovery": "temporary-files",
+      "consistency": "file-cache",
+      "growth": "One process pool. Cache 32 small entries up to 64 KiB each and one larger entry through 8 MiB by encoded size. The nonpersistent body tier has 64 MiB. Compressed original observations without a durable equivalent can spill into at most 256 MiB of disposable private session storage shared across opens. Never reopen a directory. Retire writer descriptors on close. Retain verified sync models across suspension until the original job terminates. Remove the pool after the last user.",
+      "evidence": [
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkRuntimeModelsTest.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkCapturePortTest.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/MongoSampledStringWidthRestartIT.java"
+      ]
+    },
+    {
+      "id": "temporary.srs-model-cache",
+      "resourceVersion": 1,
+      "proposalVersion": 2,
+      "kind": "TEMPORARY_FILES",
+      "layer": "TEMPORARY",
+      "database": "LOCAL",
+      "physicalNames": [
+        "${java.io.tmpdir}/tapstate-srs-models-*/"
+      ],
+      "responsibility": "Disposable copies of immutable models owned by active captures and readers. Cold reads use the exact original MongoDB model. Never a checkpoint or history proof.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoSrsModelCache"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoSrsModelCache"
+      ],
+      "recovery": "temporary-files",
+      "consistency": "file-cache",
+      "growth": "One process pool for immutable content. Heap holds 32 small models at most 64 KiB each and one larger model up to 2 MiB by encoded BSON size. Two tiers and a disk-only tier for models above 2 MiB through 8 MiB each have 32 MiB nonpersistent disk capacity. Up to 8192 live bindings share the pool. Drop content on last owner release. No directory is reopened after restart.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelCacheTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsCaptureWriterTest.java"
       ]
     }
   ]
