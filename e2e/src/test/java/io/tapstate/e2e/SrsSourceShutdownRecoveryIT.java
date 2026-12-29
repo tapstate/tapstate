@@ -270,6 +270,12 @@ class SrsSourceShutdownRecoveryIT {
                 var status = control.srsDetails(SOURCE, suffix);
                 return "READY".equals(status.get("state")) ? java.util.Optional.of(status) : java.util.Optional.empty();
             });
+            // Replica readiness can precede the first durable CDC position on the shared chain.
+            fixture.writeMixedBatch(2);
+            Await.until("the source checkpoint to cover both warmup events", WAIT, () -> {
+                var checkpoint = fixture.checkpoint(chain);
+                return TABLES.stream().allMatch(table -> SrsLogJobRecoveryIT.frontier(checkpoint, table) >= 0);
+            }, () -> fixture.documents.chain(chain).toJson());
             String tokenBeforeEdit = fixture.documents.sourceReadOffset(chain);
             Object membership = fixture.documents.chain(chain).get("requestedTables");
             ok(logs(control, fixture, SOURCE, true, "3d"));
@@ -283,7 +289,6 @@ class SrsSourceShutdownRecoveryIT {
                     .containsEntry("keyVersion", beforeEdit.get("keyVersion"));
             assertThat(fixture.documents.sourceReadOffset(chain)).isEqualTo(tokenBeforeEdit);
             assertThat(fixture.documents.chain(chain).get("requestedTables")).isEqualTo(membership);
-            fixture.writeMixedBatch(2);
             Await.until("the shared A consumer to confirm its warmup", WAIT, () -> fixture.sequence(chain, a) >= 0,
                     () -> String.valueOf(control.failure(pipeline(a))));
             control.lifecycle(pipeline(a), LifecycleVerb.PAUSE);
