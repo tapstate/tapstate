@@ -24,10 +24,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.List;
 import java.util.ArrayList;
+import static io.tapstate.adapters.mongostore.MongoValidationReportFields.*;
+import static io.tapstate.adapters.mongostore.MongoValidationTerminalFields.CLOSED;
 import static io.tapstate.adapters.mongostore.MongoValidationTerminalFields.DRAINED_AT;
+import static io.tapstate.adapters.mongostore.MongoValidationTerminalFields.STATE;
 
 /** Complete root replacement and closure share the original prepared CONFIG transaction domain. */
 final class MongoValidationResultStore implements ValidationResultStore,ValidationReports {
+    private static final String CONFLICTING_TABLE_OUTCOME = "report.conflictingTableOutcome";
+    private static final String AGGREGATE_ACCOUNTING = "aggregate-accounting";
     private static final String STOP_REASON = "stopReason";
     private static final String REPORT_TASK = "report.task";
     private static final String REPORT_BSON_SIZE = "report-bson-size";
@@ -434,53 +439,108 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         var root = MongoValidationObservationCodec.root(write.check().observation().root());
         if (operator!=null) MongoValidationStoredObservation.validate(root, payload, write.snapshot());
         var id = new Document("report", MongoValidationAdmissionStore.reportId(write.report().run())).append("rootHash", new Binary(hash(encoded(root))));
-        var next = new Document("_id", id).append("formatVersion", 1).append("openVersion", write.report().openVersion())
-                .append("root", root).append("revision", write.check().observation().revision()).append("payload", payload).append("bytes", 0L);
-        long bytes = encoded(next).length; if (bytes > MAX_ROOT_BYTES) throw MongoValidationObservationCodec.limit();
-        next.put("bytes", bytes);
-        return admission.transaction( session -> {
-            var report = report(session, write.report());
-            if (report == null || report.getBoolean("closed")) return Publication.CLOSED_OR_EXPIRED;
-            var start = MongoValidationAdmissionStore.decodeIdentity(report.get("admission", Document.class));
-            if (!admission.bornInTransaction(session, start)) return Publication.CLOSED_OR_EXPIRED;
-            MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId(), database);
-            var comparison = report.get("specSnapshot", Document.class);
-            if (comparison != null && Integer.valueOf(MongoValidationTaskCodec.OPERATOR_FORMAT).equals(
-                    comparison.get("comparison", Document.class).get("formatVersion"))
-                    && (write.snapshot() == null || !MongoValidationTaskCodec.run(write.snapshot()).equals(comparison)))
-                throw invalid("report.rootSnapshot");
-            var previous = differences.find(session, new Document("_id", id)).first(); long oldBytes = 0;
-            if (previous != null) {
-                if (!Integer.valueOf(1).equals(previous.get("formatVersion")) || !root.equals(previous.get("root"))
-                        || !Long.valueOf(write.report().openVersion()).equals(previous.get("openVersion"))
-                        || !(previous.get("revision") instanceof Long revision) || revision < 1
-                        || !(previous.get("bytes") instanceof Long retained) || retained < 1 || retained > MAX_ROOT_BYTES
-                        || !(previous.get("payload") instanceof Document) || encoded(previous).length != retained) throw unreadable("root-observation");
-                oldBytes = retained;
-                if (revision > write.check().observation().revision()) return Publication.STALE_OBSERVATION;
-                if (revision == write.check().observation().revision()) {
-                    if (!payload.equals(previous.get("payload"))) throw new TapstateException(ValidationError.INVALID_CONTRACT,
-                            Map.of("field", "report.conflictingReplay"), null);
-                    return Publication.DUPLICATE;
-                }
-            }
-            long oldCount = number(report, "rootCount"), used = number(report, "resultBytes"), version = number(report, "publicationRevision");
-            if (used < oldBytes || oldCount > MAX_STORED_ROOTS || used > MAX_REPORT_BYTES || previous != null && oldCount == 0)
-                throw unreadable("report-accounting");
-            long count = oldCount + (previous == null ? 1 : 0), total = used - oldBytes + bytes;
-            // Keep the existing total bound, including fixed report metadata and its bounded final summary.
-            var fixed=new Document(report);fixed.remove("observationMetadata");fixed.remove("terminalMetadata");
-            if (count > MAX_STORED_ROOTS || total + encoded(fixed).length - tableFailureBytes(report) + 80L * 1024 > MAX_REPORT_BYTES || version == Long.MAX_VALUE)
-                throw MongoValidationObservationCodec.limit();
-            var filter = original(write.report(), report).append("closed", false).append("publicationRevision", version);
-            if (reports.updateOne(session, filter, new Document("$set", new Document("rootCount", count).append("resultBytes", total)
-                    .append("publicationRevision", version + 1))).getMatchedCount() != 1) throw unreadable("report-write-fence");
-            if (previous == null) differences.insertOne(session, next);
-            else if (differences.replaceOne(session, new Document("_id", id).append("revision", previous.get("revision")), next).getMatchedCount() != 1)
-                throw unreadable("root-replacement");
-            return Publication.APPLIED;
-        });
+        var next = rootDocument(write, id, root, payload);
+        long bytes = encoded(next).length;
+        if (bytes > MAX_ROOT_BYTES) throw MongoValidationObservationCodec.limit();
+        next.put(BYTES_FIELD, bytes);
+        return admission.transaction(session -> publishRoot(session, write, id, root, payload, next, bytes));
     }
+
+    private Document rootDocument(RootWrite write, Document id, Document root, Document payload) {
+        return new Document("_id", id).append(FORMAT_VERSION, 1).append(OPEN_VERSION, write.report().openVersion())
+                .append("root", root).append(REVISION_FIELD, write.check().observation().revision()).append(PAYLOAD_FIELD, payload).append(BYTES_FIELD, 0L);
+    }
+
+    private Publication publishRoot(ClientSession session, RootWrite write, Document id, Document root,
+            Document payload, Document next, long bytes) {
+        var report = writableReport(session, write.report());
+        if (report == null) return Publication.CLOSED_OR_EXPIRED;
+        requireMatchingRootSnapshot(report, write.snapshot());
+        var previous = differences.find(session, new Document("_id", id)).first();
+        var replay = rootReplay(previous, write, root, payload);
+        if (replay.outcome() != null) return replay.outcome();
+        requireMappingNotFinalized(report, write);
+        var accounting = rootAccounting(report, replay.retainedBytes(), bytes, previous != null);
+        requireRootCapacity(report, accounting);
+        persistRoot(session, write.report(), report, id, previous, next, accounting);
+        return Publication.APPLIED;
+    }
+
+    private Document writableReport(ClientSession session, Report expected) {
+        var report = report(session, expected);
+        if (report == null || report.getBoolean(CLOSED)) return null;
+        var start = MongoValidationAdmissionStore.decodeIdentity(report.get(ADMISSION_FIELD, Document.class));
+        if (!admission.bornInTransaction(session, start)) return null;
+        MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId(), database);
+        return report;
+    }
+
+    private static void requireMatchingRootSnapshot(Document report, ValidationRunSpec snapshot) {
+        var comparison = report.get(SPEC_SNAPSHOT, Document.class);
+        if (comparison != null && Integer.valueOf(MongoValidationTaskCodec.OPERATOR_FORMAT).equals(
+                comparison.get("comparison", Document.class).get(FORMAT_VERSION))
+                && (snapshot == null || !MongoValidationTaskCodec.run(snapshot).equals(comparison)))
+            throw invalid("report.rootSnapshot");
+    }
+
+    private static RootReplay rootReplay(Document previous, RootWrite write, Document root, Document payload) {
+        if (previous == null) return new RootReplay(null, 0);
+        if (!Integer.valueOf(1).equals(previous.get(FORMAT_VERSION)) || !root.equals(previous.get("root"))
+                || !Long.valueOf(write.report().openVersion()).equals(previous.get(OPEN_VERSION))
+                || !(previous.get(REVISION_FIELD) instanceof Long revision) || revision < 1
+                || !(previous.get(BYTES_FIELD) instanceof Long retained) || retained < 1 || retained > MAX_ROOT_BYTES
+                || !(previous.get(PAYLOAD_FIELD) instanceof Document) || encoded(previous).length != retained)
+            throw unreadable(ROOT_OBSERVATION_ERROR);
+        long incoming = write.check().observation().revision();
+        if (revision > incoming) return new RootReplay(Publication.STALE_OBSERVATION, retained);
+        if (revision == incoming) {
+            if (!payload.equals(previous.get(PAYLOAD_FIELD))) throw new TapstateException(ValidationError.INVALID_CONTRACT,
+                    Map.of(ERROR_FIELD, "report.conflictingReplay"), null);
+            return new RootReplay(Publication.DUPLICATE, retained);
+        }
+        return new RootReplay(null, retained);
+    }
+
+    private void requireMappingNotFinalized(Document report, RootWrite write) {
+        if (!report.containsKey(AGGREGATES)) return;
+        var spec = report.get(SPEC_SNAPSHOT, Document.class);
+        if (aggregates(report, MongoValidationTaskCodec.run(spec), List.of()).stream()
+                .anyMatch(value -> value.mappingId().equals(write.check().observation().root().mappingId())))
+            throw invalid("report.mappingFinalized");
+    }
+
+    private static RootAccounting rootAccounting(Document report, long oldBytes, long bytes, boolean replacing) {
+        long oldCount = number(report, ROOT_COUNT);
+        long used = number(report, RESULT_BYTES);
+        long version = number(report, PUBLICATION_REVISION);
+        if (used < oldBytes || oldCount > MAX_STORED_ROOTS || used > MAX_REPORT_BYTES || replacing && oldCount == 0)
+            throw unreadable("report-accounting");
+        return new RootAccounting(oldCount + (replacing ? 0 : 1), used - oldBytes + bytes, version);
+    }
+
+    private static void requireRootCapacity(Document report, RootAccounting accounting) {
+        var fixed = new Document(report);
+        fixed.remove(OBSERVATION_METADATA);
+        fixed.remove(TERMINAL_METADATA);
+        if (accounting.count() > MAX_STORED_ROOTS
+                || accounting.totalBytes() + encoded(fixed).length - tableFailureBytes(report) + terminalReserve(report) > MAX_REPORT_BYTES
+                || accounting.version() == Long.MAX_VALUE) throw MongoValidationObservationCodec.limit();
+    }
+
+    private void persistRoot(ClientSession session, Report expected, Document report, Document id, Document previous,
+            Document next, RootAccounting accounting) {
+        var filter = original(expected, report).append(CLOSED, false).append(PUBLICATION_REVISION, accounting.version());
+        var changes = new Document(ROOT_COUNT, accounting.count()).append(RESULT_BYTES, accounting.totalBytes())
+                .append(PUBLICATION_REVISION, accounting.version() + 1);
+        if (reports.updateOne(session, filter, new Document("$set", changes)).getMatchedCount() != 1)
+            throw unreadable("report-write-fence");
+        if (previous == null) differences.insertOne(session, next);
+        else if (differences.replaceOne(session, new Document("_id", id).append(REVISION_FIELD, previous.get(REVISION_FIELD)), next)
+                .getMatchedCount() != 1) throw unreadable("root-replacement");
+    }
+
+    private record RootReplay(Publication outcome, long retainedBytes) { }
+    private record RootAccounting(long count, long totalBytes, long version) { }
 
     @Override public Seal seal(Report expected) {
         Objects.requireNonNull(expected); requireCluster(expected);
@@ -558,59 +618,219 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         });
     }
 
+    private static final String AGGREGATES = "aggregateSummaries";
+    private static final String AGGREGATE_BYTES = "aggregateSummaryBytes";
+
+    @Override public Publication publishAggregate(AggregateWrite write) {
+        requireCluster(write.report());
+        admission.checkActive();
+        if (admission.closing()) return Publication.CLOSED_OR_EXPIRED;
+        var spec = write.snapshot();
+        var value = write.aggregate();
+        return admission.transaction(session -> publishAggregate(session, write, spec, value));
+    }
+
+    private Publication publishAggregate(ClientSession session, AggregateWrite write, ValidationRunSpec spec,
+            ValidationAggregate value) {
+        var report = writableReport(session, write.report());
+        if (report == null) return Publication.CLOSED_OR_EXPIRED;
+        admission.fenceCountWrite(session, MongoValidationAdmissionStore.decodeIdentity(report.get(ADMISSION_FIELD, Document.class)));
+        requireMatchingAggregateSnapshot(report, spec);
+        var failures = tableFailures(report, spec);
+        rejectAggregateFailure(failures, value);
+        long previous = aggregateBytes(report);
+        long failureBytes = tableFailureBytes(report);
+        AggregateAccounting accounting = aggregateAccounting(report, previous, failureBytes);
+        var replay = aggregateReplay(report, spec, failures, value);
+        if (replay != null) return replay;
+        var entries = aggregateEntries(report, spec, value);
+        long bytes = encoded(new Document(AGGREGATES, entries)).length;
+        var changes = new Document(AGGREGATES, entries).append(AGGREGATE_BYTES, bytes)
+                .append(RESULT_BYTES, accounting.used() - previous + bytes)
+                .append(PUBLICATION_REVISION, accounting.version() + 1);
+        var replacement = new Document(report);
+        replacement.putAll(changes);
+        requireReportCapacity(replacement, bytes + failureBytes);
+        requireRecoveryCapacity(replacement);
+        persistAggregate(session, write.report(), report, changes, accounting.version());
+        return Publication.APPLIED;
+    }
+
+    private static void requireMatchingAggregateSnapshot(Document report, ValidationRunSpec spec) {
+        if (!MongoValidationTaskCodec.run(spec).equals(report.get(SPEC_SNAPSHOT))) throw invalid("report.aggregateSnapshot");
+    }
+
+    private static void rejectAggregateFailure(List<ValidationTableFailure> failures, ValidationAggregate value) {
+        if (failures.stream().anyMatch(failure -> failure.mappingId().equals(value.mappingId())))
+            throw invalid(CONFLICTING_TABLE_OUTCOME);
+    }
+
+    private static AggregateAccounting aggregateAccounting(Document report, long previous, long failureBytes) {
+        long used = number(report, RESULT_BYTES);
+        long version = number(report, PUBLICATION_REVISION);
+        if (used < previous + failureBytes || used > MAX_REPORT_BYTES || version == Long.MAX_VALUE
+                || report.containsKey(COUNT_SUMMARIES)) throw unreadable(AGGREGATE_ACCOUNTING);
+        return new AggregateAccounting(used, version);
+    }
+
+    private static Publication aggregateReplay(Document report, ValidationRunSpec spec,
+            List<ValidationTableFailure> failures, ValidationAggregate value) {
+        for (var entry : aggregates(report, spec, failures)) {
+            if (!entry.mappingId().equals(value.mappingId())) continue;
+            if (!entry.equals(value)) throw invalid("report.conflictingAggregateReplay");
+            return Publication.DUPLICATE;
+        }
+        return null;
+    }
+
+    private static List<Document> aggregateEntries(Document report, ValidationRunSpec spec, ValidationAggregate value) {
+        var entries = new ArrayList<>(report.getList(AGGREGATES, Document.class, List.of()));
+        int ordinal = mappingOrdinal(spec, value.mappingId());
+        entries.add(new Document(FORMAT_VERSION, 1).append(ORDINAL, ordinal)
+                .append("expected", value.expectedRoots()).append("present", value.presentExpectedRoots())
+                .append("matched", value.matchedExpectedRoots()).append("extra", value.extraRoots())
+                .append("duplicates", value.duplicateTargetRoots()).append("mismatched", value.contentMismatchedRoots())
+                .append("sourceProblems", value.sourceProblemRoots()).append("uncompared", value.uncomparedRoots())
+                .append("unsettled", value.unsettledRoots()));
+        return entries;
+    }
+
+    private static int mappingOrdinal(ValidationRunSpec spec, String mappingId) {
+        int ordinal = 0;
+        while (!spec.task().mappings().get(ordinal).mappingId().equals(mappingId)) ordinal++;
+        return ordinal;
+    }
+
+    private void persistAggregate(ClientSession session, Report report, Document stored, Document changes, long version) {
+        var filter = original(report, stored).append(CLOSED, false).append(PUBLICATION_REVISION, version);
+        if (reports.updateOne(session, filter, new Document("$set", changes)).getMatchedCount() != 1)
+            throw unreadable("aggregate-write-fence");
+    }
+
+    private record AggregateAccounting(long used, long version) { }
+
+    private static long aggregateBytes(Document row) {
+        if (!row.containsKey(AGGREGATES)) {
+            if (row.containsKey(AGGREGATE_BYTES)) throw unreadable(AGGREGATE_ACCOUNTING);
+            return 0;
+        }
+        long bytes = number(row, AGGREGATE_BYTES);
+        if (bytes != encoded(new Document(AGGREGATES, row.get(AGGREGATES))).length)
+            throw unreadable(AGGREGATE_ACCOUNTING);
+        return bytes;
+    }
+
+    private static List<ValidationAggregate> aggregates(Document row, ValidationRunSpec spec, List<ValidationTableFailure> failures) {
+        if (!row.containsKey(AGGREGATES)) return List.of();
+        var mappings = spec.task().mappings();
+        if (!(row.get(AGGREGATES) instanceof List<?> entries) || entries.isEmpty() || entries.size() > mappings.size())
+            throw unreadable("aggregate-scope");
+        var seen = new java.util.HashSet<String>();
+        failures.forEach(f -> seen.add(f.mappingId()));
+        var result = new ArrayList<ValidationAggregate>(entries.size());
+        for (var entry : entries) {
+            if (!(entry instanceof Document d) || d.size() != 11 || !Integer.valueOf(1).equals(d.get(FORMAT_VERSION))
+                    || !(d.get(ORDINAL) instanceof Integer index) || index < 0 || index >= mappings.size())
+                throw unreadable("aggregate-format");
+            var mapping = mappings.get(index);
+            if (!ValidationAggregate.supports(spec, mapping) || !seen.add(mapping.mappingId())) throw unreadable("aggregate-scope");
+            result.add(decodeAggregate(d, mapping));
+        }
+        return List.copyOf(result);
+    }
+
+    private static ValidationAggregate decodeAggregate(Document d, ValidationTaskSpec.Mapping mapping) {
+        try {
+            return new ValidationAggregate(mapping.mappingId(), mapping.outputId(), number(d, "expected"), number(d, "present"),
+                    number(d, "matched"), number(d, "extra"), number(d, "duplicates"), number(d, "mismatched"),
+                    number(d, "sourceProblems"), number(d, "uncompared"), number(d, "unsettled"));
+        } catch (TapstateException failure) {
+            if (failure.code() != ValidationError.INVALID_CONTRACT) throw failure;
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", "validation", ERROR_FIELD, "aggregate-counts"), failure);
+        }
+    }
+
     @Override public Publication publishTableFailure(TableFailureWrite write) {
         Objects.requireNonNull(write);
         requireCluster(write.report());
         admission.checkActive();
         if (admission.closing()) return Publication.CLOSED_OR_EXPIRED;
-
         var spec = write.snapshot();
         var failure = write.failure();
-        var mappings = spec.task().mappings();
-        int ordinal = 0;
-        while (!mappings.get(ordinal).mappingId().equals(failure.mappingId())) ordinal++;
-        var payload = new Document("ordinal", ordinal).append("side", failure.side().name())
+        var payload = new Document(ORDINAL, mappingOrdinal(spec, failure.mappingId())).append("side", failure.side().name())
                 .append("code", failure.code()).append("message", failure.message());
-        return admission.transaction(session -> {
-            var report = report(session, write.report());
-            if (report == null || report.getBoolean("closed")) return Publication.CLOSED_OR_EXPIRED;
-            var start = MongoValidationAdmissionStore.decodeIdentity(report.get("admission", Document.class));
-            if (!admission.bornInTransaction(session, start)) return Publication.CLOSED_OR_EXPIRED;
-            MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId(), database);
-            admission.fenceCountWrite(session, start);
-            if (!MongoValidationTaskCodec.run(spec).equals(report.get("specSnapshot")))
-                throw invalid("report.tableFailureSnapshot");
-            for (var existing : tableFailures(report, spec)) {
-                if (!existing.mappingId().equals(failure.mappingId())) continue;
-                if (!existing.equals(failure)) throw invalid("report.conflictingTableFailureReplay");
-                return Publication.DUPLICATE;
-            }
-            if (report.containsKey("countSummaries")) {
-                for (var summary : report.getList("countSummaries", Document.class)) {
-                    if (failure.mappingId().equals(summary.getString("mappingId"))) throw invalid("report.conflictingTableOutcome");
-                }
-            }
-
-            long previous = tableFailureBytes(report);
-            long countBytes = countSummaryBytes(report);
-            long used = number(report, "resultBytes");
-            long version = number(report, "publicationRevision");
-            if (used < previous + countBytes || version == Long.MAX_VALUE
-                    || spec.method() == ValidationMethod.COUNT && (used != previous + countBytes || number(report, "rootCount") != 0))
-                throw unreadable("table-failure-accounting");
-            var failures = new ArrayList<>(report.getList("tableFailures", Document.class, List.of()));
-            failures.add(payload);
-            long bytes = encoded(new Document("tableFailures", failures)).length;
-            var changes = new Document("tableFailures", failures).append("tableFailureBytes", bytes)
-                    .append("resultBytes", used - previous + bytes).append("publicationRevision", version + 1);
-            var replacement = new Document(report);
-            replacement.putAll(changes);
-            requireReportCapacity(replacement, bytes + countBytes);
-            if (reports.updateOne(session, original(write.report(), report).append("closed", false).append("publicationRevision", version),
-                    new Document("$set", changes)).getMatchedCount() != 1) throw unreadable("table-failure-write-fence");
-            return Publication.APPLIED;
-        });
+        return admission.transaction(session -> publishTableFailure(session, write, spec, failure, payload));
     }
+
+    private Publication publishTableFailure(ClientSession session, TableFailureWrite write, ValidationRunSpec spec,
+            ValidationTableFailure failure, Document payload) {
+        var report = writableReport(session, write.report());
+        if (report == null) return Publication.CLOSED_OR_EXPIRED;
+        admission.fenceCountWrite(session, MongoValidationAdmissionStore.decodeIdentity(report.get(ADMISSION_FIELD, Document.class)));
+        requireMatchingFailureSnapshot(report, spec);
+        var previousFailures = tableFailures(report, spec);
+        var replay = failureReplay(previousFailures, failure);
+        if (replay != null) return replay;
+        requireNoCountOrAggregateOutcome(report, spec, failure.mappingId());
+        long previous = tableFailureBytes(report);
+        long countBytes = countSummaryBytes(report) + aggregateBytes(report);
+        FailureAccounting accounting = failureAccounting(report, spec, previous, countBytes);
+        var failures = new ArrayList<>(report.getList(TABLE_FAILURES, Document.class, List.of()));
+        failures.add(payload);
+        long bytes = encoded(new Document(TABLE_FAILURES, failures)).length;
+        var changes = new Document(TABLE_FAILURES, failures).append(TABLE_FAILURE_BYTES, bytes)
+                .append(RESULT_BYTES, accounting.used() - previous + bytes)
+                .append(PUBLICATION_REVISION, accounting.version() + 1);
+        var replacement = new Document(report);
+        replacement.putAll(changes);
+        requireReportCapacity(replacement, bytes + countBytes);
+        requireRecoveryCapacity(replacement);
+        persistTableFailure(session, write.report(), report, changes, accounting.version());
+        return Publication.APPLIED;
+    }
+
+    private static void requireMatchingFailureSnapshot(Document report, ValidationRunSpec spec) {
+        if (!MongoValidationTaskCodec.run(spec).equals(report.get(SPEC_SNAPSHOT)))
+            throw invalid("report.tableFailureSnapshot");
+    }
+
+    private static Publication failureReplay(List<ValidationTableFailure> existing, ValidationTableFailure failure) {
+        for (var prior : existing) {
+            if (!prior.mappingId().equals(failure.mappingId())) continue;
+            if (!prior.equals(failure)) throw invalid("report.conflictingTableFailureReplay");
+            return Publication.DUPLICATE;
+        }
+        return null;
+    }
+
+    private static void requireNoCountOrAggregateOutcome(Document report, ValidationRunSpec spec, String mappingId) {
+        if (report.containsKey(COUNT_SUMMARIES)) {
+            for (var summary : report.getList(COUNT_SUMMARIES, Document.class)) {
+                if (mappingId.equals(summary.getString(MAPPING_ID))) throw invalid(CONFLICTING_TABLE_OUTCOME);
+            }
+        }
+        if (aggregates(report, spec, List.of()).stream().anyMatch(value -> value.mappingId().equals(mappingId)))
+            throw invalid(CONFLICTING_TABLE_OUTCOME);
+    }
+
+    private static FailureAccounting failureAccounting(Document report, ValidationRunSpec spec, long previous, long countBytes) {
+        long used = number(report, RESULT_BYTES);
+        long version = number(report, PUBLICATION_REVISION);
+        boolean countNeedsEmptyReport = spec.method() == ValidationMethod.COUNT
+                && (used != previous + countBytes || number(report, ROOT_COUNT) != 0);
+        if (used < previous + countBytes || version == Long.MAX_VALUE || countNeedsEmptyReport)
+            throw unreadable(TABLE_FAILURE_ACCOUNTING_ERROR);
+        return new FailureAccounting(used, version);
+    }
+
+    private void persistTableFailure(ClientSession session, Report expected, Document report, Document changes, long version) {
+        var filter = original(expected, report).append(CLOSED, false).append(PUBLICATION_REVISION, version);
+        if (reports.updateOne(session, filter, new Document("$set", changes)).getMatchedCount() != 1)
+            throw unreadable("table-failure-write-fence");
+    }
+
+    private record FailureAccounting(long used, long version) { }
 
     private static long tableFailureBytes(Document report) {
         if (!report.containsKey("tableFailures")) {
@@ -679,37 +899,83 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
     private Snapshot snapshot(Document row){ return snapshot(row, null); }
     private Snapshot snapshot(Document row, ValidationRunSpec verified){
         try{
-            var start=start(row);var spec=row.get("specSnapshot",Document.class);if(spec==null)throw unreadable("report-specification");
-            var specification=verified == null ? MongoValidationTaskCodec.run(spec) : verified;var terminal=terminal(row);var facts=terminal==null?observation(row):terminal;var counts=new ArrayList<ValidationCountCheck>();
+            var start = start(row);
+            var spec = row.get(SPEC_SNAPSHOT, Document.class);
+            if (spec == null) throw unreadable("report-specification");
+            var specification = verified == null ? MongoValidationTaskCodec.run(spec) : verified;
+            var terminal = terminal(row);
+            var facts = terminal == null ? observation(row) : terminal;
             if(!specification.fingerprint().equals(start.run().specHash()))throw unreadable("report-specification");
-            long summaryBytes=countSummaryBytes(row)+tableFailureBytes(row);
-            var failures=tableFailures(row,specification);
-            var seen=new java.util.HashSet<String>();
-            failures.forEach(value->seen.add(value.mappingId()));
-            if(row.containsKey("countSummaries")){
-                if(specification.method()!=ValidationMethod.COUNT||!(row.get("countSummaries") instanceof List<?> summaries)
-                        ||summaries.size()>specification.task().mappings().size())throw unreadable("count-summaries");
-                for(var entry:summaries){
-                    if(!(entry instanceof Document summary))throw unreadable("count-summary");validateCount(summary,start.report());
-                    String mapping=summary.getString("mappingId"),output=summary.getString("outputId");
-                    if(!seen.add(mapping)||specification.task().mappings().stream().noneMatch(value->value.mappingId().equals(mapping)&&value.outputId().equals(output)))throw unreadable("count-summary-scope");
-                    counts.add(new ValidationCountCheck(start.run(),mapping,output,number(summary,"sourceCount"),number(summary,"targetCount"),
-                            readBoundary(summary.get("sourceRead",Document.class)),readBoundary(summary.get("targetRead",Document.class))));
-                }
-            }
-            long rootCount=number(row,"rootCount"), retained=number(row,"resultBytes");
-            if(specification.method()==ValidationMethod.COUNT){
-                if(rootCount!=0||retained!=summaryBytes)throw unreadable("count-summary-accounting");
-                if(terminal!=null&&"COMPLETED".equals(terminal.get("state"))&&seen.size()!=specification.task().mappings().size())
-                    throw unreadable("incomplete-count-report");
-            }
-            if(rootCount>MAX_STORED_ROOTS||retained<summaryBytes||retained>MAX_REPORT_BYTES)throw unreadable("report-accounting");
-            return new Snapshot(start,specification,row.getBoolean("closed"),terminal==null?null:ValidationRunState.valueOf(terminal.getString("state")),
+            long summaryBytes = countSummaryBytes(row) + tableFailureBytes(row) + aggregateBytes(row);
+            var failures = tableFailures(row, specification);
+            var seen = failureMappings(failures);
+            var counts = countSummaries(row, start, specification, seen);
+            long rootCount = number(row, ROOT_COUNT);
+            long retained = number(row, RESULT_BYTES);
+            validateSnapshotAccounting(specification, terminal, summaryBytes, rootCount, retained, seen);
+            var totals = visibleAggregates(row, specification, failures, terminal);
+            return new Snapshot(start,specification,row.getBoolean(CLOSED),terminal==null?null:ValidationRunState.valueOf(terminal.getString(STATE)),
                     terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
-                    facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
+                    facts==null||!facts.containsKey(FAILURE)?null:failure(facts.get(FAILURE,Document.class)),rootCount,retained,counts,failures,
                     terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
-                    generatedRootIds(terminal, specification), drainedAt(terminal), confirmation(terminal), monitorWindow(terminal));
-        }catch(RuntimeException bad){throw unreadable("report-snapshot");}
+                    generatedRootIds(terminal, specification), drainedAt(terminal), confirmation(terminal), monitorWindow(terminal), totals);
+        } catch (RuntimeException bad) {
+            if (bad instanceof TapstateException error && error.code() == IoError.DOCUMENT_UNREADABLE) throw error;
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", "validation", ERROR_FIELD, "report-snapshot"), bad);
+        }
+    }
+
+    private static java.util.Set<String> failureMappings(List<ValidationTableFailure> failures) {
+        var mappings = new java.util.HashSet<String>();
+        failures.forEach(value -> mappings.add(value.mappingId()));
+        return mappings;
+    }
+
+    private static List<ValidationCountCheck> countSummaries(Document row,
+            io.tapstate.spi.store.ValidationReportAdmission.Start start, ValidationRunSpec specification, java.util.Set<String> seen) {
+        if (!row.containsKey(COUNT_SUMMARIES)) return List.of();
+        if (specification.method() != ValidationMethod.COUNT
+                || !(row.get(COUNT_SUMMARIES) instanceof List<?> summaries)
+                || summaries.size() > specification.task().mappings().size()) throw unreadable("count-summaries");
+        var result = new ArrayList<ValidationCountCheck>(summaries.size());
+        for (var entry : summaries) {
+            result.add(countSummary(entry, start, specification, seen));
+        }
+        return List.copyOf(result);
+    }
+
+    private static ValidationCountCheck countSummary(Object entry,
+            io.tapstate.spi.store.ValidationReportAdmission.Start start, ValidationRunSpec specification, java.util.Set<String> seen) {
+        if (!(entry instanceof Document summary)) throw unreadable(COUNT_SUMMARY_ERROR);
+        validateCount(summary, start.report());
+        String mapping = summary.getString(MAPPING_ID);
+        String output = summary.getString(OUTPUT_ID);
+        boolean declared = specification.task().mappings().stream()
+                .anyMatch(value -> value.mappingId().equals(mapping) && value.outputId().equals(output));
+        if (!seen.add(mapping) || !declared) throw unreadable(COUNT_SUMMARY_SCOPE_ERROR);
+        return new ValidationCountCheck(start.run(), mapping, output, number(summary, SOURCE_COUNT), number(summary, TARGET_COUNT),
+                readBoundary(summary.get(SOURCE_READ, Document.class)), readBoundary(summary.get(TARGET_READ, Document.class)));
+    }
+
+    private static void validateSnapshotAccounting(ValidationRunSpec specification, Document terminal,
+            long summaryBytes, long rootCount, long retained, java.util.Set<String> seen) {
+        if (specification.method() == ValidationMethod.COUNT) {
+            if (rootCount != 0 || retained != summaryBytes) throw unreadable(COUNT_SUMMARY_ACCOUNTING_ERROR);
+            if (terminal != null && "COMPLETED".equals(terminal.get(STATE))
+                    && seen.size() != specification.task().mappings().size()) throw unreadable("incomplete-count-report");
+        }
+        if (rootCount > MAX_STORED_ROOTS || retained < summaryBytes || retained > MAX_REPORT_BYTES)
+            throw unreadable("report-accounting");
+    }
+
+    private static List<ValidationAggregate> visibleAggregates(Document row, ValidationRunSpec specification,
+            List<ValidationTableFailure> failures, Document terminal) {
+        var totals = aggregates(row, specification, failures);
+        if (terminal == null || !"COMPLETED".equals(terminal.get(STATE)) || terminal.containsKey(STOP_REASON)
+                || terminal.containsKey(FAILURE)) return List.of();
+        var completedWindow = window(terminal);
+        return completedWindow == null || completedWindow.finishedAt() == null ? List.of() : totals;
     }
     private static final String MONITOR_WINDOW = "monitorWindowV1";
     private static MonitorWindow monitorWindow(Document terminal) {
@@ -822,8 +1088,23 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         if(value instanceof List<?> list){var copied=new ArrayList<Object>();for(var child:list)copied.add(portable(child,depth+1));return copied;}
         throw unreadable("report-payload-type");
     }
+    // Legacy recovery treats optional aggregate bytes as external results. Leave enough
+    // room for that conservative total and the encoded terminal field on every open write.
+    private static long terminalReserve(Document report) {
+        return 80L * 1024 + (report.containsKey(AGGREGATES) ? 32 : 0);
+    }
+
+    private static void requireRecoveryCapacity(Document report) {
+        if (!report.containsKey(AGGREGATES)) return;
+        var fixed = new Document(report);
+        fixed.remove(OBSERVATION_METADATA);
+        long header = encoded(fixed).length + terminalReserve(report);
+        if (header > MAX_REPORT_HEADER_BYTES || header + number(report, RESULT_BYTES) - tableFailureBytes(report) > MAX_REPORT_BYTES)
+            throw MongoValidationObservationCodec.limit();
+    }
+
     static void requireReportCapacity(Document report){
-        requireReportCapacity(report,countSummaryBytes(report)+tableFailureBytes(report));
+        requireReportCapacity(report,countSummaryBytes(report)+tableFailureBytes(report)+aggregateBytes(report));
     }
     private static void requireReportCapacity(Document report,long embeddedResults){
         long headerBytes=encoded(report).length;
