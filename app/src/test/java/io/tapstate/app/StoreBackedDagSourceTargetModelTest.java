@@ -2067,6 +2067,24 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void anEmptyReplacementDoesNotHideAHealthyDraftModel() {
+        for (var tables : List.of(List.of("old_", "orders"), List.of("orders", "old_"))) {
+            var store = discoveredCopy(tables, stripOld());
+            var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+            var upstream = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src")),
+                    List.of(), null, null, null, null);
+            var branch = new PipelineDraftCompiler.ModelBranch(upstream, List.of(FromRef.regex(".*")), stripOld().rename());
+            var dag = new StoreBackedDagSource(store).forDraftModels(inputs);
+            assertThat(dag.draftModelOutputs("sink", branch, inputs, null))
+                    .extracting(plan -> plan.diagnostic()).containsExactlyInAnyOrder(null, DslError.ILLEGAL_VALUE.code());
+            assertThat(dag.draftModelOutputs("sink", branch, inputs, "orders")).singleElement().satisfies(plan -> {
+                assertThat(plan.output().table()).isEqualTo("orders");
+                assertThat(plan.deriveJson().get()).contains("\"id\"");
+            });
+        }
+    }
+
+    @Test
     void discoveredTablesCannotProduceABlankReplacementTarget() {
         assertRefusedBeforeBinding(discoveredCopy(List.of("old_"), stripOld()), DslError.ILLEGAL_VALUE);
     }

@@ -19,11 +19,6 @@ import java.util.regex.PatternSyntaxException;
 /** Selects the declared source tables addressed by a pipeline's input graph. */
 final class PipelineTableSelection {
 
-    static String label(String binding, String table, java.util.stream.Stream<List<String>> selections) {
-        return selections.filter(tables -> tables.contains(table)).limit(2).count() > 1
-                ? binding + "." + table : table;
-    }
-
     private PipelineTableSelection() {}
 
     static List<String> resolve(PipelineResource pipeline, SourceResource source, SourceModel discovered) {

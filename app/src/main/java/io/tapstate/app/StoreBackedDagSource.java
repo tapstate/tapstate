@@ -1031,7 +1031,14 @@ final class StoreBackedDagSource implements DagSource {
         var ctx = new StreamPlanContext(pipeline, branch, inputs, editor, graph, edit, stepSignatures);
         var result = new ArrayList<StreamModelPlan>();
         for (String arriving : streams) {
-            var table = TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners).name();
+            String table;
+            try {
+                table = TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners).name();
+            } catch (TapstateException invalid) {
+                if (!editor || invalid.code() != io.tapstate.core.dsl.DslError.ILLEGAL_VALUE) throw invalid;
+                if (requestedTable == null) graph.record(invalid);
+                continue;
+            }
             if (requestedTable != null && !requestedTable.equals(table)) continue;
             var output = new Output(node, table, arriving);
             result.add(planArrivingStream(ctx, output, landedBy.get(arriving), lineage));
@@ -2514,6 +2521,27 @@ final class StoreBackedDagSource implements DagSource {
                 failures.computeIfAbsent(binding, ignored -> new ArrayList<>()).add(unavailable);
             }
         }
+        return assignStreams(pipeline, vertices, partial, editTerminal);
+    }
+
+    // Progress and recovery must use the same labels as the graph, including
+    // captured dotted tables hidden behind a qualified terminal selection.
+    static Map<String, Map<String, String>> captureStreams(PipelineResource pipeline,
+            Map<String, SourceCaptureResolution> resolutions) {
+        var vertices = new LinkedHashMap<String, SourceVertex>();
+        pipeline.sourceBindings().forEach(binding -> {
+            var resolution = resolutions.get(binding);
+            if (resolution != null) addVertices(pipeline, pipeline.sourceReference(binding), resolution, vertices);
+        });
+        var labels = new LinkedHashMap<String, Map<String, String>>();
+        for (var vertex : assignStreams(pipeline, vertices, null, null).values()) {
+            labels.computeIfAbsent(vertex.sourceId(), ignored -> new LinkedHashMap<>()).put(vertex.table(), vertex.stream());
+        }
+        return labels;
+    }
+
+    private static Map<String, SourceVertex> assignStreams(PipelineResource pipeline, Map<String, SourceVertex> vertices,
+            PartialOutputStreams partial, FromClause editTerminal) {
         Map<String, Long> counts = vertices.values().stream().collect(java.util.stream.Collectors.groupingBy(
                 SourceVertex::table, java.util.stream.Collectors.counting()));
         vertices.replaceAll((key, vertex) -> counts.get(vertex.table()) > 1
@@ -2588,14 +2616,19 @@ final class StoreBackedDagSource implements DagSource {
         if (selected.isEmpty()) return;
         SourceCaptureResolution resolution = selected.orElseThrow();
         if (editTerminal == null && storePort instanceof ThreeLayerStorePort) resolution = resolution.forNativeScope(pipeline);
+        addVertices(pipeline, ref, resolution, vertices);
+    }
+
+    private static void addVertices(PipelineResource pipeline, io.tapstate.core.model.SourceRef ref,
+            SourceCaptureResolution resolution, Map<String, SourceVertex> vertices) {
         String binding = ref.binding();
         for (String table : resolution.tables()) {
             String key = resolution.tables().size() == 1 ? binding : binding + "." + table;
-            vertices.put(key, new SourceVertex(pipeline.id(), binding, sourceId, table, resolution, table));
+            vertices.put(key, new SourceVertex(pipeline.id(), binding, ref.id(), table, resolution, table));
         }
     }
 
-    private Map<String, String> sourceKeyByTable(Map<String, SourceVertex> sourceVertices) {
+    private static Map<String, String> sourceKeyByTable(Map<String, SourceVertex> sourceVertices) {
         Map<String, String> byTable = new LinkedHashMap<>();
         for (Map.Entry<String, SourceVertex> entry : sourceVertices.entrySet()) {
             byTable.putIfAbsent(entry.getValue().table(), entry.getKey());

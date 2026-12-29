@@ -1000,6 +1000,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var reference = pipeline.sourceReference(binding);
             prepareSource(session, inputs, reference, node);
         }
+        var resolutions = new LinkedHashMap<String, SourceCaptureResolution>();
+        session.sources.forEach((id, source) -> resolutions.put(id, source.selected));
+        session.labels = StoreBackedDagSource.captureStreams(pipeline, resolutions);
     }
 
     private void prepareSource(
@@ -2504,8 +2507,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             sources.values().forEach(Source::releaseOpeningModels);
         }
 
+        Map<String, Map<String, String>> labels = Map.of();
+
         String label(String source,String table) {
-            return PipelineTableSelection.label(source, table, sources.values().stream().map(item -> item.selected.tables()));
+            return labels.get(source).get(table);
         }
     }
     record ObservationSelection(ExecutionFence execution, Map<SrsConsumerRun, io.tapstate.adapters.mongostore.MongoCacheDomain.ObservationSource> sources,

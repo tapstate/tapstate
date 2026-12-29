@@ -37,6 +37,27 @@ class StoreBackedSinkPositionsTest {
     private static final String PIPELINE = "orders-pipe";
 
     @Test
+    void aDottedCaptureCannotOverwriteAQualifiedSourcePosition() {
+        var artifacts = new InMemoryArtifactStore();
+        var store = new InMemoryStorePort(artifacts);
+        for (String id : List.of("src", "other", "third")) {
+            var source = source(id, id.equals("third") ? "src.orders" : "orders", id);
+            artifacts.save(source);
+            seedAck(store, source, id + "-position");
+        }
+        artifacts.save(new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: orders-pipe
+                source: [src, other, third]
+                serve: {from: [src.orders, other.orders], sync: [{source: dest}]}
+                """));
+        assertThat(new StoreBackedSinkPositions(store).apply(PIPELINE)).containsOnly(
+                entry("src.orders", "src-position"), entry("other.orders", "other-position"),
+                entry("third.src.orders", "third-position"));
+    }
+
+    @Test
     void tablesOnOneSharedPhysicalSourceReadTheirOwnNodesConfirmedProgress() {
         InMemoryArtifactStore artifacts = new InMemoryArtifactStore();
         SourceResource cases = source("cases_src", "support_case", "crm");
