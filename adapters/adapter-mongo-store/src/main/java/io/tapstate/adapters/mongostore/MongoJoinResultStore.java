@@ -418,18 +418,37 @@ public final class MongoJoinResultStore {
                 if (!event.document().equals(state.get("event"))) throw refused();
                 return true;
             }
-            long through = floor;
-            for (var row : state.getList("settledThrough", Document.class, java.util.List.of())) {
-                var last = Event.read(row);
-                if (!last.stream().equals(event.stream())) continue;
-                if (last.sequence() == event.sequence() && last.epoch() != event.epoch()) throw refused();
-                through = Math.max(through, last.sequence());
-            }
-            if (event.sequence() <= through) return false;
-            if (event.sequence() != through + 1) throw refused();
+            if (settledThrough(state, event, floor)) return false;
             state.put("event", event.document());
             return true;
         });
+    }
+
+    /** Called only on a rejected preflight. Never create an event to test for a duplicate. */
+    public boolean alreadySettled(Event event, long floor) {
+        return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
+            if (event.epoch() < 1 || event.sequence() < 0) throw refused();
+            for (var target : destinations) {
+                target.requireWriter(session);
+                var state = target.state(session);
+                if (!state.getBoolean("complete") || state.containsKey("event")
+                        || !target.settledThrough(state, event, floor)) return false;
+            }
+            return true;
+        });
+    }
+
+    private boolean settledThrough(Document state, Event event, long floor) {
+        long through = floor;
+        for (var row : state.getList("settledThrough", Document.class, java.util.List.of())) {
+            var last = Event.read(row);
+            if (!last.stream().equals(event.stream())) continue;
+            if (last.sequence() == event.sequence() && last.epoch() != event.epoch()) throw refused();
+            through = Math.max(through, last.sequence());
+        }
+        if (event.sequence() <= through) return true;
+        if (event.sequence() != through + 1) throw refused();
+        return false;
     }
 
     public void finishEvent(Event event) {
@@ -829,7 +848,7 @@ public final class MongoJoinResultStore {
             var progress = state(session);
             var head = intent(session, progress, operation);
             if (!head.getBoolean("keyed")) throw refused();
-            if (!writer.equals(head.get("writer"))) checkReplayBudget(progress, head, 0, 0, MIN_DOCUMENT_BYTES);
+            checkReplayBudget(progress, head, 0, 0, MIN_DOCUMENT_BYTES);
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
             Document previous = null;
             if (requiresStage(progress, head)) {
@@ -874,13 +893,11 @@ public final class MongoJoinResultStore {
         checkedCandidate(candidate, state);
         if (!head.get("keyed").equals(candidate.get("keyed")) || !head.get("count").equals(candidate.get("count"))
                 || !head.get("row").equals(candidate.get("row"))) throw access.unreadable("join-results");
-        if (!writer.equals(head.get("writer"))) {
-            int size = encodedSize(candidate);
-            if (!(state.get("candidateItems") instanceof Integer items) || items < 1 || items > 256
-                    || !(state.get("candidateBytes") instanceof Integer bytes) || bytes > PAGE_BYTES
-                    || (items == 1 ? bytes != size : bytes < size + (items - 1) * MIN_DOCUMENT_BYTES))
-                throw access.unreadable("join-results");
-        }
+        int size = encodedSize(candidate);
+        if (!(state.get("candidateItems") instanceof Integer items) || items < 1 || items > 256
+                || !(state.get("candidateBytes") instanceof Integer bytes) || bytes > PAGE_BYTES
+                || (items == 1 ? bytes != size : bytes < size + (items - 1) * MIN_DOCUMENT_BYTES))
+            throw access.unreadable("join-results");
     }
 
     private long reservation(Document row, String field) {
@@ -950,14 +967,16 @@ public final class MongoJoinResultStore {
         }
     }
 
+    private record PeerPage(Document state, java.util.List<Document> live, java.util.List<Object> temporary, long bytes) {}
+
     /** Rebuild the comparison group after retirement. Tagged contributions outlive the operation. */
     public void clearPeers(String operation) {
-        boolean more;
+        PeerPage page;
         boolean first = true;
         do {
             boolean validate = first;
             first = false;
-            more = update((session, state) -> {
+            page = update((session, state) -> {
                 var head = intent(session, state, operation);
                 if (validate) {
                     if (requiresStage(state, head)) {
@@ -974,7 +993,7 @@ public final class MongoJoinResultStore {
                         .append("peerCount", 1).append("peerTotal", 1).append("revision", 1)
                         .append("run", 1).append("peerOf", 1).append("attempt", 1)
                         .append("count", 1).append("row", 1);
-                var live = new java.util.ArrayList<Object>();
+                var live = new java.util.ArrayList<Document>();
                 var temporary = new java.util.ArrayList<Object>();
                 long bytes = 0;
                 try (var rows = results.find(session, group).projection(fields).limit(256).batchSize(4).iterator()) {
@@ -998,24 +1017,68 @@ public final class MongoJoinResultStore {
                                     || !(row.get("peerCount") instanceof Long seen) || seen < 1 || seen > total
                                     || !new Document("run", run).append("fact", row.get("fact")).append("value", value).equals(id))
                                 throw access.unreadable("join-results");
-                            live.add(id);
+                            live.add((Document) id);
                         }
                     }
                 }
                 checkReplayBudget(state, head, temporary.size(), bytes, MIN_DOCUMENT_BYTES);
-                if (!live.isEmpty()) {
-                    var marked = new Document(group).append("active", true).append("_id", new Document("$in", live));
-                    if (results.updateMany(session, marked, removePeerMarker()).getMatchedCount() != live.size()) throw refused();
-                }
-                if (!temporary.isEmpty()) {
-                    var copies = group.append("active", new Document("$exists", false))
-                            .append("_id", new Document("$in", temporary));
-                    if (results.deleteMany(session, copies).getDeletedCount() != temporary.size()) throw refused();
-                    release(state, temporary.size(), bytes);
-                }
-                return live.size() + temporary.size() == 256;
+                var batch = new PeerPage(state, live, temporary, bytes);
+                if (live.isEmpty()) clearPage(session, state, operation, batch);
+                return batch;
             });
-        } while (more);
+            if (!page.live().isEmpty()) verifyAndClear(operation, page);
+        } while (page.live().size() + page.temporary().size() == 256);
+    }
+
+    // The outstanding intent freezes contributions. Stream each marked value outside
+    // the write transaction and fence the same page again before clearing any tags.
+    private void verifyAndClear(String operation, PeerPage page) {
+        access.pointRead(() -> {
+            for (var id : page.live()) {
+                var group = new Document("run", run).append("value", id.get("value")).append("active", true);
+                Binary image = null;
+                long total = 0;
+                long expected = 0;
+                try (var rows = results.withReadPreference(com.mongodb.ReadPreference.primary())
+                        .find(group).batchSize(16).iterator()) {
+                    while (rows.hasNext()) {
+                        var row = checkedOwner(rows.next(), page.state());
+                        if (rows.available() == 0) access.requireObservationActive();
+                        if (image == null) image = row.get("row", Binary.class);
+                        if (row.getBoolean("keyed") || !sameCountedRow(image, row))
+                            throw access.unreadable("join-results");
+                        if (id.equals(row.get("_id"))) {
+                            if (!operation.equals(row.get("peerOf")) || !(row.get("peerTotal") instanceof Long count))
+                                throw access.unreadable("join-results");
+                            expected = count;
+                        } else if (row.containsKey("peerOf")) throw access.unreadable("join-results");
+                        total = addCount(total, row.getLong("count"));
+                    }
+                }
+                if (expected == 0 || total != expected) throw access.unreadable("join-results");
+            }
+            return null;
+        });
+        update((session, state) -> {
+            if (!page.state().equals(state)) throw refused();
+            intent(session, state, operation);
+            clearPage(session, state, operation, page);
+            return null;
+        });
+    }
+
+    private void clearPage(ClientSession session, Document state, String operation, PeerPage page) {
+        var group = new Document("run", run).append("peerOf", operation);
+        if (!page.live().isEmpty()) {
+            var marked = new Document(group).append("active", true).append("_id", new Document("$in", page.live()));
+            if (results.updateMany(session, marked, removePeerMarker()).getMatchedCount() != page.live().size()) throw refused();
+        }
+        if (!page.temporary().isEmpty()) {
+            var copies = group.append("active", new Document("$exists", false))
+                    .append("_id", new Document("$in", page.temporary()));
+            if (results.deleteMany(session, copies).getDeletedCount() != page.temporary().size()) throw refused();
+            release(state, page.temporary().size(), page.bytes());
+        }
     }
 
     public void peer(String operation, String identity, byte[] before, boolean verify) {
@@ -1349,6 +1412,7 @@ public final class MongoJoinResultStore {
                 || !(row.get("count") instanceof Long count) || count < 0
                 || !(row.get("desired") instanceof Long desired) || desired < count
                 || keyed && (desired > 1 || !desired.equals(count))) throw access.unreadable("join-results");
+        requireUuid(row, "writer");
         // A retained deletion can only withdraw this fact, even if other facts still contribute.
         if (count > 0 && deletion(state))
             throw access.unreadable("join-results");
@@ -1449,7 +1513,11 @@ public final class MongoJoinResultStore {
     }
 
     private String attempt(Document record) {
-        if (record.get("attempt") instanceof String value) {
+        return requireUuid(record, "attempt");
+    }
+
+    private String requireUuid(Document record, String field) {
+        if (record.get(field) instanceof String value) {
             try {
                 if (UUID.fromString(value).toString().equals(value)) return value;
             } catch (IllegalArgumentException invalid) {

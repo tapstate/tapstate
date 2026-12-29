@@ -65,7 +65,7 @@ final class JoinReplicaChanges {
             case INSERT -> before != null || after == null;
             case DELETE -> before == null || after != null;
             case UPDATE -> after == null;
-            default -> false;
+            case READ, DDL -> true;
         };
         if (invalid)
             throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
@@ -104,25 +104,26 @@ final class JoinReplicaChanges {
         var order = change.position().order();
         var event = new Event(change.src(), order.epoch(), order.seq());
         var store = prepared.results();
-        if (!store.beginEvent(event, input.binding().recoveryAfter().get(input.table()))) return;
-        if (change.op() == Op.DDL || change.op() == Op.READ) throw unavailable();
+        long floor = input.binding().recoveryAfter().get(input.table());
         var aliases = new LinkedHashSet<String>();
         prepared.inputs().forEach((name, candidate) -> {
             if (candidate.stream().equals(change.src())) aliases.add(name);
         });
         boolean fact = aliases.remove(factAlias);
         var matches = prepared.matches();
-        var delta = change.rowDelta();
-        if (delta == null && change.op() == Op.UPDATE
-                && (fact || change.after().keySet().stream().anyMatch(path -> path.indexOf('.') > 0))) {
-            // The source projection can omit assignment evidence. Read the exact retained event once.
-            var original = retained(input, event.sequence());
-            if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
-            delta = original.rowDelta();
+        // A refused input must not create an open event that would block signed retirement.
+        Runnable apply;
+        try {
+            apply = prepare(input, event, change, aliases, fact);
+        } catch (TapstateException refused) {
+            // A duplicate can outlive its retained source image. Only durable settlement
+            // lets us ignore a failed preflight, never the absence of a pending write.
+            if (!store.alreadySettled(event, floor)) throw refused;
+            guard.run();
+            return;
         }
-        for (var alias : aliases) requireEventKeys(alias, change.before(), change.after(), delta);
-        matches.awaitApplied(aliases, order.seq(), guard);
-        if (fact) replaceFact(input, event, change, delta);
+        if (!store.beginEvent(event, floor)) return;
+        apply.run();
         if (!aliases.isEmpty()) matches.withSharedLookup(() -> {
             boolean indexed = matches.affected(aliases, change.before(), change.after(), state,
                     (key, row) -> settle(key, row, null));
@@ -142,7 +143,22 @@ final class JoinReplicaChanges {
         store.finishEvent(event);
     }
 
-    private void replaceFact(JoinReplicaPreparation.Input input, Event event, Envelope change, RowDelta delta) {
+    private Runnable prepare(JoinReplicaPreparation.Input input, Event event, Envelope change,
+            java.util.Set<String> aliases, boolean fact) {
+        var delta = change.rowDelta();
+        if (delta == null && change.op() == Op.UPDATE
+                && (fact || change.after().keySet().stream().anyMatch(path -> path.indexOf('.') > 0))) {
+            // The source projection can omit assignment evidence. Read the exact retained event once.
+            var original = retained(input, event.sequence());
+            if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
+            delta = original.rowDelta();
+        }
+        for (var alias : aliases) requireEventKeys(alias, change.before(), change.after(), delta);
+        prepared.matches().awaitApplied(aliases, event.sequence(), guard);
+        return fact ? prepareFact(input, event, change, delta) : () -> {};
+    }
+
+    private Runnable prepareFact(JoinReplicaPreparation.Input input, Event event, Envelope change, RowDelta delta) {
         var before = change.before();
         // A move or deletion can retract the old projection before the new row is considered.
         requireRecoveryKeys(factAlias, before);
@@ -173,17 +189,14 @@ final class JoinReplicaChanges {
         requireRecoveryKeys(factAlias, row);
         String next = row == null ? null : identity.apply(row);
         if (old == null && next == null) throw unavailable();
-        if (old != null && !old.equals(next)) {
-            var current = state.fact(old);
-            if (current != null && !olderThanOrigin(old, event)) {
-                var replacement = retainedReplacement(input, event, old, current);
-                if (replacement == null) settle(old, null, null);
-                else settle(old, current, replacement);
-            }
-        }
-        if (next != null && !olderThanOrigin(next, event)) {
-            settle(next, row, next.equals(old) ? null : event);
-        }
+        var current = old != null && !old.equals(next) ? state.fact(old) : null;
+        boolean withdraw = current != null && !olderThanOrigin(old, event);
+        var replacement = withdraw ? retainedReplacement(input, event, old, current) : null;
+        var image = row;
+        return () -> {
+            if (withdraw) settle(old, replacement == null ? null : current, replacement);
+            if (next != null && !olderThanOrigin(next, event)) settle(next, image, next.equals(old) ? null : event);
+        };
     }
 
     private boolean sameKey(Object previous, Object current) {
@@ -222,6 +235,7 @@ final class JoinReplicaChanges {
                 var row = page.get(++cursor);
                 if (row == null) throw unavailable();
                 requireImage(row.op(), row.before(), row.after());
+                if (row.op() == Op.INSERT) requireRecoveryKeys(factAlias, row.after());
                 boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after())) && current.equals(row.after());
                 // Each model has one contiguous effective range. Prove both ends of every
                 // run with identical coordinates, including the exact replacement if found.

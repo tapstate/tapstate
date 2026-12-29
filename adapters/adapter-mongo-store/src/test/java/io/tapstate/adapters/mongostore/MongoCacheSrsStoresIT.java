@@ -1172,6 +1172,66 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"valid", "inflated", "image"})
+    void aFrozenMarkerCountsEveryActiveContributor(String edit) throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var acquire = joinAcquisition(f, pipeline, issuer, authority);
+            var first = acquire.get();
+            first.startScan();
+            first.beginFact("original");
+            var prior = first.dispatch(new MongoJoinResultStore.Change("original", "same", new byte[]{1}, 1, false));
+            first.committed(prior.operation());
+            first.settle(prior.operation());
+            first.confirmPrivate("original", true);
+            var results = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            var original = results.find(new Document("active", true)).first();
+            var siblings = new ArrayList<Document>();
+            for (int i = 0; i < 256; i++) {
+                String fact = "sibling-" + i;
+                var id = new Document(original.get("_id", Document.class)).append("fact", fact);
+                siblings.add(new Document(original).append("_id", id).append("fact", fact)
+                        .append("attempt", UUID.randomUUID().toString()));
+            }
+            results.insertMany(siblings);
+            first.beginFact("new");
+            var op = first.dispatch(new MongoJoinResultStore.Change("new", "other", new byte[]{2}, 1, false)).operation();
+            first.peer(op, "same", new byte[]{1}, false);
+            var tag = new Document("peerOf", op);
+            assertThat(results.find(tag).first()).containsEntry("peerTotal", 257L);
+            var next = acquire.get();
+            if (edit.equals("inflated")) {
+                assertThat(results.updateOne(tag, new Document("$inc", new Document("peerTotal", 1L)))
+                        .getModifiedCount()).isOne();
+            } else if (edit.equals("image")) {
+                var different = new Document("fact", "sibling-255").append("peerOf", new Document("$exists", false));
+                assertThat(results.updateOne(different, new Document("$set", new Document("row", new org.bson.types.Binary(new byte[]{3}))))
+                        .getModifiedCount()).isOne();
+            }
+            var before = next.checkpoint();
+            var marked = results.find(tag).first();
+            var failure = catchThrowable(() -> next.clearPeers(op));
+            if (edit.equals("valid")) {
+                assertThat(failure).isNull();
+                assertThat(results.find(tag).first()).isNull();
+            } else {
+                assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(error.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                            Map.entry("field", "join-results"));
+                });
+                assertThat(results.find(tag).first()).isEqualTo(marked);
+            }
+            assertThat(next.checkpoint()).isEqualTo(before);
+            assertThat(next.pending().orElseThrow().operation()).isEqualTo(op);
+            assertThat(results.countDocuments(new Document("active", true))).isEqualTo(257L);
+        });
+    }
+
     @Test void livePeersSurviveAFullWindowAndLostTargetReceipt() throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
@@ -1449,6 +1509,7 @@ class MongoCacheSrsStoresIT {
             var order = new MongoJoinResultStore.Event("orders", 2, 11);
             var dimension = new MongoJoinResultStore.Event("customers", 2, 21);
             assertThat(second.beginEvent(order, 10)).isTrue();
+            assertThat(second.alreadySettled(order, 10)).isFalse();
             second.beginFact("41@2", row, order);
             var write = second.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, 1, false));
             assertThat(write.desired()).isEqualTo(2);
@@ -1470,6 +1531,7 @@ class MongoCacheSrsStoresIT {
             assertThat(third.origin("41@2")).contains(order);
             third.finishEvent(order);
             assertThat(third.openEvent()).isEmpty();
+            assertThat(third.alreadySettled(order, 10)).isTrue();
             assertThat(third.beginEvent(order, 10)).isFalse();
             assertThatThrownBy(() -> third.beginEvent(new MongoJoinResultStore.Event("orders", 2, 13), 10))
                     .isInstanceOf(TapstateException.class);

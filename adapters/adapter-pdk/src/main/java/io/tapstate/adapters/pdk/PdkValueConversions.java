@@ -116,7 +116,7 @@ final class PdkValueConversions {
         return tap.getClass() == TapNumberValue.class ? ((TapNumberValue) tap).numberValue() : tap.getValue();
     }
 
-    private static String valueKind(TapValue<?, ?> tap) {
+    static String valueKind(TapValue<?, ?> tap) {
         String kind = CANONICAL_KINDS.get(tap.getClass());
         return kind.isEmpty() ? TYPE_KINDS.get(tap.tapTypeClass()) : kind;
     }

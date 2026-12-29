@@ -3391,7 +3391,8 @@ final class StoreBackedDagSource implements DagSource {
             if (!field.name().equals(output)) {
                 continue;
             }
-            if (!(field.from() instanceof io.tapstate.core.sql.Expr.Column reference)) {
+            var reference = io.tapstate.runtime.engine.join.JoinProjection.directColumn(compiled.plan(), field.from());
+            if (reference == null) {
                 return field.type() == io.tapstate.core.common.TapstateType.DECIMAL
                         ? new TargetField(output, null, primaryKey, field.type())
                         : new TargetField(output, null, primaryKey);

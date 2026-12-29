@@ -19,6 +19,10 @@ public final class SyntheticSinkJars {
     private SyntheticSinkJars() {
     }
 
+    public static io.tapdata.entity.schema.TapTable writeTable(io.tapstate.spi.sink.TargetTable table) {
+        return TargetTapTable.buildForWrite(table);
+    }
+
     /**
      * A sink connector that keeps one mark in the map the plugin contract gives it, and reports on every
      * write whether the mark was already there: 0 the first time, 1 once something has filed it. That

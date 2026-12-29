@@ -189,7 +189,14 @@ example when a strict model declares only text or dates. A document sample
 cannot exclude numbers in other rows. Sampled models, numeric keys and keys
 whose type cannot rule out numbers require a verified generation.
 
-If you see `TS0480074`, take these steps.
+If you see `TS0480074`, check whether a signed Join has an open change
+or an unfinished fact. If the dimension lost its precision proof during that
+work, a target withdrawal may already have succeeded even when no write is
+pending. Retirement and **CLEAR** remain blocked. Preserve the state and
+contact support before rebuilding the replica. A new generation cannot
+resume an open change pinned to the old one.
+
+For a settled Join, take these steps.
 
 1. Stop all pipelines linked to that shared table, including paused pipelines.
    Settle outstanding writes with the original version before upgrading.

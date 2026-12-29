@@ -1178,11 +1178,32 @@ class JoinReplicaMatchesTest {
         doThrow(refused).when(models).requireEvent(second, ring, 80L, run.originalClaim());
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion)).isSameAs(refused);
         verify(load).requireSelectedFact(deletion.before());
+        verify(load, times(80)).requireSelectedFact(Map.of("id", 7));
         verifyNoMoreInteractions(load);
         verify(store, never()).finishEvent(any());
 
         clearInvocations(load);
         when(prepared.pipeline()).thenReturn("orders-copy");
+        var legacy = Map.<String, Object>of("id", 42, "label", new ConvertedValue(25d, null, "TapNumberValue", null, null));
+        var candidate = new SrsLogRecord(null, io.tapstate.core.event.Op.INSERT, 9, null, legacy, 1, run.originalClaim(), 2);
+        doReturn(new io.tapstate.spi.store.SrsLogBatch(bounds, Map.of(1L, candidate)))
+                .when(log).readBatch(anyString(), eq(1L), anyInt());
+        when(log.bounds(anyString())).thenReturn(new io.tapstate.spi.store.SrsLogBounds(1, -1));
+        doAnswer(call -> {
+            io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys("orders-copy", List.of("label"), legacy);
+            return null;
+        }).when(load).requireSelectedFact(legacy);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code().code()).isEqualTo("TS0480070");
+                    assertThat(failure.args()).containsOnly(Map.entry("pipeline", "orders-copy"));
+                });
+        verify(load, never()).fact(any(), any(), any());
+        verify(store, never()).beginEvent(any(), anyLong());
+        verify(store, never()).finishEvent(any());
+        assertThat(state.fact("42")).isEqualTo(current);
+
+        clearInvocations(load);
         var incomplete = new SrsLogRecord(null, io.tapstate.core.event.Op.INSERT, 9, null,
                 null, 1, run.originalClaim(), 2);
         doReturn(new io.tapstate.spi.store.SrsLogBatch(bounds, Map.of(1L, incomplete)))
@@ -1207,6 +1228,13 @@ class JoinReplicaMatchesTest {
         verify(load).requireSelectedFact(deletion.before());
         verifyNoMoreInteractions(load);
         verify(store, never()).finishEvent(any());
+
+        // A duplicate may arrive after the original source evidence has expired.
+        when(store.alreadySettled(event, -1)).thenReturn(true);
+        changes.accept(deletion);
+        verify(store, never()).beginEvent(any(), anyLong());
+        verify(store, never()).finishEvent(any());
+        verify(load, never()).fact(any(), any(), any());
     }
 
     private static JoinReplicaMatches.Dimension dimension(String table) {

@@ -76,7 +76,10 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     // A later codec can edit either the original container or the converted copy.
     // Revisit edits to the original without re-running codecs on retained members.
     Object revisit(Object payload) {
-        var copy = copies == null ? null : copies.get(payload);
+        if (copies == null) return payload;
+        Object source = original(payload, payload);
+        if (copies.containsKey(source)) payload = source;
+        var copy = copies.get(payload);
         if (copy == null) return payload;
         var latest = current(payload);
         if (copy.unchanged(payload)) return latest;

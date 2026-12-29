@@ -149,23 +149,42 @@ class CopySourceValueWriterTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,true", "false,false"})
-    void convertedChildrenFollowTheEffectivePayload(boolean first, boolean invalid, @TempDir Path directory) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({
+            "true,true,list", "true,false,list", "false,true,list", "false,false,list",
+            "true,true,nested", "true,false,nested", "false,true,nested", "false,false,nested",
+            "true,true,map", "true,false,map", "false,true,map", "false,false,map",
+            "true,true,array", "true,false,array", "false,true,array", "false,false,array",
+            "true,true,wrapped", "true,false,wrapped", "false,true,wrapped", "false,false,wrapped"})
+    void convertedChildrenFollowTheEffectivePayload(boolean first, boolean invalid, String kind,
+            @TempDir Path directory) throws Exception {
         try (var writer = writer(directory)) {
             for (boolean snapshot : List.of(true, false)) {
                 var number = invalid ? BigInteger.TEN.pow(34).add(BigInteger.ONE) : BigInteger.TEN.pow(38);
                 var list = new ArrayList<Object>();
                 list.add(new DriverNumber(1L));
-                var box = new TapRawValue(list);
+                var map = new java.util.LinkedHashMap<String, Object>(Map.of("a", list.getFirst()));
+                var array = new Object[]{list.getFirst(), null};
+                boolean wrapped = kind.equals("wrapped");
+                var box = new TapRawValue(switch (kind) {
+                    case "nested" -> List.of(list);
+                    case "map" -> List.of(map);
+                    case "array" -> List.of((Object) array);
+                    default -> list;
+                });
                 var parent = new DriverMap();
+                if (wrapped) parent.put("child", box);
                 var values = new java.util.LinkedHashMap<String, Object>();
                 if (first) values.put("shared", box);
                 values.put("parent", parent);
                 if (!first) values.put("shared", box);
                 var calls = new ArrayList<Object>();
                 var source = new TapCodecsRegistry().registerToTapValue(DriverMap.class, (raw, field) -> {
-                    list.add(new DriverNumber(number));
-                    return new TapRawValue(list);
+                    switch (kind) {
+                        case "map" -> map.put("b", new DriverNumber(number));
+                        case "array" -> array[1] = new DriverNumber(number);
+                        default -> list.add(new DriverNumber(number));
+                    }
+                    return wrapped ? new TapMapValue((DriverMap) raw) : new TapRawValue(box.getValue());
                 }).registerToTapValue(DriverNumber.class, (raw, field) -> {
                     var n = ((DriverNumber) raw).value();
                     calls.add(n);
@@ -182,19 +201,31 @@ class CopySourceValueWriterTest {
                     });
                 } else {
                     writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                    var expected = List.of(1L, new BigDecimal(number));
-                    assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
-                            .containsEntry("shared", expected).containsEntry("parent", expected);
+                    var numbers = List.of(1L, new BigDecimal(number));
+                    Object expected = switch (kind) {
+                        case "nested" -> List.of(numbers);
+                        case "map" -> List.of(Map.of("a", 1L, "b", new BigDecimal(number)));
+                        case "array" -> List.of((Object) numbers.toArray());
+                        default -> numbers;
+                    };
+                    var after = ((TapInsertRecordEvent) writes.getLast()).getAfter();
+                    assertThat(after.get("shared")).usingRecursiveComparison().isEqualTo(expected);
+                    assertThat(after.get("parent")).usingRecursiveComparison().isEqualTo(wrapped ? Map.of("child", expected) : expected);
                 }
                 assertThat(calls).containsExactly(1L, number);
-                assertThat(list).containsExactly(new DriverNumber(1L), new DriverNumber(number));
+                switch (kind) {
+                    case "map" -> assertThat(map).containsOnly(Map.entry("a", new DriverNumber(1L)), Map.entry("b", new DriverNumber(number)));
+                    case "array" -> assertThat(array).containsExactly(new DriverNumber(1L), new DriverNumber(number));
+                    default -> assertThat(list).containsExactly(new DriverNumber(1L), new DriverNumber(number));
+                }
             }
         }
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true", "true,true"})
-    void registeredMembersOfAnOriginFallbackAreConvertedOnce(boolean invalid, boolean nested,
+    @org.junit.jupiter.params.provider.CsvSource({"false,plain", "true,plain", "false,nested", "true,nested",
+            "false,converted", "true,converted"})
+    void registeredMembersOfAnOriginFallbackAreConvertedOnce(boolean invalid, String wrapper,
             @TempDir Path directory) throws Exception {
         var calls = new ArrayList<Object>();
         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) -> {
@@ -205,10 +236,16 @@ class CopySourceValueWriterTest {
         var member = new DriverNumber(number);
         var box = new TapRawValue();
         box.setOriginValue(List.of(member));
+        source.registerToTapValue(DriverGroup.class, (raw, field) -> new TapRawValue(box));
+        Object value = switch (wrapper) {
+            case "converted" -> new DriverGroup(number);
+            case "nested" -> new TapRawValue(box);
+            default -> box;
+        };
         try (var writer = writer(directory)) {
             for (boolean snapshot : List.of(true, false)) {
                 calls.clear();
-                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", nested ? new TapRawValue(box) : box));
+                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", value));
                 java.util.function.Supplier<Envelope> read = () -> snapshot
                         ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
                         : TapEventCodec.decodeChange(input, source, Map.of());
@@ -278,6 +315,40 @@ class CopySourceValueWriterTest {
                 else assertThat(output).isEqualTo(kind.equals("map") ? Map.of("a", 1L, "b", 2L) : List.of(1L, 2L));
                 assertThat(calls).containsExactly(a, b);
                 assertThat(((TapRawValue) parent.get("child")).getValue()).isSameAs(payload);
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "true,true,false", "true,false,false", "false,true,false", "false,false,false",
+            "true,true,true", "true,false,true", "false,true,true", "false,false,true"})
+    void aCodecCanReturnAMutableOrPreexistingNumericBox(boolean first, boolean mutable, boolean custom,
+            @TempDir Path directory) throws Exception {
+        var standard = new TapNumberValue(9007199254740992d);
+        var driver = new DriverBox(new io.tapdata.entity.schema.type.TapNumber(), 9007199254740992d);
+        TapValue<?, ?> box = custom ? driver : standard;
+        var source = new TapCodecsRegistry().registerToTapValue(Long.class, (raw, field) -> {
+            if (mutable) {
+                if (custom) driver.setValue(raw);
+                else standard.setNumberValue((Long) raw);
+            }
+            return box;
+        });
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                var values = new java.util.LinkedHashMap<String, Object>();
+                long n = mutable ? 1L : 9007199254740993L;
+                if (first) values.put("n", n);
+                values.put("other", mutable ? 2L : box);
+                if (!first) values.put("n", n);
+                var input = TapInsertRecordEvent.create().table("orders").after(values);
+                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                Object other = mutable ? (Object) 2L : 9007199254740992d;
+                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                        .containsOnly(Map.entry("n", n), Map.entry("other", other));
             }
         }
     }
@@ -570,7 +641,10 @@ class CopySourceValueWriterTest {
                 Object array = value instanceof BigInteger n ? new BigInteger[] { n }
                         : new BigDecimal[] { (BigDecimal) value };
                 var nested = new Object[] { Map.of("items", List.of(new TapRawValue(array))) };
-                for (Object input : List.of(array, nested, new Object[] { TapNumberValue.ofNumber(value) })) {
+                var fallback = new TapRawValue();
+                fallback.setOriginValue(value);
+                for (Object input : List.of(array, nested, new Object[] { TapNumberValue.ofNumber(value) },
+                        new Object[] {new TapRawValue(fallback)})) {
                     var event = TapInsertRecordEvent.create().table("orders").after(Map.of("a", input));
                     assertThatThrownBy(() -> {
                         if (snapshot) TapEventCodec.decodeSnapshotRow(event, source, Map.of());
