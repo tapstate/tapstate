@@ -220,6 +220,7 @@ class NativeSrsManagementTest {
             "nest-running,false", "nest-running,true", "join-paused,false", "join-paused,true",
             "versioned,false", "versioned,true", "versioned-default,false", "versioned-default,true",
             "repeat-default,false", "repeat-default,true", "predecessor,false", "predecessor,true",
+            "attached-copy,false", "attached-other,true", "attached-changed,false", "attached-missing,true",
             "intermediate,false", "intermediate,true",
             "foreign-base,false", "foreign-base,true", "unpublished,false", "unpublished,true",
             "running,false", "running,true", "paused,false", "paused,true", "pending,false", "pending,true",
@@ -327,6 +328,30 @@ class NativeSrsManagementTest {
         if (!scenario.equals("unknown")) when(state.read(pipeline.id())).thenReturn(Optional.of(checkpoint));
         if (scenario.equals("pending")) when(desired.read(pipeline.id())).thenReturn(Optional.of(
                 new DesiredState(pipeline.id(), PipelineState.RUNNING, "next", false)));
+        if (scenario.startsWith("attached-")) {
+            boolean other = scenario.equals("attached-other");
+            var inputSource = other ? saved("secondary", true) : source;
+            var alias = new SourceRef.Spec(inputSource.id(), true, ref.nodeConfig(), "history");
+            var peer = new PipelineResource("peer", null, List.of(alias), other ? List.of(step) : null, null, null, null, null);
+            var original = new PipelineIntentScope("cluster", 1, "cache", peer.id(), 1);
+            var peerKey = new SrsConsumerKey(chain, peer.id(), alias.binding());
+            var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                    peer.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
+            var attached = new SrsConsumerMembership(new SrsConsumerContext(peerKey, 1), 1, false, Set.of(TABLE), fence);
+            var withPeer = new SrsConsumerTopology(CACHE.businessScope(), chain, 2, List.of(attached));
+            when(f.consumers.attachedWithChain(chain, f.chains)).thenReturn(new SrsConsumerStore.AttachedChain(withPeer, root));
+            if (!scenario.equals("attached-missing")) {
+                when(f.artifacts.list()).thenReturn(other ? List.of(source, pipeline, inputSource, peer) : List.of(source, pipeline, peer));
+                when(f.port.scope(peer.id())).thenReturn(original);
+                var savedPeer = scenario.equals("attached-changed")
+                        ? new PipelineResource(peer.id(), null, List.of(alias), List.of(step), null, null, null, null) : peer;
+                when(f.cache.retainedSourceRoutes(eq(original), any())).thenReturn(PipelinePreparationInputs.of(
+                        original, savedPeer, Map.of(inputSource.id(), inputSource), Map.of(alias.binding(), Set.of(TABLE))));
+            }
+            var running = mock(io.tapstate.core.lifecycle.CheckpointDoc.class);
+            when(running.stateJson()).thenReturn("RUNNING");
+            when(state.read(peer.id())).thenReturn(Optional.of(running));
+        }
         var disabled = new SrsReplicaSettingsStore.Settings(id, false, DISCOVERED_KEY, 2);
         when(f.settings.compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY)).thenReturn(Optional.of(disabled));
         java.util.function.Supplier<Optional<SrsManagementViews.Replica>> edit = () -> f.management.update(SOURCE, capture,
@@ -339,16 +364,17 @@ class NativeSrsManagementTest {
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
-        if (initialVersion || Set.of("undiscovered", "stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
+        if (initialVersion || Set.of("attached-copy", "attached-other", "undiscovered", "stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
             assertThat(edit.get()).hasValueSatisfying(view -> {
                 assertThat(view.state()).isEqualTo(DISABLED);
                 assertThat(view.rebuildOnEnable()).isEqualTo(pendingChange);
+                assertThat(view.dependents()).isOne();
             });
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
         boolean fenced = Set.of("stale", "ahead", "gap", "building", "writing").contains(scenario);
-        if (fenced || Set.of("running", "paused", "nest-running", "join-paused", "pending", "unknown").contains(scenario))
+        if (fenced || Set.of("attached-missing", "attached-changed", "running", "paused", "nest-running", "join-paused", "pending", "unknown").contains(scenario))
             assertThatThrownBy(edit::get).isInstanceOfSatisfying(TapstateException.class,
                     error -> assertThat(error.code()).isEqualTo(fenced
                             ? IoError.WORKLOAD_CLAIM_FENCED : IoError.SRS_REPLICA_IN_USE));
@@ -648,10 +674,10 @@ class NativeSrsManagementTest {
         final NativeSrsManagement management;
 
         final MongoConfigurationDomain config = mock(MongoConfigurationDomain.class);
+        final MongoCacheDomain cache = mock(MongoCacheDomain.class);
         Fixture() {
             when(config.preparations()).thenReturn(mock(PipelineStatePreparations.class));
             var bound = mock(StorageRuntime.Bound.class);
-            var cache = mock(MongoCacheDomain.class);
             var binding = new StorageBinding(new StorageSetupScope("cluster", "installation", "setup", 1),
                     StorageBinding.Mode.OP, 1, "views",
                     new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, "mongodb://cache/cache", "cache", null));

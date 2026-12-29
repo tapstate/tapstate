@@ -6,6 +6,7 @@ import io.tapstate.core.dsl.SharedReplicaInputs;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.model.*;
+import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.*;
@@ -425,8 +426,11 @@ final class NativeSrsManagement implements SrsManagementViews {
         var attached = stores.consumers().attachedWithChain(preparation.chainId(), stores.chains());
         if (!id.binding().equals(attached.chain().captureId()) || !scope().equals(attached.topology().scope())
                 || !preparation.chainId().equals(attached.chain().miningChainId())) return Optional.empty();
-        for (var member : attached.topology().consumers())
-            if (member.tables().contains(id.table())) readers.add(member.context().key().pipelineId());
+        for (var member : attached.topology().consumers()) {
+            String reader = member.context().key().pipelineId();
+            if (member.tables().contains(id.table()) && !readers.contains(reader)
+                    && !independentOfReplica(member, id, resources)) readers.add(reader);
+        }
         // A stopped capture cannot reconcile a requested rebuild or key change.
         // Disable only the current settings, leaving the old rows and progress intact.
         boolean pendingChange = control.keyVersion() == expectedVersion - 1
@@ -444,6 +448,27 @@ final class NativeSrsManagement implements SrsManagementViews {
         return Optional.of(new Replica(id.table(), id.binding(), ReplicaState.DISABLED, previous.rowKey(), expectedVersion,
                 acknowledged(control), control.catchUpThrough(), pendingChange, control.collection(), null, readers.size(),
                 List.of(), null, control.generation(), store.configurationRevision()));
+    }
+
+    // Membership proves log access only. Exclude a peer only when its retained inputs still
+    // identify the published definition, source node and table.
+    private boolean independentOfReplica(SrsConsumerMembership member, SrsReplicaSettingsStore.Identity id,
+            Map<String, Resource> resources) {
+        var key = member.context().key();
+        if (!(resources.get(key.pipelineId()) instanceof PipelineResource pipeline)) return false;
+        var node = pipeline.sources().stream().filter(ref -> ref.binding().equals(key.sourceId())).findFirst().orElse(null);
+        if (node == null || !(resources.get(node.id()) instanceof SourceResource source)) return false;
+        var original = port.scope(pipeline.id());
+        if (original.stateGeneration() != member.context().stateGeneration()) return false;
+        var inputs = bound.cache().retainedSourceRoutes(original, active);
+        if (!inputs.pipelineHash().equals(CanonicalHash.of(pipeline))
+                || !CanonicalHash.of(source).equals(inputs.sourceHashes().get(node.binding()))
+                || !inputs.selectedTables().getOrDefault(node.binding(), Set.of()).contains(id.table())) return false;
+        if (!source.id().equals(id.sourceId())) return true;
+        // A referenced transform can change independently of the Pipeline hash.
+        if (pipeline.transforms() != null && pipeline.transforms().stream().anyMatch(Step.Use.class::isInstance)) return false;
+        return SharedReplicaInputs.resolve(pipeline, resources).stream().noneMatch(input ->
+                input.node().equals(node.binding()) && (input.table() == null || id.table().equals(input.table())));
     }
 
     @Override public Optional<Replica> rebuild(String source, String capture, String table, long expectedKeyVersion,
