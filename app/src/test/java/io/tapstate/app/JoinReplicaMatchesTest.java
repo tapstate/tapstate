@@ -84,7 +84,7 @@ class JoinReplicaMatchesTest {
         when(store.startScan()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 2, null, false));
         when(store.recoveryInput("41")).thenReturn(JoinStateEncoding.encodeRow(fact));
         var failure = Assertions.catchThrowable(() -> {
-            if (recovery) load.beginScan(List.of("id"));
+            if (recovery) load.beginScan(List.of("id"), row -> row.get("id").toString());
             else load.fact("41", fact);
         });
         assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
@@ -345,7 +345,7 @@ class JoinReplicaMatchesTest {
         for (var saved : List.of(Map.<String, Object>of("id", 41L, "code", old),
                 Map.<String, Object>of("id", old, "code", "C8"))) {
             when(store.recoveryInput("41")).thenReturn(JoinStateEncoding.encodeRow(saved));
-            var failure = Assertions.catchThrowable(() -> load.beginScan(List.of("id")));
+            var failure = Assertions.catchThrowable(() -> load.beginScan(List.of("id"), image -> image.get("id").toString()));
             verifyNoInteractions(writer);
             assertThat(failure).isInstanceOfSatisfying(TapstateException.class, problem -> {
                 assertThat(problem.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED);

@@ -92,7 +92,7 @@ final class PdkValueConversions {
             BinaryOperator<Object> compatibility, PdkSourceRow originals) { }
 
     private static Object carry(Object value, Object original, String path, String schemaPath, ReadContext context) {
-        value = context.originals().current(value);
+        value = context.originals().current(value, schemaPath);
         if (value instanceof TapValue<?, ?> tap) {
             return carryTapValue(tap, original, path, schemaPath, context);
         }

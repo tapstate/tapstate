@@ -555,7 +555,8 @@ class MongoCacheSrsStoresIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"truncated", "oversized", "items", "bytes", "items-high", "bytes-high"})
+    @ValueSource(strings = {"truncated", "oversized", "items", "bytes", "items-high", "bytes-high",
+            "peer-image", "peer-event", "peer-valid"})
     void coordinatedInputKeepsItsOriginalReservation(String input) throws Exception {
         checkCoordinatedInput(input);
     }
@@ -565,7 +566,7 @@ class MongoCacheSrsStoresIT {
         withFixture(f -> {
             var pipeline = f.pipeline();
             f.domain.prepareJoinResults(f.scope, ACTIVE);
-            java.util.function.Function<String, MongoJoinResultStore> acquire = destination -> {
+            java.util.function.Function<String, MongoJoinResultStore.Admission> request = destination -> {
                 var authority = new JoinTargetAllocation(issuer.getPublic(), destination);
                 var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", destination, authority, ACTIVE);
                 store.checkKeyedReplacements((previous, next) -> { throw new AssertionError(); });
@@ -574,15 +575,24 @@ class MongoCacheSrsStoresIT {
                     signer.initSign(issuer.getPrivate());
                     long until = Instant.now().plusSeconds(120).getEpochSecond();
                     signer.update(store.prepare(destination, "grant", until));
-                    store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
+                    return new MongoJoinResultStore.Admission(store, store.challenge(),
+                            new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
                             destination, Map.of("orders", "chain/1/10"));
                 } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
-                return store;
+            };
+            java.util.function.Function<String, MongoJoinResultStore> acquire = destination -> {
+                var ticket = request.apply(destination);
+                ticket.store().admitTogether(List.of(ticket));
+                return ticket.store();
             };
             var leader = acquire.apply("orders");
             var other = acquire.apply("copy");
             leader.coordinate(List.of(other));
             long scan = leader.startScan().scan();
+            if (input.startsWith("peer-")) {
+                leader.finishScan(scan);
+                assertThat(leader.beginEvent(new MongoJoinResultStore.Event("orders", 1, 11), 10)).isTrue();
+            }
             var row = new byte[]{1};
             leader.beginFact("41", row);
             if (input.startsWith("items") || input.startsWith("bytes")) {
@@ -607,6 +617,32 @@ class MongoCacheSrsStoresIT {
             code(() -> leader.confirmPrivate("41", true), IoError.JOIN_TARGET_UNPROVEN);
             assertThat(leader.checkpoint().prefix()).isZero();
             assertThat(other.checkpoint()).isEqualTo(leader.checkpoint());
+            if (input.startsWith("peer-")) {
+                var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+                var peer = new Document("_id.destination", "copy");
+                var primary = request.apply("orders");
+                var secondary = request.apply("copy");
+                var roster = List.of(primary, secondary);
+                if (input.equals("peer-valid")) {
+                    assertThat(primary.store().admitTogether(roster).fact()).isEqualTo("41");
+                    assertThat(secondary.store().pending()).contains(pending);
+                    return;
+                }
+                var edit = input.equals("peer-image")
+                        ? new Document("input.image", new org.bson.types.Binary(new byte[]{2}))
+                        : new Document("event.sequence", 12L).append("stage.trigger.sequence", 12L);
+                assertThat(progress.updateOne(peer, new Document("$set", edit)).getModifiedCount()).isOne();
+                var retained = progress.find(peer).first();
+                assertThatThrownBy(() -> primary.store().admitTogether(roster))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                            assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                                    Map.entry("field", "join-recovery-input"));
+                        });
+                assertThat(progress.find(peer).first()).isEqualTo(retained);
+                for (var entry : roster) assertThat(entry.store().challenge()).isEqualTo(entry.challenge());
+                return;
+            }
             var resumed = acquire.apply("orders");
             if (!input.equals("valid")) {
                 var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
@@ -1092,7 +1128,8 @@ class MongoCacheSrsStoresIT {
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"true,valid", "false,valid", "true,revision", "false,revision",
             "true,items", "false,items", "true,bytes", "false,bytes", "true,debit", "false,debit",
-            "true,open", "false,open"})
+            "true,open", "false,open", "true,target", "false,target",
+            "true,fact", "false,fact", "true,keyed", "false,keyed"})
     void aSecondWithdrawalRetainsThePriorReceipt(boolean keyed, String edit) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
@@ -1135,13 +1172,26 @@ class MongoCacheSrsStoresIT {
             var frozen = next.checkpoint();
             var owner = new Document("fact", "order").append("active", true);
             var rows = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            boolean changedReceipt = List.of("target", "fact", "keyed").contains(edit);
+            if (changedReceipt) {
+                Object value = switch (edit) {
+                    case "fact" -> "other";
+                    case "keyed" -> !keyed;
+                    default -> false;
+                };
+                assertThat(receipts.updateOne(new Document("_id", removed.operation()),
+                        new Document("$set", new Document(edit, value))).getModifiedCount()).isOne();
+            }
             var previous = receipts.find(new Document("_id", removed.operation())).first();
             var position = new Document("pending", pending.operation());
             Runnable recover = () -> {
                 if (keyed) next.keyedBeforeImage(pending.operation());
                 else next.clearPeers(pending.operation());
             };
-            if (edit.equals("revision")) {
+            if (changedReceipt) {
+                next.committed(pending.operation());
+                recover = () -> next.settle(pending.operation());
+            } else if (edit.equals("revision")) {
                 assertThat(rows.updateOne(owner, new Document("$set", new Document("revision", frozen.prefix() + 1)))
                         .getModifiedCount()).isOne();
             } else if (!edit.equals("valid")) {

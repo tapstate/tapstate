@@ -7,6 +7,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 
 /**
  * Per-image provenance survives the PDK's in-place conversion of custom containers.
@@ -18,6 +19,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     private transient Map<Object, Object> payloads;
     private transient Map<Object, Copy> copies;
     private transient List<Runnable> restorations;
+    private transient BiFunction<Object, String, Object> refresh;
 
     PdkSourceRow(Map<String, Object> row) {
         super(row);
@@ -39,9 +41,9 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
 
     // Traversing a box's children does not run a codec for the payload itself.
     void container(Object payload, Object result) {
-        if (payload == result) return;
-        converted(result, original(payload, payload));
         if (copies == null) copies = new IdentityHashMap<>();
+        // Even an initially empty source can gain members in a sibling codec.
+        if (payload != result) converted(result, original(payload, payload));
         copies.put(payload, new Copy(payload, result));
     }
 
@@ -101,8 +103,29 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         return refreshed;
     }
 
-    Object current(Object value) {
-        while (copies != null && copies.containsKey(value)) value = copies.get(value).result();
+    void onRefresh(BiFunction<Object, String, Object> refresh) {
+        if (copies != null) this.refresh = refresh;
+    }
+
+    // A sibling codec can edit a source without returning it. Recheck copies reached
+    // by the final image, running child conversion only for a changed payload.
+    Object current(Object value, String path) {
+        if (refresh == null || !(value instanceof Map<?, ?> || value instanceof Collection<?>
+                || value instanceof Object[])) return value;
+        var previous = current(value);
+        var latest = revisit(value);
+        if (previous == latest) return previous;
+        var result = refresh.apply(latest, path);
+        container(latest, result);
+        return result;
+    }
+
+    private Object current(Object value) {
+        while (copies != null) {
+            var copy = copies.get(value);
+            if (copy == null || copy.result() == value) break;
+            value = copy.result();
+        }
         return value;
     }
 
@@ -160,6 +183,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         originals = null;
         payloads = null;
         copies = null;
+        refresh = null;
         restorations = null;
         if (failure != null) throw failure;
     }

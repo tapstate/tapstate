@@ -220,13 +220,15 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"DDL_IMAGE", "TAGGED_INFLATED", "KEYED_WRITER", "COUNTED_WRITER"})
+    @EnumSource(value = JoinScenario.class, names = {"DDL_IMAGE", "TAGGED_INFLATED", "KEYED_WRITER", "COUNTED_WRITER",
+            "KEYED_MODE", "COUNTED_MODE", "OPEN_CHANGED_ID", "OPEN_CHANGED_ORIGIN"})
     void inconsistentRetainedInputsAreRefusedBeforeDelivery(JoinScenario scenario) throws Exception {
         replicaJoin(scenario);
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"AFTER_OPEN", "AFTER_WITHDRAWAL"})
+    @EnumSource(value = JoinScenario.class, names = {"AFTER_OPEN", "AFTER_WITHDRAWAL", "SAME_LINK",
+            "DIMENSION_EVENT", "BEFORE_FACT", "AFTER_PRIVATE", "SNAPSHOT_PHASE"})
     void aStoppedOpenChangeNeedsProofAndSignedRetirementBeforeClearing(JoinScenario scenario) throws Exception {
         replicaJoin(scenario);
     }
@@ -244,6 +246,10 @@ class PreparedSrsSnapshotIT {
             "EXTRA_INSERT_IMAGE", "EXTRA_DELETE_IMAGE"})
     void anInvalidImageStopsTheLiveAndInterruptedDimension(JoinScenario scenario) throws Exception {
         replicaJoin(scenario);
+    }
+
+    @Test void aReplicaLosingNumericProofReachesPipelineStatus() throws Exception {
+        replicaJoin(JoinScenario.LOST_AT_OPEN);
     }
 
     @Test void retainedEventFailureReachesTheTerminalCheckpoint() throws Exception {
@@ -570,12 +576,12 @@ class PreparedSrsSnapshotIT {
     private enum JoinScenario {
         SHARED_REFRESH, SHARED_EMPTY, SHARED_EMPTY_WITHDRAW, SHARED_REPLAY, SHARED_LOST, SHARED_BEFORE, SHARED_REPAIR, SHARED_OVERFLOW,
         SHARED_PRIOR_OVERFLOW, SHARED_VARIANT_OVERFLOW, SHARED_SUM_OVERFLOW,
-        DDL_IMAGE, TAGGED_INFLATED, KEYED_WRITER, COUNTED_WRITER, TAGGED_BINARY, TAGGED_TOTAL, TAGGED_REVISION, ACK_REVISION, SHARED_REVISION, SHARED_ACK_OVERFLOW,
+        DDL_IMAGE, TAGGED_INFLATED, KEYED_WRITER, COUNTED_WRITER, KEYED_MODE, COUNTED_MODE, TAGGED_BINARY, TAGGED_TOTAL, TAGGED_REVISION, ACK_REVISION, SHARED_REVISION, SHARED_ACK_OVERFLOW,
         TAGGED_COUNT, TAGGED_ROW, KEYED_REVISION, COUNTED_REVISION, SHARED_IDENTICAL, COUNT_IDENTICAL,
         ACK_IMAGE, ACK_OWNER, ACK_COUNTED_OWNER, ACK_WRONG_PRIOR, TAGGED_PEER, INVALID_CLOCK, INVALID_ZONE, RAW_ZONE_PAIR, RAW_OFFSET_PAIR, NUMBER_CLOCK, EXACT_CLOCK, STAGED_TOTAL, INT_CLOCK, ZONE_CLOCK,
         KEYED_RESERVATION, COUNTED_RESERVATION, STAGED_ITEMS, STAGED_BYTES, STAGED_REMAINDER,
         OPEN_FRAGMENT_NEGATIVE, OPEN_FRAGMENT_LIMIT,
-        MISSING_STAGE_KEY, MISSING_STAGE_COUNT, FRAGMENT_TYPE, FRAGMENT_ABSENT, INCOMPLETE_PRIOR, OPEN_FRAGMENT_TYPE, OPEN_FRAGMENT_ABSENT, OPEN_INVALID_INPUT,
+        MISSING_STAGE_KEY, MISSING_STAGE_COUNT, FRAGMENT_TYPE, FRAGMENT_ABSENT, INCOMPLETE_PRIOR, OPEN_FRAGMENT_TYPE, OPEN_FRAGMENT_ABSENT, OPEN_INVALID_INPUT, OPEN_CHANGED_ID, OPEN_CHANGED_ORIGIN,
         ALIAS_KEY_IMAGE, ALIAS_COUNT_IMAGE, ALIAS_KEY_FOREIGN, SHARED_IDENTICAL_REVISION, SHARED_FOREIGN_REVISION, SHARED_FIRST_REVISION,
         ALIAS_KEY_LOST, ALIAS_KEY_CONFIRMED, ALIAS_COUNT_LOST, ALIAS_COUNT_CONFIRMED,
         ALIAS_KEY, ALIAS_KEY_REVERSE, ALIAS_OWNER, ALIAS_OWNER_REVERSE, ALIAS_COUNT, ALIAS_COUNT_REVERSE,
@@ -596,7 +602,7 @@ class PreparedSrsSnapshotIT {
         EXCESS_COUNT, WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR,
         OLD_DIMENSION, SAMPLED_DIMENSION,
         EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, KEYED_RETIREMENT,
-        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, REFUSED_INPUT, REFUSED_DIMENSION, AFTER_OPEN, AFTER_WITHDRAWAL, RETAINED, NO_INSERT_IMAGE, NO_UPDATE_IMAGE, NO_DELETE_IMAGE, EXTRA_INSERT_IMAGE, EXTRA_DELETE_IMAGE, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
+        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, REFUSED_INPUT, REFUSED_DIMENSION, LOST_AT_OPEN, AFTER_OPEN, AFTER_WITHDRAWAL, SAME_LINK, DIMENSION_EVENT, BEFORE_FACT, AFTER_PRIVATE, SNAPSHOT_PHASE, RETAINED, NO_INSERT_IMAGE, NO_UPDATE_IMAGE, NO_DELETE_IMAGE, EXTRA_INSERT_IMAGE, EXTRA_DELETE_IMAGE, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
         COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ, UNAUTHORIZED_ROLLBACK, RECEIPT_ROLLBACK, TARGET_REFUSAL, TARGET_LOOKUP,
         ARRAY_INTEGER, ARRAY_DECIMAL, BOX_INTEGER, BOX_DECIMAL;
@@ -642,7 +648,8 @@ class PreparedSrsSnapshotIT {
         boolean invalidFragment() { return this == FRAGMENT_TYPE || this == FRAGMENT_ABSENT
                 || openFragment(); }
         boolean damagedIntent() {
-            return openOnly() || missingStage() || invalidFragment() || this == MISSING_KEY || this == NULL_KEY || this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
+            return openOnly() || this == OPEN_CHANGED_ID || this == OPEN_CHANGED_ORIGIN || missingStage() || invalidFragment() || this == MISSING_KEY || this == NULL_KEY || this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
+                    || this == KEYED_MODE || this == COUNTED_MODE
                     || this == KEYED_WRITER || this == COUNTED_WRITER || this == REPLAY_OWNER || changedPrior() || this == INVALID_INT32 || this == INVALID_FLOAT32
                     || this == INVALID_EXACT || this == INVALID_RAW
                     || this == KEYED_RESERVATION || this == COUNTED_RESERVATION || this == STAGED_ITEMS || this == STAGED_BYTES || this == STAGED_REMAINDER
@@ -660,8 +667,9 @@ class PreparedSrsSnapshotIT {
         boolean integer() { return this == PENDING_INTEGER || this == ARRAY_INTEGER || this == BOX_INTEGER; }
     }
 
-    private static void applyLegacyDimension(io.tapstate.spi.store.SrsReplicaControlStore controls, SrsReplicaId id,
-            SrsReplicaSettingsStore.RowKey key, io.tapstate.spi.store.SourceTable table, Envelope event) {
+    private static void applyDimension(io.tapstate.spi.store.SrsReplicaControlStore controls, SrsReplicaId id,
+            SrsReplicaSettingsStore.RowKey key, io.tapstate.spi.store.SourceTable table, Envelope event,
+            int expectedNumericVersion) {
         var owner = controls.load(id).orElseThrow();
         var projection = NativeSrsReplicaCoordinator.target(table, key, owner.collection()).rows();
         var replicaTarget = Mockito.mock(SinkWriter.class);
@@ -671,7 +679,7 @@ class PreparedSrsSnapshotIT {
         var projected = projection.replay(event, io.tapstate.runtime.srs.SrsReplicaRows.Evidence.complete(
                 owner.generation(), owner.nextSequence()));
         assertThat(replay.replay(owner, owner.nextSequence(), List.of(projected))
-                .toCompletableFuture().join().numericVersion()).isZero();
+                .toCompletableFuture().join().numericVersion()).isEqualTo(expectedNumericVersion);
     }
 
     private void replicaJoin(JoinScenario scenario) throws Exception {
@@ -689,7 +697,9 @@ class PreparedSrsSnapshotIT {
         boolean countedAlias = scenario.name().startsWith("ALIAS_COUNT");
         boolean countedOwner = scenario == JoinScenario.ACK_COUNTED_OWNER;
         boolean taggedPeer = scenario.taggedPeer();
-        boolean countedIntent = scenario == JoinScenario.COUNTED_WRITER || scenario == JoinScenario.STAGED_TOTAL || scenario == JoinScenario.COUNTED_REVISION
+        boolean countedIntent = scenario == JoinScenario.COUNTED_MODE
+                || scenario == JoinScenario.OPEN_CHANGED_ID || scenario == JoinScenario.OPEN_CHANGED_ORIGIN
+                || scenario == JoinScenario.COUNTED_WRITER || scenario == JoinScenario.STAGED_TOTAL || scenario == JoinScenario.COUNTED_REVISION
                 || scenario == JoinScenario.COUNTED_RESERVATION || scenario == JoinScenario.STAGED_BYTES || scenario == JoinScenario.MISSING_STAGE_COUNT
                 || countedOwner || taggedPeer || scenario == JoinScenario.VARIANT_READ;
         boolean ackOwner = scenario == JoinScenario.ACK_OWNER || scenario == JoinScenario.ACK_REVISION || countedOwner;
@@ -1012,6 +1022,23 @@ class PreparedSrsSnapshotIT {
             var receipt = new io.tapstate.adapters.mongostore.JoinTargetAllocation.Receipt("allocation", expires, signature);
             var cleanup = new ArrayList<Runnable>();
             var privateState = org.mockito.Mockito.spy(new io.tapstate.runtime.engine.join.MapJoinStores());
+            if (scenario == JoinScenario.LOST_AT_OPEN) {
+                var previousNumber = new ConvertedValue(25d, null, "TapNumberValue", null, null);
+                var image = Map.<String, Object>of("id", 41L, "code", 7L, "amount", previousNumber);
+                var event = Envelope.insert(7L, "t2", image, null).withOrder(new SourceOrder(1, 0));
+                f.stores.log().storeAll(SrsRingbuffer.ringName(f.chain(), "t2"), 0, List.of(
+                        new SrsLogRecord("input", Op.INSERT, 7L, null, image, 0, f.capture, 1)));
+                applyDimension(controls, id, key, f.stores.models().require(keys.get("t2")).table(), event, 0);
+                var row = Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
+                        .withOrder(SourceOrder.snapshotRow(1));
+                verifyTerminal(f, plan, admission, sinks, privateState, row, scenario,
+                        (step, sql, bindings, output, guard) -> Optional.of(submitted.get()));
+                assertThat(results.pendingRequest()).contains(pending);
+                assertThat(totals).isEmpty();
+                assertThat(calls).isEmpty();
+                assertPinned.run();
+                return;
+            }
             var load = admission.open(sinks, cleanup::add, privateState);
             assertThat(results.pendingRequest()).isEmpty();
             assertThatThrownBy(() -> preparing.open(challenge, receipt, destination, sinks, cleanup::add, privateState))
@@ -1958,42 +1985,69 @@ class PreparedSrsSnapshotIT {
                 load.close();
                 return;
             }
-            if (keyedRetirement || scenario == JoinScenario.AFTER_OPEN || scenario == JoinScenario.AFTER_WITHDRAWAL) {
+            if (keyedRetirement || switch (scenario) {
+                case AFTER_OPEN, AFTER_WITHDRAWAL, SAME_LINK, DIMENSION_EVENT, BEFORE_FACT, AFTER_PRIVATE, SNAPSHOT_PHASE -> true;
+                default -> false;
+            }) {
                 assertThat(table.writeKey()).isEqualTo(keyedRetirement ? List.of("code") : List.of());
-                boolean move = scenario == JoinScenario.AFTER_WITHDRAWAL;
-                var old = Map.<String, Object>of("id", 41L, "code", 7L);
-                if (move) {
-                    assertThat(load.fact("41", old)).isTrue();
+                boolean move = scenario == JoinScenario.AFTER_PRIVATE || scenario == JoinScenario.AFTER_WITHDRAWAL;
+                boolean same = scenario == JoinScenario.SAME_LINK;
+                boolean dimension = scenario == JoinScenario.DIMENSION_EVENT;
+                boolean snapshot = scenario == JoinScenario.SNAPSHOT_PHASE;
+                boolean early = scenario == JoinScenario.BEFORE_FACT;
+                var old = Map.<String, Object>of("id", move ? 41L : 42L, "code", 7L);
+                if (move || same || dimension) {
+                    assertThat(load.fact(move ? "41" : "42", old)).isTrue();
                     assertThat(totals).containsExactly(2L);
                     totals.clear();
                 }
-                results.finishScan(scan);
-                var next = Map.<String, Object>of("id", 42L, "code", 7L);
-                var fact = (move ? Envelope.update(1L, "t1", old, next, null)
+                if (!snapshot) results.finishScan(scan);
+                var next = Map.<String, Object>of("id", 42L, "code", 7L, "other", 1L);
+                var fact = (move || same ? Envelope.update(1L, "t1", old, next, null)
                         : Envelope.insert(1L, "t1", next, null)).withOrder(new SourceOrder(1, 0));
                 f.stores.log().storeAll(SrsRingbuffer.ringName(f.chain(), "t1"), 0, List.of(
                         new SrsLogRecord("fact", fact.op(), 1L, fact.before(), next, 0, f.capture, 1)));
                 var previousNumber = new ConvertedValue(25d, null, "TapNumberValue", null, null);
                 var image = Map.<String, Object>of("id", 99L, "code", 8L, "amount", previousNumber);
                 var ring = SrsRingbuffer.ringName(f.chain(), "t2");
-                f.stores.log().storeAll(ring, 0, List.of(
+                var changed = Map.<String, Object>of("id", 3L, "code", 7L);
+                var dim = Envelope.insert(1L, "t2", changed, null).withOrder(new SourceOrder(1, 0));
+                if (dimension) {
+                    f.stores.log().storeAll(ring, 0, List.of(
+                            new SrsLogRecord("customer", Op.INSERT, 1L, null, changed, 0, f.capture, 1)));
+                    applyDimension(controls, id, key, f.stores.models().require(keys.get("t2")).table(), dim, 1);
+                }
+                int seq = dimension ? 1 : 0;
+                f.stores.log().storeAll(ring, seq, List.of(
                         new SrsLogRecord("dimension", Op.INSERT, 2L, null, image, 0, f.capture, 1)));
+                Runnable replayLoss = () -> {
+                    var event = Envelope.insert(2L, "t2", f.stores.log().load(ring, seq).orElseThrow().after(), null);
+                    applyDimension(controls, id, key, f.stores.models().require(keys.get("t2")).table(), event, 0);
+                };
                 var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
                         row -> row.get("id").toString(), () -> {
                             if (results.openEvent().isEmpty() || move && totals.isEmpty()) return;
-                            var event = Envelope.insert(2L, "t2", f.stores.log().load(ring, 0).orElseThrow().after(), null);
-                            applyLegacyDimension(controls, id, key, f.stores.models().require(keys.get("t2")).table(), event);
+                            replayLoss.run();
+                            if (early || scenario == JoinScenario.AFTER_PRIVATE) throw new IllegalStateException("interrupted");
                         });
                 var checkpoint = results.checkpoint();
-                var lost = catchThrowable(() -> changes.accept(fact));
+                if (snapshot) replayLoss.run();
+                var lost = catchThrowable(() -> {
+                    if (snapshot) load.fact("42", next);
+                    else changes.accept(dimension ? dim : fact);
+                });
+                if (early || scenario == JoinScenario.AFTER_PRIVATE) {
+                    assertThat(lost).isInstanceOf(IllegalStateException.class).hasMessage("interrupted");
+                    lost = catchThrowable(open::get);
+                }
                 assertThat(lost).isInstanceOfSatisfying(TapstateException.class, e -> {
                     assertThat(e.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED);
                     assertThat(e.args()).containsOnly(Map.entry("source", "source"), Map.entry("table", "t2"));
                 });
                 assertThat(results.pending()).isEmpty();
-                assertThat(results.openEvent()).isPresent();
+                assertThat(results.openEvent().isPresent()).isEqualTo(!snapshot);
                 assertThat(results.checkpoint().prefix()).isEqualTo(checkpoint.prefix() + (move ? 1 : 0));
-                assertThat(results.checkpoint().fact()).isEqualTo("42");
+                assertThat(results.checkpoint().fact()).isEqualTo(early || scenario == JoinScenario.AFTER_PRIVATE ? null : "42");
                 if (move) assertThat(totals).containsExactly(0L);
                 else assertThat(totals).isEmpty();
                 assertPinned.run();
@@ -2027,7 +2081,7 @@ class PreparedSrsSnapshotIT {
                 f.stores.log().storeAll(SrsRingbuffer.ringName(f.chain(), stream), 0, List.of(
                         new SrsLogRecord("input", Op.INSERT, 7L, null, image, 0, f.capture, 1)));
                 if (dimensionChange) {
-                    applyLegacyDimension(controls, id, key, f.stores.models().require(keys.get("t2")).table(), event);
+                    applyDimension(controls, id, key, f.stores.models().require(keys.get("t2")).table(), event, 0);
                     assertThatThrownBy(open::get).isInstanceOfSatisfying(TapstateException.class, error ->
                             assertThat(error.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
                 }
@@ -2170,9 +2224,12 @@ class PreparedSrsSnapshotIT {
             }
             if (selectedInput || scenario.damagedIntent() || offsetKey || scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT
                     || collision || full || refusal || scenario.pendingNumber() || scenario == JoinScenario.OVERSIZED) {
+                var factId = binding.snapshotEpoch() + "/" + Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(RowKeyV1.encode(Map.of("key", List.of(41L))));
                 var legacy = new ConvertedValue(7d, null, "TapNumberValue", null, null);
                 var image = JoinStateEncoding.encodeRow(
-                        countedIntent ? Map.of("id", 41L, "code", 7L, "amount", 7L)
+                        countedIntent && scenario != JoinScenario.OPEN_CHANGED_ID && scenario != JoinScenario.OPEN_CHANGED_ORIGIN
+                                ? Map.of("id", 41L, "code", 7L, "amount", 7L)
                                 : selectedInput ? Map.of("id", 41L, "code", 7L, "amount", legacy)
                                 : Map.of("id", 41L, "code", scenario.pendingNumber() || collision || full || refusal || scenario.damagedIntent() ? 7L : legacy));
                 var output = new LinkedHashMap<String, Object>();
@@ -2217,15 +2274,15 @@ class PreparedSrsSnapshotIT {
                 }
                 var ownerIdentity = collision || countedIntent ? resultKey + ":" + resultKey : resultKey;
                 if (scenario.changedPrior() || ackOwner) {
-                    results.beginFact("41", image);
+                    results.beginFact(factId, image);
                     var priorImage = incompletePrior ? JoinStateEncoding.encodeRow(
                             Map.of("code", 7L, "amount", 1L)) : acknowledged && !countedOwner ? JoinStateEncoding.encodeRow(
                             Map.of("code", new ConvertedValue(7L, null, "Int32", null, null))) : result;
                     var prior = results.dispatch(new MongoJoinResultStore.Change(
-                            "41", ownerIdentity, priorImage, 1, !countedOwner));
+                            factId, ownerIdentity, priorImage, 1, !countedOwner));
                     results.committed(prior.operation());
                     results.settle(prior.operation());
-                    results.confirmPrivate("41", true);
+                    results.confirmPrivate(factId, true);
                     if (incompletePrior) targetRows.add(Map.of("code", 7L, "amount", 1L));
                     else if (!acknowledged) {
                         targetRows.add(Map.of("code", 7L));
@@ -2248,24 +2305,31 @@ class PreparedSrsSnapshotIT {
                     targetRows.add(array);
                 }
                 boolean freshInput = offsetKey || scenario == JoinScenario.OVERSIZED;
-                if (!freshInput) results.beginFact("41", image);
+                if (scenario == JoinScenario.OPEN_CHANGED_ORIGIN) {
+                    results.finishScan(scan);
+                    var insert = new MongoJoinResultStore.Event("t1", 1, 0);
+                    f.stores.log().storeAll(SrsRingbuffer.ringName(f.chain(), "t1"), 0, List.of(
+                            new SrsLogRecord("insert", Op.INSERT, 1L, null, Map.of("id", 41L, "code", 7L), 0, f.capture, 1)));
+                    assertThat(results.beginEvent(insert, -1)).isTrue();
+                    results.beginFact(factId, image, insert);
+                } else if (!freshInput) results.beginFact(factId, image);
                 if (full) {
                     // Simulate a full retained window without creating thousands of unrelated rows.
                     SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(new Document(),
                             new Document("$set", new Document("items", 16_384L)));
                 } else if (!freshInput && !scenario.openOnly()) {
                     var change = new MongoJoinResultStore.Change(
-                            "41", ownerIdentity, result, countedOwner ? 2 : 1,
+                            factId, ownerIdentity, result, countedOwner ? 2 : 1,
                             selectedInput || (scenario.damagedIntent() || refusal) && !countedIntent || scenario.pendingNumber());
                     results.stage(change);
                     if (scenario == JoinScenario.STAGED_REMAINDER) {
                         var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
-                        var fact = new Document("fact", "41");
+                        var fact = new Document("fact", factId);
                         var size = progress.find(fact).first().getInteger("candidateBytes");
                         var other = JoinStateEncoding.encodeRow(Map.of("code", 8L));
                         var otherKey = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(other));
                         results.stage(new MongoJoinResultStore.Change(
-                                "41", otherKey, other, 1, change.keyed()));
+                                factId, otherKey, other, 1, change.keyed()));
                         assertThat(progress.updateOne(fact.append("candidateItems", 2),
                                 new Document("$set", new Document("candidateBytes", size + 1))).getModifiedCount()).isOne();
                     }
@@ -2278,7 +2342,7 @@ class PreparedSrsSnapshotIT {
                 }
                 var beforeEffect = results.pending();
                 assertThat(beforeEffect.isPresent()).isEqualTo(!full && !freshInput && !scenario.openOnly());
-                assertThat(privateState.fact("41")).isNull();
+                assertThat(privateState.fact(factId)).isNull();
                 var beforeTakeover = results.checkpoint();
                 load.close();
                 signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
@@ -2301,10 +2365,21 @@ class PreparedSrsSnapshotIT {
                         assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(prior, edit)
                                 .getModifiedCount()).isOne();
                     }
+                    if (scenario == JoinScenario.OPEN_CHANGED_ID) {
+                        var changed = JoinStateEncoding.encodeRow(Map.of("id", 42L, "code", 7L));
+                        assertThat(changed).hasSameSizeAs(image);
+                        System.arraycopy(changed, 0, image, 0, changed.length);
+                        assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(new Document("fact", factId),
+                                new Document("$set", new Document("input.image", new Binary(image)))).getModifiedCount()).isOne();
+                    }
+                    if (scenario == JoinScenario.OPEN_CHANGED_ORIGIN) {
+                        assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(new Document("fact", factId),
+                                new Document("$set", new Document("input.origin.sequence", 2L))).getModifiedCount()).isOne();
+                    }
                     if (scenario == JoinScenario.OPEN_INVALID_INPUT) {
                         java.util.Arrays.fill(image, (byte) 0xff);
                         assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(
-                                new Document("fact", "41"), new Document("$set", new Document("input.image",
+                                new Document("fact", factId), new Document("$set", new Document("input.image",
                                         new Binary(image)))).getModifiedCount()).isOne();
                     }
                     if (scenario.missingStage() || scenario.invalidFragment()) {
@@ -2316,7 +2391,7 @@ class PreparedSrsSnapshotIT {
                             edit = new Document("$set", new Document("fragment",
                                     scenario == JoinScenario.OPEN_FRAGMENT_NEGATIVE ? -1L : Long.MAX_VALUE));
                         assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(
-                                new Document("fact", "41"), edit).getModifiedCount()).isOne();
+                                new Document("fact", factId), edit).getModifiedCount()).isOne();
                     }
                     if (scenario == JoinScenario.STAGED_ITEMS || scenario == JoinScenario.STAGED_BYTES) {
                         var counter = scenario == JoinScenario.STAGED_ITEMS
@@ -2387,6 +2462,7 @@ class PreparedSrsSnapshotIT {
                         case NO_RECEIPT -> new Document("$unset", new Document("target", 1));
                         case INVALID_RECEIPT -> new Document("$set", new Document("target", "private-flag"));
                         case INVALID_COUNT -> new Document("$set", new Document("count", "private-count"));
+                        case KEYED_MODE, COUNTED_MODE -> new Document("$set", new Document("keyed", countedIntent));
                         case KEYED_WRITER, COUNTED_WRITER -> new Document("$set", new Document("writer", "z".repeat(36)));
                         case REPLAY_OWNER -> new Document("$set", new Document("fact", "42"));
                         default -> null;
@@ -2423,7 +2499,8 @@ class PreparedSrsSnapshotIT {
                         event = Envelope.read(1L, "t1", row, null).withOrder(SourceOrder.snapshotRow(1));
                     }
                     var progressRows = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
-                    var retained = scenario.openFragment() ? progressRows.find(new Document("fact", "41")).first() : null;
+                    boolean admissionFailure = scenario.openFragment() || scenario == JoinScenario.OPEN_CHANGED_ORIGIN;
+                    var retained = admissionFailure ? progressRows.find(new Document("fact", factId)).first() : null;
                     if (scenario == JoinScenario.VARIANT_READ) {
                         var savedPreparation = takeover.prepared();
                         var failing = Mockito.spy(savedPreparation.results());
@@ -2436,17 +2513,23 @@ class PreparedSrsSnapshotIT {
                     }
                     verifyTerminal(f, plan, takeover, sinks, privateState, event, scenario);
                     var saved = takeover.prepared().results();
-                    if (scenario.openFragment()) {
+                    if (admissionFailure) {
                         // Admission failed before writer transfer. Inspect the retained state without a new writer.
                         assertThat(saved.pendingRequest()).isPresent();
-                        assertThat(progressRows.find(new Document("fact", "41")).first()).isEqualTo(retained)
+                        assertThat(progressRows.find(new Document("fact", factId)).first()).isEqualTo(retained)
                                 .containsEntry("prefix", beforeTakeover.prefix()).containsEntry("scan", beforeTakeover.scan())
-                                .containsEntry("complete", beforeTakeover.complete()).doesNotContainKey("pending");
+                                .containsEntry("complete", beforeTakeover.complete());
+                        if (scenario.openFragment()) assertThat(retained).doesNotContainKey("pending");
+                        else {
+                            assertThat(retained).containsEntry("pending", beforeEffect.orElseThrow().operation());
+                            assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database)
+                                    .countDocuments(new Document("coverage", true))).isZero();
+                        }
                         assertThat(retained.get("input", Document.class).get("image", Binary.class)
                                 .getData()).isEqualTo(image);
                         assertThat(calls).isEmpty();
                         assertThat(targetRows).isEmpty();
-                        assertThat(privateState.fact("41")).isNull();
+                        assertThat(privateState.fact(factId)).isNull();
                         assertPinned.run();
                         assertThat(totals).isEmpty();
                         return;
@@ -2471,7 +2554,7 @@ class PreparedSrsSnapshotIT {
                     assertThat(saved.checkpoint()).isEqualTo(beforeTakeover);
                     if (scenario == JoinScenario.STAGED_REMAINDER)
                         assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database)
-                                .countDocuments(new Document("fact", "41").append("active", false))).isEqualTo(2);
+                                .countDocuments(new Document("fact", factId).append("active", false))).isEqualTo(2);
                     if (scenario.invalidFragment() && !scenario.openOnly()) {
                         assertThat(receipts.find(new Document("_id", beforeEffect.orElseThrow().operation())).first())
                                 .containsEntry("target", false).containsEntry("settled", false);
@@ -2513,8 +2596,8 @@ class PreparedSrsSnapshotIT {
                         assertThat(targetRows).isEmpty();
                         assertThat(calls).isEmpty();
                     }
-                    assertThat(saved.recoveryInput("41")).isEqualTo(image);
-                    assertThat(privateState.fact("41")).isNull();
+                    assertThat(saved.recoveryInput(factId)).isEqualTo(image);
+                    assertThat(privateState.fact(factId)).isNull();
                     assertThat(totals).isEmpty();
                     assertPinned.run();
                     return;
@@ -2534,8 +2617,8 @@ class PreparedSrsSnapshotIT {
                         assertThat(calls).containsExactly("lookup");
                         assertThat(targetRows).containsExactly(Map.of("code", "private-target-record"));
                     }
-                    assertThat(saved.recoveryInput("41")).isEqualTo(image);
-                    assertThat(privateState.fact("41")).isNull();
+                    assertThat(saved.recoveryInput(factId)).isEqualTo(image);
+                    assertThat(privateState.fact(factId)).isNull();
                     assertPinned.run();
                 }
                 return;
@@ -2694,6 +2777,15 @@ class PreparedSrsSnapshotIT {
         var summary = checkpoints.find().first().get("terminalFailure", Document.class);
         assertThat(summary).doesNotContainKey("diagnostic").containsEntry("epoch", stoppedAt.epoch());
         ThrowingCallable prepare = () -> retire.prepare(purpose, "allocation", expires);
+        var progressId = new Document("_id", saved.get("_id"));
+        for (var edit : List.of(new Document("$unset", new Document("stage", 1)),
+                new Document("$set", new Document("stage.phase", "issued")),
+                new Document("$inc", new Document("stage.prefix", 1L)),
+                new Document("$set", new Document("stage.trigger", new Document("stream", "other"))))) {
+            assertThat(progress.updateOne(progressId, edit).getModifiedCount()).isOne();
+            assertRetirementBlocked(prepare);
+            progress.replaceOne(progressId, saved);
+        }
         if (keyed) assertIncompleteEventCannotRetire(progress, saved, prepare);
         var checkpointId = new Document("_id", pipeline);
         for (var conflict : List.of(new Document("epoch", stoppedAt.epoch() - 1),
@@ -2741,8 +2833,14 @@ class PreparedSrsSnapshotIT {
         // valid signature nor a cached application can substitute for a second read.
         progress.updateOne(new Document("_id", saved.get("_id")), new Document("$set", new Document("pending", "effect")));
         assertRetirementBlocked(() -> retire.submit(purpose, signature));
-        progress.replaceOne(new Document("_id", saved.get("_id")), saved);
+        progress.replaceOne(progressId, saved);
+        progress.updateOne(progressId, new Document("$unset", new Document("stage", 1)));
+        assertRetirementBlocked(() -> retire.submit(purpose, signature));
+        progress.replaceOne(progressId, saved);
         retire.submit(purpose, signature);
+        progress.updateOne(progressId, new Document("$inc", new Document("stage.scan", 1L)));
+        assertRetirementBlocked(() -> f.domain.requireJoinRetirement(run.scope(), () -> {}));
+        progress.replaceOne(progressId, saved);
         var original = checkpoints.find().first();
         checkpoints.updateOne(new Document("_id", pipeline), new Document("$set", new Document("terminalFailure", null)));
         assertRetirementBlocked(() -> f.domain.requireJoinRetirement(run.scope(), () -> {}));
@@ -2799,6 +2897,8 @@ class PreparedSrsSnapshotIT {
         reject.accept("input.image", new Binary(new byte[0]));
         reject.accept("input.size", 1L);
         reject.accept("bytes", 0L);
+        reject.accept("bytes", Long.MAX_VALUE);
+        reject.accept("items", Long.MAX_VALUE);
 
         var anchor = saved.getList("anchors", Document.class).stream()
                 .filter(a -> "c".equals(a.getString("source"))).findFirst().orElseThrow();
@@ -2824,6 +2924,14 @@ class PreparedSrsSnapshotIT {
     private static void verifyTerminal(Fixture f, io.tapstate.core.sql.JoinPlan plan,
             JoinReplicaPreparation.Authorized admission, io.tapstate.adapters.pdk.PdkSinkPort sinks,
             JoinStores state, Envelope event, JoinScenario scenario) throws Exception {
+        verifyTerminal(f, plan, admission, sinks, state, event, scenario,
+                (step, sql, inputs, target, guard) -> Optional.of(admission));
+    }
+
+    private static void verifyTerminal(Fixture f, io.tapstate.core.sql.JoinPlan plan,
+            JoinReplicaPreparation.Authorized admission, io.tapstate.adapters.pdk.PdkSinkPort sinks,
+            JoinStores state, Envelope event, JoinScenario scenario,
+            JoinReplicaSink.Admission prepare) throws Exception {
         var run = f.run;
         var pipeline = run.scope().pipelineId();
         var destination = admission.target();
@@ -2842,8 +2950,7 @@ class PreparedSrsSnapshotIT {
             Mockito.when(authorization.require(new ExecutionFence(run.scope(), run.originalClaim())))
                     .thenReturn(run.originalClaim());
             member.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
-            member.getUserContext().put(JoinReplicaSink.STORE, (JoinReplicaSink.Admission)
-                    (step, sql, inputs, target, guard) -> Optional.of(admission));
+            member.getUserContext().put(JoinReplicaSink.STORE, prepare);
             var sink = Mockito.mock(PdkSinkWriterFactory.class);
             Mockito.when(sink.config()).thenReturn(destination.config());
             Mockito.when(sink.targets()).thenReturn(Map.of("join", destination.table()));
@@ -2886,7 +2993,18 @@ class PreparedSrsSnapshotIT {
             states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(), failure);
             var terminal = SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first()
                     .get("terminalFailure", Document.class);
-            if (scenario == JoinScenario.OFFSET_ASSOCIATION) {
+            if (scenario == JoinScenario.LOST_AT_OPEN) {
+                var observations = f.domain.pipelineObservations(run.scope(), run.originalClaim(), () -> {});
+                var body = io.tapstate.control.restapi.JoinStatusProbe.read(observations, pipeline);
+                var status = (Map<?, ?>) JsonReader.parseUnique(body);
+                assertThat(status.get("state")).isEqualTo("FAILED");
+                var error = (Map<?, ?>) status.get("failure");
+                assertThat(error.get("code")).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED.code());
+                assertThat(error.get("params")).isEqualTo(Map.of("source", "source", "table", "t2"));
+                assertThat(terminal.getString("code")).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED.code());
+                assertThat(terminal.get("params", Document.class)).containsOnly(
+                        Map.entry("source", "source"), Map.entry("table", "t2"));
+            } else if (scenario == JoinScenario.OFFSET_ASSOCIATION) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_INVALID.code());
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field", "join-association-key"));
@@ -2927,6 +3045,7 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field",
                                 scenario == JoinScenario.OPEN_INVALID_INPUT || scenario.invalidImage()
+                                        || scenario == JoinScenario.OPEN_CHANGED_ID || scenario == JoinScenario.OPEN_CHANGED_ORIGIN
                                         ? "join-recovery-input" : "join-results"));
             } else if (scenario == JoinScenario.OVERSIZED) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_TOO_LARGE.code());

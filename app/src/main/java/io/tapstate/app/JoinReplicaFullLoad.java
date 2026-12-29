@@ -82,10 +82,10 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     /** Finish the interrupted head before the new traversal can consume its first input. */
     long beginScan() {
-        return beginScan(List.of());
+        return beginScan(List.of(), null);
     }
 
-    long beginScan(List<String> factKeys) {
+    long beginScan(List<String> factKeys, java.util.function.Function<Map<String, Object>, String> identity) {
         var saved = store.checkpoint();
         if (saved.fact() != null) {
             var input = store.recoveryInput(saved.fact());
@@ -93,6 +93,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             // The head may predate the private mirror. Validate source identity and
             // foreign keys before replaying even the first target's pending operation.
             matches.requireRecoveryFact(pipeline, factKeys, image);
+            if (image != null && identity != null && !saved.fact().equals(identity.apply(image)))
+                throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                        Map.of("id", pipeline, "field", "join-recovery-input"), null);
             if (!resume(saved.fact(), image)) throw refused();
         }
         if (saved.complete()) {

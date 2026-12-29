@@ -190,13 +190,15 @@ cannot exclude numbers in other rows. Sampled models, numeric keys and keys
 whose type cannot rule out numbers require a verified generation.
 
 If you see `TS0480074`, stop **all** linked pipelines. Check for a signed
-Join with an open event **before rebuilding the shared replica**. A withdrawal
+Join with an interrupted scan or event **before rebuilding the shared replica**. A withdrawal
 may have succeeded even when there is no pending write. Restarting cannot
 restore lost precision or resume the event against a different generation.
 
-If replay invalidated numeric proof after a change opened, and the current
-fact has not dispatched a write, an administrator can retire the stopped
-allocation as follows.
+If replay invalidated numeric proof during a snapshot or an open change,
+an administrator can retire a stopped allocation at a recorded safe boundary.
+This includes a snapshot fact, an insert, a same-key update or a dimension
+refresh before its first dispatch. It also includes the interval after opening
+a change or settling a withdrawal and before starting the next fact.
 
 1. Use **STOP** without clearing and wait for **STOPPED**. Verify that all
    writers have exited and all previously issued writes have settled.
@@ -209,8 +211,8 @@ allocation as follows.
    rebuild the replica, wait for **READY**, prepare the target and start a
    full load. No automatic target repair or restart takes place.
 
-If any check fails, keep the state and contact support. In particular, an
-older Stop may have discarded the required failure evidence. A pending
+If any check fails, keep the state and contact support. Older records may lack
+the processing stage, triggering event or required failure evidence. A pending
 transaction, a different failure or a replaced replica cannot be resolved
 by signing this retirement. Do not delete internal records.
 

@@ -26,6 +26,8 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             try {
                 replace(map, (key, index, value) -> to(value,
                         PdkContainerValues.childPath("", key, index), false, filter, originals));
+                if (originals != null) originals.onRefresh((payload, path) ->
+                        children(payload, path, filter, false, originals, false));
             } catch (StopFilterException stopped) {
                 // Honor the PDK iterator's early-stop contract.
             }
@@ -35,6 +37,10 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     }
 
     private Object to(Object value, String path, boolean nested, EntryFilter filter, PdkSourceRow originals) {
+        // Apply the same traversal to a preconverted box's effective source value.
+        if (value instanceof TapValue<?, ?> box && hasFallback(box)) {
+            return to(box.getOriginValue(), path, nested, filter, originals);
+        }
         // A parent codec can mutate a retained child. Visit its current contents without
         // invoking the child's codec again or replacing its original source provenance.
         if (originals != null && originals.wasConverted(value)) {
@@ -45,10 +51,6 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                 else originals.container(current, result);
             }
             return result;
-        }
-        // Apply the same traversal to a preconverted box's effective source value.
-        if (value instanceof TapValue<?, ?> box && hasFallback(box)) {
-            return to(box.getOriginValue(), path, nested, filter, originals);
         }
         if (value instanceof Number) checkPrecision(value);
         if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE
@@ -81,27 +83,32 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             converted = children(box, path, filter, false, originals, false);
         }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {
-            // A codec can return the same numeric view for different inputs. Keep
-            // provenance per occurrence without changing the connector's shared box.
-            if ("TapNumberValue".equals(PdkValueConversions.valueKind(tap))
-                    && PdkValueConversions.payloadValue(tap) instanceof Number number) {
-                TapValue<?, TapNumber> occurrence;
-                if (tap.getClass() == TapNumberValue.class) {
-                    var standard = new TapNumberValue();
-                    standard.setNumberValue(number);
-                    occurrence = standard;
-                } else {
-                    occurrence = new NumericOccurrence(number);
-                }
-                occurrence.setOriginType(tap.getOriginType());
-                occurrence.setTapType((TapNumber) tap.getTapType());
-                occurrence.setOriginValue(tap.getOriginValue());
-                originals.converted(occurrence, value);
-                return occurrence;
-            }
-            originals.converted(tap, value);
+            return remember(tap, value, originals);
         }
         return converted == null ? traversed : converted;
+    }
+
+    private static TapValue<?, ?> remember(TapValue<?, ?> tap, Object value, PdkSourceRow originals) {
+        // A codec can return the same numeric view for different inputs. Keep
+        // provenance per occurrence without changing the connector's shared box.
+        if ("TapNumberValue".equals(PdkValueConversions.valueKind(tap))
+                && PdkValueConversions.payloadValue(tap) instanceof Number number) {
+            TapValue<?, TapNumber> occurrence;
+            if (tap.getClass() == TapNumberValue.class) {
+                var standard = new TapNumberValue();
+                standard.setNumberValue(number);
+                occurrence = standard;
+            } else {
+                occurrence = new NumericOccurrence(number);
+            }
+            occurrence.setOriginType(tap.getOriginType());
+            occurrence.setTapType((TapNumber) tap.getTapType());
+            occurrence.setOriginValue(tap.getOriginValue());
+            originals.converted(occurrence, value);
+            return occurrence;
+        }
+        originals.converted(tap, value);
+        return tap;
     }
 
     // Connector number boxes can carry narrow types that TapNumberValue cannot represent.
@@ -137,7 +144,12 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         }
         if (value instanceof TapValue<?, ?> raw) {
             var factory = PdkValueConversions.containerFactory(raw);
-            if (factory == null) return raw;
+            if (factory == null) {
+                // A returned wrapper can enclose the same mutable numeric view on every call.
+                return originals != null && !originals.wasConverted(raw)
+                        && "TapNumberValue".equals(PdkValueConversions.valueKind(raw))
+                        ? remember(raw, raw, originals) : raw;
+            }
             Object payload = originals == null ? raw.getValue() : originals.revisit(raw.getValue());
             var converted = switch (payload) {
                 case TapValue<?, ?> inner -> sourceBox || hasFallback(inner) ? to(inner, path, true, filter, originals)
