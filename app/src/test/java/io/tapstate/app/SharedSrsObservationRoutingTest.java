@@ -39,6 +39,7 @@ class SharedSrsObservationRoutingTest {
         var intents = mock(PipelineIntentStore.class);
         var bindings = mock(ConnectorBindingStore.class);
         when(bindings.load(any())).thenReturn(Optional.empty());
+        when(configuration.preparations()).thenReturn(mock(PipelineStatePreparations.class));
         when(intents.connectorBindings()).thenReturn(bindings);
         when(configuration.cacheRecoveries()).thenReturn(mock(CacheRecoveryStore.class));
         when(configuration.intents()).thenReturn(intents);
@@ -574,11 +575,31 @@ class SharedSrsObservationRoutingTest {
         }
     }
     @ParameterizedTest
-    @ValueSource(strings = {"unrelated", "binding-changed-during-read", "cache-ahead-of-config", "selection-changed", "unbound", "unbound-selection-changed"})
+    @ValueSource(strings = {"unrelated", "binding-changed-during-read", "cache-ahead-of-config", "selection-changed", "unbound", "unbound-selection-changed",
+            "unbound-absent", "unbound-absent-alias", "unbound-absent-selection-changed", "unbound-absent-source-changed"})
     void theAuthoredSharedRouteReportsTheRetainedDirectAckUntilHandoff(String change) {
         var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 2);
+        if (change.startsWith("unbound-absent")) {
+            var completed = mock(PipelinePreparation.class);
+            when(completed.phase()).thenReturn(PipelinePreparation.Phase.COMPLETE);
+            when(completed.scope()).thenReturn(scope);
+            when(configuration.preparations().read(scope.pipelineId())).thenReturn(Optional.of(completed));
+        }
         var retainedTable = change.endsWith("selection-changed") ? "inventory" : "orders";
-        var original = DirectChannelPreparation.of(scope, source, SourceRef.spec("input", false),
+        var retainedSource = change.endsWith("source-changed")
+                ? new SourceResource("input", null, "mongo", Map.of("host", "other.invalid"), SourceMode.CDC,
+                        source.tables(), source.srs(), null) : source;
+        var directRef = SourceRef.spec("input", false);
+        if (change.endsWith("-alias")) {
+            retainedSource = new SourceResource("database", null, "mongo", source.config(), source.mode(),
+                    source.tables(), source.srs(), null);
+            directRef = new SourceRef.Spec("database", false, Map.of(), "input");
+            var aliased = new PipelineResource("flow", null, List.of(new SourceRef.Spec("database", true, Map.of(), "input")),
+                    null, null, null, null, null);
+            memory.artifacts().saveAll(List.of(retainedSource, aliased));
+            memory.schemas().save(new DiscoveredSourceModel("database", "mongo", 1, model));
+        }
+        var original = DirectChannelPreparation.of(scope, retainedSource, directRef,
                 ReadMode.SNAPSHOT_AND_CDC, null, Set.of(retainedTable));
         var bindings = configuration.intents().connectorBindings();
         var directNotes = new RequiredNoteScope(RequiredNoteOwner.forNode(scope.bindingVersion(),
@@ -590,7 +611,8 @@ class SharedSrsObservationRoutingTest {
                     new PipelineNode(scope.pipelineId(), "sync"), PipelineNode.Purpose.SYNC, scope.stateGeneration()), 1);
             var sink = new ConnectorRunBindings.Binding("sync", PipelineNode.Purpose.SYNC, source.connector(),
                     "1.0", "a".repeat(64), target, null, null);
-            when(bindings.load(scope)).thenReturn(Optional.of(new ConnectorRunBindings(scope, 1, List.of(sink), null)));
+            when(bindings.load(scope)).thenReturn(change.startsWith("unbound-absent") ? Optional.empty()
+                    : Optional.of(new ConnectorRunBindings(scope, 1, List.of(sink), null)));
             String chain = SourceCaptureIdentity.versionedSharedChain(canonical, direct.sha256(), null);
             var old = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, chain,
                     SourceCaptureIdentity.sharedCapture(chain), preparation.sourceIdentityHash(), UUID.randomUUID().toString());
@@ -616,13 +638,6 @@ class SharedSrsObservationRoutingTest {
         when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(new PipelinePreparationInputs(
                 "a".repeat(64), Map.of("input", "b".repeat(64)), Map.of("input", Set.of(retainedTable)), retainedChannels));
         var positions = new StoreBackedSinkPositions(port);
-        if (retainedChannels.isEmpty() || change.endsWith("selection-changed")) {
-            assertThatThrownBy(() -> positions.apply("flow")).isInstanceOfSatisfying(TapstateException.class,
-                    failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
-            verify(cache, never()).directChannels(any(), any());
-            verify(cache, never()).observationCursor(any(), any(), any());
-            return;
-        }
         var storage = mock(StorageBindingStore.class);
         var preparationOfCache = bound.preparation();
         when(configuration.bindings()).thenReturn(storage);
@@ -648,6 +663,17 @@ class SharedSrsObservationRoutingTest {
             return progress;
         });
 
+        if (retainedChannels.isEmpty() || change.endsWith("selection-changed") || change.endsWith("source-changed")) {
+            assertThatThrownBy(() -> positions.apply("flow")).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED);
+                        assertThat(failure.args()).isEmpty();
+                        assertThat(failure.getCause()).isNull();
+                    });
+            verify(cache, never()).directChannels(any(), any());
+            verify(cache, never()).observationCursor(any(), any(), any());
+            return;
+        }
         if (change.equals("binding-changed-during-read")) {
             assertThatThrownBy(() -> positions.apply("flow")).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));

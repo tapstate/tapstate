@@ -1092,11 +1092,13 @@ class PipelineConnectorExecutionsTest {
     @org.junit.jupiter.params.provider.CsvSource({"mcn-requested,true", "mc-legacy,true", "mck-legacy,true", "mcn-requested,false",
             "upgraded,true", "upgraded,false", "edited-key,true", "unproved,true", "recalculated,true",
             "unbound-edited-key,true", "unbound-unproved,true", "unbound-upgraded,true",
-            "abort-upgraded,true", "stop-upgraded,true", "default,true", "unbound-default,true"})
+            "partial-upgraded,false", "missing-upgraded,true", "abort-upgraded,true", "stop-upgraded,true", "default,true", "unbound-default,true"})
     void returningFromDirectKeepsTheRetainedReaderOnItsOwnChain(String chain, boolean sameVersion) {
         boolean abort = chain.startsWith("abort-");
         boolean stop = chain.startsWith("stop-");
-        boolean unbound = abort || stop || chain.startsWith("unbound-");
+        boolean partial = chain.startsWith("partial-");
+        boolean missing = partial || chain.startsWith("missing-");
+        boolean unbound = missing || abort || stop || chain.startsWith("unbound-");
         if (unbound) chain = chain.substring(chain.indexOf('-') + 1);
         var f = new Fixture();
         var requested = preImageSource(Map.of("preImage", true));
@@ -1135,7 +1137,12 @@ class PipelineConnectorExecutionsTest {
         }
         when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
         var request = new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of());
-        if (unbound && !abort && !stop) {
+        if (missing) {
+            f.directSources = Set.of(node.id());
+            // A private note can still describe the original artifact after a direct upgrade.
+            when(f.notes.originIfPresent(direct.notes())).thenReturn(Optional.of(origin));
+        }
+        if (unbound && !abort && !stop && !partial) {
             when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(), request)));
             when(f.bindings.seed(START, List.of(retained))).thenReturn(state(1, List.of(retained), request));
         } else {
@@ -1156,10 +1163,16 @@ class PipelineConnectorExecutionsTest {
             if (stop) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
             else f.executions.abandon(START, CLAIM, ACTIVE);
             verify(f.bindings).abort(SCOPE, START.intentRevision());
-        } else if (edited || unproved) {
+        } else if (edited || unproved || missing) {
             assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
-                    .isInstanceOfSatisfying(TapstateException.class, error ->
-                            assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        var failure = PipelineFailures.of(SCOPE.pipelineId(), error);
+                        assertThat(failure.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED.code());
+                        assertThat(failure.params()).containsExactlyEntriesOf(Map.of("pipeline", SCOPE.pipelineId()));
+                        var text = io.tapstate.messages.MessageCatalog.bundled().render(failure.code(), Map.copyOf(failure.params()));
+                        assertThat(text.message()).contains(SCOPE.pipelineId(), "checkpoint");
+                        assertThat(text.solution()).contains("original operation");
+                    });
             verify(f.bindings, never()).seed(any(), any());
             verify(f.bindings, never()).prepare(any(), any());
         } else if (sameVersion) {

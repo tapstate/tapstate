@@ -4,6 +4,7 @@ import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.control.core.PipelineObservationQueryService.SnapshotObservation;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.core.lifecycle.*;
 import io.tapstate.spi.store.*;
 import java.time.Duration;
@@ -1348,11 +1349,19 @@ final class ThreeLayerStorePort implements StorePort {
         var roster = configuration.intents().connectorBindings().load(original);
         var binding = roster.flatMap(state -> state.find(canonical.sourceId(),
                 io.tapstate.core.model.PipelineNode.Purpose.CAPTURE)).orElse(null);
-        if (binding != null ? binding.captureId() == null : roster.filter(state -> !state.effective().isEmpty()).isPresent()) {
-            // A partial roster can omit CAPTURE while the direct channel still owns the confirmed position.
+        // A committed direct channel can outlive its connector roster.
+        boolean hasRoster = roster.filter(state -> !state.effective().isEmpty()).isPresent();
+        if ((binding == null || binding.captureId() == null) && (hasRoster || configuration.preparations()
+                .read(original.pipelineId()).filter(prepared -> prepared.phase() == PipelinePreparation.Phase.COMPLETE
+                        && original.equals(prepared.scope())).isPresent())) {
             var direct = retainedDirectRoute(original, canonical.sourceId());
             if (direct.isPresent()) {
                 var channel = direct.orElseThrow();
+                if (!hasRoster && (!original.equals(channel.context().scope())
+                        || !channel.sourceIdentity().equals(SourceCaptureIdentity.physical(
+                                source.connector(), canonical.config().settings()))
+                        || !channel.context().channelId().equals(SourceCaptureIdentity.directChannel(
+                                canonical.config().directCoordinate(), original.pipelineId(), canonical.sourceId())))) throw refused();
                 if (!channel.tables().equals(Set.copyOf(canonical.tables()))) throw refused();
                 return Optional.of(new SinkObservationRoute(null, channel.context()));
             }
