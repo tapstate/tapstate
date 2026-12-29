@@ -378,7 +378,10 @@ public final class MongoJoinResultStore {
         if ((state.containsKey("fact") || state.containsKey("event"))
                 && !Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
             throw access.unreadable("join-recovery-input");
-        if (!validPositions(state, writerBound) || (state.containsKey("fact") || state.containsKey("event")
+        // Only replica preparation supplies structured snapshot pins. Other store
+        // callers bind opaque positions by exact equality above.
+        boolean snapshotPins = anchors.values().stream().anyMatch(position -> position.startsWith("["));
+        if (!validPositions(state, snapshotPins) || (state.containsKey("fact") || state.containsKey("event")
                 || state.containsKey("stage")) && !stageMatches(state))
             throw access.unreadable("join-recovery-input");
         // With no pending effect, replay cannot check the preceding receipt before writing.
