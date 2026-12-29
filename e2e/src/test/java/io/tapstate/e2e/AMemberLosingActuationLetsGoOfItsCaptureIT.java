@@ -201,14 +201,27 @@ class AMemberLosingActuationLetsGoOfItsCaptureIT {
                                         && reading.claim().leaseUntil().isAfter(adoptedLease)).isPresent(),
                         () -> "actuation=" + claims.read(actuation));
 
-                // A non-purging stop retains its capture record; absence cannot prove lease release.
+                String chain = HandoffSourceLogWitness.chainOf(documents, capture);
+                var originalScope = NativePipelineScopes.current(storage, PIPELINE);
                 control.stop(PIPELINE, false);
                 Await.until("the successor to drive the non-purging stop", BOUND,
                         () -> control.state(PIPELINE).filter(PipelineState.STOPPED::equals).isPresent(),
                         () -> "state=" + control.state(PIPELINE));
-                Await.until("the superseded member to release the unused capture without purge", BOUND,
-                        () -> claims.read(capture).filter(reading -> !reading.leased()).isPresent(),
-                        () -> "capture=" + claims.read(capture));
+                assertThat(NativePipelineScopes.current(storage, PIPELINE)).isEqualTo(originalScope);
+
+                mongo.cdc(source, TABLE, CdcOp.INSERT, 1);
+                try (var client = MongoClients.create(storage.cacheUri())) {
+                    var events = SystemCollections.SRS_EVENTS.on(client.getDatabase(storage.cacheDatabase()));
+                    var marker = new Document("_id.ring",
+                            io.tapstate.runtime.srs.SrsRingbuffer.ringName(chain, TABLE)).append("after.id", 3L);
+                    Await.until("the still-enabled Source to log the post-stop insert", BOUND,
+                            () -> events.find(marker).first() != null,
+                            () -> "chain=" + documents.chain(chain) + ", capture=" + claims.read(capture));
+                }
+                HandoffSourceLogWitness.closeLastSource(
+                        control, "handoff_src", sourceUri, TABLE, documents, chain, claims, capture, BOUND);
+                assertThat(control.state(PIPELINE)).contains(PipelineState.STOPPED);
+                assertThat(mongo.count(target, TABLE, Map.of("id", 3L))).isZero();
                 assertThat(cluster.processCarrying(oldNode).isAlive()).isTrue();
                 assertThat(cluster.processCarrying(successor).isAlive()).isTrue();
                 assertThat(mongo.count(target, TABLE)).isEqualTo(2);
