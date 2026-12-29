@@ -104,6 +104,7 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
     private static void run(Tiers tier, Path temporary, CaptureCase scenario) throws Exception {
         boolean clearState = scenario != CaptureCase.RETAINED_CONSUMER;
         boolean freshCapture = scenario == CaptureCase.FRESH_CAPTURE_AFTER_CLEAR;
+        boolean cleared = clearState && !freshCapture;
         String suffix = scenario.name().toLowerCase(Locale.ROOT) + "_" + tier.name().toLowerCase(Locale.ROOT);
         String sourceDatabase = "cdc_own_start_source_" + suffix;
         String sourceUri = SharedMongo.replicaSetUrl(sourceDatabase);
@@ -120,7 +121,7 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                 MongoEndpoints mongo = new MongoEndpoints();
                 ServerHandle server = tier.launch(storage);
                 StoreDocuments documents = StoreDocuments.nativeSrsAt(storage.cacheUri());
-                var cache = clearState ? null : MongoClients.create(storage.cacheUri());
+                var cache = freshCapture ? null : MongoClients.create(storage.cacheUri());
                 var jobs = new FixtureJobLog(server);
                 AutoCloseable releaseOldReopen = () -> Files.deleteIfExists(oldReopenHold)) {
             seed(source, sourceDatabase, FIRST_COLLECTION, SNAPSHOT_ROW);
@@ -220,7 +221,13 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                         () -> "membership=" + documents.consumerMembership(chain, originalConsumer)
                                 + ", cursor=" + documents.consumerOffset(chain, originalConsumer)
                                 + ", chain=" + documents.chain(chain));
-                beforeStartSecond = seed(source, sourceDatabase, SECOND_COLLECTION, BEFORE_START);
+                if (freshCapture) {
+                    beforeStartSecond = seed(source, sourceDatabase, SECOND_COLLECTION, BEFORE_START);
+                } else {
+                    var database = source.getDatabase(sourceDatabase);
+                    database.getCollection(SECOND_COLLECTION).drop();
+                    database.createCollection(SECOND_COLLECTION);
+                }
             } else {
                 assertThat(documents.chain(chain)).as("keeping state retains the shared checkpoint").isNotNull();
                 assertThat(ownerConsumer(documents, chain)).as("keeping state retains the source's own consumer")
@@ -274,17 +281,24 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                         SECOND_SOURCE, "mongodb", Map.of("uri", sourceUri, "database", sourceDatabase));
                 HeldTail held = null;
                 Long heldEpoch = null;
-                if (retained != null) {
+                if (!freshCapture) {
                     held = Await.answered("the Source expansion to hold its physical resume position", TIMEOUT,
                             () -> heldInvocation(tailLines(gateJournal), SECOND_COLLECTION));
                     var expanded = documents.chain(chain);
-                    assertThat(pinnedExpansion(held, expanded, ownerMarker.get()))
-                            .as("the expanded tail resumes from the sealed checkpoint covering the old table marker")
+                    assertThat(cleared ? pinnedClearedResume(held, expanded, oldTail.epoch())
+                            : pinnedExpansion(held, expanded, ownerMarker.get()))
+                            .as("the expanded tail uses the sealed checkpoint before the pre-start write")
                             .isTrue();
                     heldEpoch = expanded.getLong("epoch");
                     assertThat(documents.consumerMembership(chain, SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value()))
                             .as("the newcomer has not registered before its pre-start row").isNull();
-                    insert(source, sourceDatabase, SECOND_COLLECTION, 4, BEFORE_START_AFTER_RESUME);
+                    if (cleared) {
+                        var writtenAt = insertAt(source, sourceDatabase, SECOND_COLLECTION, 1, BEFORE_START);
+                        System.out.printf("Cleared pre-start write after sealed resume: call=%s epoch=%d operationTime=%s%n",
+                                held.call(), heldEpoch, writtenAt);
+                    } else {
+                        insert(source, sourceDatabase, SECOND_COLLECTION, 4, BEFORE_START_AFTER_RESUME);
+                    }
                     assertThat(heldInvocation(tailLines(gateJournal), SECOND_COLLECTION)).contains(held);
                 }
                 control.lifecycle(SECOND_PIPELINE, LifecycleVerb.START);
@@ -313,32 +327,36 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                         assertThat(newTail.held().startSecond()).as("the fresh connector's own start second")
                                 .isNotNull().isGreaterThan(preStartSourceSecond);
                     }
-                } else {
+                }
+                if (!freshCapture) {
                     assertThat(newcomerChain).isEqualTo(chain);
-                        String consumer = SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value();
-                        var membership = documents.consumerMembership(chain, consumer);
-                        var cursor = documents.consumerOffset(chain, consumer);
-                        assertThat(hasInitialCursor(membership, cursor, chain, newcomerScope))
-                                .as("the membership and initial cursor still identify the same newcomer state").isTrue();
-                        var expanded = documents.chain(chain);
-                        assertThat(pinnedExpansion(held, expanded, ownerMarker.get()))
-                                .as("the captured resume position still belongs to the live expansion").isTrue();
-                        assertThat(expanded.getLong("epoch")).isEqualTo(heldEpoch);
-                        delivery = new HeldDelivery(held, heldEpoch, membership.get("_id", Document.class),
-                                newcomerScope, membership.getLong("revision"),
-                                cursor.getList("ringDoneThrough", Document.class).getFirst().getLong("sequence"));
-                        assertThat(events.find(newcomerInsert(chain, 4, BEFORE_START_AFTER_RESUME)).first())
-                                .as("the post-resume pre-start row must still be upstream of the held tail").isNull();
-                        assertThat(heldInvocation(tailLines(gateJournal), SECOND_COLLECTION))
-                                .as("the same resume call is still held after the same-chain cursor is installed")
-                                .contains(held);
+                    String consumer = SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value();
+                    var membership = documents.consumerMembership(chain, consumer);
+                    var cursor = documents.consumerOffset(chain, consumer);
+                    assertThat(hasInitialCursor(membership, cursor, chain, newcomerScope))
+                            .as("the membership and initial cursor still identify the same newcomer state").isTrue();
+                    var expanded = documents.chain(chain);
+                    assertThat(cleared ? pinnedClearedResume(held, expanded, oldTail.epoch())
+                            : pinnedExpansion(held, expanded, ownerMarker.get()))
+                            .as("the captured resume position still belongs to the live expansion").isTrue();
+                    assertThat(expanded.getLong("epoch")).isEqualTo(heldEpoch);
+                    if (cleared) assertThat(newTail.held()).isEqualTo(held);
+                    delivery = new HeldDelivery(held, heldEpoch, membership.get("_id", Document.class),
+                            newcomerScope, membership.getLong("revision"),
+                            cursor.getList("ringDoneThrough", Document.class).getFirst().getLong("sequence"));
+                    assertThat(events.find(newcomerInsert(chain, cleared ? 1 : 4,
+                            cleared ? BEFORE_START : BEFORE_START_AFTER_RESUME)).first())
+                            .as("the post-resume pre-start row must still be upstream of the held tail").isNull();
+                    assertThat(heldInvocation(tailLines(gateJournal), SECOND_COLLECTION))
+                            .as("the same resume call is still held after the same-chain cursor is installed")
+                            .contains(held);
                 }
             } finally {
                 Files.deleteIfExists(newcomerHold);
             }
             insert(source, sourceDatabase, SECOND_COLLECTION, clearState ? 2 : 3, AFTER_START);
-            if (retained == null) {
-                var actual = newTail;
+            var actual = newTail;
+            if (freshCapture) {
                 Await.until("the selected newcomer delegate to enter and deliver the post-start change", TIMEOUT,
                         () -> releasedInvocation(tailLines(gateJournal), SECOND_COLLECTION, actual.held())
                                 && enteredInExecution(tailLines(delegateJournal), jobs.lines(), actual.held().call(),
@@ -350,7 +368,10 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                                 + ", state=" + control.state(SECOND_PIPELINE)
                                 + ", logs=" + control.logs(SECOND_PIPELINE));
             } else {
-                awaitNewcomerDelivery(storage, documents, events, chain, delivery, gateJournal, mongo, target);
+                awaitNewcomerDelivery(storage, documents, events, chain, delivery, gateJournal, mongo, target,
+                        cleared, () -> !cleared || enteredInExecution(tailLines(delegateJournal), jobs.lines(),
+                                actual.held().call(), SECOND_COLLECTION, actual.chain(), actual.execution())
+                                && currentLogExecution(jobs.lines(), actual.chain()).filter(actual.execution()::equals).isPresent());
             }
 
             if (freshCapture) {
@@ -412,17 +433,31 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                 && checkpointCovers(chain, FIRST_COLLECTION, marker);
     }
 
+    static boolean pinnedClearedResume(HeldTail held, Document chain, long oldEpoch) {
+        if (chain == null || "-".equals(held.token())) return false;
+        var checkpoint = chain.get("checkpoint", Document.class);
+        return checkpoint != null && held.token().equals(checkpoint.getString("token"))
+                && chain.get("epoch") instanceof Long epoch && epoch > oldEpoch
+                && checkpoint.get("epoch") instanceof Long checkpointEpoch
+                // Capture start can republish the sealed token in the new epoch before entering the delegate.
+                && (checkpointEpoch < epoch || checkpointEpoch.equals(epoch)
+                        && Long.valueOf(io.tapstate.core.event.SourceOrder.SNAPSHOT_SEQ).equals(checkpoint.get("sequence")))
+                && chain.getList("servingTables", String.class, List.of()).containsAll(List.of(FIRST_COLLECTION, SECOND_COLLECTION));
+    }
+
     record HeldDelivery(HeldTail tail, long epoch, Document consumerKey, PipelineIntentScope scope,
                         long membershipRevision, long cursor) { }
 
     private static void awaitNewcomerDelivery(PreparedNativeStore storage, StoreDocuments documents,
             MongoCollection<Document> events, String chain,
-            HeldDelivery original, Path gateJournal, MongoEndpoints mongo, EndpointAddress target) {
+            HeldDelivery original, Path gateJournal, MongoEndpoints mongo, EndpointAddress target,
+            boolean cleared, BooleanSupplier physicalEntered) {
         String consumer = SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value();
         var pre = new AtomicReference<Document>();
         var post = new AtomicReference<Document>();
-        var preQuery = newcomerInsert(chain, 4, BEFORE_START_AFTER_RESUME).append("epoch", original.epoch());
-        var postQuery = newcomerInsert(chain, 3, AFTER_START).append("epoch", original.epoch());
+        String preName = cleared ? BEFORE_START : BEFORE_START_AFTER_RESUME;
+        var preQuery = newcomerInsert(chain, cleared ? 1 : 4, preName).append("epoch", original.epoch());
+        var postQuery = newcomerInsert(chain, cleared ? 2 : 3, AFTER_START).append("epoch", original.epoch());
         Await.until("the held call to release and both rows to be acknowledged by the original newcomer",
                 TIMEOUT, () -> {
                     if (pre.get() == null) pre.set(events.find(preQuery).first());
@@ -434,13 +469,21 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                     var ack = progress == null ? null : progress.getList("sinkAckedByTable", Document.class, List.of())
                             .stream().filter(row -> SECOND_COLLECTION.equals(row.getString("table")))
                             .map(row -> row.get("position", Document.class)).findFirst().orElse(null);
-                    return releasedInvocation(tailLines(gateJournal), SECOND_COLLECTION, original.tail())
+                    boolean delivered = releasedInvocation(tailLines(gateJournal), SECOND_COLLECTION, original.tail())
+                            && physicalEntered.getAsBoolean()
                             && sameDelivery(original, expanded, membership, offset,
                                     NativePipelineScopes.current(storage, SECOND_PIPELINE))
                             && ackedAfter(pre.get(), original.cursor(), original.epoch(), ack)
                             && ackedAfter(post.get(), original.cursor(), original.epoch(), ack)
                             && ringSequence(pre.get()) < ringSequence(post.get())
-                            && names(mongo, target, SECOND_COLLECTION).containsAll(List.of(BEFORE_START_AFTER_RESUME, AFTER_START));
+                            && names(mongo, target, SECOND_COLLECTION).containsAll(List.of(preName, AFTER_START));
+                    if (cleared && delivered) {
+                        System.out.printf("Cleared rows acknowledged: call=%s epoch=%d membershipRevision=%d stateGeneration=%d cursor=%d preSeq=%d postSeq=%d ackSeq=%d%n",
+                                original.tail().call(), original.epoch(), original.membershipRevision(),
+                                original.scope().stateGeneration(), original.cursor(), ringSequence(pre.get()),
+                                ringSequence(post.get()), ack.get("sequence", Number.class).longValue());
+                    }
+                    return delivered;
                 }, () -> "chain=" + chain + ", call=" + original.tail().call() + ", epoch=" + original.epoch()
                         + ", membership revision=" + original.membershipRevision() + ", initial cursor=" + original.cursor()
                         + ", pre=" + pre.get() + ", post=" + post.get());
