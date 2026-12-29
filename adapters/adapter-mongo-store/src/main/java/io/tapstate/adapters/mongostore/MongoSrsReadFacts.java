@@ -17,6 +17,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 import org.bson.Document;
+import org.bson.RawBsonDocument;
 import org.bson.json.JsonMode;
 import org.bson.json.JsonWriterSettings;
 
@@ -31,7 +32,7 @@ final class MongoSrsReadFacts {
     private final CacheBusinessScope scope;
     private final Map<Lookup, Optional<Document>> rows = new HashMap<>();
     private final Map<Set<SrsModelKey>, Optional<Map<SrsModelKey, MongoSrsModelStore.ModelReference>>> currentReferences = new HashMap<>();
-    private Map.Entry<Lookup, Document> lastPointModel;
+    private Map.Entry<Lookup, RawBsonDocument> lastPointModel;
     private boolean businessChecked;
 
     MongoSrsReadFacts(ClientSession session, MongoDatabase database, CacheBusinessScope scope,
@@ -284,10 +285,16 @@ final class MongoSrsReadFacts {
         if (table == SystemCollections.SRS_MODELS && !idOnly) {
             var key = facts.lookup(table, filter, false);
             if (facts.rows.containsKey(key)) return facts.rows.get(key).orElse(null);
-            if (facts.lastPointModel != null && key.equals(facts.lastPointModel.getKey())) return facts.lastPointModel.getValue();
-            var row = query(session, database, table, filter, false);
-            if (row != null && key.equals(facts.lookup(table, new Document("_id", row.get("_id")), false)))
-                facts.lastPointModel = Map.entry(key, row);
+            var models = table.on(database);
+            var codec = models.getCodecRegistry().get(Document.class);
+            // Each decoder gets its own mutable object graph, including the embedded model ID.
+            if (facts.lastPointModel != null && key.equals(facts.lastPointModel.getKey()))
+                return facts.lastPointModel.getValue().decode(codec);
+            var raw = models.find(session, filter, RawBsonDocument.class).first();
+            if (raw == null) return null;
+            var row = raw.decode(codec);
+            if (key.equals(facts.lookup(table, new Document("_id", row.get("_id")), false)))
+                facts.lastPointModel = Map.entry(key, raw);
             return row;
         }
         return facts.rows.computeIfAbsent(facts.lookup(table, filter, idOnly),

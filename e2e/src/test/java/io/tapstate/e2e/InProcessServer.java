@@ -28,8 +28,14 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -720,16 +726,33 @@ final class InProcessServer implements ServerHandle {
     /** Serialize a profiler window with this server's startup and hourly catalog scans. */
     void betweenStorageInspections(Runnable observation) throws Exception {
         var inspection = field(nativeBusiness(), "storageInspection");
-        var timer = (java.util.concurrent.ScheduledThreadPoolExecutor) field(inspection, "timer");
+        var timer = (ScheduledThreadPoolExecutor) field(inspection, "timer");
+        betweenStorageInspections(timer, Duration.ofMinutes(1), observation);
+    }
+
+    static void betweenStorageInspections(ScheduledThreadPoolExecutor timer, Duration timeout, Runnable observation)
+            throws Exception {
         if (timer.getCorePoolSize() != 1) throw new AssertionError("storage inspections must be serial");
-        var window = timer.submit(observation);
+        // Cancelling the inner task interrupts the request. The outer future tracks actual cleanup.
+        var window = new FutureTask<>(observation, null);
+        var finished = timer.submit(window);
         try {
-            window.get(60, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (java.util.concurrent.ExecutionException failure) {
-            if (failure.getCause() instanceof AssertionError assertion) throw assertion;
+            window.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
+            if (failure.getCause() instanceof Error error) throw error;
             throw failure;
-        } finally {
-            window.cancel(false);
+        } catch (TimeoutException | InterruptedException aborted) {
+            window.cancel(true);
+            try {
+                finished.get(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                aborted.addSuppressed(interrupted);
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException | TimeoutException cleanup) {
+                aborted.addSuppressed(cleanup);
+            }
+            throw aborted;
         }
     }
 

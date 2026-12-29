@@ -1313,6 +1313,29 @@ class MongoSrsConsumerStoreIT {
         });
     }
 
+    @Test void modelPointReadsKeepEachDecodedBodyPrivate() {
+        withBusiness(f -> {
+            var key = publishSnapshotModels(f, Set.of("orders")).get("orders");
+            var filter = new Document("_id", MongoSrsModelStore.key(key));
+            var models = SystemCollections.SRS_MODELS;
+            var expected = models.on(f.database()).find(filter).first();
+            try (var reads = new MongoCommandWitness(MONGO.getReplicaSetUrl(), f.database().getName(), "find", "srs_models");
+                    var session = reads.client.startSession()) {
+                session.withTransaction(() -> {
+                    var facts = new MongoSrsReadFacts(session, reads.database, SCOPE, false);
+                    var first = MongoSrsReadFacts.find(facts, session, reads.database, models, filter);
+                    first.remove("contentHash");
+                    var second = MongoSrsReadFacts.find(facts, session, reads.database, models, filter);
+                    assertThat(second).isEqualTo(expected);
+                    second.get("_id", Document.class).clear();
+                    assertThat(MongoSrsReadFacts.find(facts, session, reads.database, models, filter)).isEqualTo(expected);
+                    return null;
+                });
+                assertThat(reads.confirmedCommands()).isOne();
+            }
+        });
+    }
+
     @ParameterizedTest
     @CsvSource({"false,1", "true,1", "false,4", "true,4"})
     void retainedProgressSharesModelProofBetweenCheckpointAndSnapshot(boolean planning, int tables) {

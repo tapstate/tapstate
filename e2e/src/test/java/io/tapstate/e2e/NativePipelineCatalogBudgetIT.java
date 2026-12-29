@@ -28,6 +28,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,6 +42,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @RequiresDocker
 class NativePipelineCatalogBudgetIT {
@@ -314,8 +320,7 @@ class NativePipelineCatalogBudgetIT {
         // A check runs on a virtual thread outside the HTTP thread's diagnostics.
         // Observe this fixture's isolated owner collection on the server as well.
         var profile = cache.getCollection("system.profile");
-        cache.runCommand(new org.bson.Document("profile", 2));
-        try {
+        profile(cache, () -> {
             var report = control.startChecks("join_resume");
             assertThat(report.get("outcome")).isEqualTo("BLOCKED");
             assertThat(report.get("findings").toString()).contains("join-target-identity", "TS0060003");
@@ -323,9 +328,7 @@ class NativePipelineCatalogBudgetIT {
             printReading(storage, "join-check", Double.NaN, check);
             assertThat(((Number) ((Map<?, ?>) check.get("mongo")).get("started")).longValue())
                     .isLessThanOrEqualTo(256);
-        } finally {
-            cache.runCommand(new org.bson.Document("profile", 0));
-        }
+        });
         var commands = profile.find(new org.bson.Document("ns", owners.getNamespace().getFullName()))
                 .into(new java.util.ArrayList<>());
         assertThat(commands).singleElement().satisfies(command -> {
@@ -335,6 +338,57 @@ class NativePipelineCatalogBudgetIT {
             assertThat(command.get("docsExamined", Number.class).longValue()).isOne();
         });
         assertThat(owners.find().first()).isEqualTo(stored);
+    }
+
+    private static void profile(com.mongodb.client.MongoDatabase cache, Runnable request) {
+        try {
+            cache.runCommand(new org.bson.Document("profile", 2));
+            request.run();
+        } finally {
+            // The HTTP client restores the interrupt flag, which would also cancel the MongoDB command.
+            boolean interrupted = Thread.interrupted();
+            try {
+                cache.runCommand(new org.bson.Document("profile", 0));
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    @Test void inspectionReportsTheOriginalFailure() {
+        try (var timer = new ScheduledThreadPoolExecutor(1)) {
+            var refusal = new IllegalStateException("refused inspection");
+            assertThatThrownBy(() -> InProcessServer.betweenStorageInspections(timer, Duration.ofSeconds(5),
+                    () -> { throw refusal; })).isSameAs(refusal);
+        }
+    }
+
+    @Test void timedOutInspectionRestoresProfiling() throws Exception {
+        try (var storage = PreparedNativeStore.create();
+             var client = com.mongodb.client.MongoClients.create(storage.cacheUri());
+             var timer = new ScheduledThreadPoolExecutor(1)) {
+            var cache = client.getDatabase(storage.cacheDatabase());
+            var status = new org.bson.Document("profile", -1);
+            assertThat(cache.runCommand(status).getInteger("was")).isZero();
+            var held = new CountDownLatch(1);
+            var interrupted = new AtomicBoolean();
+            try {
+                assertThatThrownBy(() -> InProcessServer.betweenStorageInspections(timer, Duration.ofSeconds(2),
+                        () -> profile(cache, () -> {
+                            try {
+                                held.await();
+                            } catch (InterruptedException cancelled) {
+                                interrupted.set(true);
+                                Thread.currentThread().interrupt();
+                            }
+                        }))).isInstanceOf(TimeoutException.class);
+                assertThat(cache.runCommand(status).getInteger("was")).isZero();
+                assertThat(interrupted).isTrue();
+                timer.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            } finally {
+                held.countDown();
+            }
+        }
     }
 
     private static void retireExpiredJoin(PreparedNativeStore storage, ControlPlane control,
