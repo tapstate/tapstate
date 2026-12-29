@@ -764,7 +764,8 @@ final class PipelineConnectorExecutions {
             bindings.complete(scope, pending.intentRevision());
         } else {
             rollbackJoins(scope, pending.intentRevision(), claim, guard);
-            detach(scope, pending.candidates(), state.effective(), claim, guard);
+            // Ordinary captures have a candidate binding. Their protected full also survives a failed start.
+            detach(scope, pending.candidates(), state.effective(), claim, guard, true);
             bindings.abort(scope, pending.intentRevision());
         }
     }

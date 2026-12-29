@@ -226,25 +226,32 @@ class PipelineConnectorExecutionsTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void abandonmentPreservesTheReplacementSnapshotForAnExplicitRetry(boolean witnessed) {
+    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,false"})
+    void abandonmentPreservesTheSnapshotForAnExplicitRetry(boolean replaced, boolean witnessed) {
         var f = new Fixture();
         var node = preImageSource(Map.of());
         var original = retainPreFixCapture(f, node);
-        var replacement = new CapturePreparation(original.scope(), original.mode(),
+        var replacement = replaced ? new CapturePreparation(original.scope(), original.mode(),
                 "srs-recovery-" + "c".repeat(64), original.captureId(), original.sourceIdentityHash(),
-                UUID.randomUUID().toString(), CHAIN, UUID.randomUUID().toString());
+                UUID.randomUUID().toString(), CHAIN, UUID.randomUUID().toString()) : original;
         when(f.capture.read(original.scope(), original.captureId())).thenReturn(Optional.of(replacement));
         var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
         var origin = f.notes.originIfPresent(token).orElseThrow();
         when(f.notes.origin(token)).thenReturn(origin);
         when(f.connectors.resolveRetained(f.notes, token, origin)).thenReturn(ref(OLD_HASH));
+        var sink = privateBinding(TARGET, OLD_HASH);
+        var capture = shared(node, CHAIN, OLD_HASH);
+        var pending = new Handoff(2, Phase.PREPARED, replaced ? List.of(sink) : List.of(capture, sink), List.of());
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(ref(OLD_HASH));
+        when(f.notes.prepareOrigin(any(), any())).thenAnswer(call -> call.getArgument(1));
+        when(f.bindings.prepare(eq(START), any())).thenAnswer(call -> state(0, List.of(),
+                new Handoff(2, Phase.PREPARED, call.getArgument(1), List.of())));
+        f.executions.prepare(START, List.of(node, TARGET), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(START, pending.candidates());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(), pending)));
         f.publishedReplacement(node.id(), replacement);
         var pinned = f.consumers.forPipeline(SCOPE).getFirst();
         var fresh = f.member("second", "srs-recovery-new");
-        var sink = privateBinding(TARGET, OLD_HASH);
-        var pending = new Handoff(2, Phase.PREPARED, List.of(sink), List.of());
-        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(), pending)));
         if (witnessed) {
             f.executions.joinedShared(SCOPE, 2, replacement.captureId(), null, pinned);
             f.executions.joinedShared(SCOPE, 2, "second", null, fresh);
@@ -259,12 +266,15 @@ class PipelineConnectorExecutionsTest {
         verify(f.consumers, never()).detach(pinned.context(), pinned.revision(), CLAIM);
 
         var retry = intent(SCOPE, 3, PipelineState.RUNNING);
-        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(),
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(),
                 new Handoff(3, Phase.REQUESTED, List.of(), List.of()))));
-        when(f.bindings.prepare(retry, List.of())).thenReturn(state(1, List.of(),
-                new Handoff(3, Phase.PREPARED, List.of(), List.of())));
-        f.executions.prepare(retry, List.of(node), CLAIM, ACTIVE);
-        verify(f.bindings).prepare(retry, List.of());
+        var expected = pending.candidates();
+        if (!replaced) when(f.bindings.seed(retry, List.of(capture))).thenReturn(state(2, List.of(capture),
+                new Handoff(3, Phase.REQUESTED, List.of(), List.of())));
+        when(f.bindings.prepare(retry, expected)).thenReturn(state(replaced ? 0 : 2, replaced ? List.of() : List.of(capture),
+                new Handoff(3, Phase.PREPARED, expected, List.of())));
+        f.executions.prepare(retry, List.of(node, TARGET), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(retry, expected);
     }
 
     @Test
