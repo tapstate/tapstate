@@ -2016,10 +2016,21 @@ class PdkCapturePortTest {
     }
 
     private static void verifyBeforeReadCancellation(Path dir, boolean cancelWhileOpen) throws Exception {
-        Path jar = Synthetic.emittingSource(dir);
+        String streamEntry = "tapstate.test.pdk-stream-entry." + java.util.UUID.randomUUID();
+        try {
+            verifyBeforeReadCancellation(dir, cancelWhileOpen, streamEntry);
+            assertThat(System.getProperty(streamEntry)).as("physical stream entry").isNull();
+        } finally {
+            System.clearProperty(streamEntry);
+        }
+    }
+
+    private static void verifyBeforeReadCancellation(Path dir, boolean cancelWhileOpen, String streamEntry) throws Exception {
+        Path jar = Synthetic.emittingSource(dir, streamEntry);
         var parked = new CountDownLatch(1);
         var wait = new CompletableFuture<Void>();
         var closeInterrupted = new AtomicReference<InterruptedException>();
+        var originalCancellation = new AtomicReference<CancellationException>();
         var reported = new CompletableFuture<Throwable>();
         var read = new AtomicBoolean();
         var listener = new CaptureListener() {
@@ -2033,6 +2044,9 @@ class PdkCapturePortTest {
                     parked.countDown();
                     try {
                         wait.get();
+                    } catch (CancellationException cancelled) {
+                        originalCancellation.set(cancelled);
+                        throw cancelled;
                     } catch (InterruptedException interrupted) {
                         closeInterrupted.set(interrupted);
                         Thread.currentThread().interrupt();
@@ -2048,7 +2062,8 @@ class PdkCapturePortTest {
                 wait.cancel(false);
                 assertThat(reported.get(5, TimeUnit.SECONDS)).isInstanceOfSatisfying(TapstateException.class, failure -> {
                     assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
-                    assertThat(failure.getCause()).isInstanceOf(CancellationException.class);
+                    assertThat(originalCancellation.get()).isNotNull();
+                    assertThat(failure.getCause()).isSameAs(originalCancellation.get());
                 });
             }
         }

@@ -621,6 +621,10 @@ public final class Synthetic {
     }
 
     static Path emittingSource(Path dir) {
+        return emittingSource(dir, null);
+    }
+
+    static Path emittingSource(Path dir, String streamEntryProperty) {
         String register = ""
                 + "functions.supportBatchRead((context, table, offset, size, consumer) -> {"
                 + "  List<TapEvent> evs = new ArrayList<>();"
@@ -631,6 +635,7 @@ public final class Synthetic {
                 + "  consumer.accept(evs, null);"
                 + "});"
                 + "functions.supportStreamRead((context, tables, offset, size, consumer) -> {"
+                + (streamEntryProperty == null ? "" : "System.setProperty(\"" + streamEntryProperty + "\", \"entered\");")
                 + "  consumer.streamReadStarted();"
                 + row("a", 1)
                 + "  List<TapEvent> ins = new ArrayList<>();"
