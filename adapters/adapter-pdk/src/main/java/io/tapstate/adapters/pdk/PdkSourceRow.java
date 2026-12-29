@@ -1,6 +1,7 @@
 package io.tapstate.adapters.pdk;
 
 import io.tapdata.entity.schema.value.TapValue;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.IdentityHashMap;
@@ -20,7 +21,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     private transient Map<Object, Copy> copies;
     private transient Map<TapValue<?, ?>, Object> fallbacks;
     private transient Map<Object, Object> registeredContainers;
-    private transient Map<Object, TapValue<?, ?>> replacedBoxes;
+    private transient Map<Object, Map<Object, Replacement>> replacedBoxes;
     private transient Map<Object, Object> refreshedBoxes;
     private transient List<Runnable> restorations;
     private transient BiFunction<Object, String, Object> refresh;
@@ -137,8 +138,6 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     // by the final image, running child conversion only for a changed payload.
     Object current(Object value, Object original, String path) {
         if (refresh == null) return value;
-        if (replacedBoxes != null && original == value && replacedBoxes.containsKey(value))
-            original = replacedBoxes.get(value);
         if (fallbacks != null && original instanceof TapValue<?, ?> box && fallbacks.containsKey(box)
                 && (box.getValue() != null || fallbacks.get(box) != box.getOriginValue())) {
             return refreshBox(box, path);
@@ -178,16 +177,26 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         return wasConverted(value) ? originals.get(value) : fallback;
     }
 
-    private void rememberReplacedBox(Object previous, Object converted) {
+    // The same unboxed value may be shared by unrelated fields or distinct empty boxes.
+    private record Replacement(TapValue<?, ?> box, Object value) {}
+
+    void rememberReplacedBox(Object parent, Object key, Object previous, Object converted) {
         if (previous instanceof TapValue<?, ?> box
                 && (payloads != null && payloads.containsKey(box) || fallbacks != null && fallbacks.containsKey(box))) {
             if (replacedBoxes == null) replacedBoxes = new IdentityHashMap<>();
-            replacedBoxes.put(converted, box);
+            replacedBoxes.computeIfAbsent(parent, ignored -> new LinkedHashMap<>())
+                    .put(key, new Replacement(box, converted));
         }
     }
 
+    Object slot(Object parent, Object key, Object value, Object original) {
+        var entries = replacedBoxes == null ? null : replacedBoxes.get(parent);
+        var replacement = entries == null ? null : entries.get(key);
+        return replacement != null && replacement.value() == value ? replacement.box() : original;
+    }
+
     void changedEntry(Map<Object, Object> map, Object key, Object previous, Object converted) {
-        rememberReplacedBox(previous, converted);
+        rememberReplacedBox(map, key, previous, converted);
         restoreLater(() -> {
             // Keep deliberate codec replacements. Only undo a slot still holding our wrapper.
             if (map.get(key) == converted && map.containsKey(key)) map.put(key, previous);
@@ -195,19 +204,20 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     }
 
     void changedCollection(Collection<Object> collection, List<Object> previous, Collection<?> converted) {
-        Map<Object, Object> replacements = new IdentityHashMap<>();
+        Map<Object, ArrayDeque<Integer>> positions = new IdentityHashMap<>();
         int index = 0;
         for (Object value : converted) {
-            Object original = previous.get(index++);
-            if (value != original) {
-                replacements.put(value, original);
-                rememberReplacedBox(original, value);
-            }
+            Object original = previous.get(index);
+            positions.computeIfAbsent(value, ignored -> new ArrayDeque<>()).add(index);
+            if (value != original) rememberReplacedBox(collection, index, original, value);
+            index++;
         }
         restoreLater(() -> {
             // Restore our remaining values even when a codec changed or reordered other slots.
-            Collection<?> restored = PdkContainerValues.collection(collection, (key, position, value) ->
-                    replacements.containsKey(value) ? replacements.get(value) : value);
+            Collection<?> restored = PdkContainerValues.collection(collection, (key, position, value) -> {
+                var slots = positions.get(value);
+                return slots == null || slots.isEmpty() ? value : previous.get(slots.removeFirst());
+            });
             if (restored != collection) {
                 collection.clear();
                 collection.addAll(restored);

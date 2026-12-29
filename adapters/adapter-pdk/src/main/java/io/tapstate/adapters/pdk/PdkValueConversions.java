@@ -137,6 +137,8 @@ final class PdkValueConversions {
         // that reached this occurrence through the enclosing codec instead.
         if (!(original instanceof Number && bound instanceof TapValue<?, ?>)) original = bound;
         Object payload = payloadValue(tap);
+        var innerBox = context.originals().slot(tap, null, payload, null);
+        if (innerBox != null) payload = context.originals().current(payload, innerBox, schemaPath);
         if (payload == null) {
             Object fallback = original instanceof TapValue<?, ?> previous ? previous.getOriginValue() : original;
             return fallback == null ? null : carry(fallback, fallback, path, schemaPath, context);
@@ -224,7 +226,8 @@ final class PdkValueConversions {
     private static Map<?, ?> carryMap(Map<?, ?> map, Object original, String path,
             String schemaPath, ReadContext context) {
         Map<?, ?> source = original instanceof Map<?, ?> raw ? raw : Map.of();
-        Map<?, ?> result = PdkContainerValues.map(map, (key, index, element) -> carry(element, source.get(key),
+        Map<?, ?> result = PdkContainerValues.map(map, (key, index, element) -> carry(element,
+                context.originals().slot(map, key, element, source.get(key)),
                 path == null || !(key instanceof String) ? null : path + "." + key,
                 PdkContainerValues.childPath(schemaPath, key, index), context));
         // Driver container classes are needed by source codecs, but cannot cross loader boundaries.
@@ -235,7 +238,8 @@ final class PdkValueConversions {
             String schemaPath, ReadContext context) {
         List<?> source = original instanceof List<?> raw ? raw : List.of();
         Collection<?> result = PdkContainerValues.collection(collection, (key, index, element) ->
-                carry(element, index < source.size() ? source.get(index) : null,
+                carry(element, context.originals().slot(collection, index, element,
+                                index < source.size() ? source.get(index) : null),
                         null, schemaPath + ".#" + index, context));
         return result.getClass().getClassLoader() == null ? result : new ArrayList<>(result);
     }

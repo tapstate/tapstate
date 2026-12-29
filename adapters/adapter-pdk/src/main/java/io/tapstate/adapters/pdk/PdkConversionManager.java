@@ -158,10 +158,11 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                         && "TapNumberValue".equals(PdkValueConversions.valueKind(raw))
                         ? remember(raw, raw, originals) : raw;
             }
-            // A codec's numeric output may be reused, including inside another raw box.
+            // A codec can reuse its scalar result box, including inside another raw box.
             if (!sourceBox && originals != null && !originals.wasConverted(raw)
-                    && raw.getValue() instanceof Number number && "TapRawValue".equals(PdkValueConversions.valueKind(raw)))
-                return copyContainer(raw, factory.get(), number);
+                    && (raw.getValue() instanceof Number || raw.getValue() instanceof java.time.temporal.Temporal)
+                    && "TapRawValue".equals(PdkValueConversions.valueKind(raw)))
+                return copyContainer(raw, factory.get(), raw.getValue());
             Object payload = originals == null ? raw.getValue() : originals.revisit(raw.getValue());
             var converted = switch (payload) {
                 case TapValue<?, ?> inner -> sourceBox || hasFallback(inner) ? to(inner, path, true, filter, originals)
@@ -181,7 +182,10 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             if (converted == raw.getValue()) return raw;
             // A sibling can still replace the source payload after its children were copied.
             if (sourceBox && originals != null) originals.rememberPayload(raw);
-            return copyContainer(raw, factory.get(), converted);
+            var copy = copyContainer(raw, factory.get(), converted);
+            if (originals != null && payload instanceof TapValue<?, ?>)
+                originals.rememberReplacedBox(copy, null, payload, converted);
+            return copy;
         }
         if (value instanceof Map<?, ?> map) {
             var input = originals == null ? map : (Map<?, ?>) originals.revisit(map);
