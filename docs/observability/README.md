@@ -225,7 +225,9 @@ Open **Views**, select the output and choose **Data Health**. The sync card show
 whether the pipeline is running. For a direct copy, the CDC chart uses measured
 delivery intervals from the current execution. A gap means there was no usable
 measurement. The chart keeps earlier points when its latest sample expires.
-Check the sample time before using a latency value.
+Check the sample time before using a latency value. When the pipeline reports
+a stalled processing frontier, open **View diagnostics** to inspect the affected
+chain. Stale pipeline telemetry hides the chart and leaves the sync state unknown.
 
 The validation card answers a separate question. For example, a running copy
 can acknowledge changes quickly while a target balance differs from the source.
@@ -234,7 +236,37 @@ If a record needs review, let replication catch up, pause writes if practical an
 run a full-column check from the validation task. Opening Data Health only reads
 saved results and monitoring data. It never starts a check or repairs a record.
 
-For an eligible direct copy, **No differences observed** means a full-column
+### Read a measured check
+
+A completed full-column check of a direct copy can show two measurements.
+Both use the number of distinct expected source keys in that check as the
+denominator. **Observed completeness** counts keys present in the view,
+including records with incorrect values. **Observed accuracy** counts only
+records matching all mapped fields. A record with several incorrect fields
+reduces the matching count once.
+
+For example, suppose the source has 100,000 customers. One customer is missing
+from the view and a different customer has an incorrect balance. Completeness
+is 99,999 / 100,000 (99.999%) and accuracy is 99,998 / 100,000 (99.998%).
+After both records are restored, a new check can show 100% for both measures.
+Check **Extra in view** separately. A target-only customer leaves both ratios
+unchanged and prevents verification.
+
+An empty source scope has no percentage. When duplicate target keys or
+unresolved records prevent a complete comparison, the card withholds both
+percentages. Review the individual counts in the report. An interrupted scan
+or a check stopped at the finding limit cannot supply complete percentages.
+The number of saved findings alone cannot tell you why a check stopped.
+
+Tapstate assumes the data stayed stable during the read. The measurements
+describe the check window. A perfect observation can still be **Inconclusive**.
+When the check is older than seven days, use history to see its original
+values. Run a new check to see current measurements. Results from a previous
+definition remain tied to that definition.
+
+### Distinguish observation from verification
+
+For a report without measurement totals, **No differences observed** means a full-column
 check found no differences while Monitor saw no pipeline activity. Tapstate
 reads the two sides separately. Pipeline counters can miss direct writes to
 the target or late events. They cannot establish a shared snapshot, confirm
@@ -247,7 +279,7 @@ sync, the same execution must report unchanged input, output and CDC delivery
 counters with no pending writes from at least two seconds before the comparison
 until at least five seconds after it. Select the info icon beside
 **Monitoring period** to see the assumptions. Without monitoring evidence, a
-clean full-column check shows **No differences recorded**.
+clean full-column check without totals shows **No differences recorded**.
 
 **Verified** is reserved for reports that independently confirm both sides
 were stable over the same comparison period. A complete full-column check of
@@ -256,7 +288,7 @@ duplicate rows. **Verified as of** shows the end of that confirmed period.
 The current runtime does not produce this confirmation.
 
 For example, suppose a retained report confirms a match at 09:00. A check
-at 10:00 has only Monitor evidence and shows **No differences observed**.
+at 10:00 has only Monitor evidence and finds no differences.
 **Last check** advances to 10:00. **Last verified** stays at 09:00 only while
 that report remains available in the task's 12 most recent full runs.
 

@@ -68,8 +68,8 @@ public final class ViewCatalogService {
         }
     }
 
-    public record HealthTarget(ViewCatalogItem view, String element, List<ViewHealth.Delivery> delivery) {
-        public HealthTarget(ViewCatalogItem view, String element) { this(view, element, List.of()); }
+    public record HealthTarget(ViewCatalogItem view, String element, List<ViewHealth.Delivery> delivery, Instant evaluatedAt) {
+        public HealthTarget(ViewCatalogItem view, String element) { this(view, element, List.of(), Instant.now()); }
     }
 
     /** Resolve the opaque catalog id from stored names. Never fetch collection stats or sample rows. */
@@ -99,7 +99,7 @@ public final class ViewCatalogService {
         return Optional.of(new HealthTarget(new ViewCatalogItem(viewId, output.kind(), location,
                 pipeline.id(), null, null, null, null), output.element(), direct ? deliveries.apply(
                         ViewDeliveryHistory.Selection.of(pipeline, lookup.apply(pipeline.sources().getFirst().id()).orElseThrow(), store))
-                        : List.of()));
+                        : List.of(), clock.instant()));
     }
 
     public Catalog catalog() {
