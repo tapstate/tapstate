@@ -27,8 +27,8 @@ final class PostgresSlots {
     private PostgresSlots() {
     }
 
-    /** One replication slot on the database: its name, whether a reader holds it, how far it is confirmed. */
-    record Slot(String name, boolean active, String confirmedFlushLsn) {
+    /** One replication slot on the database: its name, reader status, confirmed position, and current backend PID. */
+    record Slot(String name, boolean active, String confirmedFlushLsn, Integer activePid) {
     }
 
     /** The database's replication slots, by name. */
@@ -36,12 +36,13 @@ final class PostgresSlots {
         List<Slot> slots = new ArrayList<>();
         try (Connection connection = SharedPostgres.connect(settings);
                 PreparedStatement statement = connection.prepareStatement(
-                        "SELECT slot_name, active, confirmed_flush_lsn::text FROM pg_replication_slots"
+                        "SELECT slot_name, active, confirmed_flush_lsn::text, active_pid FROM pg_replication_slots"
                                 + " WHERE database = ? ORDER BY slot_name")) {
             statement.setString(1, String.valueOf(settings.get("database")));
             try (ResultSet rows = statement.executeQuery()) {
                 while (rows.next()) {
-                    slots.add(new Slot(rows.getString(1), rows.getBoolean(2), rows.getString(3)));
+                    slots.add(new Slot(rows.getString(1), rows.getBoolean(2), rows.getString(3),
+                            rows.getObject(4, Integer.class)));
                 }
             }
         } catch (Exception e) {

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.testsupport.DockerGate;
 import java.sql.Connection;
 import java.sql.Statement;
@@ -12,6 +13,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -19,7 +22,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 /**
  * A PostgreSQL slot used by SRS belongs to the shared capture chain. Stopping a pipeline with retained
  * state preserves its read position. Clearing a pipeline detaches it without retiring the shared chain,
- * even when it was the last consumer. A later start on the same chain reads through the retained slot.
+ * even when it was the last consumer. Explicitly stopping the Source releases the reader, and
+ * reopening the Source lets a later start use the retained slot.
  * The witness reads the source database's actual slots and checks that CDC still reaches the target.
  */
 class SharedPostgresSlotRetentionIT {
@@ -48,7 +52,11 @@ class SharedPostgresSlotRetentionIT {
         String q = "purge_q_" + suffix;
 
         try (PreparedNativeStore storage = PreparedNativeStore.create();
-                ServerHandle server = tier.launch(storage); MongoEndpoints mongo = new MongoEndpoints()) {
+                ServerHandle server = tier.launch(storage); MongoEndpoints mongo = new MongoEndpoints();
+                NativeSrsDocuments documents = new NativeSrsDocuments(storage)) {
+            long appPid = server instanceof RealProcessServer process ? process.pid() : ProcessHandle.current().pid();
+            System.out.printf("postgres slot witness tier=%s appPid=%d database=%s%n",
+                    tier, appPid, source.get("database"));
             ControlPlane control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("postgres", ConnectorJars.bytesFor("postgres"));
@@ -80,8 +88,17 @@ class SharedPostgresSlotRetentionIT {
             assertThat(PostgresSlots.names(source)).as("one slot for the chain, whoever reads it")
                     .containsExactly(first);
 
+            String pConsumer = SrsConsumerId.of(p, SOURCE_ID).value();
+            String qConsumer = SrsConsumerId.of(q, SOURCE_ID).value();
+            String chain = onlyChainWith(documents, Set.of(pConsumer, qConsumer));
+            String capture = documents.chain(chain).getString("captureId");
+            assertThat(capture).isNotBlank();
+            assertThat(control.srsDetails(SOURCE_ID, "")).containsEntry("capture", capture);
+
             control.stop(p, true);
             awaitState(control, p, PipelineState.STOPPED);
+            awaitConsumers(documents, chain, Set.of(qConsumer));
+            carry(source, target, CUSTOMERS, 30);
             assertThat(PostgresSlots.names(source)).as("q still reads through it").containsExactly(first);
             control.stop(q, false);
             awaitState(control, q, PipelineState.STOPPED);
@@ -91,11 +108,16 @@ class SharedPostgresSlotRetentionIT {
                     .as("q's next start still finds the slot: clearing p let go of nothing of the chain's")
                     .containsExactly(first);
 
+            recordSlot(tier, chain, "before-last-pipeline-clear", PostgresSlots.only(source));
             control.stop(q, true);
             awaitState(control, q, PipelineState.STOPPED);
-            awaitInactiveSlot(source, first);
+            awaitConsumers(documents, chain, Set.of());
+            recordSlot(tier, chain, "last-pipeline-cleared", awaitSourceReader(control, source, first, capture));
+            recordSlot(tier, chain, "source-log-stopped", stopSourceReader(control, source, first, capture));
 
             // ---- clearing and starting again, as restart --rerun does -------------------------------
+            setSourceLog(control, source, true);
+            recordSlot(tier, chain, "source-log-reopened", awaitSourceReader(control, source, first, capture));
             startKeepingTarget(control, p);
             carry(source, target, ORDERS, 3);
             assertThat(PostgresSlots.names(source)).containsExactly(first);
@@ -106,10 +128,15 @@ class SharedPostgresSlotRetentionIT {
             assertThat(PostgresSlots.names(source)).as("the rerun reads through the original shared slot")
                     .containsExactly(first);
 
+            awaitConsumers(documents, chain, Set.of(pConsumer));
+
             // ---- clearing a pipeline alone on its chain --------------------------------------------
+            recordSlot(tier, chain, "before-solitary-pipeline-clear", PostgresSlots.only(source));
             control.stop(p, true);
             awaitState(control, p, PipelineState.STOPPED);
-            awaitInactiveSlot(source, first);
+            awaitConsumers(documents, chain, Set.of());
+            recordSlot(tier, chain, "solitary-pipeline-cleared", awaitSourceReader(control, source, first, capture));
+            recordSlot(tier, chain, "solitary-source-log-stopped", stopSourceReader(control, source, first, capture));
         }
     }
 
@@ -147,11 +174,81 @@ class SharedPostgresSlotRetentionIT {
                 () -> target.holds(table, 100 + id), () -> String.valueOf(target.ids(table)));
     }
 
-    private static void awaitInactiveSlot(Map<String, Object> source, String name) {
-        Await.until("the original shared slot to remain without an active reader", BOUND,
-                () -> PostgresSlots.of(source).stream().anyMatch(slot -> slot.name().equals(name) && !slot.active()),
-                () -> String.valueOf(PostgresSlots.of(source)));
-        assertThat(PostgresSlots.names(source)).containsExactly(name);
+    private static String onlyChainWith(NativeSrsDocuments documents, Set<String> consumers) {
+        return Await.answered("both pipelines attached to the same mining chain", BOUND,
+                () -> {
+                    List<String> matches = documents.miningChainIds().stream()
+                            .filter(chain -> documents.consumersOf(chain).equals(consumers))
+                            .toList();
+                    assertThat(matches).hasSizeLessThanOrEqualTo(1);
+                    return matches.stream().findFirst();
+                });
+    }
+
+    private static void awaitConsumers(NativeSrsDocuments documents, String chain, Set<String> expected) {
+        Await.until("original chain consumers to be " + expected, BOUND,
+                () -> documents.chain(chain) != null && documents.consumersOf(chain).equals(expected),
+                () -> "chain=" + documents.chain(chain) + ", consumers=" + documents.consumersOf(chain));
+    }
+
+    private static PostgresSlots.Slot awaitSourceReader(ControlPlane control, Map<String, Object> source,
+            String name, String capture) {
+        return awaitSourceSlot(control, source, name, capture, true, BOUND,
+                "the enabled Source to keep the original slot active without pipeline readers");
+    }
+
+    private static PostgresSlots.Slot stopSourceReader(ControlPlane control, Map<String, Object> source,
+            String name, String capture) {
+        long started = System.nanoTime();
+        setSourceLog(control, source, false);
+        Duration remaining = BOUND.minusNanos(System.nanoTime() - started);
+        assertThat(remaining.isPositive()).as("remaining time after closing the Source").isTrue();
+        var slot = awaitSourceSlot(control, source, name, capture, false, remaining,
+                "the original shared slot to remain without an active reader");
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
+        assertThat(elapsed).as("Source close and original slot release").isLessThanOrEqualTo(BOUND);
+        System.out.printf("postgres slot witness database=%s capture=%s phase=source-close-duration elapsed=%s%n",
+                source.get("database"), capture, elapsed);
+        return slot;
+    }
+
+    private static PostgresSlots.Slot awaitSourceSlot(ControlPlane control, Map<String, Object> source,
+            String name, String capture, boolean active, Duration bound, String description) {
+        String state = active ? "RUNNING" : "STOPPED";
+        return Await.answered(description, bound,
+                () -> {
+                    if (!sourceLogIs(control, capture, active, state)) {
+                        return Optional.empty();
+                    }
+                    List<PostgresSlots.Slot> slots = PostgresSlots.of(source);
+                    return originalSlotHasActivity(slots, name, active)
+                            ? Optional.of(slots.getFirst()) : Optional.empty();
+                });
+    }
+
+    private static boolean originalSlotHasActivity(List<PostgresSlots.Slot> slots, String name, boolean active) {
+        return slots.size() == 1 && slots.getFirst().name().equals(name)
+                && slots.getFirst().active() == active && (slots.getFirst().activePid() != null) == active;
+    }
+
+    private static void recordSlot(Tiers tier, String chain, String phase, PostgresSlots.Slot slot) {
+        System.out.printf("postgres slot witness tier=%s chain=%s phase=%s slot=%s%n", tier, chain, phase, slot);
+    }
+
+    private static boolean sourceLogIs(ControlPlane control, String capture, boolean enabled, String state) {
+        var details = control.srsDetails(SOURCE_ID, "");
+        return capture.equals(details.get("capture")) && Boolean.valueOf(enabled).equals(details.get("logsEnabled"))
+                && state.equals(details.get("logState"));
+    }
+
+    private static void setSourceLog(ControlPlane control, Map<String, Object> source, boolean enabled) {
+        String path = "/api/sources/" + SOURCE_ID;
+        var current = control.sourceRequest("GET", path, null, null, 200);
+        control.sourceRequest("PUT", path, Map.of(
+                "id", SOURCE_ID, "connector", "postgres", "mode", "cdc", "config", discoveryConfig(source),
+                "tables", List.of(Map.of("type", "literal", "name", ORDERS),
+                        Map.of("type", "literal", "name", CUSTOMERS)),
+                "srs", Map.of("enabled", enabled)), current.headers().firstValue("ETag").orElseThrow(), 200);
     }
 
     private static void awaitState(ControlPlane control, String pipeline, PipelineState state) {
