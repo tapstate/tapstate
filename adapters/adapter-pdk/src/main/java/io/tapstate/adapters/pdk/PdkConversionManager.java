@@ -161,8 +161,11 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             // A codec can reuse its scalar result box, including inside another raw box.
             if (!sourceBox && originals != null && !originals.wasConverted(raw)
                     && (raw.getValue() instanceof Number || raw.getValue() instanceof java.time.temporal.Temporal)
-                    && "TapRawValue".equals(PdkValueConversions.valueKind(raw)))
-                return copyContainer(raw, factory.get(), raw.getValue());
+                    && "TapRawValue".equals(PdkValueConversions.valueKind(raw))) {
+                var copy = copyContainer(raw, factory.get(), raw.getValue());
+                originals.returnedBox(raw, copy);
+                return copy;
+            }
             Object payload = originals == null ? raw.getValue() : originals.revisit(raw.getValue());
             var converted = switch (payload) {
                 case TapValue<?, ?> inner -> sourceBox || hasFallback(inner) ? to(inner, path, true, filter, originals)
@@ -179,7 +182,8 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             // A parent may reuse the converted payload without its PDK wrapper.
             boolean container = converted instanceof Object[] || converted instanceof Map<?, ?>
                     || converted instanceof Collection<?>;
-            if (originals != null && container) originals.container(payload, converted);
+            if (originals != null && container && !(payload instanceof TapValue<?, ?>))
+                originals.container(payload, converted);
             // A codec may repoint its returned box on the next call. Preserve the
             // current payload reference while continuing to track edits within it.
             if (converted == raw.getValue() && (sourceBox || originals == null || originals.wasConverted(raw)
@@ -188,7 +192,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             if (sourceBox && originals != null) originals.rememberPayload(raw);
             var copy = copyContainer(raw, factory.get(), converted);
             if (!sourceBox && originals != null && !originals.wasConverted(raw))
-                originals.returnedContainer(raw, copy);
+                originals.returnedBox(raw, copy);
             if (originals != null && payload instanceof TapValue<?, ?>)
                 originals.rememberReplacedBox(copy, null, payload, converted);
             return copy;

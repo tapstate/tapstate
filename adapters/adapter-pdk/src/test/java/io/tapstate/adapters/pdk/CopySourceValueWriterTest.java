@@ -884,6 +884,90 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"true,true,number", "true,false,number", "false,true,number", "false,false,number",
+            "true,true,clock", "true,false,clock", "false,true,clock", "false,false,clock",
+            "true,true,invalid", "true,false,invalid", "false,true,invalid", "false,false,invalid"})
+    void reusedRawResultKeepsContainerAndScalar(boolean snapshot, boolean reverse, String kind,
+            @TempDir Path directory) throws Exception {
+        var box = new TapRawValue();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverClock.class, (raw, type) -> {
+            box.setValue(((DriverClock) raw).value());
+            return box;
+        });
+        boolean invalid = kind.equals("invalid");
+        var number = invalid ? BigInteger.TEN.pow(34).add(BigInteger.ONE) : BigInteger.TEN.pow(38);
+        var items = List.of(number);
+        Object scalar = kind.equals("clock") ? OffsetTime.parse("07:45:12.123456789+05:45") : 9L;
+        var row = new LinkedHashMap<String, Object>();
+        row.put("items", new DriverClock(items));
+        row.put("scalar", new DriverClock(scalar));
+        var input = order(reverse ? new LinkedHashMap<>(row.reversed()) : row);
+        try (var writer = writer(directory)) {
+            if (invalid) {
+                assertRejectedNumber(number, () -> write(writer, decode(snapshot, input, source)));
+                assertThat(writes).isEmpty();
+            } else {
+                write(writer, decode(snapshot, input, source));
+                assertThat(lastInsert()).containsEntry("items", List.of(new BigDecimal(number)))
+                        .containsEntry("scalar", scalar);
+            }
+            // A rejected member stops conversion before a later field can reuse the box.
+            assertThat(box.getValue()).isSameAs(invalid || reverse ? items : scalar);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void changedNestedOriginIsReadBeforeDelivery(boolean snapshot, boolean exact, @TempDir Path directory)
+            throws Exception {
+        var initial = BigInteger.TEN.pow(38);
+        var next = exact ? BigInteger.TEN.pow(37) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var inner = new TapRawValue();
+        inner.setOriginValue(initial);
+        var outer = new TapRawValue();
+        outer.setOriginValue(inner);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("first", initial);
+        row.put("wrapped", outer);
+        row.put("later", new DriverGroup(1L));
+        row.put("last", initial);
+        var source = new TapCodecsRegistry().registerToTapValue(DriverGroup.class, (raw, type) -> {
+            inner.setOriginValue(next);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            if (exact) {
+                write(writer, decode(snapshot, order(row), source));
+                assertThat(lastInsert()).containsEntry("wrapped", new BigDecimal(next))
+                        .containsEntry("first", new BigDecimal(initial)).containsEntry("last", new BigDecimal(initial));
+            } else {
+                assertRejectedNumber(next, () -> write(writer, decode(snapshot, order(row), source)));
+                assertThat(writes).isEmpty();
+            }
+            assertThat(outer.getOriginValue()).isSameAs(inner);
+            assertThat(inner.getOriginValue()).isSameAs(next);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void preconvertedArrayKeepsNumericOrigin(boolean snapshot, @TempDir Path directory) throws Exception {
+        var value = TapNumberValue.ofNumber(9007199254740993L);
+        value.setOriginType("driver-int64");
+        var array = new TapArrayValue(List.of(value));
+        var origins = new ArrayList<String>();
+        try (var writer = writer(directory, target -> target.registerFromTapValue(TapNumberValue.class, number -> {
+            origins.add(number.getOriginType());
+            return number.numberValue();
+        }))) {
+            write(writer, decode(snapshot, order(Map.of("items", array)), new TapCodecsRegistry()));
+            assertThat(lastInsert()).containsEntry("items", List.of(9007199254740993L));
+            assertThat(origins).containsExactly("driver-int64");
+            assertThat(array.getValue().get(0)).isSameAs(value);
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void sharedDriverListRestoresBothOriginalBoxes(boolean snapshot, boolean reject, @TempDir Path directory)
             throws Exception {
@@ -1456,14 +1540,14 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"decline,true", "decline,false", "unrelated,true", "unrelated,false"})
+    @CsvSource({"decline,true", "decline,false", "unrelated,true", "unrelated,false", "nested,true", "nested,false"})
     void arrayConversionUsesOnlyTheSourceClass(String registration, boolean exact, @TempDir Path directory) throws Exception {
         var calls = new ArrayList<String>();
         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
             calls.add("number");
             return TapNumberValue.ofNumber(((DriverNumber) value).value());
         });
-        boolean decline = registration.equals("decline");
+        boolean decline = !registration.equals("unrelated");
         if (decline) source.registerToTapValue(DriverNumber[].class, (value, type) -> {
             calls.add("array");
             return new TapStringValue(null);
@@ -1477,7 +1561,9 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             for (var snapshot : List.of(true, false)) {
                 calls.clear();
-                var input = order(Map.of("data", original));
+                var inner = new TapRawValue();
+                inner.setOriginValue(original);
+                var input = order(Map.of("data", registration.equals("nested") ? new TapRawValue(inner) : original));
                 Supplier<Envelope> read = () -> decode(snapshot, input, source);
                 if (exact) {
                     write(writer, read.get());

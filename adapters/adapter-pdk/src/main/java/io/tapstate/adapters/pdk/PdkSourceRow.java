@@ -46,7 +46,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     }
 
     // A later edit belongs to the last occurrence of a reused codec box.
-    void returnedContainer(TapValue<?, ?> source, TapValue<?, ?> result) {
+    void returnedBox(TapValue<?, ?> source, TapValue<?, ?> result) {
         if (latestResults == null) {
             latestResults = new IdentityHashMap<>();
             resultSources = new IdentityHashMap<>();
@@ -165,9 +165,11 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     // by the final image, running child conversion only for a changed payload.
     Object current(Object value, Object original, String path) {
         if (refresh == null) return value;
-        if (fallbacks != null && original instanceof TapValue<?, ?> box && fallbacks.containsKey(box)
-                && (box.getValue() != null || fallbacks.get(box) != box.getOriginValue())) {
-            return refreshBox(box, path);
+        // An outer fallback may keep referring to a box whose own origin changed.
+        Object link = original;
+        while (fallbacks != null && link instanceof TapValue<?, ?> box && fallbacks.containsKey(box)) {
+            link = fallbacks.get(box);
+            if (box.getValue() != null || link != box.getOriginValue()) return refreshBox(box, path);
         }
         if (replacedPayload(value)) return refreshBox(value, path);
         if (resultSources != null && replacedPayload(resultSources.get(value)))
