@@ -1,15 +1,32 @@
 package io.tapstate.app;
 
+import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.schema.value.TapNumberValue;
+import io.tapdata.entity.schema.value.TapRawValue;
+import io.tapstate.adapters.pdk.PdkJoinWriter;
+import io.tapstate.adapters.pdk.TapEventCodec;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.RowDelta;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.adapters.mongostore.MongoJoinResultStore;
+import io.tapstate.runtime.engine.join.JoinStateEncoding;
+import io.tapstate.runtime.engine.join.MapJoinStores;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.SrsConsumerRun;
+import io.tapstate.spi.store.SrsLogBatch;
+import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
+import io.tapstate.spi.store.SrsModelStore;
 import io.tapstate.spi.store.SrsStores;
 import static org.mockito.Mockito.*;
+import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.core.sql.SourceColumn;
 import io.tapstate.core.sql.SourceTable;
 import io.tapstate.core.sql.SqlFrontEnd;
@@ -17,8 +34,16 @@ import io.tapstate.runtime.srs.SrsReplicaRows;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.SrsReplicaId;
 import io.tapstate.spi.store.SrsReplicaScan;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.function.Consumer;
 
@@ -33,31 +58,36 @@ class JoinReplicaMatchesTest {
     private static final List<SourceTable> TABLES = List.of(new SourceTable("orders", COLUMNS),
             new SourceTable("customers", COLUMNS), new SourceTable("states", COLUMNS));
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    private static JoinReplicaMatches preparedCustomers(JoinPlan plan) {
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        return matches;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
     void selectedOutputChecksItsInputBeforeProjectionOrRecovery(boolean recovery, boolean nested) {
         var fields = new ArrayList<>(COLUMNS);
         fields.add(new SourceColumn("amount", nested ? TapstateType.JSON : TapstateType.DECIMAL, false));
         var plan = SqlFrontEnd.derive("SELECT o.amount AS projected, o.label FROM orders o JOIN customers c ON o.code=c.code",
                 List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
+        var matches = preparedCustomers(plan);
         var old = new ConvertedValue(9_007_199_254_740_992d, null, "TapNumberValue", null, null);
         var fact = Map.<String, Object>of("id", 41L, "code", "C8", "label", "stable",
                 "amount", nested ? Map.of("qty", List.of(old)) : old);
         var store = mock(MongoJoinResultStore.class);
-        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
-        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        var writer = mock(PdkJoinWriter.class);
+        var state = new MapJoinStores();
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of("projected"), writer, Runnable::run, state);
         when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 1, "41", false));
         when(store.startScan()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 2, null, false));
-        when(store.recoveryInput("41")).thenReturn(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(fact));
-        var failure = org.assertj.core.api.Assertions.catchThrowable(() -> {
+        when(store.recoveryInput("41")).thenReturn(JoinStateEncoding.encodeRow(fact));
+        var failure = Assertions.catchThrowable(() -> {
             if (recovery) load.beginScan(List.of("id"));
             else load.fact("41", fact);
         });
-        assertThat(failure).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error -> {
+        assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
             assertThat(error.code().code()).isEqualTo("TS0480070");
             assertThat(error.args()).containsExactly(Map.entry("pipeline", "shop"));
         });
@@ -76,26 +106,24 @@ class JoinReplicaMatchesTest {
 
     @Test void aDirectIntegerRenameSeparatesDeliveryImagesWithoutChangingSelectedKeys() {
         var plan = SqlFrontEnd.derive("SELECT o.id AS renamed FROM orders o JOIN customers c ON o.code=c.code", TABLES);
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
+        var matches = preparedCustomers(plan);
         for (var keys : List.of(List.<String>of(), List.of("renamed"))) {
             var store = mock(MongoJoinResultStore.class);
             var load = new JoinReplicaFullLoad("shop", matches, store, keys,
-                    mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
-                    new io.tapstate.runtime.engine.join.MapJoinStores());
-            var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
-            var min = java.math.BigInteger.ONE.shiftLeft(63);
-            var max = java.math.BigInteger.ONE.shiftLeft(64).subtract(java.math.BigInteger.ONE);
-            var values = List.of(25L, 25, io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L), min, max,
-                    new java.math.BigDecimal(min), new java.math.BigDecimal(max).setScale(2), Long.MIN_VALUE);
+                    mock(PdkJoinWriter.class), Runnable::run,
+                    new MapJoinStores());
+            var codecs = new TapCodecsRegistry();
+            var min = BigInteger.ONE.shiftLeft(63);
+            var max = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
+            var values = List.of(25L, 25, TapNumberValue.ofNumber(25L), min, max,
+                    new BigDecimal(min), new BigDecimal(max).setScale(2), Long.MIN_VALUE);
             for (Object id : values) {
-                var input = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
+                var input = TapInsertRecordEvent.create().table("orders")
                         .after(Map.of("code", "C8", "id", id));
-                var row = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(input, codecs, Map.of()).after();
+                var row = TapEventCodec.decodeChange(input, codecs, Map.of()).after();
                 assertThat(load.fact("42", row)).isTrue();
             }
-            var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+            var changes = ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
             verify(store, times(values.size())).stage(changes.capture());
             var staged = changes.getAllValues();
             if (keys.isEmpty()) {
@@ -116,79 +144,67 @@ class JoinReplicaMatchesTest {
             }
             assertThat(staged.subList(2, 5)).extracting(MongoJoinResultStore.Change::identity)
                     .doesNotHaveDuplicates();
-            var target = new io.tapdata.entity.codec.TapCodecsRegistry()
-                    .registerFromTapValue(io.tapdata.entity.schema.value.TapNumberValue.class, n -> "exact:" + n.numberValue());
+            var target = new TapCodecsRegistry()
+                    .registerFromTapValue(TapNumberValue.class, n -> "exact:" + n.numberValue());
             assertThat(changes.getAllValues()).extracting(change -> {
-                var projection = io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(change.row());
+                var projection = JoinStateEncoding.decodeRow(change.row());
                 var event = Envelope.insert(1, "wide", projection, null);
-                return ((io.tapdata.entity.event.dml.TapInsertRecordEvent)
-                        io.tapstate.adapters.pdk.TapEventCodec.encode(event, target)).getAfter().get("renamed");
-            }).containsExactly(25L, 25, "exact:25", new java.math.BigDecimal(min), new java.math.BigDecimal(max),
-                    new java.math.BigDecimal(min), new java.math.BigDecimal(max).setScale(2), Long.MIN_VALUE);
+                return ((TapInsertRecordEvent)
+                        TapEventCodec.encode(event, target)).getAfter().get("renamed");
+            }).containsExactly(25L, 25, "exact:25", new BigDecimal(min), new BigDecimal(max),
+                    new BigDecimal(min), new BigDecimal(max).setScale(2), Long.MIN_VALUE);
         }
     }
 
     @Test void numericWrappersProjectTheirLogicalValueAsTextOrDecimal() {
         var plan = SqlFrontEnd.derive("SELECT o.hub, o.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
+        var matches = preparedCustomers(plan);
         for (String kind : List.of("RawNumber", "ExactNumber")) {
             for (var inner : List.of(new ConvertedValue(25L, null, "Int16", null, null),
-                    new ConvertedValue(java.math.BigInteger.ONE.shiftLeft(65), null, "WideInteger", null, null))) {
+                    new ConvertedValue(BigInteger.ONE.shiftLeft(65), null, "WideInteger", null, null))) {
                 var column = new ConvertedValue(inner, null, kind, null, null);
                 var rows = new ArrayList<JoinReplicaMatches.Result>();
                 assertThat(matches.enumerate(Map.of("code", "C8", "hub", column, "label", column), rows::add)).isTrue();
                 var text = inner.value().toString();
                 assertThat(rows).singleElement().satisfies(row -> assertThat(row.projection())
-                        .containsEntry("hub", new java.math.BigDecimal(text)).containsEntry("label", text));
+                        .containsEntry("hub", new BigDecimal(text)).containsEntry("label", text));
             }
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"DELETE,false", "UPDATE,false", "DELETE,true", "UPDATE,true"})
-    void selectedBeforeImageIsCheckedBeforeLiveDispatchAndOnTakeover(io.tapstate.core.event.Op op, boolean replay) {
+    @ParameterizedTest
+    @CsvSource({"DELETE,false", "UPDATE,false", "DELETE,true", "UPDATE,true"})
+    void selectedBeforeImageIsCheckedBeforeLiveDispatchAndOnTakeover(Op op, boolean replay) {
         var plan = SqlFrontEnd.derive("SELECT o.id, o.hub AS projected FROM orders o LEFT JOIN customers c ON o.code=c.code", TABLES);
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
-        var prepared = mock(JoinReplicaPreparation.class);
+        var matches = preparedCustomers(plan);
         var store = mock(MongoJoinResultStore.class);
+        var prepared = shopPreparation(store, matches);
         var event = new MongoJoinResultStore.Event("orders", 2, 0);
-        when(prepared.results()).thenReturn(store);
-        when(prepared.matches()).thenReturn(matches);
-        when(prepared.pipeline()).thenReturn("shop");
         when(store.beginEvent(event, -1)).thenReturn(true);
         when(store.openEvent()).thenReturn(Optional.of(event));
         when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 1, "1", true));
-        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "shop", 1);
-        var run = new io.tapstate.spi.store.SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
+        var run = shopRun();
         var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
         when(prepared.inputs()).thenReturn(Map.of("o", new JoinReplicaPreparation.Input(binding, "src", "", "", "orders", "orders")));
-        var stores = mock(SrsStores.class);
-        var log = mock(SrsLogStore.class);
-        when(prepared.stores()).thenReturn(stores);
-        when(stores.log()).thenReturn(log);
-        when(stores.models()).thenReturn(mock(io.tapstate.spi.store.SrsModelStore.class));
+        var log = replayLog(prepared);
         var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
         var before = Map.<String, Object>of("id", 1L, "code", "C8", "hub", old);
         var clean = Map.<String, Object>of("id", 1L, "code", "C8", "hub", 25L);
-        var change = (op == io.tapstate.core.event.Op.DELETE ? Envelope.delete(9, "orders", before, null)
+        var change = (op == Op.DELETE ? Envelope.delete(9, "orders", before, null)
                 : Envelope.update(9, "orders", before, clean, null)).withOrder(new SourceOrder(2, 0));
         var logged = new SrsLogRecord(null, op, 9, before, change.after(), 1, run.originalClaim(), 2, null);
-        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
-                new io.tapstate.spi.store.SrsLogBounds(0, -1), Map.of(0L, logged)));
-        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(
+                new SrsLogBounds(0, -1), Map.of(0L, logged)));
+        var state = new MapJoinStores();
         matches.persist(state, "1", clean);
-        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var writer = mock(PdkJoinWriter.class);
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of("projected"), writer, Runnable::run, state);
         var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"),
                 row -> row.get("id").toString(), () -> {});
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> {
+        Assertions.assertThatThrownBy(() -> {
             if (replay) changes.interrupted();
             else changes.accept(change);
-        }).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+        }).isInstanceOfSatisfying(TapstateException.class, failure -> {
             assertThat(failure.code().code()).isEqualTo("TS0480070");
             assertThat(failure.args()).containsExactly(Map.entry("pipeline", "shop"));
         });
@@ -213,45 +229,37 @@ class JoinReplicaMatchesTest {
                 .startBuild("writer", 1, anchor).finishScan("writer", anchor).publishReady("writer");
         when(controls.load(id)).thenReturn(Optional.of(ready));
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension), new Pages(), new SrsReplicaScan.Budget(1, 4096));
-        var prepared = mock(JoinReplicaPreparation.class);
         var store = mock(MongoJoinResultStore.class);
-        when(prepared.results()).thenReturn(store);
-        when(prepared.matches()).thenReturn(matches);
-        when(prepared.pipeline()).thenReturn("shop");
+        var prepared = shopPreparation(store, matches);
         when(store.beginEvent(any(), anyLong())).thenReturn(true);
-        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "shop", 1);
-        var run = new io.tapstate.spi.store.SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
+        var run = shopRun();
         var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("customers", -1L));
         when(prepared.inputs()).thenReturn(Map.of("c", new JoinReplicaPreparation.Input(
                 binding, "src", "", "", "customers", "customers")));
         var load = mock(JoinReplicaFullLoad.class);
-        var changes = new JoinReplicaChanges(prepared, load, new io.tapstate.runtime.engine.join.MapJoinStores(),
+        var changes = new JoinReplicaChanges(prepared, load, new MapJoinStores(),
                 "o", List.of("id"), Object::toString, () -> {});
         var clock = new ConvertedValue(java.time.OffsetTime.parse("07:45:12+05:45"), null, "OffsetTime", null, null);
         var event = Envelope.delete(9, "customers", Map.of("id", 1L, "code", List.of(Map.of("t", clock))), null)
                 .withOrder(new SourceOrder(2, 0));
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(event))
-                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+        Assertions.assertThatThrownBy(() -> changes.accept(event))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
                     assertThat(failure.code().code()).isEqualTo("TS0480006");
                     assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-association-key"));
                 });
         var row = Map.<String, Object>of("id", 1L, "code.t", clock);
         var evidence = new RowDelta("id", List.of("code.t"), List.of());
         var sparse = Envelope.update(9, "customers", Map.of(), row, null).withOrder(new SourceOrder(2, 0));
-        var logged = new SrsLogRecord(null, io.tapstate.core.event.Op.UPDATE, 9, Map.of(), row, 1,
+        var logged = new SrsLogRecord(null, Op.UPDATE, 9, Map.of(), row, 1,
                 run.originalClaim(), 2, evidence);
-        var stores = mock(SrsStores.class);
-        var log = mock(SrsLogStore.class);
-        when(prepared.stores()).thenReturn(stores);
-        when(stores.log()).thenReturn(log);
-        when(stores.models()).thenReturn(mock(io.tapstate.spi.store.SrsModelStore.class));
-        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
-                new io.tapstate.spi.store.SrsLogBounds(0, -1), Map.of(0L, logged)));
+        var log = replayLog(prepared);
+        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(
+                new SrsLogBounds(0, -1), Map.of(0L, logged)));
         when(store.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event("customers", 2, 0)));
         for (Runnable attempt : List.<Runnable>of(changes::interrupted, () -> changes.accept(sparse.withRowDelta(evidence)),
                 () -> changes.accept(sparse))) {
-            org.assertj.core.api.Assertions.assertThatThrownBy(attempt::run)
-                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+            Assertions.assertThatThrownBy(attempt::run)
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
                         assertThat(failure.code().code()).isEqualTo("TS0480006");
                         assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-association-key"));
                     });
@@ -266,41 +274,33 @@ class JoinReplicaMatchesTest {
                 + "JOIN customers c2 ON o.hub=c2.hub", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers"), "c2", dimension("customers")),
                 new Pages(), new SrsReplicaScan.Budget(1, 4096));
-        var prepared = mock(JoinReplicaPreparation.class);
         var store = mock(MongoJoinResultStore.class);
-        when(prepared.results()).thenReturn(store);
-        when(prepared.matches()).thenReturn(matches);
-        when(prepared.pipeline()).thenReturn("shop");
-        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "shop", 1);
-        var run = new io.tapstate.spi.store.SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
+        var prepared = shopPreparation(store, matches);
+        var run = shopRun();
         var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L, "customers", -1L));
         var customers = new JoinReplicaPreparation.Input(binding, "src", "", "", "customers", "customers");
         var orders = new JoinReplicaPreparation.Input(binding, "src", "", "", "orders", "orders");
         when(prepared.inputs()).thenReturn(Map.of("o", orders, "c", customers, "c2", customers));
-        var stores = mock(SrsStores.class);
-        var log = mock(SrsLogStore.class);
-        when(prepared.stores()).thenReturn(stores);
-        when(stores.log()).thenReturn(log);
-        when(stores.models()).thenReturn(mock(io.tapstate.spi.store.SrsModelStore.class));
+        var log = replayLog(prepared);
         var load = mock(JoinReplicaFullLoad.class);
-        var changes = new JoinReplicaChanges(prepared, load, new io.tapstate.runtime.engine.join.MapJoinStores(),
+        var changes = new JoinReplicaChanges(prepared, load, new MapJoinStores(),
                 "o", List.of("id"), Object::toString, () -> {});
         var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
         for (String field : List.of("id", "code", "hub", "note")) {
             var stream = field.equals("hub") ? "customers" : "orders";
             when(store.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event(stream, 2, 0)));
             var image = Map.<String, Object>of(field, old);
-            var logged = new SrsLogRecord(null, io.tapstate.core.event.Op.UPDATE, 9,
+            var logged = new SrsLogRecord(null, Op.UPDATE, 9,
                     field.equals("id") ? image : Map.of(), field.equals("id") ? Map.of() : image, 1,
                     run.originalClaim(), 2, null);
-            when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
-                    new io.tapstate.spi.store.SrsLogBounds(0, -1), Map.of(0L, logged)));
+            when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(
+                    new SrsLogBounds(0, -1), Map.of(0L, logged)));
             if (field.equals("note")) {
                 assertThat(changes.interrupted()).isPresent();
             } else {
-                org.assertj.core.api.Assertions.assertThatThrownBy(changes::interrupted)
-                        .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
-                                assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED));
+                Assertions.assertThatThrownBy(changes::interrupted)
+                        .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                assertThat(failure.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED));
             }
         }
         verify(load).requireSelectedFact(Map.of("note", old));
@@ -308,25 +308,47 @@ class JoinReplicaMatchesTest {
         verify(store, never()).finishEvent(any());
     }
 
+    private static JoinReplicaPreparation shopPreparation(MongoJoinResultStore store, JoinReplicaMatches matches) {
+        var prepared = mock(JoinReplicaPreparation.class);
+        when(prepared.results()).thenReturn(store);
+        when(prepared.matches()).thenReturn(matches);
+        when(prepared.pipeline()).thenReturn("shop");
+        return prepared;
+    }
+
+    private static SrsConsumerRun shopRun() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "shop", 1);
+        return new SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
+    }
+
+    private static SrsLogStore replayLog(JoinReplicaPreparation prepared) {
+        var stores = mock(SrsStores.class);
+        var log = mock(SrsLogStore.class);
+        when(prepared.stores()).thenReturn(stores);
+        when(stores.log()).thenReturn(log);
+        when(stores.models()).thenReturn(mock(SrsModelStore.class));
+        return log;
+    }
+
     @Test void ambiguousOpenFactCannotReconcileEvenAnAlreadyPendingEffect() {
         var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
                 new SrsReplicaScan.Budget(1, 4096));
         var store = mock(MongoJoinResultStore.class);
-        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
-        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        var writer = mock(PdkJoinWriter.class);
+        var state = new MapJoinStores();
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of("target_only"), writer, Runnable::run, state);
-        var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("target_only", 41L));
+        var row = JoinStateEncoding.encodeRow(Map.of("target_only", 41L));
         var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
         when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 1, "41", false));
         when(store.pending()).thenReturn(Optional.of(new MongoJoinResultStore.Effect("op", "41", "key", row, 1, true)));
         for (var saved : List.of(Map.<String, Object>of("id", 41L, "code", old),
                 Map.<String, Object>of("id", old, "code", "C8"))) {
-            when(store.recoveryInput("41")).thenReturn(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(saved));
-            var failure = org.assertj.core.api.Assertions.catchThrowable(() -> load.beginScan(List.of("id")));
+            when(store.recoveryInput("41")).thenReturn(JoinStateEncoding.encodeRow(saved));
+            var failure = Assertions.catchThrowable(() -> load.beginScan(List.of("id")));
             verifyNoInteractions(writer);
-            assertThat(failure).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, problem -> {
-                assertThat(problem.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED);
+            assertThat(failure).isInstanceOfSatisfying(TapstateException.class, problem -> {
+                assertThat(problem.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED);
                 assertThat(problem.args()).containsEntry("pipeline", "shop");
             });
         }
@@ -342,15 +364,13 @@ class JoinReplicaMatchesTest {
         var plan = SqlFrontEnd.derive("SELECT c.qty AS units, c.qty+1 AS increased FROM orders o LEFT JOIN customers c "
                 + "ON o.code=c.code OR o.hub=c.hub",
                 List.of(new SourceTable("orders", fields), new SourceTable("customers", fields)));
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
+        var matches = preparedCustomers(plan);
         var rows = new ArrayList<JoinReplicaMatches.Result>();
         assertThat(matches.enumerate(Map.of("code", "C7", "hub", 7), rows::add)).isTrue();
         assertThat(rows).hasSize(3);
         for (var row : rows) {
-            var encoded = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
-                    Envelope.insert(1, "orders", row.projection(), null), new io.tapdata.entity.codec.TapCodecsRegistry());
+            var encoded = (TapInsertRecordEvent) TapEventCodec.encode(
+                    Envelope.insert(1, "orders", row.projection(), null), new TapCodecsRegistry());
             assertThat(encoded.getAfter()).containsEntry("units", 25).containsEntry("increased", 26L);
         }
     }
@@ -392,38 +412,36 @@ class JoinReplicaMatchesTest {
         assertThat(rows).hasSize(2).extracting(r -> r.projection().get("state_name")).containsOnly("both");
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void directJsonRetainsTheOuterRawCodecOnBoxedMapsAndLists(boolean nested) {
         var fields = new ArrayList<>(COLUMNS);
         fields.add(new SourceColumn("payload", TapstateType.JSON, true));
         var plan = SqlFrontEnd.derive("SELECT o.payload FROM orders o JOIN customers c ON o.code=c.code",
                 List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
+        var matches = preparedCustomers(plan);
         for (Object payload : List.of(Map.of("qty", 25), List.of(25))) {
-            var outer = new io.tapdata.entity.schema.value.TapRawValue(
-                    nested ? new io.tapdata.entity.schema.value.TapRawValue(payload) : payload);
+            var outer = new TapRawValue(
+                    nested ? new TapRawValue(payload) : payload);
             var type = new io.tapdata.entity.schema.type.TapRaw();
             type.setCannotWrite(true);
             outer.setTapType(type);
             outer.setOriginType("source");
-            var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
+            var event = TapInsertRecordEvent.create().table("orders")
                     .after(Map.of("code", "C8", "payload", outer));
-            var source = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event,
-                    new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
+            var source = TapEventCodec.decodeChange(event,
+                    new TapCodecsRegistry(), Map.of()).after();
             var rows = new ArrayList<JoinReplicaMatches.Result>();
             assertThat(matches.enumerate(source, rows::add)).isTrue();
             var observed = new ArrayList<Object>();
-            var target = new io.tapdata.entity.codec.TapCodecsRegistry()
-                    .registerFromTapValue(io.tapdata.entity.schema.value.TapRawValue.class, raw -> {
+            var target = new TapCodecsRegistry()
+                    .registerFromTapValue(TapRawValue.class, raw -> {
                         assertThat(raw.getOriginType()).isEqualTo("source");
                         assertThat(raw.getTapType().getCannotWrite()).isTrue();
                         observed.add(raw.getValue());
                         return raw.getValue();
                     });
-            var write = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
+            var write = (TapInsertRecordEvent) TapEventCodec.encode(
                     Envelope.insert(1, "orders", rows.getFirst().projection(), null), target);
             assertThat(write.getAfter()).containsEntry("payload", payload);
             assertThat(observed).containsExactly(payload);
@@ -438,9 +456,7 @@ class JoinReplicaMatchesTest {
         var plan = SqlFrontEnd.derive("SELECT o.payload AS detail, UPPER(o.label) AS display_label "
                 + "FROM orders o JOIN customers c ON o.code=c.code",
                 List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
+        var matches = preparedCustomers(plan);
         var identity = new ConvertedValue("0123456789abcdef01234567", "OBJECT_ID");
         var document = Map.of("nested", List.of(identity, identity.value()));
         var rows = new ArrayList<JoinReplicaMatches.Result>();
@@ -455,16 +471,14 @@ class JoinReplicaMatchesTest {
         fields.add(new SourceColumn("payload", TapstateType.MAP, true));
         var plan = SqlFrontEnd.derive("SELECT o.payload FROM orders o JOIN customers c ON o.code=c.code",
                 List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
+        var matches = preparedCustomers(plan);
         var exact = new ConvertedValue(25L, null, "ExactNumber", null, null);
         var boxed = new ConvertedValue(List.of(exact), null, "TapArrayValue", null, null);
         var narrow = new ConvertedValue(25L, null, "Int32", null, null);
         assertOneCountedGroup(matches, List.of(List.of(25L), boxed, List.of(narrow), List.of(25),
-                List.of(new java.math.BigDecimal("25.00")), List.of(25d),
+                List.of(new BigDecimal("25.00")), List.of(25d),
                 List.of(new ConvertedValue(25L, null, "BigInteger", null, null))));
-        var decimal = assertOneCountedGroup(matches, List.of(List.of(0.1d), List.of(new java.math.BigDecimal("0.10"))));
+        var decimal = assertOneCountedGroup(matches, List.of(List.of(0.1d), List.of(new BigDecimal("0.10"))));
         var carried = new ConvertedValue((double) 0.1f, null, "Float32", null, null);
         var widened = assertOneCountedGroup(matches, List.of(List.of((double) 0.1f), List.of(carried),
                 List.of(new ConvertedValue((double) 0.1f, null, "TapFloatValue", null, null))));
@@ -473,11 +487,11 @@ class JoinReplicaMatchesTest {
         // A selected key must have one owner under exact widening, including nested leaves.
         var store = mock(MongoJoinResultStore.class);
         var keyed = new JoinReplicaFullLoad("shop", matches, store, List.of("payload"),
-                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
-                new io.tapstate.runtime.engine.join.MapJoinStores());
+                mock(PdkJoinWriter.class), Runnable::run,
+                new MapJoinStores());
         for (var number : List.of(carried, 0.1d, (double) 0.1f))
             assertThat(keyed.fact("order", Map.of("code", "C8", "payload", Map.of("qty", List.of(number))))).isTrue();
-        var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        var changes = ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
         verify(store, times(3)).stage(changes.capture());
         var keys = changes.getAllValues().stream().map(MongoJoinResultStore.Change::identity).toList();
         assertThat(keys.getFirst()).isEqualTo(keys.getLast()).isNotEqualTo(keys.get(1));
@@ -494,19 +508,19 @@ class JoinReplicaMatchesTest {
     private static String assertGroupedPayloads(JoinReplicaMatches matches, List<?> values) {
         var store = mock(MongoJoinResultStore.class);
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
-                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
-                new io.tapstate.runtime.engine.join.MapJoinStores());
+                mock(PdkJoinWriter.class), Runnable::run,
+                new MapJoinStores());
         for (int i = 0; i < values.size(); i++) {
             assertThat(load.fact("order" + i, Map.of("code", "C8", "payload", values.get(i)))).isTrue();
         }
-        var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        var changes = ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
         verify(store, times(values.size())).stage(changes.capture());
         var staged = changes.getAllValues();
         assertThat(staged).extracting(change -> change.identity().split(":")[0])
                 .containsOnly(staged.getFirst().identity().split(":")[0]);
         assertThat(staged).extracting(MongoJoinResultStore.Change::identity).doesNotHaveDuplicates();
         for (int i = 0; i < staged.size(); i++) {
-            assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(staged.get(i).row()))
+            assertThat(JoinStateEncoding.decodeRow(staged.get(i).row()))
                     .containsEntry("payload", values.get(i));
         }
         return staged.getFirst().identity().split(":")[0];
@@ -518,18 +532,16 @@ class JoinReplicaMatchesTest {
         fields.add(new SourceColumn("y", TapstateType.JSON, false));
         var plan = SqlFrontEnd.derive("SELECT o.x, o.y FROM orders o JOIN customers c ON o.code=c.code",
                 List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
+        var matches = preparedCustomers(plan);
         var store = mock(MongoJoinResultStore.class);
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of("x", "y"),
-                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
-                new io.tapstate.runtime.engine.join.MapJoinStores());
-        var integer = java.math.BigInteger.ONE.shiftLeft(63);
+                mock(PdkJoinWriter.class), Runnable::run,
+                new MapJoinStores());
+        var integer = BigInteger.ONE.shiftLeft(63);
         var carried = new ConvertedValue(integer, null, "WideInteger", null, null);
-        var decimal = new java.math.BigDecimal(integer);
+        var decimal = new BigDecimal(integer);
         for (var x : List.of(carried, decimal)) {
-            for (var y : List.of(carried, decimal, decimal.add(java.math.BigDecimal.ONE))) {
+            for (var y : List.of(carried, decimal, decimal.add(BigDecimal.ONE))) {
                 var inner = new LinkedHashMap<String, Object>();
                 inner.put("qty", y);
                 inner.put("same", List.of(x, 1L));
@@ -537,14 +549,14 @@ class JoinReplicaMatchesTest {
                 assertThat(load.fact("41", Map.of("code", "C8", "x", x, "y", List.of(ordered)))).isTrue();
             }
         }
-        var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        var changes = ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
         verify(store, times(6)).stage(changes.capture());
         var rows = changes.getAllValues();
         assertThat(rows).extracting(MongoJoinResultStore.Change::identity).containsExactly(
                 rows.getFirst().identity(), rows.getFirst().identity(), rows.getLast().identity(),
                 rows.getFirst().identity(), rows.getFirst().identity(), rows.getLast().identity());
         assertThat(rows.getFirst().identity()).isNotEqualTo(rows.getLast().identity());
-        assertThat(rows).extracting(c -> io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(c.row()))
+        assertThat(rows).extracting(c -> JoinStateEncoding.decodeRow(c.row()))
                 .doesNotHaveDuplicates();
     }
 
@@ -589,23 +601,21 @@ class JoinReplicaMatchesTest {
 
     @Test void keyedDecimalProjectionKeepsScaleOutsideTheLogicalKey() {
         var plan = SqlFrontEnd.derive("SELECT o.hub, o.hub AS amount FROM orders o JOIN customers c ON o.code=c.code", TABLES);
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        assertThat(matches.prepare()).isTrue();
+        var matches = preparedCustomers(plan);
         var store = mock(MongoJoinResultStore.class);
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of("hub"),
-                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
-                new io.tapstate.runtime.engine.join.MapJoinStores());
-        var values = List.of(new java.math.BigDecimal("7.0"), new java.math.BigDecimal("7.00"));
+                mock(PdkJoinWriter.class), Runnable::run,
+                new MapJoinStores());
+        var values = List.of(new BigDecimal("7.0"), new BigDecimal("7.00"));
         for (var value : values) assertThat(load.fact("41", Map.of("hub", value, "code", "C8"))).isTrue();
-        var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        var changes = ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
         verify(store, times(2)).stage(changes.capture());
         assertThat(changes.getAllValues()).extracting(MongoJoinResultStore.Change::identity)
                 .containsOnly(changes.getValue().identity());
         for (int i = 0; i < values.size(); i++) {
-            var projected = io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(changes.getAllValues().get(i).row());
-            var event = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
-                    Envelope.insert(1, "physical", projected, null), new io.tapdata.entity.codec.TapCodecsRegistry());
+            var projected = JoinStateEncoding.decodeRow(changes.getAllValues().get(i).row());
+            var event = (TapInsertRecordEvent) TapEventCodec.encode(
+                    Envelope.insert(1, "physical", projected, null), new TapCodecsRegistry());
             assertThat(event.getAfter()).containsEntry("hub", values.get(i)).containsEntry("amount", values.get(i));
         }
     }
@@ -662,25 +672,25 @@ class JoinReplicaMatchesTest {
         var plan = SqlFrontEnd.derive("SELECT o.id, o.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
                 new SrsReplicaScan.Budget(1, 4096));
-        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var writer = mock(PdkJoinWriter.class);
         var store = mock(MongoJoinResultStore.class);
         var load = new JoinReplicaFullLoad("pipeline", matches, store, List.of("id"), writer, Runnable::run,
-                new io.tapstate.runtime.engine.join.MapJoinStores());
-        var selected = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L));
-        var key = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(selected));
+                new MapJoinStores());
+        var selected = JoinStateEncoding.encodeRow(Map.of("id", 41L));
+        var key = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(selected));
         var before = Map.<String, Object>of("id", 41L, "label", "old");
         var after = Map.<String, Object>of("id", new ConvertedValue(41L, null, "Int32", null, null), "label", "new");
-        var encoded = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(after);
+        var encoded = JoinStateEncoding.encodeRow(after);
         when(store.pending()).thenReturn(Optional.of(new MongoJoinResultStore.Effect("op", "41", key, encoded, 1, true)));
         var nullKey = new LinkedHashMap<>(before);
         nullKey.put("id", null);
         for (var invalid : List.of(selected, new byte[]{-1},
-                io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 42L, "label", "old")),
-                io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(nullKey))) {
+                JoinStateEncoding.encodeRow(Map.of("id", 42L, "label", "old")),
+                JoinStateEncoding.encodeRow(nullKey))) {
             when(store.keyedBeforeImage("op")).thenReturn(Optional.of(new MongoJoinResultStore.KeyedBefore(invalid, false)));
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> load.resume("41", null))
-                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
-                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+            Assertions.assertThatThrownBy(() -> load.resume("41", null))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                         assertThat(failure.args()).containsOnly(Map.entry("id", "pipeline"), Map.entry("field", "join-results"));
                     });
         }
@@ -688,28 +698,28 @@ class JoinReplicaMatchesTest {
         verify(store, never()).committed(any());
         verify(store, never()).settle(any());
         when(store.keyedBeforeImage("op")).thenReturn(Optional.of(new MongoJoinResultStore.KeyedBefore(
-                io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(before), false)));
+                JoinStateEncoding.encodeRow(before), false)));
         assertThat(load.resume("41", null)).isTrue();
         var order = inOrder(writer, store);
         order.verify(writer).requireSameKey(before, after);
         order.verify(writer).reconcile(eq(after), eq(1L), any(), any(),
-                eq(new io.tapstate.adapters.pdk.PdkJoinWriter.Replacement(before, false)));
+                eq(new PdkJoinWriter.Replacement(before, false)));
         order.verify(store).committed("op");
         order.verify(store).settle("op");
     }
 
     @Test void countedReplayKeepsTheSharedFloorAcrossAnUnacknowledgedWithdrawal() throws Exception {
         var store = mock(MongoJoinResultStore.class);
-        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
-        var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L));
-        var digest = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(row));
+        var writer = mock(PdkJoinWriter.class);
+        var row = JoinStateEncoding.encodeRow(Map.of("id", 41L));
+        var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(row));
         var pending = new MongoJoinResultStore.Effect("op", "41", digest + ":" + digest, row, 1, false);
         when(store.pending()).thenReturn(Optional.of(pending));
         when(store.requirePendingAndCheckShared("op")).thenReturn(true);
         when(store.confirmedCount("op")).thenReturn(new MongoJoinResultStore.ConfirmedCount(2, true));
         doAnswer(call -> {
             call.getArgument(3, Runnable.class).run();
-            var owners = call.getArgument(2, io.tapstate.adapters.pdk.PdkJoinWriter.CountedPeers.class);
+            var owners = call.getArgument(2, PdkJoinWriter.CountedPeers.class);
             assertThat(owners.owns(0, ignored -> false)).isFalse();
             verify(store, never()).confirmedCount(any());
             // Two rows precede the commit, one follows it. An interval covering both proves neither.
@@ -733,8 +743,8 @@ class JoinReplicaMatchesTest {
         var store = mock(MongoJoinResultStore.class);
         var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
         var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41));
-        var selected = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L));
-        var key = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(selected));
+        var selected = JoinStateEncoding.encodeRow(Map.of("id", 41L));
+        var key = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(selected));
         var pending = new MongoJoinResultStore.Effect("op", "41", key, row, 1, true);
         when(store.pending()).thenReturn(Optional.of(pending));
         var interrupted = new IllegalStateException("lost commit");
@@ -753,21 +763,21 @@ class JoinReplicaMatchesTest {
 
     @Test void onlyAnUnconfirmedReplayChecksOtherOwnersAcrossPages() throws Exception {
         var store = mock(MongoJoinResultStore.class);
-        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
-        var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L));
-        var key = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(row));
+        var writer = mock(PdkJoinWriter.class);
+        var row = JoinStateEncoding.encodeRow(Map.of("id", 41L));
+        var key = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(row));
         when(store.pending()).thenReturn(Optional.of(new MongoJoinResultStore.Effect("op", "41", key, row, 1, true)));
         when(store.confirmedCount("op")).thenReturn(
                 new MongoJoinResultStore.ConfirmedCount(1, false), new MongoJoinResultStore.ConfirmedCount(0, false));
-        var other = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", "other"));
-        var alias = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", "alias"));
-        var otherKey = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(other));
-        var aliasKey = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(alias));
+        var other = JoinStateEncoding.encodeRow(Map.of("id", "other"));
+        var alias = JoinStateEncoding.encodeRow(Map.of("id", "alias"));
+        var otherKey = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(other));
+        var aliasKey = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(alias));
         when(store.countedImages("op", null)).thenReturn(List.of(new MongoJoinResultStore.Peer(otherKey, other, 1)));
         when(store.countedImages("op", otherKey)).thenReturn(List.of(new MongoJoinResultStore.Peer(aliasKey, alias, 1)));
         var refused = new IllegalStateException("alias");
         doAnswer(call -> {
-            var owners = call.getArgument(2, io.tapstate.adapters.pdk.PdkJoinWriter.CountedPeers.class);
+            var owners = call.getArgument(2, PdkJoinWriter.CountedPeers.class);
             var prior = owners.confirmedCount(1, 1);
             assertThat(prior).hasValue(1);
             if (!owners.owns(1, candidate -> candidate.get("id").equals("alias"))) throw refused;
@@ -778,7 +788,7 @@ class JoinReplicaMatchesTest {
         assertThat(load.resume("41", null)).isTrue();
         verify(store).confirmedCount("op");
         verify(store, never()).countedImages(any(), any());
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> load.resume("41", null)).isSameAs(refused);
+        Assertions.assertThatThrownBy(() -> load.resume("41", null)).isSameAs(refused);
         verify(store, times(2)).confirmedCount("op");
         verify(store).countedImages("op", otherKey);
         verify(store).settle("op");
@@ -1009,8 +1019,8 @@ class JoinReplicaMatchesTest {
                         error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void sparseUpdatesCannotInstallAnAmbiguousNestedKey(boolean interrupted) {
         applyFactUpdate(interrupted, true, false, true);
     }
@@ -1077,11 +1087,11 @@ class JoinReplicaMatchesTest {
         var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"), identity, () -> {});
         if (legacy) {
             var prior = state.fact(one);
-            var failure = org.assertj.core.api.Assertions.catchThrowable(() -> {
+            var failure = Assertions.catchThrowable(() -> {
                 if (interrupted) changes.interrupted();
                 else changes.accept(Envelope.update(9, "orders", Map.of(), row, null).withOrder(new SourceOrder(2, 0)));
             });
-            assertThat(failure).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, problem -> {
+            assertThat(failure).isInstanceOfSatisfying(TapstateException.class, problem -> {
                 assertThat(problem.code().code()).isEqualTo("TS0480070");
                 assertThat(problem.args()).containsExactly(Map.entry("pipeline", "shop"));
             });
@@ -1185,16 +1195,16 @@ class JoinReplicaMatchesTest {
         clearInvocations(load);
         when(prepared.pipeline()).thenReturn("orders-copy");
         var legacy = Map.<String, Object>of("id", 42, "label", new ConvertedValue(25d, null, "TapNumberValue", null, null));
-        var candidate = new SrsLogRecord(null, io.tapstate.core.event.Op.INSERT, 9, null, legacy, 1, run.originalClaim(), 2);
-        doReturn(new io.tapstate.spi.store.SrsLogBatch(bounds, Map.of(1L, candidate)))
+        var candidate = new SrsLogRecord(null, Op.INSERT, 9, null, legacy, 1, run.originalClaim(), 2);
+        doReturn(new SrsLogBatch(bounds, Map.of(1L, candidate)))
                 .when(log).readBatch(anyString(), eq(1L), anyInt());
-        when(log.bounds(anyString())).thenReturn(new io.tapstate.spi.store.SrsLogBounds(1, -1));
+        when(log.bounds(anyString())).thenReturn(new SrsLogBounds(1, -1));
         doAnswer(call -> {
-            io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys("orders-copy", List.of("label"), legacy);
+            JoinStateEncoding.requireCompatibleKeys("orders-copy", List.of("label"), legacy);
             return null;
         }).when(load).requireSelectedFact(legacy);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion))
-                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+        Assertions.assertThatThrownBy(() -> changes.accept(deletion))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
                     assertThat(failure.code().code()).isEqualTo("TS0480070");
                     assertThat(failure.args()).containsOnly(Map.entry("pipeline", "orders-copy"));
                 });
@@ -1204,13 +1214,13 @@ class JoinReplicaMatchesTest {
         assertThat(state.fact("42")).isEqualTo(current);
 
         clearInvocations(load);
-        var incomplete = new SrsLogRecord(null, io.tapstate.core.event.Op.INSERT, 9, null,
+        var incomplete = new SrsLogRecord(null, Op.INSERT, 9, null,
                 null, 1, run.originalClaim(), 2);
-        doReturn(new io.tapstate.spi.store.SrsLogBatch(bounds, Map.of(1L, incomplete)))
+        doReturn(new SrsLogBatch(bounds, Map.of(1L, incomplete)))
                 .when(log).readBatch(anyString(), eq(1L), anyInt());
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion))
-                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+        Assertions.assertThatThrownBy(() -> changes.accept(deletion))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                     assertThat(failure.args()).containsOnly(Map.entry("id", "orders-copy"),
                             Map.entry("field", "join-recovery-input"));
                 });

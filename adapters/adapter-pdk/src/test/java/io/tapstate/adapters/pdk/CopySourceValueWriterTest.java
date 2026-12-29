@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
@@ -15,9 +16,11 @@ import io.tapdata.entity.schema.value.TapArrayValue;
 import io.tapdata.entity.schema.value.TapMapValue;
 import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapRawValue;
+import io.tapdata.entity.schema.value.TapStringValue;
 import io.tapdata.entity.schema.value.TapValue;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.RowValueError;
 import io.tapstate.spi.sink.DdlPolicy;
@@ -29,16 +32,51 @@ import java.time.LocalDateTime;
 import java.time.OffsetTime;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class CopySourceValueWriterTest {
     private final List<TapRecordEvent> writes = new ArrayList<>();
+
+    private static TapCodecsRegistry numberCodecs() {
+        return new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
+                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+    }
+
+    private static TapInsertRecordEvent order(Map<String, Object> fields) {
+        return TapInsertRecordEvent.create().table("orders").after(fields);
+    }
+
+    private static Envelope decode(boolean snapshot, TapEvent event, TapCodecsRegistry source) {
+        return snapshot ? TapEventCodec.decodeSnapshotRow(event, source, Map.of())
+                : TapEventCodec.decodeChange(event, source, Map.of());
+    }
+
+    private static void write(PdkSinkWriter writer, Envelope... events) throws Exception {
+        writer.write(List.of(events)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
+
+    private Map<String, Object> lastInsert() {
+        return ((TapInsertRecordEvent) writes.getLast()).getAfter();
+    }
+
+    private static void assertRejectedNumber(Number number, ThrowingCallable action) {
+        assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(number instanceof BigInteger
+                    ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
+            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
+            assertThat(failure.getMessage()).doesNotContain(number.toString());
+        });
+    }
 
     private PdkSinkWriter writer(Path directory) {
         return writer(directory, codecs -> {});
@@ -66,24 +104,15 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             for (var value : List.of(invalid, List.of(invalid.negate()))) {
                 for (boolean snapshot : List.of(true, false)) {
-                    var input = TapInsertRecordEvent.create().table("orders").after(Map.of("n", value));
-                    assertThatThrownBy(() -> {
-                        var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                                : TapEventCodec.decodeChange(input, source, Map.of());
-                        writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                    }).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                        assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
-                        assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
-                        assertThat(failure.getMessage()).doesNotContain(invalid.toString());
-                    });
+                    var input = order(Map.of("n", value));
+                    assertRejectedNumber(invalid, () -> write(writer, decode(snapshot, input, source)));
                 }
             }
             assertThat(seen).isEmpty();
             assertThat(writes).isEmpty();
             var exact = BigInteger.TEN.pow(19);
-            var input = TapInsertRecordEvent.create().table("orders").after(Map.of("n", exact));
-            writer.write(List.of(TapEventCodec.decodeChange(input, source, Map.of())))
-                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            var input = order(Map.of("n", exact));
+            write(writer, TapEventCodec.decodeChange(input, source, Map.of()));
             assertThat(seen).containsExactly(exact);
             assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter().get("n"))
                     .isInstanceOfSatisfying(BigDecimal.class, value ->
@@ -91,8 +120,8 @@ class CopySourceValueWriterTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void sharedNumericResultRetainsEachSourceOccurrence(boolean reverse, @TempDir Path directory) throws Exception {
         long low = 9007199254740992L;
         var shared = new TapNumberValue((double) low);
@@ -101,7 +130,7 @@ class CopySourceValueWriterTest {
             calls.add(raw);
             return shared;
         });
-        var row = new java.util.LinkedHashMap<String, Object>();
+        var row = new LinkedHashMap<String, Object>();
         long first = reverse ? low + 1 : low;
         long second = reverse ? low : low + 1;
         row.put("first", first);
@@ -110,18 +139,16 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             for (boolean snapshot : List.of(true, false)) {
                 calls.clear();
-                var input = TapInsertRecordEvent.create().table("orders").after(row);
-                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
-                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter()).isEqualTo(row);
+                var input = order(row);
+                write(writer, decode(snapshot, input, source));
+                assertThat(lastInsert()).isEqualTo(row);
                 assertThat(calls).containsExactly(first, second, second, first);
             }
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void traversingABoxedPayloadDoesNotClaimItsArrayCodec(boolean first, @TempDir Path directory) throws Exception {
         var calls = new ArrayList<Object>();
         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber[].class, (raw, field) -> {
@@ -129,18 +156,16 @@ class CopySourceValueWriterTest {
             return TapNumberValue.ofNumber(42L);
         });
         var array = new DriverNumber[0];
-        var values = new java.util.LinkedHashMap<String, Object>();
+        var values = new LinkedHashMap<String, Object>();
         if (first) values.put("boxed", new TapRawValue(array));
         values.put("direct", array);
         if (!first) values.put("boxed", new TapRawValue(array));
         try (var writer = writer(directory)) {
             for (boolean snapshot : List.of(true, false)) {
                 calls.clear();
-                var input = TapInsertRecordEvent.create().table("orders").after(values);
-                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
-                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                var result = ((TapInsertRecordEvent) writes.getLast()).getAfter();
+                var input = order(values);
+                write(writer, decode(snapshot, input, source));
+                var result = lastInsert();
                 assertThat(result).containsEntry("direct", 42L);
                 assertThat((Object[]) result.get("boxed")).isEmpty();
                 assertThat(calls).containsExactly((Object) array);
@@ -148,8 +173,8 @@ class CopySourceValueWriterTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({
+    @ParameterizedTest
+    @CsvSource({
             "true,true,list", "true,false,list", "false,true,list", "false,false,list",
             "true,true,nested", "true,false,nested", "false,true,nested", "false,false,nested",
             "true,true,map", "true,false,map", "false,true,map", "false,false,map",
@@ -162,7 +187,7 @@ class CopySourceValueWriterTest {
                 var number = invalid ? BigInteger.TEN.pow(34).add(BigInteger.ONE) : BigInteger.TEN.pow(38);
                 var list = new ArrayList<Object>();
                 list.add(new DriverNumber(1L));
-                var map = new java.util.LinkedHashMap<String, Object>(Map.of("a", list.getFirst()));
+                var map = new LinkedHashMap<String, Object>(Map.of("a", list.getFirst()));
                 var array = new Object[]{list.getFirst(), null};
                 boolean wrapped = kind.equals("wrapped");
                 var box = new TapRawValue(switch (kind) {
@@ -173,7 +198,7 @@ class CopySourceValueWriterTest {
                 });
                 var parent = new DriverMap();
                 if (wrapped) parent.put("child", box);
-                var values = new java.util.LinkedHashMap<String, Object>();
+                var values = new LinkedHashMap<String, Object>();
                 if (first) values.put("shared", box);
                 values.put("parent", parent);
                 if (!first) values.put("shared", box);
@@ -190,17 +215,12 @@ class CopySourceValueWriterTest {
                     calls.add(n);
                     return TapNumberValue.ofNumber(n);
                 });
-                var input = TapInsertRecordEvent.create().table("orders").after(values);
-                java.util.function.Supplier<Envelope> read = () -> snapshot
-                        ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
+                var input = order(values);
+                Supplier<Envelope> read = () -> decode(snapshot, input, source);
                 if (invalid) {
-                    assertThatThrownBy(read::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                        assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
-                        assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
-                    });
+                    assertRejectedNumber(number, read::get);
                 } else {
-                    writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                    write(writer, read.get());
                     var numbers = List.of(1L, new BigDecimal(number));
                     Object expected = switch (kind) {
                         case "nested" -> List.of(numbers);
@@ -208,7 +228,7 @@ class CopySourceValueWriterTest {
                         case "array" -> List.of((Object) numbers.toArray());
                         default -> numbers;
                     };
-                    var after = ((TapInsertRecordEvent) writes.getLast()).getAfter();
+                    var after = lastInsert();
                     assertThat(after.get("shared")).usingRecursiveComparison().isEqualTo(expected);
                     assertThat(after.get("parent")).usingRecursiveComparison().isEqualTo(wrapped ? Map.of("child", expected) : expected);
                 }
@@ -222,8 +242,8 @@ class CopySourceValueWriterTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"false,plain", "true,plain", "false,nested", "true,nested",
+    @ParameterizedTest
+    @CsvSource({"false,plain", "true,plain", "false,nested", "true,nested",
             "false,converted", "true,converted"})
     void registeredMembersOfAnOriginFallbackAreConvertedOnce(boolean invalid, String wrapper,
             @TempDir Path directory) throws Exception {
@@ -245,18 +265,13 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             for (boolean snapshot : List.of(true, false)) {
                 calls.clear();
-                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", value));
-                java.util.function.Supplier<Envelope> read = () -> snapshot
-                        ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
+                var input = order(Map.of("data", value));
+                Supplier<Envelope> read = () -> decode(snapshot, input, source);
                 if (invalid) {
-                    assertThatThrownBy(read::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                        assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
-                        assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
-                    });
+                    assertRejectedNumber(number, read::get);
                 } else {
-                    writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                    assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                    write(writer, read.get());
+                    assertThat(lastInsert())
                             .containsEntry("data", List.of(new BigDecimal(number)));
                 }
                 assertThat(calls).containsExactly(member);
@@ -266,8 +281,8 @@ class CopySourceValueWriterTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"map,false", "map,true", "list,false", "list,true", "array,false", "array,true",
+    @ParameterizedTest
+    @CsvSource({"map,false", "map,true", "list,false", "list,true", "array,false", "array,true",
             "rename,false", "rename,true"})
     @SuppressWarnings("unchecked")
     void updatesToTheSourceOrItsConvertedPayloadAreDelivered(String kind, boolean editCopy,
@@ -277,7 +292,7 @@ class CopySourceValueWriterTest {
                 var a = new DriverNumber(1L);
                 var b = new DriverNumber(2L);
                 Object payload = switch (kind) {
-                    case "map", "rename" -> new java.util.LinkedHashMap<>(Map.of("a", a));
+                    case "map", "rename" -> new LinkedHashMap<>(Map.of("a", a));
                     case "array" -> new Object[] {a, null};
                     default -> new ArrayList<>(List.of(a));
                 };
@@ -301,11 +316,9 @@ class CopySourceValueWriterTest {
                     calls.add(raw);
                     return TapNumberValue.ofNumber(((DriverNumber) raw).value());
                 });
-                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("v", parent));
-                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
-                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                Object output = ((TapInsertRecordEvent) writes.getLast()).getAfter().get("v");
+                var input = order(Map.of("v", parent));
+                write(writer, decode(snapshot, input, source));
+                Object output = lastInsert().get("v");
                 if (kind.equals("rename")) {
                     assertThat(output).isEqualTo(Map.of("b", 1L));
                     assertThat(calls).containsExactly(a);
@@ -319,8 +332,8 @@ class CopySourceValueWriterTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({
+    @ParameterizedTest
+    @CsvSource({
             "true,true,false", "true,false,false", "false,true,false", "false,false,false",
             "true,true,true", "true,false,true", "false,true,true", "false,false,true"})
     void aCodecCanReturnAMutableOrPreexistingNumericBox(boolean first, boolean mutable, boolean custom,
@@ -337,17 +350,15 @@ class CopySourceValueWriterTest {
         });
         try (var writer = writer(directory)) {
             for (boolean snapshot : List.of(true, false)) {
-                var values = new java.util.LinkedHashMap<String, Object>();
+                var values = new LinkedHashMap<String, Object>();
                 long n = mutable ? 1L : 9007199254740993L;
                 if (first) values.put("n", n);
                 values.put("other", mutable ? 2L : box);
                 if (!first) values.put("n", n);
-                var input = TapInsertRecordEvent.create().table("orders").after(values);
-                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
-                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                var input = order(values);
+                write(writer, decode(snapshot, input, source));
                 Object other = mutable ? (Object) 2L : 9007199254740992d;
-                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                assertThat(lastInsert())
                         .containsOnly(Map.entry("n", n), Map.entry("other", other));
             }
         }
@@ -366,11 +377,9 @@ class CopySourceValueWriterTest {
         var row = Map.<String, Object>of("n", wide, "items", exact, "changed", 3);
         try (var writer = writer(directory)) {
             for (boolean snapshot : List.of(true, false)) {
-                var input = TapInsertRecordEvent.create().table("orders").after(row);
-                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
-                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                var input = order(row);
+                write(writer, decode(snapshot, input, source));
+                assertThat(lastInsert())
                         .containsOnly(Map.entry("n", new BigDecimal(wide)), Map.entry("items", exact),
                                 Map.entry("changed", 6d));
             }
@@ -380,7 +389,7 @@ class CopySourceValueWriterTest {
     @Test
     void reverseArrayCodecStillConvertsTheChildren(@TempDir Path directory) throws Exception {
         var time = java.time.LocalTime.of(1, 2, 3, 123456789);
-        var input = TapInsertRecordEvent.create().table("orders").after(Map.of("times", List.of(time)));
+        var input = order(Map.of("times", List.of(time)));
         var calls = new ArrayList<String>();
         try (var writer = writer(directory, codecs -> {
             codecs.registerFromTapValue(TapArrayValue.class, array -> {
@@ -392,8 +401,7 @@ class CopySourceValueWriterTest {
                 return raw.getValue();
             });
         })) {
-            writer.write(List.of(TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of())))
-                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            write(writer, TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of()));
         }
         var output = ((TapInsertRecordEvent) writes.getFirst()).getAfter();
         assertThat((Object[]) output.get("times")).containsExactly(time);
@@ -410,13 +418,12 @@ class CopySourceValueWriterTest {
         var wide = BigInteger.TEN.pow(38);
         var source = Map.<String, Object>of("values", values, "zone", zone, "nested", Map.of("n", wide));
         var expected = Map.<String, Object>of("values", values, "zone", zone, "nested", Map.of("n", new BigDecimal(wide)));
-        var insert = TapInsertRecordEvent.create().table("orders").after(source);
+        var insert = order(source);
         var update = TapUpdateRecordEvent.create().table("orders").before(source).after(Map.of("qty", (byte) 1));
         var codecs = new TapCodecsRegistry();
         try (var writer = writer(directory)) {
-            writer.write(List.of(TapEventCodec.decodeSnapshotRow(insert, codecs, Map.of()),
-                    TapEventCodec.decodeChange(insert, codecs, Map.of()), TapEventCodec.decodeChange(update, codecs, Map.of())))
-                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            write(writer, TapEventCodec.decodeSnapshotRow(insert, codecs, Map.of()),
+                    TapEventCodec.decodeChange(insert, codecs, Map.of()), TapEventCodec.decodeChange(update, codecs, Map.of()));
         }
         assertThat(writes).hasSize(3);
         assertThat(((TapInsertRecordEvent) writes.get(0)).getAfter()).isEqualTo(expected);
@@ -431,12 +438,11 @@ class CopySourceValueWriterTest {
         var values = List.of((byte) 1, (short) 1, 1, 1L, 1.25f, BigInteger.ONE, zone, zone.toOffsetDateTime(),
                 zone.toLocalDateTime(), zone.toLocalDate(), zone.toLocalTime(), zone.toOffsetDateTime().toOffsetTime());
         var boxed = values.stream().map(TapRawValue::new).toList();
-        var input = TapInsertRecordEvent.create().table("orders").after(Map.of("nested", boxed,
+        var input = order(Map.of("nested", boxed,
                 "wide", new TapRawValue(BigInteger.TEN.pow(38))));
         var codecs = new TapCodecsRegistry();
         try (var writer = writer(directory)) {
-            writer.write(List.of(TapEventCodec.decodeChange(input, codecs, Map.of())))
-                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            write(writer, TapEventCodec.decodeChange(input, codecs, Map.of()));
         }
         assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter())
                 .containsEntry("nested", values).containsEntry("wide", new BigDecimal(BigInteger.TEN.pow(38)));
@@ -468,10 +474,8 @@ class CopySourceValueWriterTest {
             var exact = BigInteger.TEN.pow(38);
             var scalar = new DriverNumber(exact);
             var box = new TapRawValue(scalar);
-            var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", box));
-            var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                    : TapEventCodec.decodeChange(input, source, Map.of());
-            writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            var input = order(Map.of("data", box));
+            write(writer, decode(snapshot, input, source));
             assertThat(writes).hasSize(1);
             assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter()).containsEntry("data", new BigDecimal(exact));
             assertThat(seen).containsExactly(exact);
@@ -483,23 +487,13 @@ class CopySourceValueWriterTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void registeredRawScalarCannotBypassPrecisionChecks(boolean snapshot, @TempDir Path directory) throws Exception {
-        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
-                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+        var source = numberCodecs();
         var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
         try (var writer = writer(directory)) {
             for (Number number : List.of(invalid, new BigDecimal(invalid))) {
-                var input = TapInsertRecordEvent.create().table("orders").after(
+                var input = order(
                         Map.of("data", new TapRawValue(new DriverNumber(number))));
-                assertThatThrownBy(() -> {
-                    var row = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                            : TapEventCodec.decodeChange(input, source, Map.of());
-                    writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                }).isInstanceOfSatisfying(TapstateException.class, error -> {
-                    assertThat(error.code()).isEqualTo(number instanceof BigInteger
-                            ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
-                    assertThat(error.args()).containsExactly(Map.entry("targetType", "Decimal128"));
-                    assertThat(error.getMessage()).doesNotContain(number.toString());
-                });
+                assertRejectedNumber(number, () -> write(writer, decode(snapshot, input, source)));
                 assertThat(writes).isEmpty();
             }
         }
@@ -539,24 +533,15 @@ class CopySourceValueWriterTest {
             for (boolean snapshot : List.of(true, false)) {
                 for (Number number : List.of(wide, invalid, new BigDecimal(invalid))) {
                     calls.clear();
-                    var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", new DriverGroup(number)));
+                    var input = order(Map.of("data", new DriverGroup(number)));
                     var count = writes.size();
                     if (number.equals(wide)) {
-                        var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                                : TapEventCodec.decodeChange(input, source, Map.of());
-                        writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                        write(writer, decode(snapshot, input, source));
                         assertThat(writes).hasSize(count + 1);
-                        assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                        assertThat(lastInsert())
                                 .containsEntry("data", List.of(new BigDecimal(wide)));
                     } else {
-                        assertThatThrownBy(() -> {
-                            if (snapshot) TapEventCodec.decodeSnapshotRow(input, source, Map.of());
-                            else TapEventCodec.decodeChange(input, source, Map.of());
-                        }).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                            assertThat(failure.code()).isEqualTo(number instanceof BigInteger
-                                    ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
-                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
-                        });
+                        assertRejectedNumber(number, () -> decode(snapshot, input, source));
                         assertThat(writes).hasSize(count);
                     }
                     assertThat(calls).containsExactly("group", "number");
@@ -567,16 +552,15 @@ class CopySourceValueWriterTest {
 
     @Test
     void exactPdkNumbersReachTheCallbackFromBothNativeAndRegisteredSources(@TempDir Path directory) throws Exception {
-        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
-                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+        var source = numberCodecs();
         List<Number> values = List.of(9007199254740993L, Long.MAX_VALUE, BigInteger.ONE,
                 BigInteger.ONE.shiftLeft(63), new BigDecimal("12345678901234567890.123400"));
-        var input = TapInsertRecordEvent.create().table("orders").after(Map.of(
+        var input = order(Map.of(
                 "native", values.stream().map(TapNumberValue::ofNumber).toList(),
                 "registered", values.stream().map(DriverNumber::new).toList()));
         var row = TapEventCodec.decodeSnapshotRow(input, source, Map.of());
         try (var writer = writer(directory)) {
-            writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            write(writer, row);
         }
         var expected = List.of(9007199254740993L, Long.MAX_VALUE, BigInteger.ONE,
                 new BigDecimal(BigInteger.ONE.shiftLeft(63)), new BigDecimal("12345678901234567890.123400"));
@@ -589,7 +573,7 @@ class CopySourceValueWriterTest {
         assertThat(custom).containsEntry("native", rendered).containsEntry("registered", rendered);
         var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
         for (Object n : List.of(TapNumberValue.ofNumber(invalid), new DriverNumber(invalid))) {
-            var bad = TapInsertRecordEvent.create().table("orders").after(Map.of("n", n));
+            var bad = order(Map.of("n", n));
             assertThatThrownBy(() -> TapEventCodec.decodeChange(bad, source, Map.of()))
                     .isInstanceOfSatisfying(TapstateException.class,
                             failure -> assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT));
@@ -601,20 +585,20 @@ class CopySourceValueWriterTest {
         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
                 (value, type) -> new TapRawValue(((DriverNumber) value).value()));
         var wide = BigInteger.ONE.shiftLeft(63);
-        var input = TapInsertRecordEvent.create().table("orders").after(Map.of(
+        var input = order(Map.of(
                 "explicit", new TapRawValue((short) 25), "custom", new DriverNumber((short) 25),
                 "nested", List.of(new TapRawValue(1), new DriverNumber(wide))));
         var row = TapEventCodec.decodeChange(input, source, Map.of());
         // An older reader recursively unwraps unknown kinds, but its TapRawValue path
         // would expose a nested carrier as the connector's native value.
-        var explicit = (io.tapstate.core.event.ConvertedValue) row.after().get("explicit");
+        var explicit = (ConvertedValue) row.after().get("explicit");
         assertThat(explicit.valueKind()).isEqualTo("RawNumber");
         var target = new TapCodecsRegistry().registerFromTapValue(TapRawValue.class, raw ->
                 raw.getValue().getClass().getSimpleName() + ":" + raw.getValue());
         assertThat(((TapInsertRecordEvent) TapEventCodec.encode(row, target)).getAfter())
                 .containsEntry("explicit", "Short:25").containsEntry("custom", "Long:25")
                 .containsEntry("nested", List.of("Integer:1", "BigDecimal:" + wide));
-        var invalid = TapInsertRecordEvent.create().table("orders").after(Map.of(
+        var invalid = order(Map.of(
                 "nested", List.of(new DriverNumber(BigInteger.TEN.pow(34).add(BigInteger.ONE)))));
         assertThatThrownBy(() -> TapEventCodec.decodeSnapshotRow(invalid, source, Map.of()))
                 .isInstanceOfSatisfying(TapstateException.class,
@@ -645,27 +629,19 @@ class CopySourceValueWriterTest {
                 fallback.setOriginValue(value);
                 for (Object input : List.of(array, nested, new Object[] { TapNumberValue.ofNumber(value) },
                         new Object[] {new TapRawValue(fallback)})) {
-                    var event = TapInsertRecordEvent.create().table("orders").after(Map.of("a", input));
-                    assertThatThrownBy(() -> {
-                        if (snapshot) TapEventCodec.decodeSnapshotRow(event, source, Map.of());
-                        else TapEventCodec.decodeChange(event, source, Map.of());
-                    }).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                        assertThat(failure.code()).isEqualTo(value instanceof BigInteger
-                                ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
-                        assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
-                        assertThat(failure.getMessage()).doesNotContain(value.toString());
-                    });
+                    var event = order(Map.of("a", input));
+                    assertRejectedNumber(value, () -> decode(snapshot, event, source));
                 }
                 assertThat(calls).isEmpty();
             }
         }
-        TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(
+        TapEventCodec.decodeChange(order(
                 Map.of("a", new BigInteger[] { BigInteger.TEN }, "b", new BigDecimal[] { BigDecimal.ONE })),
                 source, Map.of());
         assertThat(calls).containsExactlyInAnyOrder(BigInteger[].class, BigDecimal[].class);
     }
 
-    private static final class DriverMap extends java.util.LinkedHashMap<String, Object> {}
+    private static final class DriverMap extends LinkedHashMap<String, Object> {}
     private static final class DriverList extends ArrayList<Object> {}
 
     @Test
@@ -688,17 +664,9 @@ class CopySourceValueWriterTest {
                 var list = new DriverList();
                 list.add(box);
                 for (Object container : List.of(map, list)) {
-                    var event = TapInsertRecordEvent.create().table("orders").after(Map.of("v", container));
+                    var event = order(Map.of("v", container));
                     for (boolean snapshot : List.of(true, false)) {
-                        assertThatThrownBy(() -> {
-                            if (snapshot) TapEventCodec.decodeSnapshotRow(event, source, Map.of());
-                            else TapEventCodec.decodeChange(event, source, Map.of());
-                        }).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                            assertThat(failure.code()).isEqualTo(number instanceof BigInteger
-                                    ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
-                            assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
-                            assertThat(failure.getMessage()).doesNotContain(number.toString());
-                        });
+                        assertRejectedNumber(number, () -> decode(snapshot, event, source));
                     }
                 }
             }
@@ -728,12 +696,10 @@ class CopySourceValueWriterTest {
                 list.add(new DriverNumber(2L));
                 var map = new DriverMap();
                 map.put("child", list);
-                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("v", map));
-                var row = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
-                writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                var input = order(Map.of("v", map));
+                write(writer, decode(snapshot, input, source));
                 assertThat(calls).containsExactly(1L, 2L, "list", "parent");
-                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                assertThat(lastInsert())
                         .containsEntry("v", Map.of("child", List.of(2L, 1L)));
                 assertThat(list).containsExactly(new DriverNumber(2L), new DriverNumber(1L));
                 assertThat(map.get("child")).isSameAs(list);
@@ -741,8 +707,8 @@ class CopySourceValueWriterTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void sharedPayloadHasOneConvertedImageAcrossColumns(boolean first, boolean wrapped, @TempDir Path directory) throws Exception {
         var exact = BigInteger.TEN.pow(38);
         try (var writer = writer(directory)) {
@@ -751,7 +717,7 @@ class CopySourceValueWriterTest {
                 var box = new TapRawValue(list);
                 var map = new DriverMap();
                 map.put("child", wrapped ? box : list);
-                var values = new java.util.LinkedHashMap<String, Object>();
+                var values = new LinkedHashMap<String, Object>();
                 if (first) values.put("shared", box);
                 values.put("parent", map);
                 if (!first) values.put("shared", box);
@@ -764,12 +730,10 @@ class CopySourceValueWriterTest {
                     calls.add(((DriverNumber) raw).value());
                     return TapNumberValue.ofNumber(((DriverNumber) raw).value());
                 });
-                var input = TapInsertRecordEvent.create().table("orders").after(values);
-                var row = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
-                writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                var input = order(values);
+                write(writer, decode(snapshot, input, source));
                 var expected = List.of(new BigDecimal(exact));
-                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                assertThat(lastInsert())
                         .containsEntry("shared", expected).containsEntry("parent", Map.of("child", expected));
                 assertThat(calls).containsExactly("parent", exact);
                 assertThat(box.getValue()).isSameAs(list);
@@ -778,8 +742,8 @@ class CopySourceValueWriterTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void parentCodecMayEditAnAlreadyConvertedChild(boolean replace, @TempDir Path directory) throws Exception {
         var bad = BigInteger.TEN.pow(34).add(BigInteger.ONE);
         var exact = BigInteger.TEN.pow(38);
@@ -803,20 +767,14 @@ class CopySourceValueWriterTest {
                     });
                     var map = new DriverMap();
                     map.put("child", new DriverGroup(number));
-                    var input = TapInsertRecordEvent.create().table("orders").after(Map.of("v", map));
-                    java.util.function.Supplier<Envelope> read = () -> snapshot
-                            ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                            : TapEventCodec.decodeChange(input, source, Map.of());
+                    var input = order(Map.of("v", map));
+                    Supplier<Envelope> read = () -> decode(snapshot, input, source);
                     if (number.equals(exact)) {
-                        writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                        assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                        write(writer, read.get());
+                        assertThat(lastInsert())
                                 .containsEntry("v", Map.of("child", replace ? new BigDecimal(exact) : List.of(new BigDecimal(exact))));
                     } else {
-                        assertThatThrownBy(read::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                            assertThat(failure.code()).isEqualTo(number instanceof BigInteger
-                                    ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
-                            assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
-                        });
+                        assertRejectedNumber(number, read::get);
                     }
                     assertThat(calls).containsExactly("group", "parent", number);
                     if (replace) assertThat(children).isEmpty();
@@ -827,8 +785,8 @@ class CopySourceValueWriterTest {
         assertThat(writes).hasSize(2);
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"reuse,true", "reuse,false", "copy,true", "copy,false",
+    @ParameterizedTest
+    @CsvSource({"reuse,true", "reuse,false", "copy,true", "copy,false",
             "decline,true", "decline,false", "null,true", "null,false",
             "existing,true", "existing,false", "childDeclines,true", "childNull,true", "payload,true", "newArray,true"})
     void codecsCanAddAndReplaceNumbersInTheirOwnContainers(String mode, boolean nested, @TempDir Path directory)
@@ -865,8 +823,8 @@ class CopySourceValueWriterTest {
                             items.put("replaced", new DriverNumber(2L));
                             items.put("added", added);
                             if (mode.equals("null")) return null;
-                            if (decline) return new io.tapdata.entity.schema.value.TapStringValue(null);
-                            return new TapMapValue(reuse ? items : new java.util.LinkedHashMap<>(items));
+                            if (decline) return new TapStringValue(null);
+                            return new TapMapValue(reuse ? items : new LinkedHashMap<>(items));
                         }).registerToTapValue(DriverList.class, (raw, field) -> {
                             calls.add("container");
                             var items = (DriverList) raw;
@@ -874,38 +832,32 @@ class CopySourceValueWriterTest {
                             items.set(1, new DriverNumber(2L));
                             items.add(added);
                             if (mode.equals("null")) return null;
-                            if (decline) return new io.tapdata.entity.schema.value.TapStringValue(null);
+                            if (decline) return new TapStringValue(null);
                             return new TapArrayValue(reuse ? items : new ArrayList<>(items));
                         });
                         var items = new DriverMap();
                         if (mode.startsWith("child")) source.registerToTapValue(DriverNumber[].class,
                                 (raw, field) -> {
                                     arrays.incrementAndGet();
-                                    return mode.equals("childNull") ? null : new io.tapdata.entity.schema.value.TapStringValue(null);
+                                    return mode.equals("childNull") ? null : new TapStringValue(null);
                                 });
                         Object first = existing ? new DriverNumber[] {new DriverNumber(1L)} : new DriverNumber(1L);
                         items.put("first", first);
                         items.put("replaced", "previous");
                         var list = new DriverList();
                         list.addAll(items.values());
-                        var event = TapInsertRecordEvent.create().table("orders").after(Map.of("v", map ? items : list));
-                        java.util.function.Supplier<Envelope> read = () -> snapshot
-                                ? TapEventCodec.decodeSnapshotRow(event, source, Map.of())
-                                : TapEventCodec.decodeChange(event, source, Map.of());
+                        var event = order(Map.of("v", map ? items : list));
+                        Supplier<Envelope> read = () -> decode(snapshot, event, source);
                         if (value.equals(exact)) {
-                            writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                            var target = ((TapInsertRecordEvent) writes.getLast()).getAfter();
+                            write(writer, read.get());
+                            var target = lastInsert();
                             Object number = nested ? new Object[] {new BigDecimal(exact)} : new BigDecimal(exact);
                             Object delivered = existing ? new Object[] {1L} : 1L;
                             assertThat(target.get("v")).usingRecursiveComparison().isEqualTo(map
                                     ? Map.of("first", delivered, "replaced", 2L, "added", number)
                                     : List.of(delivered, 2L, number));
                         } else {
-                            assertThatThrownBy(read::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                                assertThat(failure.code()).isEqualTo(value instanceof BigInteger
-                                        ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
-                                assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
-                            });
+                            assertRejectedNumber(value, read::get);
                         }
                         assertThat(calls).containsExactly(1L, "container", 2L, value);
                         assertThat(arrays).hasValue(mode.startsWith("child") ? 2 : mode.equals("newArray") ? 1 : 0);
@@ -937,23 +889,15 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             for (boolean snapshot : List.of(true, false)) {
                 calls.clear();
-                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", original));
-                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
-                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                var output = ((TapInsertRecordEvent) writes.getLast()).getAfter();
+                var input = order(Map.of("data", original));
+                write(writer, decode(snapshot, input, source));
+                var output = lastInsert();
                 assertThat((Object[]) output.get("data")).containsExactly(new BigDecimal(integer));
                 assertThat(calls).containsExactly("array", "number");
                 assertThat(original[0].value()).isSameAs(integer);
                 calls.clear();
-                var bad = TapInsertRecordEvent.create().table("orders").after(Map.of("data", invalid));
-                assertThatThrownBy(() -> {
-                    if (snapshot) TapEventCodec.decodeSnapshotRow(bad, source, Map.of());
-                    else TapEventCodec.decodeChange(bad, source, Map.of());
-                }).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
-                    assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
-                });
+                var bad = order(Map.of("data", invalid));
+                assertRejectedNumber(invalid[0].value(), () -> decode(snapshot, bad, source));
                 assertThat(calls).containsExactly("array", "number");
             }
         }
@@ -961,7 +905,7 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"decline,true", "decline,false", "unrelated,true", "unrelated,false"})
+    @CsvSource({"decline,true", "decline,false", "unrelated,true", "unrelated,false"})
     void arrayConversionUsesOnlyTheSourceClass(String registration, boolean exact, @TempDir Path directory) throws Exception {
         var calls = new ArrayList<String>();
         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
@@ -971,7 +915,7 @@ class CopySourceValueWriterTest {
         boolean decline = registration.equals("decline");
         if (decline) source.registerToTapValue(DriverNumber[].class, (value, type) -> {
             calls.add("array");
-            return new io.tapdata.entity.schema.value.TapStringValue(null);
+            return new TapStringValue(null);
         });
         source.registerToTapValue(Object[].class, (value, type) -> {
             calls.add("unrelated");
@@ -982,19 +926,14 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             for (var snapshot : List.of(true, false)) {
                 calls.clear();
-                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", original));
-                java.util.function.Supplier<Envelope> decode = () -> snapshot
-                        ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                        : TapEventCodec.decodeChange(input, source, Map.of());
+                var input = order(Map.of("data", original));
+                Supplier<Envelope> read = () -> decode(snapshot, input, source);
                 if (exact) {
-                    writer.write(List.of(decode.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                    var output = ((TapInsertRecordEvent) writes.getLast()).getAfter();
+                    write(writer, read.get());
+                    var output = lastInsert();
                     assertThat(output.get("data")).as("calls %s", calls).isEqualTo(new Object[] {new BigDecimal(number)});
                 } else {
-                    assertThatThrownBy(decode::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                        assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
-                        assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
-                    });
+                    assertRejectedNumber(number, read::get);
                 }
                 assertThat(calls).containsExactlyElementsOf(decline ? List.of("array", "number") : List.of("number"));
                 assertThat(original[0].value()).isSameAs(number);
@@ -1005,16 +944,14 @@ class CopySourceValueWriterTest {
 
     @Test
     void registeredNumbersInReferenceArraysFollowTheSourceCodec(@TempDir Path directory) throws Exception {
-        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
-                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+        var source = numberCodecs();
         var integer = BigInteger.TEN.pow(38);
         var original = new DriverNumber[] {new DriverNumber(integer)};
         var values = new Object[] {original, new byte[] {1, 2}};
         try (var writer = writer(directory)) {
             var input = TapInsertRecordEvent.create().table("orders")
                     .after(Map.of("plain", values, "raw", new TapRawValue(values)));
-            writer.write(List.of(TapEventCodec.decodeChange(input, source, Map.of())))
-                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            write(writer, TapEventCodec.decodeChange(input, source, Map.of()));
         }
         var output = ((TapInsertRecordEvent) writes.getFirst()).getAfter();
         for (String key : List.of("plain", "raw")) {
@@ -1027,21 +964,15 @@ class CopySourceValueWriterTest {
 
     @Test
     void registeredNumbersCannotBypassDecimalChecksInsideReferenceArrays() {
-        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
-                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+        var source = numberCodecs();
         var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
         for (Number number : List.of(invalid, new BigDecimal(invalid))) {
-            var expected = number instanceof BigInteger ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT;
             var nested = new Object[] {new DriverNumber[] {new DriverNumber(number)}};
             for (Object value : List.of(nested, new TapRawValue(nested), new TapRawValue(List.of(new DriverNumber(number))),
                     new TapArrayValue(List.of(new DriverNumber(number))), new TapMapValue(Map.of("n", new DriverNumber(number))),
                     new TapRawValue(Map.of("n", new DriverNumber(number))), new TapRawValue(List.of(Map.of("n", nested))))) {
-                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("array", value));
-                assertThatThrownBy(() -> TapEventCodec.decodeChange(input, source, Map.of()))
-                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
-                            assertThat(failure.code()).isEqualTo(expected);
-                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
-                        });
+                var input = order(Map.of("array", value));
+                assertRejectedNumber(number, () -> TapEventCodec.decodeChange(input, source, Map.of()));
             }
         }
     }
@@ -1052,10 +983,9 @@ class CopySourceValueWriterTest {
         var clock = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
         var binary = new byte[] {1, 2};
         var values = new Object[] {new Object[] {wide, clock}, binary};
-        var input = TapInsertRecordEvent.create().table("orders").after(Map.of("array", new TapRawValue(values)));
+        var input = order(Map.of("array", new TapRawValue(values)));
         try (var writer = writer(directory)) {
-            writer.write(List.of(TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of())))
-                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            write(writer, TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of()));
         }
         var array = (Object[]) ((TapInsertRecordEvent) writes.getFirst()).getAfter().get("array");
         assertThat((Object[]) array[0]).containsExactly(new BigDecimal(wide), clock);
@@ -1071,14 +1001,10 @@ class CopySourceValueWriterTest {
             for (Number number : List.of(invalid, new BigDecimal(invalid))) {
                 var code = number instanceof BigInteger ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT;
                 var nested = new Object[] {Map.of("nested", new Number[] {number})};
-                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("array", new TapRawValue(nested)));
-                assertThatThrownBy(() -> TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of()))
-                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
-                            assertThat(failure.code()).isEqualTo(code);
-                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
-                        });
+                var input = order(Map.of("array", new TapRawValue(nested)));
+                assertRejectedNumber(number, () -> TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of()));
                 var last = Envelope.insert(2L, "orders", Map.of("array", nested), null);
-                assertThatThrownBy(() -> writer.write(List.of(ordinary, last)).toCompletableFuture().get(5, TimeUnit.SECONDS))
+                assertThatThrownBy(() -> write(writer, ordinary, last))
                         .cause().isInstanceOfSatisfying(TapstateException.class, failure -> {
                             assertThat(failure.code()).isEqualTo(code);
                             assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
@@ -1096,8 +1022,7 @@ class CopySourceValueWriterTest {
         var input = TapInsertRecordEvent.create().table("orders")
                 .after(Map.of("list", new TapRawValue(list), "map", new TapRawValue(map)));
         try (var writer = writer(directory)) {
-            writer.write(List.of(TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of())))
-                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            write(writer, TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of()));
         }
         assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter()).containsEntry("list", list).containsEntry("map", map);
     }
@@ -1114,8 +1039,8 @@ class CopySourceValueWriterTest {
         @Override public Class<? extends TapType> tapTypeClass() { return type.getClass(); }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"map,true", "array,true", "raw,true", "map,false", "array,false", "raw,false"})
+    @ParameterizedTest
+    @CsvSource({"map,true", "array,true", "raw,true", "map,false", "array,false", "raw,false"})
     void connectorBoxesConvertRegisteredMembersOnce(String kind, boolean exact, @TempDir Path directory) throws Exception {
         var calls = new ArrayList<Number>();
         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) -> {
@@ -1137,28 +1062,21 @@ class CopySourceValueWriterTest {
                     direct.setTapType(direct.createDefaultTapType());
                     var payload = direct.getValue();
                     for (Object value : List.of(new DriverGroup(number), direct)) {
-                        var input = TapInsertRecordEvent.create().table("orders").after(Map.of("v", value));
-                        java.util.function.Supplier<Envelope> decode = () -> snapshot
-                                ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                                : TapEventCodec.decodeChange(input, source, Map.of());
+                        var input = order(Map.of("v", value));
+                        Supplier<Envelope> read = () -> decode(snapshot, input, source);
                         calls.clear();
                         if (!exact) {
-                            assertThatThrownBy(decode::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                                assertThat(failure.code()).isEqualTo(number instanceof BigInteger
-                                        ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
-                                assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
-                                assertThat(failure.getMessage()).doesNotContain(number.toString());
-                            });
+                            assertRejectedNumber(number, read::get);
                         } else {
-                            var event = decode.get();
+                            var event = read.get();
                             if (value == direct) {
-                                var box = (io.tapstate.core.event.ConvertedValue) event.after().get("v");
+                                var box = (ConvertedValue) event.after().get("v");
                                 assertThat(box.originType()).isEqualTo("driver");
                                 assertThat(box.typeDescription()).isNotNull();
                             }
-                            writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                            write(writer, event);
                             var expected = number.equals(wide) ? new BigDecimal(wide) : number;
-                            assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter()).containsOnly(
+                            assertThat(lastInsert()).containsOnly(
                                     Map.entry("v", kind.equals("map") ? Map.of("n", expected) : List.of(expected)));
                         }
                         assertThat(calls).containsExactly(number);
@@ -1187,7 +1105,7 @@ class CopySourceValueWriterTest {
         for (Number number : List.of((short) 25, 25, 25L, new BigDecimal("7.00"), BigInteger.TEN.pow(38))) {
             var row = Map.<String, Object>of("standard", new TapRawValue(number),
                     "direct", new DriverBox(new TapRaw(), number), "registered", new DriverNumber(number));
-            var input = TapInsertRecordEvent.create().table("orders").after(row);
+            var input = order(row);
             var event = TapEventCodec.decodeChange(input, source, Map.of());
             var output = ((TapInsertRecordEvent) TapEventCodec.encode(event, target)).getAfter();
             Object expected = number instanceof BigInteger n ? new BigDecimal(n) : number;
@@ -1198,8 +1116,8 @@ class CopySourceValueWriterTest {
 
     private record DriverClock(Object value) { }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void registeredRawClocksRetainTheirOriginalZoneForTheReverseCodec(boolean custom, @TempDir Path directory)
             throws Exception {
         var first = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
@@ -1210,13 +1128,13 @@ class CopySourceValueWriterTest {
                         : new TapRawValue(((DriverClock) value).value()));
         var registered = values.stream().map(DriverClock::new).toList();
         var direct = values.stream().map(value -> custom ? new DriverBox(new TapRaw(), value) : new TapRawValue(value)).toList();
-        var input = TapInsertRecordEvent.create().table("orders").after(Map.of("values", registered, "direct", direct));
+        var input = order(Map.of("values", registered, "direct", direct));
         var target = new TapCodecsRegistry().registerFromTapValue(TapRawValue.class, raw -> new DriverClock(raw.getValue()));
         try (var writer = writer(directory)) {
             for (var event : List.of(TapEventCodec.decodeSnapshotRow(input, source, Map.of()),
                     TapEventCodec.decodeChange(input, source, Map.of()))) {
-                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                write(writer, event);
+                assertThat(lastInsert())
                         .isEqualTo(Map.of("values", values, "direct", values));
                 assertThat(((TapInsertRecordEvent) TapEventCodec.encode(event, target)).getAfter())
                         .isEqualTo(Map.of("values", registered, "direct", registered));
@@ -1231,14 +1149,14 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             for (var number : List.of(integer, retainedRaw(integer), retainedNumber(integer, "ExactNumber"),
                     retainedNumber(integer, "RawNumber"),
-                    new io.tapstate.core.event.ConvertedValue(integer, "numeric"),
-                    new io.tapstate.core.event.ConvertedValue(List.of(integer), "array"),
-                    new io.tapstate.core.event.ConvertedValue(Map.of("n", integer), "map"),
-                    new io.tapstate.core.event.ConvertedValue(integer, "numeric", "TapNumberValue", null, null),
-                    new io.tapstate.core.event.ConvertedValue(integer, null, "ExactNumber", null, null),
-                    new io.tapstate.core.event.ConvertedValue(integer, null, "RawNumber", null, null))) {
+                    new ConvertedValue(integer, "numeric"),
+                    new ConvertedValue(List.of(integer), "array"),
+                    new ConvertedValue(Map.of("n", integer), "map"),
+                    new ConvertedValue(integer, "numeric", "TapNumberValue", null, null),
+                    new ConvertedValue(integer, null, "ExactNumber", null, null),
+                    new ConvertedValue(integer, null, "RawNumber", null, null))) {
                 var invalid = Envelope.insert(2L, "orders", Map.of("nested", List.of(number)), null);
-                assertThatThrownBy(() -> writer.write(List.of(ordinary, invalid)).toCompletableFuture().get(5, TimeUnit.SECONDS))
+                assertThatThrownBy(() -> write(writer, ordinary, invalid))
                         .cause().isInstanceOfSatisfying(TapstateException.class, failure -> {
                             assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
                             assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
@@ -1255,12 +1173,12 @@ class CopySourceValueWriterTest {
         var invalid = new BigDecimal("12345678901234567890123456789012345.67");
         try (var writer = writer(directory)) {
             for (Object value : List.of(invalid, retainedNumber(invalid, "RawNumber"), retainedNumber(invalid, "ExactNumber"),
-                    new io.tapstate.core.event.ConvertedValue(List.of(invalid), "array"),
-                    new io.tapstate.core.event.ConvertedValue(Map.of("n", invalid), "map"),
-                    new io.tapstate.core.event.ConvertedValue(invalid, null,
+                    new ConvertedValue(List.of(invalid), "array"),
+                    new ConvertedValue(Map.of("n", invalid), "map"),
+                    new ConvertedValue(invalid, null,
                     "ExactNumber", null, null))) {
                 var last = Envelope.insert(2L, "orders", Map.of("nested", List.of(value)), null);
-                assertThatThrownBy(() -> writer.write(List.of(ordinary, last)).toCompletableFuture().get(5, TimeUnit.SECONDS))
+                assertThatThrownBy(() -> write(writer, ordinary, last))
                         .cause().isInstanceOfSatisfying(TapstateException.class, failure -> {
                             assertThat(failure.code()).isEqualTo(RowValueError.DECIMAL_NOT_EXACT);
                             assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
@@ -1272,11 +1190,11 @@ class CopySourceValueWriterTest {
     }
 
     private static Object retainedNumber(Number value, String kind) {
-        return retainedRaw(new io.tapstate.core.event.ConvertedValue(value, null, kind, null, null));
+        return retainedRaw(new ConvertedValue(value, null, kind, null, null));
     }
 
     private static Object retainedRaw(Object value) {
-        return new io.tapstate.core.event.ConvertedValue(value, null, "TapRawValue", null, null);
+        return new ConvertedValue(value, null, "TapRawValue", null, null);
     }
 
     @Test
@@ -1298,13 +1216,13 @@ class CopySourceValueWriterTest {
         }))) {
             for (Object inner : boxes) {
                 var raw = new TapRawValue(inner);
-                var type = new io.tapdata.entity.schema.type.TapRaw();
+                var type = new TapRaw();
                 type.setCannotWrite(true);
                 raw.setTapType(type);
                 raw.setOriginType("outer");
-                var source = TapInsertRecordEvent.create().table("orders").after(Map.of("n", raw));
+                var source = order(Map.of("n", raw));
                 var row = TapEventCodec.decodeChange(source, new TapCodecsRegistry(), Map.of());
-                writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                write(writer, row);
             }
         }
         var expected = List.<Object>of(new BigDecimal(wide), 9007199254740993L, new BigDecimal(wide), (short) 7, zone,
@@ -1321,12 +1239,12 @@ class CopySourceValueWriterTest {
     @Test
     void exactRetainedRawIntegerReachesTheWriterAsDecimal(@TempDir Path directory) throws Exception {
         var wide = BigInteger.TEN.pow(38);
-        var legacy = new io.tapstate.core.event.ConvertedValue(wide, "numeric");
+        var legacy = new ConvertedValue(wide, "numeric");
         var row = Map.<String, Object>of("n", retainedRaw(wide), "legacy", legacy,
-                "array", new io.tapstate.core.event.ConvertedValue(List.of(Map.of("n", wide)), "array"),
+                "array", new ConvertedValue(List.of(Map.of("n", wide)), "array"),
                 "nested", List.of(retainedRaw(wide), legacy));
         try (var writer = writer(directory)) {
-            writer.write(List.of(Envelope.insert(1L, "orders", row, null))).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            write(writer, Envelope.insert(1L, "orders", row, null));
         }
         assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter())
                 .containsEntry("n", new BigDecimal(wide)).containsEntry("legacy", new BigDecimal(wide))
@@ -1351,26 +1269,19 @@ class CopySourceValueWriterTest {
                     inner.setOriginType("inner");
                     var outer = new TapRawValue(inner);
                     outer.setOriginType("outer");
-                    var input = TapInsertRecordEvent.create().table("orders").after(Map.of("n", outer));
-                    java.util.function.Supplier<Envelope> decode = () -> snapshot
-                            ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
-                            : TapEventCodec.decodeChange(input, source, Map.of());
+                    var input = order(Map.of("n", outer));
+                    Supplier<Envelope> read = () -> decode(snapshot, input, source);
                     calls.clear();
                     if (number.equals(wide)) {
-                        var event = decode.get();
-                        var box = (io.tapstate.core.event.ConvertedValue) event.after().get("n");
+                        var event = read.get();
+                        var box = (ConvertedValue) event.after().get("n");
                         assertThat(box.originType()).isEqualTo("outer");
-                        assertThat(((io.tapstate.core.event.ConvertedValue) box.value()).originType()).isEqualTo("inner");
-                        writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
-                        assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                        assertThat(((ConvertedValue) box.value()).originType()).isEqualTo("inner");
+                        write(writer, event);
+                        assertThat(lastInsert())
                                 .containsOnly(Map.entry("n", List.of(new BigDecimal(wide))));
                     } else {
-                        assertThatThrownBy(decode::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                            assertThat(failure.code()).isEqualTo(number instanceof BigInteger
-                                    ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
-                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
-                            assertThat(failure.getMessage()).doesNotContain(number.toString());
-                        });
+                        assertRejectedNumber(number, read::get);
                     }
                     assertThat(calls).containsExactly(number);
                     assertThat(inner.getValue()).isEqualTo(List.of(new DriverNumber(number)));
@@ -1382,8 +1293,7 @@ class CopySourceValueWriterTest {
 
     @Test
     void registeredNumbersInRawContainersReachTheWriter(@TempDir Path directory) throws Exception {
-        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
-                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+        var source = numberCodecs();
         var wide = BigInteger.TEN.pow(38);
         var value = new DriverNumber(wide);
         var map = new TapRawValue(Map.of("n", value));
@@ -1392,23 +1302,23 @@ class CopySourceValueWriterTest {
         typedMap.setOriginType("typed-map");
         var typedList = new TapArrayValue(List.of(value));
         typedList.setOriginType("typed-list");
-        var input = TapInsertRecordEvent.create().table("orders").after(Map.of(
+        var input = order(Map.of(
                 "map", map, "list", new TapRawValue(List.of(value)),
                 "typedMap", typedMap, "typedList", typedList,
                 "mixed", new TapRawValue(List.of(Map.of("array", new DriverNumber[] {value})))));
         var event = TapEventCodec.decodeChange(input, source, Map.of());
         try (var writer = writer(directory)) {
-            writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            write(writer, event);
         }
         var output = ((TapInsertRecordEvent) writes.getFirst()).getAfter();
         assertThat(output).containsEntry("map", Map.of("n", new BigDecimal(wide)))
                 .containsEntry("list", List.of(new BigDecimal(wide)))
                 .containsEntry("typedMap", Map.of("n", new BigDecimal(wide)))
                 .containsEntry("typedList", List.of(new BigDecimal(wide)));
-        assertThat(((io.tapstate.core.event.ConvertedValue) event.after().get("typedMap")).originType()).isEqualTo("typed-map");
-        assertThat(((io.tapstate.core.event.ConvertedValue) event.after().get("typedList")).originType()).isEqualTo("typed-list");
+        assertThat(((ConvertedValue) event.after().get("typedMap")).originType()).isEqualTo("typed-map");
+        assertThat(((ConvertedValue) event.after().get("typedList")).originType()).isEqualTo("typed-list");
         var nested = (Map<?, ?>) ((List<?>) output.get("mixed")).getFirst();
         assertThat((Object[]) nested.get("array")).containsExactly(new BigDecimal(wide));
-        assertThat(((io.tapstate.core.event.ConvertedValue) event.after().get("map")).originType()).isEqualTo("driver");
+        assertThat(((ConvertedValue) event.after().get("map")).originType()).isEqualTo("driver");
     }
 }
