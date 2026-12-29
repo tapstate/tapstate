@@ -1886,7 +1886,7 @@ public final class PipelineDraftCompiler {
             for (String table : active) {
                 if (input != null && !input.selectsTable(table)) continue;
                 if (!discoveredByNode.getOrDefault(node, active).contains(table)) continue;
-                String key = TableRename.mappingKey(table, ref.binding(), rename, active);
+                String key = TableRename.mappingKey(table, ref.binding(), rename);
                 detached.remove(TableRename.apply(key, rename));
             }
         }

@@ -137,6 +137,13 @@ public final class RenameRules {
                 && table.equals(rule.map().get(first)) && table.equals(rule.map().get(next));
     }
 
+    public static boolean renamesTables(SyncElement sync) {
+        var rule = sync.rename();
+        return rule != null && (rule.caseMode() != null || rule.replace() != null || (rule.map() != null && !rule.map().isEmpty())
+                || (rule.prefix() != null && !rule.prefix().isEmpty())
+                || (rule.suffix() != null && !rule.suffix().isEmpty()));
+    }
+
     private static void checkPipeline(PipelineResource pipeline, Map<String, Resource> byId) {
         List<SyncElement> sync = switch (pipeline.serve()) {
             case null -> null;
@@ -161,28 +168,21 @@ public final class RenameRules {
                 && (source.tables() == null || source.tables().isEmpty()
                 || source.tables().stream().anyMatch(TableRef.Regex.class::isInstance)));
         var physical = new LinkedHashSet<String>();
-        // A qualified selector reserves a same-spelled physical sibling during discovery,
-        // but the writer routes only the qualified stream unless both were requested.
-        for (var input : selected) {
-            physical.add(input.table());
-            String qualified = input.source() + "." + input.table();
-            if (from instanceof FromClause.Flow flow && flow.refs().contains(FromRef.literal(qualified))
-                    && declared.contains(new Upstream(input.source(), qualified))) physical.add(qualified);
-        }
+        for (var input : selected) physical.add(input.table());
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
             var first = new LinkedHashMap<String, String>();
             for (var input : selected) {
-                String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
+                String key = TableRename.mappingKey(input.table(), input.source(), element.rename());
                 String target = TableRename.apply(key, element.rename());
                 String previous = first.putIfAbsent(target, key);
                 // Compare against the first physical owner even when a qualified alias came first.
                 if (previous != null && !physical.contains(previous) && physical.contains(key)) first.put(target, key);
                 if (previous != null && ((open || previous.equals(key) || !physical.contains(previous) || !physical.contains(key))
                                 && explicitSharedTable(element, target, previous, key)
-                                || element.rename() == null && previous.equals(key))) continue;
+                                || !renamesTables(element) && previous.equals(key))) continue;
                 claim(target, input.table(), element, i, claimed);
             }
         }

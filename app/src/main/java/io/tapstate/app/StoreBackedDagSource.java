@@ -736,7 +736,7 @@ final class StoreBackedDagSource implements DagSource {
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
         if (pipeline.view() != null || !stepIds(pipeline).isEmpty()) return;
-        if (serve.sync().stream().noneMatch(TargetModelResolver::renamesTables)) return;
+        if (serve.sync().stream().noneMatch(io.tapstate.core.dsl.RenameRules::renamesTables)) return;
         // Even an affix alone can collide when two bindings publish the same physical name.
         var keys = sourceKeyByTable(vertices);
         var sources = sourceKeysById(vertices);
@@ -2435,21 +2435,6 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, String> keys = new LinkedHashMap<>();
         sourceVertices.forEach((key, vertex) -> keys.putIfAbsent(vertex.table(), key));
         Set<String> steps = stepIds(pipeline);
-        if (steps.isEmpty() && pipeline.view() == null && pipeline.serve() instanceof ServeBlock.Inline serve
-                && serve.from() instanceof FromClause.Flow flow && serve.sync() != null
-                && serve.sync().stream().anyMatch(TargetModelResolver::renamesTables)) {
-            // The discovery filter also matches a qualified selector as a literal on other sources.
-            for (var ref : flow.refs()) if (ref instanceof FromRef.Literal literal) {
-                String name = literal.ref();
-                int dot = name.indexOf('.');
-                String owner = byTable.get(name);
-                if (dot <= 0 || owner == null || !sources.containsKey(name.substring(0, dot))
-                        || name.startsWith(owner + ".")) continue;
-                if (flow.refs().stream().noneMatch(r -> r instanceof FromRef.Regex
-                        || r.equals(FromRef.literal(owner)) || r.equals(FromRef.literal(owner + "." + name))))
-                    byTable.remove(name);
-            }
-        }
         for (Step step : pipeline.transforms() == null ? List.<Step>of() : pipeline.transforms()) {
             if (resolvedAssemblies != null && !resolvedAssemblies.contains(step.id())) continue;
             FromRef root = assemblyRoot(step);
@@ -6732,7 +6717,7 @@ final class StoreBackedDagSource implements DagSource {
         Set<String> streams = new LinkedHashSet<>();
         for (FromRef ref : refsOf(serve.from())) partial.collect(ref, streams, new HashSet<>());
         boolean directCopy = pipeline.view() == null && stepIds(pipeline).isEmpty();
-        if (directCopy && serve.sync().stream().anyMatch(TargetModelResolver::renamesTables))
+        if (directCopy && serve.sync().stream().anyMatch(io.tapstate.core.dsl.RenameRules::renamesTables))
             rejectDuplicateStreams(vertices, streams, partial::record);
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);

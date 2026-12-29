@@ -813,7 +813,7 @@ class PipelineOutputNamesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @ValueSource(strings = {"/ord.*/", "src.orders"})
+    @ValueSource(strings = {"/ord.*/", "src.orders", "orders"})
     void targetStaysWiredUntilDiscovery(String selector) {
         var store = mixedSourceStore("['/ord.*/']");
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\n"
@@ -828,6 +828,18 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void aPendingBindingIsNotTheKnownTablesOwner() {
+        var store = sources();
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: ['/ord.*/']"));
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
+                + "serve: {from: [src.orders, other.orders], sync: [{source: target, rename: {prefix: out_}}]}"));
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        assertThat(service.get("p").dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                .satisfies(node -> assertThat(node.tableRefs()).containsExactly("out_orders", "other.orders"));
+    }
+
+    @Test
     void onlyUnresolvedQualifiedReferencesStayOnTheGraph() {
         var store = mixedSourceStore("[orders, '/customer.*/']");
         pipeline(store, "serve: {from: [src.orders, src.customers], sync: [{source: target, rename: {prefix: out_}}]}");
@@ -838,13 +850,14 @@ class PipelineOutputNamesTest {
                     .satisfies(node -> assertThat(node.tableRefs()).containsExactly("out_orders", "src.customers"));
     }
 
-    @Test
-    void otherBindingsUnservedTableCannotStealAnAlias() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"other.clients", "'/^clients$/'"})
+    void otherBindingsUnservedTableCannotStealAnAlias(String clients) {
         var store = sources();
         var parser = new DslParser();
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: [src.orders, clients]"));
         var task = (PipelineResource) parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
-                + "serve: {from: [src.orders, other.clients], sync: [{source: target, rename: {map: {src.orders: archive}}}]}");
+                + "serve: {from: [src.orders, " + clients + "], sync: [{source: target, rename: {map: {src.orders: archive}}}]}");
         Map.of("src", List.of("orders", "customers"), "other", List.of("src.orders", "clients")).forEach((id, tables) ->
                 store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(id, "mongodb", 0L,
                         new io.tapstate.spi.store.SourceModel(tables.stream().map(table -> new io.tapstate.spi.store.SourceTable(
@@ -1481,10 +1494,10 @@ class PipelineOutputNamesTest {
     @Test
     void pendingDottedSiblingCannotDonateItsNameToAnUnqualifiedTable() {
         var store = mixedSourceStore("[orders, '/src[.]orders/']");
-        pipeline(store, "serve: {from: src, sync: [{source: target, rename: {prefix: live_, map: {src.orders: archive}}}]}");
+        pipeline(store, "serve: {from: src, sync: [{source: target, rename: {prefix: live_, literalTables: [src.orders], map: {src.orders: archive}}}]}");
         var result = catalog(store, Clock.fixed(LAG_AT, ZoneOffset.UTC)).catalog();
         assertThat(result.unresolved()).isNotEmpty();
-        assertThat(result.items()).isEmpty();
+        assertThat(result.items()).extracting(row -> row.location().collection()).containsExactly("live_orders");
     }
 
     @Test
@@ -1511,7 +1524,7 @@ class PipelineOutputNamesTest {
         pipeline(store, """
                 serve:
                   from: src
-                  sync: [{id: sink, source: target, rename: {map: {src.orders: special}, prefix: live_}}]
+                  sync: [{id: sink, source: target, rename: {map: {src.orders: special}, literalTables: [src.orders], prefix: live_}}]
                 """);
         lag(store, Map.of("orders", 1L, "src.orders", 900L));
         var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));

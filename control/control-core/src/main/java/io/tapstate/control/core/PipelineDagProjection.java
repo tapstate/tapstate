@@ -86,14 +86,16 @@ final class PipelineDagProjection {
                     var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
-                    if (names.isEmpty() && missing.stream().anyMatch(java.util.Objects::nonNull))
-                        declared.stream().filter(table -> table.startsWith("/") && table.endsWith("/")).forEach(names::add);
                     for (String ref : unavailable) {
+                        String table = ref.substring(ref.indexOf('.') + 1);
+                        boolean unique = !(from instanceof FromClause.Flow flow) || flow.refs().stream()
+                                .filter(r -> tableForTerminal(r).equals(table)).limit(2).count() == 1;
                         if (resolved != null && resolved.outputs().stream().anyMatch(output -> output.element().equals(key)
-                                && (output.identity().equals(key + ":" + ref)
-                                || output.identity().equals(key + ":" + ref.substring(ref.indexOf('.') + 1))))) continue;
+                                && ((key + ":" + ref).equals(output.identity())
+                                || unique && (key + ":" + table).equals(output.identity())))) continue;
                         names.add(ref);
                     }
+                    if (names.isEmpty() && missing.stream().anyMatch(java.util.Objects::nonNull)) names.addAll(declared);
                 }
             }
             destinations.forEach((sink, names) -> {

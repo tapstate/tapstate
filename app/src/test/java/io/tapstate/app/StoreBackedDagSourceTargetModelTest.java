@@ -1892,6 +1892,16 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void existingFilterKeepsItsOriginalLowercaseLanding() {
+        var sink = new SyncElement("a", "orders_dest", null, new RenameSpec(null, RenameCase.LOWER, null, null), null);
+        var store = discoveredCopy(List.of("Orders", "ORDERS"), sink);
+        var filter = Step.inline("filtered", FromClause.list(FromRef.literal("orders_src")), new TransformBody.Filter("true"), null);
+        var task = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src")), List.of(filter), null,
+                new ServeBlock.Inline(null, FromRef.literal("filtered"), List.of(sink), null, null), null, null);
+        assertThat(new StoreBackedDagSource(store).writeTargets(task)).extracting(row -> row.table()).containsOnly("orders");
+    }
+
+    @Test
     void duplicateStreamLabelsNeverHideALiteralWriter() {
         var rule = new RenameSpec(Map.of("orders_src.orders", "archive", "other.orders", "other_orders"),
                 null, "live_", null, null, List.of("orders_src.orders"));
@@ -1914,7 +1924,7 @@ class StoreBackedDagSourceTargetModelTest {
     @Test
     void aLiteralDottedTableDoesNotAlsoRenameItsUnqualifiedSibling() {
         var sink = new SyncElement("warehouse", "orders_dest", null,
-                new RenameSpec(Map.of("orders_src.orders", "special"), null, "live_", null), null);
+                new RenameSpec(Map.of("orders_src.orders", "special"), null, "live_", null, null, List.of("orders_src.orders")), null);
         var bound = new LinkedHashMap<String, TargetTable>();
         var store = discoveredCopy(List.of("orders", "orders_src.orders"), sink);
         var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));

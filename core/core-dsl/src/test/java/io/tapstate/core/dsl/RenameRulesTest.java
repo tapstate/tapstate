@@ -102,9 +102,15 @@ class RenameRulesTest {
         assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
     }
 
-    @Test
-    void identicalExplicitKeysKeepTheirOriginalGrouping() {
-        var sink = new SyncElement("a", "tgt", null, new RenameSpec(Map.of("orders", "combined"), null, null, null), null);
+    static RenameSpec[] compatibleGroups() {
+        return new RenameSpec[] { null, new RenameSpec(null, null, null, null),
+                new RenameSpec(Map.of("orders", "combined"), null, null, null) };
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("compatibleGroups")
+    void identicalExplicitKeysKeepTheirOriginalGrouping(RenameSpec rule) {
+        var sink = new SyncElement("a", "tgt", null, rule, null);
         var resources = batch(List.of("orders"), List.of(sink), List.of("tgt"));
         resources.removeLast();
         resources.add(new SourceResource("other", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
@@ -112,6 +118,9 @@ class RenameRulesTest {
         var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src"), SourceRef.bare("other")), null, null,
                 new ServeBlock.Inline(null, FromClause.list(FromRef.literal("src.orders"), FromRef.literal("other.orders")),
                         List.of(sink), null, null), null, null);
+        resources.add(pipeline);
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        resources.removeLast();
         resources.add(new DslParser().parse(new CanonicalWriter().write(pipeline)));
         assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
     }
@@ -133,16 +142,17 @@ class RenameRulesTest {
     }
 
     @Test
-    void qualifiedMappingOnlyAppliesWhenNoPhysicalSiblingOwnsTheName() {
-        var rule = new RenameSpec(Map.of("src.old_", "archive"), null, null, null, new RenameSpec.Replacement("old_", ""));
-        var sink = new SyncElement("a", "tgt", null, rule, null);
-        for (boolean sibling : List.of(false, true)) {
-            var tables = sibling ? List.of("old_", "src.old_") : List.of("old_");
+    void onlyExplicitLiteralMarkersDisableTheQualifiedFallback() {
+        for (boolean marked : List.of(false, true)) {
+            var rule = new RenameSpec(Map.of("src.old_", "archive"), null, null, null,
+                    new RenameSpec.Replacement("old_", ""), marked ? List.of("src.old_") : null);
+            var sink = new SyncElement("a", "tgt", null, rule, null);
+            var tables = List.of("old_", "src.old_");
             var resources = batch(tables, List.of(sink), List.of("tgt"));
             resources.removeLast();
             resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
                     new ServeBlock.Inline(null, FromRef.literal("src.old_"), List.of(sink), null, null), null, null));
-            if (sibling) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+            if (marked) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
                     error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
             else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
         }

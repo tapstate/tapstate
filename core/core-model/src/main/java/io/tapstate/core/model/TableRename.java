@@ -23,11 +23,10 @@ public final class TableRename {
     }
 
     /** An authored physical name wins over a legacy binding-qualified alias. */
-    public static String mappingKey(String table, String binding, RenameSpec rename,
-            java.util.Set<String> physical) {
+    public static String mappingKey(String table, String binding, RenameSpec rename) {
         if (binding == null || rename == null || rename.map() == null || rename.map().containsKey(table)) return table;
         String qualified = binding + "." + table;
-        if (!rename.map().containsKey(qualified) || physical.contains(qualified)
+        if (!rename.map().containsKey(qualified)
                 || rename.literalTables() != null && rename.literalTables().contains(qualified)) return table;
         return qualified;
     }

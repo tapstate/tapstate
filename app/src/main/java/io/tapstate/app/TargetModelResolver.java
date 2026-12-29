@@ -349,13 +349,6 @@ final class TargetModelResolver {
         return new TargetTable(name, target.fields(), target.indexes(), target.unwindIdentity());
     }
 
-    static boolean renamesTables(SyncElement sync) {
-        var rule = sync.rename();
-        return rule != null && (canCollapseNames(rule) || (rule.map() != null && !rule.map().isEmpty())
-                || (rule.prefix() != null && !rule.prefix().isEmpty())
-                || (rule.suffix() != null && !rule.suffix().isEmpty()));
-    }
-
     /** Unlike affixes, case conversion and replacement can collapse distinct source names. */
     static boolean canCollapseNames(RenameSpec rename) {
         return rename != null && (rename.caseMode() != null || rename.replace() != null);
@@ -381,7 +374,7 @@ final class TargetModelResolver {
         var claimed = new LinkedHashMap<Destination, Claim>();
         for (int index = 0; index < sinks.size(); index++) {
             var sink = sinks.get(index);
-            boolean renames = renamesTables(sink);
+            boolean renames = RenameRules.renamesTables(sink);
             for (String stream : streams) {
                 var model = resolved.apply(sink, stream);
                 if (model == null) continue; // An invalid single name was already diagnosed by the catalog.
@@ -457,7 +450,8 @@ final class TargetModelResolver {
         var resolved = syncTargets(targets, streams, sync, owners);
         if (resolved.size() < 2) return resolved;
         if (!RenameRules.servesUnion(pipeline)) {
-            if (renamesTables(sync)) {
+            if (pipeline.view() == null && (pipeline.transforms() == null || pipeline.transforms().isEmpty())
+                    && RenameRules.renamesTables(sync)) {
                 checkDestinations(pipeline, List.of(sync), resolved.keySet(), targets, owners,
                         (sink, stream) -> resolved.get(stream));
             }
@@ -733,11 +727,8 @@ final class TargetModelResolver {
 
     /** Keep writer selection, collision checks and catalog identity on the same mapping entry. */
     static String mappingKey(String stream, String table, RenameSpec rename, Map<String, String> sourceIdByTable) {
-        if (rename == null || rename.map() == null || rename.map().containsKey(table)) return table;
-        // A literal sibling named binding.table owns that spelling. Qualified stream identities
-        // used to distinguish two sources of the same table still select their own legacy aliases.
         String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(table));
-        return TableRename.mappingKey(table, sourceId, rename, stream.equals(table) ? sourceIdByTable.keySet() : Set.of());
+        return TableRename.mappingKey(table, sourceId, rename);
     }
 
     /** The discovered field a key column names; a key naming no discovered field is a broken source model. */
