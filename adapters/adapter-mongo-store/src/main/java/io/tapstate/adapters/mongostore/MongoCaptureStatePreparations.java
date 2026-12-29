@@ -310,8 +310,9 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (source == null) throw fenced();
             if(!(reference instanceof SourceRef.Spec spec))throw new IllegalStateException("a capture requires a materialized source switch");
             var readMode=pipeline.settings()==null || pipeline.settings().readMode()==null?ReadMode.SNAPSHOT_AND_CDC:pipeline.settings().readMode();
-            var mode=readMode==ReadMode.SNAPSHOT_ONLY && !pipeline.replicaSnapshotOnly(
-                    id -> artifacts.getInTransaction(session, id).orElseThrow(MongoCaptureStatePreparations::fenced))?CapturePreparation.Mode.SNAPSHOT_ONLY:spec.srs()?CapturePreparation.Mode.SHARED_SRS:CapturePreparation.Mode.DIRECT;
+            var mode = readMode == ReadMode.SNAPSHOT_ONLY && !verified.replicaSnapshotOnly()
+                    ? CapturePreparation.Mode.SNAPSHOT_ONLY
+                    : spec.srs() ? CapturePreparation.Mode.SHARED_SRS : CapturePreparation.Mode.DIRECT;
             var settings = PipelineSourceConfig.settings(reference, source);
             var direct = mode == CapturePreparation.Mode.DIRECT ? PipelineSourceConfig.directCoordinate(reference, source) : null;
             String canonical = switch (mode) {
@@ -440,7 +441,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
     private Optional<CapturePreparation> retainedStart(CapturePreparationRequest request, String canonicalChain) {
         if (request.sharedArtifact() != null || MongoValidationClaimObservation.lacksSnapshotRead(client) || request.inputs().sourceHashes().size() > 15)
             return Optional.empty();
-        return readSnapshot(() -> {
+        return MongoCaptureStartupRows.readSnapshot(client, active, session -> {
             var scope = scopeOf(request.pipeline());
             var ids = new LinkedHashSet<String>();
             ids.add(request.pipeline().pipelineId()); ids.addAll(request.inputs().sourceHashes().keySet());
@@ -452,7 +453,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
                     "capture", captureKey, null));
             stages.add(MongoValidationClaimObservation.lookup(SystemCollections.OPERATOR_GENERATIONS,
                     "mapping", request.pipeline().pipelineId(), null));
-            var snapshot = MongoStartConfigRead.snapshot(database, stages);
+            var snapshot = MongoStartConfigRead.snapshot(database, session, stages);
             if (MongoStartConfigRead.binding(snapshot, bindings, scope).isEmpty()) throw fenced();
             var mapping = MongoStartConfigRead.row(snapshot, "mapping", request.pipeline().pipelineId());
             if (mapping.isEmpty()) return Optional.empty();
@@ -470,13 +471,14 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (captured.orElseThrow().get(request.pipeline().pipelineId()) instanceof PipelineResource candidatePipeline
                     && !captured.orElseThrow().keySet().containsAll(candidatePipeline.sourceIds())) return Optional.empty();
             var verified = MongoPipelineStatePreparations.verifiedInputs(request.pipeline(), request.inputs(),
-                    captured.orElseThrow(), captured.orElseThrow()::get, directBindings(mapping.orElseThrow(), request.pipeline()));
+                    captured.orElseThrow(), id -> artifacts.getInTransaction(session, id).orElseThrow(MongoCaptureStatePreparations::fenced),
+                    directBindings(mapping.orElseThrow(), request.pipeline()));
             var pipeline = verified.pipeline();
             var reference = pipeline.sourceReference(request.sourceId());
             var source = verified.sources().get(reference.id());
             if (source == null) throw fenced();
             var mode = pipeline.settings() == null ? null : pipeline.settings().readMode();
-            if (mode == ReadMode.SNAPSHOT_ONLY && !pipeline.replicaSnapshotOnly() || !(reference instanceof SourceRef.Spec spec) || !spec.srs())
+            if (mode == ReadMode.SNAPSHOT_ONLY && !verified.replicaSnapshotOnly() || !(reference instanceof SourceRef.Spec spec) || !spec.srs())
                 return Optional.empty();
             String chain = PipelineSourceConfig.chain(reference, source);
             if (!canonicalChain.equals(chain)) throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());

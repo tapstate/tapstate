@@ -236,7 +236,8 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
         return verifiedInputs(session, scope, requested).inputs();
     }
 
-    record VerifiedInputs(PipelinePreparationInputs inputs, PipelineResource pipeline, Map<String, SourceResource> sources) {}
+    record VerifiedInputs(PipelinePreparationInputs inputs, PipelineResource pipeline, Map<String, SourceResource> sources,
+            boolean replicaSnapshotOnly) {}
 
     VerifiedInputs verifiedInputs(ClientSession session,PipelineIntentScope scope,PipelinePreparationInputs requested) {
         return verifiedInputs(session, scope, requested, Set.of());
@@ -255,20 +256,20 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
 
     static VerifiedInputs verifiedInputs(PipelineIntentScope scope, PipelinePreparationInputs requested,
             Map<String, io.tapstate.core.model.Resource> captured,
-            Function<String, io.tapstate.core.model.Resource> uncapturedSource) {
-        return verifiedInputs(scope, requested, captured, uncapturedSource, Set.of());
+            Function<String, io.tapstate.core.model.Resource> uncaptured) {
+        return verifiedInputs(scope, requested, captured, uncaptured, Set.of());
     }
 
     static VerifiedInputs verifiedInputs(PipelineIntentScope scope, PipelinePreparationInputs requested,
             Map<String, io.tapstate.core.model.Resource> captured,
-            Function<String, io.tapstate.core.model.Resource> uncapturedSource, Set<String> authorizedDirect) {
+            Function<String, io.tapstate.core.model.Resource> uncaptured, Set<String> authorizedDirect) {
         if (!(captured.get(scope.pipelineId()) instanceof PipelineResource pipeline)) throw fenced();
         if (requested != null && !new java.util.HashSet<>(pipeline.sourceBindings()).equals(requested.sourceHashes().keySet()))
             throw fenced();
         var sources = new java.util.HashMap<String,SourceResource>();
         for (var id : new java.util.LinkedHashSet<>(pipeline.sourceIds())) {
             var source = captured.get(id);
-            if (source == null) source = uncapturedSource.apply(id);
+            if (source == null) source = uncaptured.apply(id);
             if (!(source instanceof SourceResource actual)) throw fenced();
             sources.put(id, actual);
         }
@@ -277,7 +278,9 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
                 .filter(node -> pipeline.sourceReference(node) instanceof SourceRef.Spec spec && Boolean.TRUE.equals(spec.srs()))
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
         var effective = PipelinePreparationInputs.withDirectRoutes(pipeline, overrides);
-        requireSharedSources(effective, sources::get);
+        boolean replicaSnapshotOnly = effective.replicaSnapshotOnly(id ->
+                captured.containsKey(id) ? captured.get(id) : uncaptured.apply(id));
+        requireSharedSources(effective, sources::get, Set.of(), replicaSnapshotOnly);
         var selected = new java.util.HashMap<String,java.util.Set<String>>();
         if (requested == null) {
             var settings = pipeline.settings(); ReadMode mode = settings == null || settings.readMode() == null ? ReadMode.SNAPSHOT_AND_CDC : settings.readMode();
@@ -307,15 +310,12 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
         }
         catch (IllegalArgumentException invalid) { throw fenced(); }
         if (requested != null && !actual.equals(requested)) throw fenced();
-        return new VerifiedInputs(actual, effective, sources);
+        return new VerifiedInputs(actual, effective, sources, replicaSnapshotOnly);
     }
 
-    static void requireSharedSources(PipelineResource pipeline, Function<String, SourceResource> sources) {
-        requireSharedSources(pipeline, sources, Set.of());
-    }
-
-    static void requireSharedSources(PipelineResource pipeline, Function<String, SourceResource> sources, Set<String> allowDirect) {
-        if (pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY && !pipeline.replicaSnapshotOnly()) return;
+    static void requireSharedSources(PipelineResource pipeline, Function<String, SourceResource> sources,
+            Set<String> allowDirect, boolean replicaSnapshotOnly) {
+        if (pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY && !replicaSnapshotOnly) return;
         for (var node : pipeline.sources()) {
             if (!(node instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs()) || allowDirect.contains(node.binding())) continue;
             var source = sources.apply(node.id());
