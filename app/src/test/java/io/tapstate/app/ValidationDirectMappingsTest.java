@@ -53,6 +53,13 @@ class ValidationDirectMappingsTest {
     }
 
     @Test
+    void bareValidationUsesTheResolvedAlias() {
+        var task = saved("serve: {from: orders, sync: [{id: out, source: target, rename: {map: {local.orders: archive}}}]}",
+                List.of("orders"), List.of("archive"), false, false, "[{id: input, as: local}]");
+        assertThat(ValidationDirectMappings.declare(task)).hasSize(1);
+    }
+
+    @Test
     void nativeValidationResolvesQualifiedAliasesOfTheSamePhysicalSource() {
         var saved = saved("serve: { from: [root_input.orders, child_input.items], sync: [{ id: out, source: target }] }",
                 List.of("orders", "items"), List.of("orders", "items"), false, false,

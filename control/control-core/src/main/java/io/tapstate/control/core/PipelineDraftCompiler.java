@@ -1783,9 +1783,8 @@ public final class PipelineDraftCompiler {
                 .allMatch(id -> id.equals(target.id()) || graph.bindings().containsKey(id));
         Object retained = direct ? target.metadata().get("retainedTableNames") : null;
         Object literals = target.metadata().get("retainedLiteralTables");
-        Set<String> selectors = direct && (retained instanceof List<?> || literals instanceof List<?>)
-                ? graphOutputTables(target, graph, steps) : Set.of();
-        Set<String> active = selectedOutputs(selectors, tableMappings.keySet(), retained);
+        Set<String> active = direct && (retained instanceof List<?> || literals instanceof List<?>)
+                ? selectedOutputs(graph, target.id(), tableMappings.keySet(), retained) : Set.of();
         // Keep provenance through publication. An absent sibling is not a map entry and can
         // only trigger validation if it is actually selected or discovered.
         List<String> physical = new ArrayList<>();
@@ -1819,7 +1818,7 @@ public final class PipelineDraftCompiler {
         var discoveredByNode = new HashMap<String, Set<String>>();
         boolean dynamic = false;
         for (var node : graph.inputs().getOrDefault(target.id(), List.of())) {
-            var input = graphInputBinding(graph.nodes().get(node));
+            var input = copyInput(graph, node);
             active.addAll(input.literalTables());
             if (input.regexTables().isEmpty()) continue;
             dynamic = true;
@@ -1843,14 +1842,18 @@ public final class PipelineDraftCompiler {
                 candidate.view(), narrowed, candidate.settings(), candidate.experimental());
     }
 
-    /** A retained physical name can still be selected by a pattern after its literal row is removed. */
-    private static Set<String> selectedOutputs(Set<String> selectors, Set<String> mapped, Object retained) {
+    /** The writer checks scoped regular expressions against both the physical and qualified name. */
+    private static InputBinding copyInput(GraphInputs graph, String node) {
+        var input = graphInputBinding(graph.nodes().get(node));
+        if (input.regexTables().isEmpty()) return input;
+        String prefix = Pattern.quote(graph.bindings().get(node).binding()) + "\\.";
+        var patterns = new ArrayList<>(input.regexTables());
+        for (var pattern : input.regexTables()) patterns.add(Pattern.compile(prefix + pattern.pattern()));
+        return new InputBinding(input.source(), input.table(), input.literalTables(), patterns, input.srs());
+    }
+
+    private static Set<String> selectedOutputs(GraphInputs graph, String target, Set<String> mapped, Object retained) {
         Set<String> active = new LinkedHashSet<>();
-        List<Pattern> patterns = new ArrayList<>();
-        for (String selector : selectors) {
-            addTableSelection(selector, isRegexReference(selector), active, patterns);
-        }
-        if (patterns.isEmpty()) return active;
         Set<String> candidates = new LinkedHashSet<>(mapped);
         if (retained instanceof List<?> entries) {
             for (Object entry : entries) {
@@ -1861,8 +1864,10 @@ public final class PipelineDraftCompiler {
                         ? source.substring(owner.length() + 1) : source);
             }
         }
-        for (String table : candidates) {
-            if (patterns.stream().anyMatch(pattern -> pattern.matcher(table).matches())) active.add(table);
+        for (String node : graph.inputs().getOrDefault(target, List.of())) {
+            var input = copyInput(graph, node);
+            active.addAll(input.literalTables());
+            candidates.stream().filter(input::selectsTable).forEach(active::add);
         }
         return active;
     }
@@ -1883,7 +1888,7 @@ public final class PipelineDraftCompiler {
         for (String node : graph.inputs().getOrDefault(target, List.of())) {
             if (detached.isEmpty()) break;
             var ref = graph.bindings().get(node);
-            var input = graph.bindings().size() == 1 ? null : graphInputBinding(graph.nodes().get(node));
+            var input = graph.bindings().size() == 1 ? null : copyInput(graph, node);
             for (String table : active) {
                 if (input != null && !input.selectsTable(table)) continue;
                 if (!discoveredByNode.getOrDefault(node, active).contains(table)) continue;

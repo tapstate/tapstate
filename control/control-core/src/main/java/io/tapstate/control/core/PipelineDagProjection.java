@@ -98,9 +98,12 @@ final class PipelineDagProjection {
                                 || unique && (key + ":" + table).equals(output.identity())))) continue;
                         names.add(ref);
                     }
-                    if (names.isEmpty() && (missing.stream().anyMatch(Objects::nonNull)
-                            || resolved != null && resolved.unresolved().stream().anyMatch(issue -> issue.params().containsKey("regex"))))
-                        names.addAll(declared);
+                    if (resolved != null && from instanceof FromClause.Flow flow) {
+                        for (var ref : flow.refs()) if (ref instanceof FromRef.Regex regex && resolved.unresolved().stream()
+                                .anyMatch(issue -> regex.pattern().equals(issue.params().get("regex"))))
+                            names.add(referenceLabel(ref));
+                    }
+                    if (names.isEmpty()) names.addAll(declared);
                 }
             }
             destinations.forEach((sink, names) -> {

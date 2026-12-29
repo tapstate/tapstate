@@ -1354,6 +1354,22 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void scopedPatternsRetainPhysicalDottedNamesMatchedByTheWriter() {
+        var source = new PipelineDraft.Node("s", "source", "src", "/^orders$/", Map.of(), Map.of());
+        var row = Map.of("sourceTable", "src.orders", "targetTable", "archive");
+        var target = new PipelineDraft.Node("t", "target", "mongo", "orders",
+                Map.of("rename", Map.of(), "tableMappings", List.of(row), "matchFieldsByTable", Map.of("archive", List.of("id"))),
+                Map.of("retainedTableNames", List.of(row), "retainedLiteralTables", List.of("src.orders")));
+        var draft = dagDraft(new PipelineDraft.Graph(List.of(source, target), List.of(new PipelineDraft.Edge("a", "s", "t")),
+                new PipelineDraft.Viewport(0, 0, 1)));
+        var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null,
+                id -> java.util.Optional.of(java.util.Set.of("orders", "src.orders")));
+        var sync = ((ServeBlock.Inline) resolved.serve()).sync().getFirst();
+        assertThat(sync.rename().literalTables()).containsExactly("src.orders");
+        assertThat(sync.matchFieldsByTable()).containsEntry("archive", List.of("id"));
+    }
+
+    @Test
     void aParallelViewRetainsMappingsInEitherNodeOrder() {
         var s = new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of(), Map.of());
         var f = new PipelineDraft.Node("f", "filter", null, null, Map.of("expr", "id > 0"), Map.of());

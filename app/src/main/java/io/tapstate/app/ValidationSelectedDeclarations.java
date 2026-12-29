@@ -81,7 +81,7 @@ final class ValidationSelectedDeclarations {
             boolean view=inspection.output().kind()==ValidationDeclarations.OutputKind.VIEW;
             var target=StoredArtifacts.requireSource(artifacts,view?original.managedSource():inspection.sync().source());
             String destination=view?ViewTargetResolver.resolve(inspection.view(),target.id()).collection()
-                    :syncTable(inspection, choice.sourceId(), choice.table());
+                    :syncTable(pipeline, inspection, choice.sourceId(), choice.table());
             var mapping=new ValidationTaskSpec.Mapping(choice.mappingId(),view?ValidationTaskSpec.OutputKind.VIEW:ValidationTaskSpec.OutputKind.SYNC,
                     choice.outputId(),table(source.id(),source,choice.table()),table(choice.outputId(),target,destination),null);
             if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {
@@ -95,7 +95,7 @@ final class ValidationSelectedDeclarations {
                 operators.add(mapping);
             } else draft.add(mapping);
         }
-        var mappings=ValidationDirectMappings.declare(artifacts,draft,mapping->byMapping.get(mapping.mappingId()));
+        var mappings=ValidationDirectMappings.declare(artifacts,pipeline,draft,mapping->byMapping.get(mapping.mappingId()));
         for (var mapping : mappings) {
             if (!mapping.selectsSourceTable(mapping.mapping().source().table())) {
                 throw invalid("sourceTableScope");
@@ -103,19 +103,20 @@ final class ValidationSelectedDeclarations {
         }
         return new ValidationSelectedDeclarations(original,artifacts,mappings,byMapping,operators);
     }
-    static String syncTable(ValidationDeclarations.Inspection output, String source, String physicalTable) {
+    static String syncTable(PipelineResource pipeline, ValidationDeclarations.Inspection output, String source, String physicalTable) {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
         if (output.steps().isEmpty()) {
             for (var route : output.routes())
                 if (source.equals(route.source()) && (route.table() == null || route.table().equals(physicalTable)))
-                    return directTable(route, physicalTable, output.sync());
+                    return directTable(pipeline, route, physicalTable, output.sync());
         }
         return TableRename.apply(published, output.sync().rename());
     }
 
-    static String directTable(ValidationDeclarations.Route route, String table, SyncElement sync) {
-        String binding = route.source();
+    static String directTable(PipelineResource pipeline, ValidationDeclarations.Route route, String table, SyncElement sync) {
+        String binding = pipeline.sources().stream().filter(ref -> ref.id().equals(route.source()))
+                .map(SourceRef::binding).findFirst().orElse(route.source());
         if (route.selector() instanceof FromRef.Literal literal) {
             String ref = literal.ref();
             if (route.table() == null) binding = ref;
