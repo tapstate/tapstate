@@ -85,8 +85,14 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             // provenance per occurrence without changing the connector's shared box.
             if ("TapNumberValue".equals(PdkValueConversions.valueKind(tap))
                     && PdkValueConversions.payloadValue(tap) instanceof Number number) {
-                var occurrence = new TapNumberValue();
-                occurrence.setNumberValue(number);
+                TapValue<?, TapNumber> occurrence;
+                if (tap.getClass() == TapNumberValue.class) {
+                    var standard = new TapNumberValue();
+                    standard.setNumberValue(number);
+                    occurrence = standard;
+                } else {
+                    occurrence = new NumericOccurrence(number);
+                }
                 occurrence.setOriginType(tap.getOriginType());
                 occurrence.setTapType((TapNumber) tap.getTapType());
                 occurrence.setOriginValue(tap.getOriginValue());
@@ -96,6 +102,13 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             originals.converted(tap, value);
         }
         return converted == null ? traversed : converted;
+    }
+
+    // Connector number boxes can carry narrow types that TapNumberValue cannot represent.
+    private static final class NumericOccurrence extends TapValue<Number, TapNumber> {
+        NumericOccurrence(Number number) { value = number; }
+        @Override public TapType createDefaultTapType() { return new TapNumber(); }
+        @Override public Class<? extends TapType> tapTypeClass() { return TapNumber.class; }
     }
 
     private static boolean hasFallback(TapValue<?, ?> box) {
