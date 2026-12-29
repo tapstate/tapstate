@@ -14,6 +14,7 @@ import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.spi.store.*;
 import java.util.*;
 import java.util.function.BiFunction;
@@ -87,6 +88,7 @@ final class PipelineRecoveryInspector {
         var artifacts=new TreeMap<String,String>();var modelHashes=new TreeMap<String,String>();
         var originalContexts=new LinkedHashMap<String,SourceResource>();
         var nodeConfigs=new LinkedHashMap<String,Map<String,Object>>();
+        var destinations = new HashMap<String, String>();
         var predecessor = configuration.intents().connectorBindings().previousForRecovery(scope).orElse(null);
         var resolver=new TargetModelResolver(store,snapshot,models::model);
         for(var ref:pipeline.sources()) {
@@ -146,10 +148,14 @@ final class PipelineRecoveryInspector {
                     compatible &= ConnectorNoteOrigin.sourcePreImageMatches(proof, connector, effective, ref.nodeConfig());
                 }
                 if (attached) connectors.resolveRetained(notes, bound.notes(), prior);
-                if (!compatible) {
-                    String chain = PipelineSourceConfig.chain(SourceRef.bare(source.id()), source);
+                // A first reservation may still be absent for every input during this read-only inspection.
+                String destination = PipelineSourceConfig.chain(ref, source);
+                String identity = SourceCaptureIdentity.physical(source.connector(), effective);
+                String reserved = destinations.putIfAbsent(destination, identity);
+                if (!compatible || reserved != null && !reserved.equals(identity)) {
+                    String chain = compatible ? destination : PipelineSourceConfig.chain(SourceRef.bare(source.id()), source);
                     throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
-                            "capture", io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain),
+                            "capture", SourceCaptureIdentity.sharedCapture(chain),
                             "pipelines", id), null);
                 }
             }

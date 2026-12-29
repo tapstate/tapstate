@@ -152,6 +152,44 @@ class PipelineRecoveryInspectorTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void oneFullRecoveryCannotReserveTheSameNewCaptureForDifferentDatabases(boolean same) {
+        var key = new Srs("one", null, null, null, true);
+        var first = new SourceResource("src", null, "mysql", Map.of("host", "source.invalid", "preImage", true),
+                SourceMode.CDC, List.of(TableRef.literal("orders")), key, null);
+        var second = new SourceResource("other", null, "mysql", same ? first.config()
+                : Map.of("host", "other.invalid", "preImage", true), SourceMode.CDC, List.of(TableRef.literal("items")), key, null);
+        var options = Map.<String,Object>of("preImage", true);
+        var reader = new PipelineResource("flow", null, List.of(new SourceRef.Spec("src", true, options),
+                new SourceRef.Spec("other", true, options)), null, null,
+                new ServeBlock.Inline("serve", FromRef.regex("orders|items"),
+                        List.of(new SyncElement("sync", "target", null, null, null, OnFullLoad.CLEAR)), null, null), null, null);
+        store.artifacts().saveAll(List.of(first, second, reader));
+        store.schemas().save(new DiscoveredSourceModel("other", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("items", List.of(new SourceField("id","BIGINT",TapstateType.INT64)), List.of("id"), List.of())))));
+        stopped();
+        String destination = PipelineSourceConfig.chain(reader, first);
+        assertThat(PipelineSourceConfig.chain(reader, second)).isEqualTo(destination);
+        if (same) {
+            var plan = inspector.inspect(AUTH, SELECT);
+            assertThat(plan.inputs().selectedTables()).containsEntry("src", Set.of("orders")).containsEntry("other", Set.of("items"));
+            assertThat(inspector.inspectCurrent(AUTH, SELECT).manifest()).isEqualTo(plan.manifest());
+        } else {
+            for (var check : List.<org.assertj.core.api.ThrowableAssert.ThrowingCallable>of(
+                    () -> inspector.inspect(AUTH, SELECT), () -> inspector.inspectCurrent(AUTH, SELECT),
+                    () -> inspector.inspectContinuation(AUTH, SELECT))) {
+                assertThatThrownBy(check).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                    assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(Map.of("source", "other", "pipelines", "flow",
+                            "capture", io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(destination)));
+                });
+            }
+        }
+        verify(configuration.capturePreparations(), never()).issueFirstCreate(any());
+        verifyNoInteractionsExceptReads();
+    }
+
     @Test void anUnusedSharedSourceDoesNotRequestASecondLogDuringRecovery() {
         var unused = new SourceResource("unused", null, "mysql", Map.of("host", "unused.invalid"), SourceMode.CDC,
                 List.of(TableRef.literal("items")), null, null);
