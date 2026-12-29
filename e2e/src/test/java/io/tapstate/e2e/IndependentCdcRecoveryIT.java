@@ -3,11 +3,17 @@ package io.tapstate.e2e;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandStartedEvent;
+import io.tapstate.adapters.mongostore.MongoSrsConsumerStore;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.spi.store.SrsConsumerContext;
+import io.tapstate.spi.store.SrsConsumerKey;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -28,6 +34,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import org.bson.Document;
+import org.bson.json.JsonMode;
+import org.bson.json.JsonWriterSettings;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -85,6 +93,62 @@ class IndependentCdcRecoveryIT {
             assertThat(checkpointFreeEpochs).hasSize(1).containsValue(0L);
             CdcRecoveryFixture.change(fixture.source(), 1, ROOT, "2", "", "after-retry");
             awaitPriority(control, fixture, fixture.mailTarget(), ROOT, "2", "after-retry");
+        }
+    }
+
+    @Test
+    void retainedSingleTableProgressReadsThePinnedModelOnce(@TempDir Path temporary) throws Exception {
+        try (var fixture = fixture(temporary, "retained_single_table");
+                var server = launch(fixture, List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"))) {
+            var control = loggedIn(server, fixture);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, fixture.connector());
+            control.apply(Map.of(
+                    ROOT_SOURCE + ".tap.yml", source(ROOT_SOURCE, fixture.source(), List.of(ROOT)),
+                    "support_target.tap.yml", target("support_target", fixture.rootTarget(), null),
+                    ROOT_PIPELINE + ".tap.yml", pipeline(ROOT_PIPELINE, ROOT_SOURCE, "support_target", ROOT, "snapshot_and_cdc", true)));
+            discoverSharedSource(control, fixture);
+            control.lifecycle(ROOT_PIPELINE, LifecycleVerb.START);
+            awaitPriority(control, fixture, fixture.rootTarget(), ROOT, "1", "Low");
+            CdcRecoveryFixture.change(fixture.source(), 1, ROOT, "2", "", "retained");
+            awaitPriority(control, fixture, fixture.rootTarget(), ROOT, "2", "retained");
+            verifyRetainedModelRead(fixture);
+        }
+    }
+
+    private static void verifyRetainedModelRead(Fixture fixture) {
+        var member = fixture.srs().pipelineMembership(ROOT_PIPELINE, ROOT_SOURCE);
+        var id = member.get("_id", Document.class);
+        var chain = id.getString("chain");
+        var cursor = fixture.srs().consumerOffset(chain, id.getString("consumer"));
+        var pin = cursor.get("snapshot", Document.class);
+        var model = pin.getList("models", Document.class).getFirst().get("model", Document.class);
+        var checkpoint = Await.answered("the shared source to checkpoint the delivered change", TIMEOUT,
+                () -> java.util.Optional.ofNullable(fixture.srs().chain(chain).get("checkpoint", Document.class))
+                        .filter(saved -> sourceSequence(saved) == 1L));
+        assertThat(checkpoint.getList("tables", Document.class)).singleElement().satisfies(table ->
+                assertThat(table).containsEntry("table", ROOT).containsEntry("model", model));
+
+        // An independent client sees only this recovery read, excluding the running capture and writer.
+        var bson = JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build();
+        var pointReads = new java.util.ArrayList<String>();
+        var listener = new CommandListener() {
+            @Override public void commandStarted(CommandStartedEvent event) {
+                if (!"find".equals(event.getCommandName()) || !fixture.storage().cacheDatabase().equals(event.getDatabaseName())
+                        || !SystemCollections.SRS_MODELS.collectionName().equals(event.getCommand().getString("find").getValue())) return;
+                var filter = event.getCommand().getDocument("filter");
+                if (filter.containsKey("_id")) pointReads.add(filter.toJson(bson));
+            }
+        };
+        try (var reader = MongoClients.create(MongoClientSettings.builder().addCommandListener(listener)
+                .applyConnectionString(new ConnectionString(fixture.storage().cacheUri())).build())) {
+            var database = reader.getDatabase(fixture.storage().cacheDatabase());
+            var consumers = new MongoSrsConsumerStore(reader, database, fixture.srs().scope());
+            var context = new SrsConsumerContext(new SrsConsumerKey(chain, ROOT_PIPELINE, ROOT_SOURCE), cursor.getLong("stateGeneration"));
+            var snapshot = consumers.progress(context).orElseThrow().snapshot();
+            assertThat(snapshot.snapshotEpoch()).isEqualTo(pin.getLong("snapshotEpoch"));
+            assertThat(snapshot.sourcePosition()).isEqualTo(pin.getString("sourcePosition"));
+            assertThat(pointReads).as("checkpoint and snapshot must share the original model body")
+                    .containsExactly(new Document("_id", model).toJson(bson));
         }
     }
 
@@ -808,6 +872,10 @@ class IndependentCdcRecoveryIT {
     }
 
     private static String source(String id, Path directory) {
+        return source(id, directory, List.of(ROOT, MAIL));
+    }
+
+    private static String source(String id, Path directory, List<String> tables) {
         return """
                 version: tapstate/v1
                 kind: source
@@ -815,8 +883,8 @@ class IndependentCdcRecoveryIT {
                 connector: e2e_file
                 config: { uri: "%s" }
                 mode: cdc
-                tables: [ support_case, emailmessage ]
-                """.formatted(id, directory);
+                tables: [ %s ]
+                """.formatted(id, directory, String.join(", ", tables));
     }
 
     private static String target(String id, Path directory, Path signals) {

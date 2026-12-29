@@ -1338,11 +1338,20 @@ class MongoSrsConsumerStoreIT {
             }
             try (var reads = new MongoCommandWitness(MONGO.getReplicaSetUrl(), f.database().getName(), "find", "srs_models")) {
                 var consumer = new MongoSrsConsumerStore(reads.client, reads.database, SCOPE);
-                var retained = planning ? consumer.planningProgress(positionScope(A), CHAIN, Set.of(A.key().sourceId()))
-                        .orElseThrow().consumers().getFirst() : consumer.progress(A).orElseThrow();
-                assertThat(retained.snapshot()).isEqualTo(pin);
+                java.util.function.Supplier<SrsSnapshotPin> read = () -> planning
+                        ? consumer.planningProgress(positionScope(A), CHAIN, Set.of(A.key().sourceId()))
+                                .orElseThrow().consumers().getFirst().snapshot()
+                        : consumer.progress(A).orElseThrow().snapshot();
+                assertThat(read.get()).isEqualTo(pin);
                 assertThat(reads.confirmedCommands()).as("both proofs share exact model bodies; history requires a distinct ring existence check")
                         .isEqualTo(tables == 1 ? 2 : 1);
+
+                var before = cursor(f, A);
+                var id = MongoSrsModelStore.key(refs.get("table_0"));
+                assertThat(SystemCollections.SRS_MODELS.on(f.database()).updateOne(new Document("_id", id),
+                        new Document("$set", new Document("contentHash", "damaged"))).getModifiedCount()).isOne();
+                assertThatThrownBy(read::get).satisfies(failure -> code(failure, IoError.DOCUMENT_UNREADABLE));
+                assertThat(cursor(f, A)).isEqualTo(before);
             }
         });
     }
