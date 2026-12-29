@@ -75,23 +75,62 @@ def write(repository, expected, state):
 def verify(root, expected):
     root = Path(root)
     manifest = root / 'manifest.json'
-    if manifest.is_symlink() or hashlib.sha256(manifest.read_bytes()).hexdigest() != expected:
+    encoded = b'' if manifest.is_symlink() else manifest.read_bytes()
+    if not encoded or hashlib.sha256(encoded).hexdigest() != expected:
         raise ValueError('Maven manifest digest mismatch')
-    state = json.loads(manifest.read_text())
+    state = json.loads(encoded)
     if state.get('schema') != 1 or not isinstance(state.get('files'), dict) or not state['files']:
         raise ValueError('Invalid Maven manifest')
     repository = root / 'repository'
     if repository.is_symlink():
         raise ValueError('Maven repository is a symlink')
     actual = {}
+    markers = {}
     for file in repository.rglob('*'):
         if file.is_symlink():
             raise ValueError('Maven repository contains a symlink')
         if file.is_file():
-            actual[file.relative_to(repository).as_posix()] = hashlib.sha256(file.read_bytes()).hexdigest()
+            data = file.read_bytes()
+            relative = file.relative_to(repository)
+            actual[relative.as_posix()] = hashlib.sha256(data).hexdigest()
+            if file.name == '_remote.repositories':
+                markers[relative.parent] = data
+            del data
     if actual != state['files']:
         raise ValueError('Maven cache file inventory mismatch')
+    evidence = state.get('centralPaths', {})
+    return {name for name, digest in actual.items()
+            if isinstance(evidence, dict) and evidence.get(name) == digest}, markers
 
+
+def export_central_paths(files, markers):
+    # Only the protected generation's verified bytes can extend the bootstrap list.
+    # A local repository, an unverified receipt or a repository ID alone is insufficient.
+    from maven_repository_sources import PUBLIC_REPOSITORIES, public_origins
+
+    central = next(key for key, url in public_origins().items() if url == PUBLIC_REPOSITORIES['central'])
+    accepted = set()
+    for directory, data in markers.items():
+        folder = directory.as_posix()
+        if (not re.fullmatch(r'(?:[A-Za-z0-9_+-][A-Za-z0-9_.+-]*/){2,}[A-Za-z0-9_+-][A-Za-z0-9_.+-]*', folder)
+                or folder.lower().startswith(('io/tapdata/', 'io/tapstate/')) or 'SNAPSHOT' in folder.upper()):
+            continue
+        prefix = re.escape('-'.join(directory.parts[-2:]))
+        entries = {}
+        for line in data.decode('latin1').splitlines():
+            name, _, origin = line.partition('>')
+            entries.setdefault(name, set()).add(origin)
+        for name, origins in entries.items():
+            if (origins == {central + '='} and 'SNAPSHOT' not in name.upper()
+                    and re.fullmatch(prefix + r'(?:-[A-Za-z0-9_+.-]+)?\.(?:jar|pom|zip|war)', name)
+                    and folder + '/' + name in files):
+                accepted.add(folder + '/' + name)
+    index = ''.join(item + '\n' for item in sorted(accepted)).encode('ascii')
+    output = Path(os.environ['RUNNER_TEMP']) / 'verified-central-paths'
+    with output.open('xb') as stream:
+        stream.write(index)
+    with open(os.environ['GITHUB_ENV'], 'a') as env:
+        print('TAPSTATE_CENTRAL_PATHS_SHA256=' + hashlib.sha256(index).hexdigest(), file=env)
 
 
 def require_protected_ref(repository):
@@ -119,10 +158,13 @@ def main():
     parser.add_argument('--verified-key')
     parser.add_argument('--verified-digest')
     parser.add_argument('--root')
+    parser.add_argument('--central-paths', action='store_true')
     parser.add_argument('--optional-seed', action='store_true')
     args = parser.parse_args()
     if args.command == 'verify':
-        verify(args.root, args.digest)
+        verified = verify(args.root, args.digest)
+        if args.central_paths:
+            export_central_paths(*verified)
         return
     repository = os.environ['GITHUB_REPOSITORY']
     try:
