@@ -225,12 +225,13 @@ jobs:
             .github/scripts/connector-cache.sh prepare --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --repo-local "$RUNNER_TEMP/connector-m2" --output "$RUNNER_TEMP/connector-inputs.json"
           key_file="$RUNNER_TEMP/connector-input-key.txt"
           run_connector_phase key job .github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json" > "$key_file"
-          key=$(< "$key_file")
-          if [[ ! "$key" =~ ^real-connectors-v2-[0-9a-f]{64}$ ]]; then
+          key=
+          # A successful read stopped at a NUL. At EOF, retain the exact trailing LF.
+          if IFS= read -r -d '' key < "$key_file" || [[ ! "$key" =~ ^real-connectors-v2-[0123456789abcdef]{64}$'\n'$ ]]; then
             echo "::error::Connector producer returned an invalid cache key."
             exit 1
           fi
-          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+          printf 'key=%s\n' "${key%$'\n'}" >> "$GITHUB_OUTPUT"
       # Reuse delays discovering faults outside the resolved source/snapshot inputs.
       # A miss also means possible cache eviction, not necessarily an upstream change.
       - uses: actions/cache/restore@v4

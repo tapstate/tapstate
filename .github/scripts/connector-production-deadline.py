@@ -74,7 +74,14 @@ def main():
         signal.signal(signo, handle)
 
     try:
-        process = subprocess.Popen(args.command, start_new_session=True)
+        try:
+            process = subprocess.Popen(args.command, start_new_session=True)
+        except OSError as error:
+            if received is not None:
+                raise Interrupted(received)
+            reason = error.strerror or 'operating system error'
+            print(f'Connector producer could not start during {args.phase}: {reason}.', file=sys.stderr)
+            return 127 if isinstance(error, FileNotFoundError) else 126
         if received is not None:
             raise Interrupted(received)
         timeout = None
@@ -92,7 +99,8 @@ def main():
         print(f'Connector producer deadline reached during {args.phase}.', file=sys.stderr)
         return 124
     except Interrupted as error:
-        stop_group(process)
+        if process is not None:
+            stop_group(process)
         print(f'Connector producer interrupted during {args.phase}.', file=sys.stderr)
         return 128 + error.signo
 

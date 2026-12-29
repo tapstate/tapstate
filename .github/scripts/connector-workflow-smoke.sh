@@ -798,6 +798,7 @@ def producer_step(name):
 
 start = producer_step('Start the upstream connector production budget')
 copy_runner = producer_step('Preserve the budget runner across source checkouts')
+resolve = producer_step('Resolve current snapshot artifacts')
 build = producer_step('Build current connector jars on a miss')
 
 # GitHub's implicit success gate must protect every consumer of the verified jars.
@@ -833,6 +834,7 @@ for child_exit, expected in ((0, 124), (47, 47)):
         assert [call.args[1] for call in kill.call_args_list] == [signal.SIGTERM, signal.SIGKILL]
     else:
         kill.assert_not_called()
+
 with TemporaryDirectory() as tmp:
     work = pathlib.Path(tmp)
     scripts = work / '.github/scripts'
@@ -874,6 +876,94 @@ with TemporaryDirectory() as tmp:
         assert result.returncode == expected, result.stderr
         assert (work / 'started').exists() == started
         assert (work / 'sealed').exists() == sealed
+
+    # Run the exact step scripts, with only the external producer commands substituted.
+    output = work / 'step-output'
+    resolve_file = work / 'resolve-step.sh'
+    resolve_file.write_text(resolve)
+    build_file = work / 'build-step.sh'
+    build_file.write_text(build)
+    bash = ['bash', '--noprofile', '--norc', '-eo', 'pipefail']
+    env.update(GITHUB_OUTPUT=str(output), LC_ALL='C', BUILD_DELAY='0', BUILD_STATUS='0', BUNDLE_FILES='7',
+               FIXTURE_KEY='real-connectors-v2-' + 'a' * 64)
+    seal.write_text("""#!/bin/bash
+case "$1" in
+  prepare) exit 0 ;;
+  seal) : > "$RUNNER_TEMP/sealed"; exit ;;
+esac
+case "$KEY_CASE" in
+  exact) printf '%s\\n' "$FIXTURE_KEY" ;;
+  empty) ;;
+  missing-lf) printf '%s' "$FIXTURE_KEY" ;;
+  extra-lf) printf '%s\\n\\n' "$FIXTURE_KEY" ;;
+  crlf) printf '%s\\r\\n' "$FIXTURE_KEY" ;;
+  nul) printf '%s\\000\\n' "$FIXTURE_KEY" ;;
+  nul-after-lf) printf '%s\\n\\000' "$FIXTURE_KEY" ;;
+  extra-line) printf '%s\\nextra\\n' "$FIXTURE_KEY" ;;
+  failure) echo 'key fixture failed' >&2; exit 47 ;;
+esac
+""")
+    failures = []
+    for case, status, diagnostic in (
+        ('exact', 0, ''), ('empty', 1, 'invalid cache key'),
+        ('missing-lf', 1, 'invalid cache key'), ('extra-lf', 1, 'invalid cache key'),
+        ('crlf', 1, 'invalid cache key'), ('nul', 1, 'invalid cache key'),
+        ('nul-after-lf', 1, 'invalid cache key'),
+        ('extra-line', 1, 'invalid cache key'), ('failure', 47, 'key fixture failed'),
+    ):
+        output.unlink(missing_ok=True)
+        run_env = dict(env, KEY_CASE=case, **{deadline_name: str(clock() + 10**10)})
+        result = subprocess.run(bash + [str(resolve_file)], cwd=work, env=run_env,
+                                capture_output=True, text=True, timeout=12)
+        expected = f'key={env["FIXTURE_KEY"]}\n' if status == 0 else None
+        published = output.read_text() if output.exists() else None
+        messages = result.stdout + result.stderr
+        ok = (result.returncode == status and published == expected and diagnostic in messages
+              and env['FIXTURE_KEY'] not in messages)
+        print(f'connector key {case}: exit {result.returncode} output={published is not None} {"PASS" if ok else "FAIL"}')
+        if not ok:
+            failures.append(f'key {case}: {result.returncode}, output={published!r}, {messages.strip()!r}')
+
+    for phase, entry, command in (('prepare', resolve_file, seal), ('build', build_file, fake_build)):
+        original = command.read_bytes()
+        for case, status, reason in (('missing', 127, 'No such file or directory'),
+                                     ('non-executable', 126, 'Permission denied')):
+            command.unlink(missing_ok=True)
+            if case == 'non-executable':
+                command.write_bytes(original)
+                command.chmod(0o600)
+            for name in ('started', 'sealed', 'step-output'):
+                (work / name).unlink(missing_ok=True)
+            run_env = dict(env, KEY_CASE='exact', **{deadline_name: str(clock() + 10**10)})
+            result = subprocess.run(bash + [str(entry)], cwd=work, env=run_env,
+                                    capture_output=True, text=True, timeout=12)
+            messages = result.stdout + result.stderr
+            diagnostic = f'Connector producer could not start during {phase}: {reason}.'
+            ok = (result.returncode == status and diagnostic in messages
+                  and 'Traceback' not in messages and str(work) not in messages
+                  and not any((work / name).exists() for name in ('started', 'sealed', 'step-output')))
+            print(f'connector start {phase}/{case}: exit {result.returncode} {"PASS" if ok else "FAIL"}')
+            if not ok:
+                failures.append(f'{phase}/{case}: {result.returncode}, {messages.strip()!r}')
+        command.chmod(0o700)
+    assert not failures, '\n'.join(failures)
+
+# A runner signal may arrive while the operating system rejects the launch.
+handlers = {}
+
+
+def fail_spawn(*args, **kwargs):
+    handlers[signal.SIGTERM](signal.SIGTERM, None)
+    raise FileNotFoundError(2, 'No such file or directory')
+
+
+with patch.object(deadline.signal, 'signal', side_effect=handlers.__setitem__), \
+     patch.object(deadline.subprocess, 'Popen', side_effect=fail_spawn), \
+     patch.object(deadline.os, 'killpg') as kill, \
+     patch.object(sys, 'argv', ['deadline', 'key', 'job', 'fixture']):
+    assert deadline.main() == 143
+    kill.assert_not_called()
+
 
 print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations) + 11} mutations passed')
 PY
