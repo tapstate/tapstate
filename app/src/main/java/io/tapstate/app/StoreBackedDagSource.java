@@ -2435,6 +2435,21 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, String> keys = new LinkedHashMap<>();
         sourceVertices.forEach((key, vertex) -> keys.putIfAbsent(vertex.table(), key));
         Set<String> steps = stepIds(pipeline);
+        if (steps.isEmpty() && pipeline.view() == null && pipeline.serve() instanceof ServeBlock.Inline serve
+                && serve.from() instanceof FromClause.Flow flow && serve.sync() != null
+                && serve.sync().stream().anyMatch(TargetModelResolver::renamesTables)) {
+            // The discovery filter also matches a qualified selector as a literal on other sources.
+            for (var ref : flow.refs()) if (ref instanceof FromRef.Literal literal) {
+                String name = literal.ref();
+                int dot = name.indexOf('.');
+                String owner = byTable.get(name);
+                if (dot <= 0 || owner == null || !sources.containsKey(name.substring(0, dot))
+                        || name.startsWith(owner + ".")) continue;
+                if (flow.refs().stream().noneMatch(r -> r instanceof FromRef.Regex
+                        || r.equals(FromRef.literal(owner)) || r.equals(FromRef.literal(owner + "." + name))))
+                    byTable.remove(name);
+            }
+        }
         for (Step step : pipeline.transforms() == null ? List.<Step>of() : pipeline.transforms()) {
             if (resolvedAssemblies != null && !resolvedAssemblies.contains(step.id())) continue;
             FromRef root = assemblyRoot(step);
@@ -6716,7 +6731,8 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, SourceVertex> vertices = partial.vertices;
         Set<String> streams = new LinkedHashSet<>();
         for (FromRef ref : refsOf(serve.from())) partial.collect(ref, streams, new HashSet<>());
-        if (pipeline.view() == null && stepIds(pipeline).isEmpty() && serve.sync().stream().anyMatch(TargetModelResolver::renamesTables))
+        boolean directCopy = pipeline.view() == null && stepIds(pipeline).isEmpty();
+        if (directCopy && serve.sync().stream().anyMatch(TargetModelResolver::renamesTables))
             rejectDuplicateStreams(vertices, streams, partial::record);
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
@@ -6724,26 +6740,12 @@ final class StoreBackedDagSource implements DagSource {
         List<PipelineOutputNames.Output> outputs = new ArrayList<>();
         Map<SyncElement, Map<String, TargetTable>> resolved = new java.util.IdentityHashMap<>();
         for (SyncElement sync : serve.sync()) resolved.put(sync, partial.catalogTargets(names, streams, sync, owners));
-        var landed = landing(pipeline.id(), streams, new LinkedHashMap<>(names), partial.forwardedStreams);
-        var conflicts = TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), landed, names, owners,
-                (sync, stream) -> resolved.get(sync).get(stream), partial::record);
+        var conflicts = directCopy ? TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), streams, names, owners,
+                (sync, stream) -> resolved.get(sync).get(stream), partial::record) : Set.<TargetModelResolver.Destination>of();
         for (SyncElement sync : serve.sync()) {
-            // A legacy map can name a qualified join fact as an existing collection. Keep
-            // both historical lag contributors visible even when a new start is refused.
-            Set<String> joined = new HashSet<>();
-            var rule = sync.rename();
-            if (!conflicts.isEmpty() && rule != null && rule.map() != null && !TargetModelResolver.canCollapseNames(rule)
-                    && rule.prefix() == null && rule.suffix() == null) {
-                resolved.get(sync).forEach((stream, model) -> {
-                    if (stepOf(pipeline, stream) instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join
-                            && model.name().equals(names.get(stream).name()) && rule.map().containsValue(model.name()))
-                        joined.add(model.name());
-                });
-            }
             Map<String, String> identities = new LinkedHashMap<>();
             for (var entry : resolved.get(sync).entrySet()) {
-                if (!joined.contains(entry.getValue().name())
-                        && conflicts.contains(new TargetModelResolver.Destination(sync.source(), entry.getValue().name()))) continue;
+                if (conflicts.contains(new TargetModelResolver.Destination(sync.source(), entry.getValue().name()))) continue;
                 String identity = identities.get(entry.getValue().name());
                 if (identity == null) {
                     identity = syncNodeId(sync) + ":" + outputIdentity(sync, entry.getKey(), names, owners, vertices);

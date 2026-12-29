@@ -81,6 +81,16 @@ class RenameRulesTest {
     }
 
     @Test
+    void qualifiedEntriesCannotHideTwoIndependentWriters() {
+        var rule = new RenameSpec(Map.of("src.a", "combined", "b", "combined", "c", "combined"), null, null, null);
+        for (var order : List.of(List.of("a", "b", "c"), List.of("b", "c", "a"))) {
+            var resources = batch(order, List.of(new SyncElement("s", "tgt", null, rule, null)), List.of("tgt"));
+            assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
+    @Test
     void qualifiedSelectionDoesNotServeItsPhysicalSibling() {
         var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("src.", ""));
         var sink = new SyncElement("a", "tgt", null, rule, null);

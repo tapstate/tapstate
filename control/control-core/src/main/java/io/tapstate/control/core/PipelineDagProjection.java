@@ -88,7 +88,12 @@ final class PipelineDagProjection {
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
                     if (names.isEmpty() && missing.stream().anyMatch(java.util.Objects::nonNull))
                         declared.stream().filter(table -> table.startsWith("/") && table.endsWith("/")).forEach(names::add);
-                    names.addAll(unavailable);
+                    for (String ref : unavailable) {
+                        if (resolved != null && resolved.outputs().stream().anyMatch(output -> output.element().equals(key)
+                                && (output.identity().equals(key + ":" + ref)
+                                || output.identity().equals(key + ":" + ref.substring(ref.indexOf('.') + 1))))) continue;
+                        names.add(ref);
+                    }
                 }
             }
             destinations.forEach((sink, names) -> {

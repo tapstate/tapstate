@@ -78,6 +78,12 @@ class PipelineDraftCompilerTest {
         var viewport = new PipelineDraft.Viewport(0, 0, 1);
         var valid = dagDraft(new PipelineDraft.Graph(List.of(source, view, target), edges, viewport));
         assertThat(compiler.compileGraphModelBranch(valid, "t").outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        var renamed = new PipelineDraft.Node("t", "target", "mongo", "out_orders",
+                Map.of("rename", Map.of("prefix", "out_")), Map.of("retainedTableNames",
+                List.of(Map.of("sourceTable", "orders", "targetTable", "out_orders"))));
+        var existing = dagDraft(new PipelineDraft.Graph(List.of(source, view, renamed), edges, viewport));
+        assertThat(compiler.compileGraphModelBranch(existing, "t").rename().prefix()).isEqualTo("out_");
+        assertThat(compiler.compile(existing).serve()).isNotNull();
         assertThat(PipelineDraftCompiler.matchesViewNode(valid, "v", "published")).isTrue();
         assertThat(PipelineDraftCompiler.matchesViewNode(valid, "s", "published")).isFalse();
         assertThat(PipelineDraftCompiler.matchesViewNode(valid, "unknown", "published")).isFalse();

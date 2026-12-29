@@ -1779,7 +1779,8 @@ public final class PipelineDraftCompiler {
         if (!target.config().containsKey("rename")) {
             return new GraphTargetNames(legacyTargetRename(target, tableMappings, graph, steps), Set.of());
         }
-        if (!steps.isEmpty()) return new GraphTargetNames(
+        if (!steps.isEmpty() || graph.inputs().getOrDefault(target.id(), List.of()).stream()
+                .anyMatch(id -> !graph.bindings().containsKey(id))) return new GraphTargetNames(
                 PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings), Set.of());
         Object retained = target.metadata().get("retainedTableNames");
         Object literals = target.metadata().get("retainedLiteralTables");

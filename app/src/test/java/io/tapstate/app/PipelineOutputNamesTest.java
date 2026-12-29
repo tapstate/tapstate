@@ -828,6 +828,47 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void onlyUnresolvedQualifiedReferencesStayOnTheGraph() {
+        var store = mixedSourceStore("[orders, '/customer.*/']");
+        pipeline(store, "serve: {from: [src.orders, src.customers], sync: [{source: target, rename: {prefix: out_}}]}");
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly("out_orders", "src.customers"));
+    }
+
+    @Test
+    void otherBindingsUnservedTableCannotStealAnAlias() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: [src.orders, clients]"));
+        var task = (PipelineResource) parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
+                + "serve: {from: [src.orders, other.clients], sync: [{source: target, rename: {map: {src.orders: archive}}}]}");
+        Map.of("src", List.of("orders", "customers"), "other", List.of("src.orders", "clients")).forEach((id, tables) ->
+                store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(id, "mongodb", 0L,
+                        new io.tapstate.spi.store.SourceModel(tables.stream().map(table -> new io.tapstate.spi.store.SourceTable(
+                                table, List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())).toList()))));
+        var dag = new StoreBackedDagSource(store);
+        assertThat(dag.outputNames(task)).extracting(row -> row.table()).containsExactlyInAnyOrder("archive", "clients");
+        assertThat(dag.writeTargets(task)).extracting(row -> row.table()).containsExactlyInAnyOrder("archive", "clients");
+    }
+
+    @Test
+    void transformedCatalogKeepsPreviouslyValidSyncs() {
+        var store = mixedSourceStore("['/ord.*/']");
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
+        var task = pipeline(store, "transforms: [{id: f, type: filter, from: src.orders, expr: 'true'}]\n"
+                + "serve: {from: f, sync: [{id: a, source: target}, {id: b, source: target, rename: {map: {orders: orders}}}]}");
+        var dag = new StoreBackedDagSource(store);
+        assertThat(dag.writeTargets(task)).hasSize(2);
+        assertThat(dag.outputNameResult(task).unresolved()).isEmpty();
+        assertThat(dag.outputNames(task)).hasSize(2);
+    }
+
+    @Test
     void unionAndUnwindKeepTheResolvableBranchAndDoNotInventTheMissingOne() {
         var store = sources();
         var pipeline = partialPipeline(store, """

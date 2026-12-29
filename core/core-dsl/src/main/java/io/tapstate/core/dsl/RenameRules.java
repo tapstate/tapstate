@@ -178,6 +178,8 @@ public final class RenameRules {
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
                 String target = TableRename.apply(key, element.rename());
                 String previous = first.putIfAbsent(target, key);
+                // Compare against the first physical owner even when a qualified alias came first.
+                if (previous != null && !physical.contains(previous) && physical.contains(key)) first.put(target, key);
                 if (previous != null && ((open || previous.equals(key) || !physical.contains(previous) || !physical.contains(key))
                                 && explicitSharedTable(element, target, previous, key)
                                 || element.rename() == null && previous.equals(key))) continue;
