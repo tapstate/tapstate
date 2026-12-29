@@ -187,7 +187,8 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                 refusal = failure.withoutCause(args);
                 targetFailure = new FailureFact(refusal, targetFailure.diagnostic(), targetFailure.publicFailure());
             } else if (REFUSALS.contains(failure.code())) {
-                refusal = failure;
+                // A failed rollback can attach raw connector text to an otherwise safe refusal.
+                refusal = failure.getSuppressed().length == 0 ? failure : failure.withoutCause(failure.args());
             } else {
                 throw failure;
             }

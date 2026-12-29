@@ -400,7 +400,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 return store.nextVariant(operation, after).map(peer -> {
                     var bytes = peer.before();
                     var image = resultRow(bytes);
-                    if (!peer.identity().equals(countedKey(image, bytes))) throw refused();
+                    requireIdentity(peer.identity(), countedKey(image, bytes));
                     return new PdkJoinWriter.Peer(peer.identity(), image, peer.count());
                 }).orElse(null);
             }
@@ -426,8 +426,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                     java.util.function.Predicate<Map<String, Object>> matches, boolean verify) {
                 var bytes = candidate.before();
                 var image = resultRow(bytes);
+                requireIdentity(candidate.identity(), countedKey(image, bytes));
                 if (!matches.test(image)) return false;
-                if (!candidate.identity().equals(countedKey(image, bytes))) throw refused();
                 if (!store.tryConfirmedPeer(operation, candidate, verify)) return false;
                 lastMatch = candidate;
                 return true;

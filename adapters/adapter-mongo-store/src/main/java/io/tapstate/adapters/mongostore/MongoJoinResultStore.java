@@ -807,7 +807,7 @@ public final class MongoJoinResultStore {
                 throw access.unreadable("join-results");
             if (head.getLong("count") == 0L) {
                 // A withdrawal cannot change the native predicate of the frozen contribution.
-                if (previous == null || !head.get("row").equals(previous.get("row")))
+                if (previous == null || sameAttempt(previous, progress) || !head.get("row").equals(previous.get("row")))
                     throw access.unreadable("join-results");
                 return Optional.empty();
             }
@@ -885,6 +885,8 @@ public final class MongoJoinResultStore {
                 if (row.getBoolean("keyed") || !sameCountedRow(head.get("row", Binary.class), row))
                     throw access.unreadable("join-results");
                 if (head.get("fact").equals(row.get("fact"))) {
+                    if (head.getLong("count") == 0L && sameAttempt(row, state))
+                        throw access.unreadable("join-results");
                     // A receipt confirms the proposed total. The prior total must still fit.
                     addCount(others, row.getLong("count"));
                     foundOwner = true;
@@ -1392,6 +1394,11 @@ public final class MongoJoinResultStore {
     private static boolean deletion(Document state) {
         return state.get("input") instanceof Document input
                 && input.get("image") instanceof Binary image && image.length() == 0;
+    }
+
+    // A withdrawal can only have been selected from a previous attempt, even within the same batch.
+    private static boolean sameAttempt(Document row, Document state) {
+        return state.get("attempt") != null && state.get("attempt").equals(row.get("attempt"));
     }
 
     private Document checkedOwner(Document row, Document state) {

@@ -251,6 +251,17 @@ class PreparedSrsSnapshotIT {
         replicaJoin(lookupFails ? JoinScenario.TARGET_LOOKUP : JoinScenario.TARGET_REFUSAL, dir);
     }
 
+    @Test void aWriterChangeDuringRollbackKeepsTheTerminalRefusalSafe(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.FENCE_ROLLBACK, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"ARRAY_DIGEST", "SHARED_DIGEST", "KEYED_ATTEMPT", "COUNTED_ATTEMPT"})
+    void contradictoryOwnersCannotAuthorizeDelivery(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
     @Test void anEmptySnapshotProtectsARejectedLookup(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(JoinScenario.EMPTY, dir);
     }
@@ -473,6 +484,7 @@ class PreparedSrsSnapshotIT {
         BAD_WITHDRAWAL, BAD_COUNTED, BAD_FROZEN, BAD_TOTAL, BAD_OWNER, BINARY_FIRST, DECIMAL_FIRST, MIXED_ARRAYS,
         FLOAT_KEY, DOUBLE_KEY, FLOAT_OWNER, DOUBLE_OWNER, FLOAT_NEIGHBOR, DOUBLE_NEIGHBOR,
         ZONE_NATIVE, OFFSET_NATIVE, WIDEN_COUNT, REVERSE_WIDEN_COUNT, RECEIPT, MISSING_RECEIPT, BEFORE_COMMIT,
+        ARRAY_DIGEST, SHARED_DIGEST, KEYED_ATTEMPT, COUNTED_ATTEMPT,
         NATIVE_MAP, ARRAY_PEERS, ARRAY_ORDER, UNREADABLE, NESTED_MATCH, ORDERED_KEY, ORDERED_COUNT, REVERSE_KEY, REVERSE_COUNT,
         WIDTH_KEY, REVERSE_WIDTH_KEY, WIDTH_COUNT, REVERSE_WIDTH_COUNT, FLOAT_FIRST, DOUBLE_FIRST,
         NO_RECEIPT, INVALID_RECEIPT, INVALID_COUNT, REPLAY_OWNER, INVALID_BINARY,
@@ -483,7 +495,7 @@ class PreparedSrsSnapshotIT {
         EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
-        COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, TARGET_REFUSAL, TARGET_LOOKUP,
+        COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, FENCE_ROLLBACK, TARGET_REFUSAL, TARGET_LOOKUP,
         ARRAY_INTEGER, ARRAY_DECIMAL, BOX_INTEGER, BOX_DECIMAL;
 
         List<Number> numericPair() {
@@ -492,7 +504,7 @@ class PreparedSrsSnapshotIT {
                 case SHARED_COUNT, SHARED_REVISION, SHARED_FOREIGN_REVISION, EXCESS_COUNT, SHARED_OVERFLOW, SHARED_VARIANT_OVERFLOW -> List.of(25L, 25);
                 case SHARED_IDENTICAL, SHARED_IDENTICAL_REVISION, SHARED_FIRST_REVISION, SHARED_ACK_OVERFLOW, COUNT_IDENTICAL, SHARED_REFRESH, SHARED_REPLAY, SHARED_LOST,
                         SHARED_BEFORE, SHARED_REPAIR, SHARED_EMPTY, SHARED_EMPTY_WITHDRAW, SHARED_PRIOR_OVERFLOW, SHARED_SUM_OVERFLOW -> List.of(25L, 25L);
-                case SHARED_REWRITE -> List.of(25, 25L);
+                case SHARED_REWRITE, SHARED_DIGEST -> List.of(25, 25L);
                 case KEY_LONG_DOUBLE, COUNT_LONG_DOUBLE, SHARED_LONG_DOUBLE -> List.of(7L, 7.0d);
                 case KEY_DOUBLE_LONG, COUNT_DOUBLE_LONG -> List.of(7.0d, 7L);
                 case KEY_LONG_DECIMAL, COUNT_LONG_DECIMAL -> List.of(7L, decimal);
@@ -573,9 +585,9 @@ class PreparedSrsSnapshotIT {
         boolean badOwner = scenario == JoinScenario.BAD_OWNER || scenario == JoinScenario.WITHDRAW_OWNER;
         boolean missingActive = scenario == JoinScenario.MISSING_ACTIVE;
         boolean interruptedDelete = scenario == JoinScenario.FALSE_ACTIVE;
-        boolean badCounted = badOwner || missingActive || interruptedDelete || scenario == JoinScenario.BAD_COUNTED || scenario == JoinScenario.BAD_TOTAL
+        boolean badCounted = scenario == JoinScenario.COUNTED_ATTEMPT || badOwner || missingActive || interruptedDelete || scenario == JoinScenario.BAD_COUNTED || scenario == JoinScenario.BAD_TOTAL
                 || scenario == JoinScenario.DELETED_COUNT || scenario == JoinScenario.REPLACED_COUNT;
-        boolean badWithdrawal = scenario == JoinScenario.BAD_WITHDRAWAL || scenario == JoinScenario.BAD_FROZEN
+        boolean badWithdrawal = scenario == JoinScenario.KEYED_ATTEMPT || scenario == JoinScenario.BAD_WITHDRAWAL || scenario == JoinScenario.BAD_FROZEN
                 || scenario == JoinScenario.KEYED_REPLACED_COUNT || scenario == JoinScenario.LIVE_PRIOR;
         boolean mixedArrays = scenario == JoinScenario.MIXED_ARRAYS;
         boolean clockKey = scenario == JoinScenario.ZONE_NATIVE || scenario == JoinScenario.OFFSET_NATIVE;
@@ -585,9 +597,11 @@ class PreparedSrsSnapshotIT {
         boolean widthCount = widenDocuments || scenario == JoinScenario.WIDTH_COUNT || scenario == JoinScenario.REVERSE_WIDTH_COUNT;
         boolean orderedKey = widthKey || scenario == JoinScenario.ORDERED_KEY || scenario == JoinScenario.REVERSE_KEY;
         boolean orderedCount = widthCount || scenario == JoinScenario.ORDERED_COUNT || scenario == JoinScenario.REVERSE_COUNT;
+        boolean arrayPeers = scenario == JoinScenario.ARRAY_PEERS || scenario == JoinScenario.ARRAY_DIGEST;
         boolean order = countedIntent || countedAlias || badCounted || countedNumbers || mixedArrays || widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
-                || scenario == JoinScenario.ARRAY_PEERS;
-        boolean refusal = scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
+                || arrayPeers;
+        boolean rollback = scenario == JoinScenario.FENCE_ROLLBACK;
+        boolean refusal = rollback || scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
         boolean mixed = scenario == JoinScenario.MIXED;
         boolean unsigned = scenario == JoinScenario.UNSIGNED;
@@ -807,8 +821,17 @@ class PreparedSrsSnapshotIT {
             var sinks = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkSinkPort.class);
             var targetRows = new ArrayList<Map<String, Object>>();
             var withdrawals = new ArrayList<Map<String, Object>>();
-            var calls = new ArrayList<String>();
-            if (refusal) targetRows.add(Map.of("code", "private-target-record"));
+            var calls = new ArrayList<String>() {
+                @Override public boolean add(String name) {
+                    super.add(name);
+                    if (rollback && name.equals("begin"))
+                        open.get().orElseThrow().results().prepare(destination.contract(), "allocation", expires);
+                    if (rollback && name.equals("rollback"))
+                        throw new IllegalStateException("private-rollback-record");
+                    return true;
+                }
+            };
+            if (refusal && !rollback) targetRows.add(Map.of("code", "private-target-record"));
             if (directory != null) {
                 org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenAnswer(invocation ->
                         io.tapstate.adapters.pdk.SyntheticSinkJars.joinWriter(directory, table.writeKey(), targetRows,
@@ -1005,12 +1028,19 @@ class PreparedSrsSnapshotIT {
                         assertThat(withdrawal.desired()).isEqualTo(badTotal ? 1L : 0L);
                     }
                     if (interruptedDelete) results.beginFact("41", new byte[0]);
-                    var selector = resume ? new Document("_id", results.pending().orElseThrow().operation())
+                    boolean conflictingAttempt = scenario == JoinScenario.KEYED_ATTEMPT || scenario == JoinScenario.COUNTED_ATTEMPT;
+                    var pendingOperation = results.pending();
+                    var selector = resume && !conflictingAttempt ? new Document("_id", pendingOperation.orElseThrow().operation())
                             : new Document("fact", "41").append("active", true);
-                    var collection = (resume ? SystemCollections.CACHE_JOIN_REPLAY : SystemCollections.CACHE_JOIN_RESULTS).on(f.database);
+                    var collection = (resume && !conflictingAttempt ? SystemCollections.CACHE_JOIN_REPLAY : SystemCollections.CACHE_JOIN_RESULTS).on(f.database);
                     Object wrong = scenario == JoinScenario.BAD_FROZEN
                             ? new io.tapstate.core.event.ConvertedValue(7.0d, null, "Float32", null, null) : 8L;
                     var damage = switch (scenario) {
+                        case KEYED_ATTEMPT, COUNTED_ATTEMPT -> {
+                            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).find(new Document("fact", "41")).first();
+                            assertThat(progress.getString("attempt")).isNotBlank();
+                            yield new Document("attempt", progress.getString("attempt"));
+                        }
                         case BAD_OWNER, WITHDRAW_OWNER -> new Document("fact", "42");
                         case DELETED_COUNT, REPLACED_COUNT -> new Document("count", 2L).append("desired", 2L);
                         case KEYED_REPLACED_COUNT -> new Document("count", 1L).append("desired", 1L);
@@ -1045,6 +1075,7 @@ class PreparedSrsSnapshotIT {
                     });
                     assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
                     assertThat(collection.find(selector).first()).isEqualTo(retained);
+                    if (conflictingAttempt) assertThat(results.pending()).isEqualTo(pendingOperation);
                     assertThat(consumers.progress(run.context())).contains(pinned);
                 }
                 return;
@@ -1157,6 +1188,49 @@ class PreparedSrsSnapshotIT {
                             }
                         }
                     }
+                }
+                return;
+            }
+            if (scenario == JoinScenario.ARRAY_DIGEST || scenario == JoinScenario.SHARED_DIGEST) {
+                try (load) {
+                    var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                    java.util.function.Function<Object, Map<String, Object>> image = amount ->
+                            io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                    io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                            .after(Map.of("code", 7L, "amount", amount)), codecs, Map.of()).after();
+                    if (arrayPeers) {
+                        assertThat(load.fact("41", image.apply(List.of(25L)))).isTrue();
+                        var boxed = io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L);
+                        assertThat(load.fact("42", image.apply(List.of(boxed)))).isTrue();
+                    } else {
+                        var dimensions = f.database.getCollection(reserved.collection());
+                        dimensions.insertOne(new Document("_id", 3).append("code", 7));
+                        assertThat(load.fact("41", image.apply(25))).isTrue();
+                        dimensions.deleteOne(new Document("_id", 3));
+                    }
+                    var rows = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+                    var owner = new Document("fact", arrayPeers ? "42" : "41").append("active", true);
+                    var bytes = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
+                            Map.of("code", arrayPeers ? List.of(26L) : 25L));
+                    assertThat(rows.updateOne(owner, new Document("$set", new Document("row", new org.bson.types.Binary(bytes))))
+                            .getModifiedCount()).isOne();
+                    var prior = rows.find(owner).first();
+                    var initialTargets = List.copyOf(targetRows);
+                    assertThat(initialTargets).hasSize(2);
+                    calls.clear();
+                    var prefix = results.checkpoint().prefix();
+                    assertThatThrownBy(() -> load.fact(arrayPeers ? "43" : "42", image.apply(25L)))
+                            .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                                assertThat(failure.args()).containsOnly(Map.entry("id", run.scope().pipelineId()),
+                                        Map.entry("field", "join-results"));
+                            });
+                    if (arrayPeers) assertThat(calls).containsExactly("lookup");
+                    else assertThat(calls).isEmpty();
+                    assertThat(rows.find(owner).first()).isEqualTo(prior);
+                    assertThat(targetRows).containsExactlyElementsOf(initialTargets);
+                    assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                    assertThat(consumers.progress(run.context())).contains(pinned);
                 }
                 return;
             }
@@ -1423,13 +1497,13 @@ class PreparedSrsSnapshotIT {
                     reversed.put("b", 1L);
                     reversed.put("a", 25L);
                     var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
-                    if (scenario == JoinScenario.ARRAY_ORDER || scenario == JoinScenario.ARRAY_PEERS) {
+                    if (scenario == JoinScenario.ARRAY_ORDER || arrayPeers) {
                         reversed.putAll(doc);
                         java.util.function.Function<Object, Map<String, Object>> image = value ->
                                 io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
                                         io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
                                                 .after(Map.of("code", 7L, "amount", value)), codecs, Map.of()).after();
-                        if (scenario == JoinScenario.ARRAY_PEERS) {
+                        if (arrayPeers) {
                             var boxed = io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L);
                             var plain = image.apply(List.of(25L));
                             var typed = image.apply(List.of(boxed));
@@ -2136,6 +2210,13 @@ class PreparedSrsSnapshotIT {
                         assertThat(totals).isEmpty();
                         return;
                     }
+                    if (rollback) {
+                        assertThat(calls).containsExactly("lookup", "begin", "rollback");
+                        assertThat(receipts.find(new Document("_id", beforeEffect.orElseThrow().operation())).first())
+                                .containsEntry("target", false).containsEntry("settled", false);
+                        assertThat(consumers.progress(run.context())).contains(pinned);
+                        return;
+                    }
                     assertThat(saved.checkpoint()).isEqualTo(beforeTakeover);
                     if (scenario == JoinScenario.STAGED_REMAINDER)
                         assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database)
@@ -2358,6 +2439,13 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field", "join-association-key"));
                 assertThat(terminal.toString()).doesNotContain("07:45:12", "+05:45");
+            } else if (scenario == JoinScenario.FENCE_ROLLBACK) {
+                assertThat(terminal.getString("code")).isEqualTo(IoError.JOIN_TARGET_UNPROVEN.code());
+                assertThat(terminal.get("params", Document.class)).containsOnly(Map.entry("pipeline", pipeline));
+                assertThatThrownBy(member.getJet().getJob(pipeline)::join)
+                        .satisfies(error -> assertThat(org.assertj.core.util.Throwables.getStackTrace(error))
+                                .contains(IoError.JOIN_TARGET_UNPROVEN.code()).doesNotContain("private-rollback-record"));
+                assertThat(terminal.toString()).doesNotContain("private-rollback-record");
             } else if (scenario == JoinScenario.TARGET_REFUSAL || scenario == JoinScenario.NATIVE_KEY
                     || scenario == JoinScenario.NATIVE_PRIOR) {
                 assertThat(terminal.getString("code")).isEqualTo(io.tapstate.adapters.pdk.ConnectorError.TARGET_IDENTITY_CHECK_FAILED.code());
