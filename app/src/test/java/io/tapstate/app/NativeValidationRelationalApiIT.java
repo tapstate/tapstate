@@ -218,6 +218,13 @@ class NativeValidationRelationalApiIT {
                             new Document("c_balance", new Decimal128(new BigDecimal("-10.00"))))).getModifiedCount()).isOne();
                     if (!checkDelivery) verifyStoppedKeyCorrespondence(http, write, read, collection, input);
                     else {
+                        if (postgres) {
+                            assertThat((Map) previous.getFirst().get("aggregates")).containsEntry("expectedRoots", "2")
+                                    .containsEntry("matchedExpectedRoots", "2");
+                            assertThat((Map) observations.getFirst().get("aggregates")).containsEntry("presentExpectedRoots", "2")
+                                    .containsEntry("matchedExpectedRoots", "1").containsEntry("contentMismatchedRoots", "1");
+                            verifyEqualCountsWithDifferentKeys(http, write, read, health, collection, cleanRun, observations.getFirst());
+                        }
                         balanceSql(sql, postgres, "UPDATE bmsql_customer SET c_balance=12.00 WHERE c_id=1");
                         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(45)).pollInterval(Duration.ofSeconds(1))
                                 .untilAsserted(() -> {
@@ -237,6 +244,31 @@ class NativeValidationRelationalApiIT {
                 }
             }
         }
+    }
+
+    private static void verifyEqualCountsWithDifferentKeys(RestClient http, String write, String read, String health,
+            com.mongodb.client.MongoCollection<Document> collection, Map<String, ?> cleanRun, Map previous) {
+        var missing = collection.findOneAndDelete(new Document("c_id", 2));
+        assertThat(missing).isNotNull();
+        var extra = new Document(missing);
+        extra.remove("_id");
+        extra.put("c_id", 3);
+        extra.put("c_no", 43L);
+        collection.insertOne(extra);
+        var swapped = new LinkedHashMap<String, Object>(cleanRun);
+        swapped.put("sequence", "3");
+        swapped.put("command", UUID.randomUUID().toString());
+        var report = run(http, write, read, swapped, Duration.ofSeconds(45));
+        assertThat(report).containsEntry("rootCount", "2");
+        var history = (List<Map>) get(http, read, health).get("history");
+        assertThat(history.getFirst().get("confirmation")).isNull();
+        assertThat((Map) history.getFirst().get("aggregates")).containsEntry("expectedRoots", "2")
+                .containsEntry("presentExpectedRoots", "1").containsEntry("matchedExpectedRoots", "1")
+                .containsEntry("missingRoots", "1").containsEntry("extraRoots", "1")
+                .containsEntry("contentMismatchedRoots", "0");
+        assertThat(history.get(1)).isEqualTo(previous);
+        assertThat(collection.deleteOne(new Document("_id", extra.get("_id"))).getDeletedCount()).isOne();
+        collection.insertOne(missing);
     }
 
     private static void balanceSql(GenericContainer<?> sql, boolean postgres, String statement) throws Exception {

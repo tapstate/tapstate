@@ -15,6 +15,99 @@ import static org.assertj.core.api.Assertions.*;
 class ValidationRootCheckTest {
     private static final Limits LIMITS = new Limits(1024 * 1024, 32, 32, 32, 2);
 
+    @Test void aggregationCountsRootsOnceEvenWithMultipleDifferencesAndNoRetainedSamples() {
+        var counter = new ValidationAggregate.Counter();
+        assertThat(counter.finish("mapping", "output").expectedRoots()).isZero();
+        var clean = basic(SHOULD_EXIST, TargetPresence.PRESENT);
+        complete(clean);
+        var agreement = clean.finish();
+        // Model the ordered stream as one occurrence per distinct key.
+        for (int i = 0; i < 99998; i++) counter.accept(agreement);
+        var wrong = basic(SHOULD_EXIST, TargetPresence.PRESENT);
+        complete(wrong);
+        wrong.finding(new Finding(Kind.TARGET_VALUE, location(root(), "balance")));
+        wrong.finding(new Finding(Kind.TARGET_TYPE, location(root(), "currency")));
+        counter.accept(wrong.finish());
+        var missing = basic(SHOULD_EXIST, TargetPresence.ABSENT);
+        missing.read(Side.SOURCE, boundary("s")).read(Side.TARGET, boundary("t"))
+                .finding(new Finding(Kind.TARGET_MISSING, new Location(root(), List.of())))
+                .checked(Check.IDENTITY).checked(Check.PARTICIPATION).notApplicable(Check.STRUCTURE).notApplicable(Check.VALUES);
+        counter.accept(missing.finish());
+        var result = counter.finish("mapping", "output");
+        assertThat(result).isEqualTo(new ValidationAggregate("mapping", "output", 100000, 99999, 99998, 0, 0, 1, 0, 0, 0));
+        assertThat(result.missingRoots()).isOne();
+        assertThat(result.clean()).isFalse();
+    }
+
+    @Test void aggregateKeepsDuplicateAndSourceFlagsSeparateFromDisjointOutcomes() {
+        var counter = new ValidationAggregate.Counter();
+        var duplicate = basic(SHOULD_EXIST, TargetPresence.PRESENT);
+        complete(duplicate);
+        duplicate.finding(new Finding(Kind.TARGET_DUPLICATE, location(root()), Optional.of(new Multiplicity(3, true))));
+        counter.accept(duplicate.finish());
+        var sourceProblem = basic(SHOULD_EXIST, TargetPresence.PRESENT);
+        complete(sourceProblem);
+        var cause = new Finding(Kind.SOURCE_FIELD_MISSING, location(root(), "required"));
+        sourceProblem.finding(cause).notCompared(Check.VALUES, location(root()), cause);
+        counter.accept(sourceProblem.finish());
+        var extra = presenceOnly(SHOULD_NOT_EXIST, TargetPresence.PRESENT);
+        extra.finding(new Finding(Kind.TARGET_EXTRA, location(root())))
+                .finding(new Finding(Kind.TARGET_DUPLICATE, location(root()), Optional.of(new Multiplicity(2, true))));
+        counter.accept(extra.finish());
+        counter.accept(presenceOnly(SHOULD_NOT_EXIST, TargetPresence.ABSENT).finish());
+        var totals = counter.finish("mapping", "output");
+        assertThat(totals).isEqualTo(new ValidationAggregate("mapping", "output", 2, 2, 0, 1, 2, 0, 1, 2, 0));
+        assertThat(totals.checkedRoots()).isEqualTo(3);
+        assertThat(totals.clean()).isFalse();
+    }
+
+    @Test void aggregateRejectsUnsupportedObservationsWithoutChangingCounts() {
+        var counter = new ValidationAggregate.Counter();
+        var unique = builder(observation(ValidationMode.FULL, 1), ValidationMethod.UNIQUE_KEY,
+                SHOULD_EXIST, TargetPresence.PRESENT, LIMITS);
+        unique.read(Side.SOURCE, boundary("s")).read(Side.TARGET, boundary("t"))
+                .checked(Check.IDENTITY).checked(Check.PARTICIPATION).checked(Check.STRUCTURE);
+        var result = unique.finish();
+        var incremental = builder(observation(ValidationMode.INCREMENTAL, 1), ValidationMethod.FULL_COLUMN,
+                SHOULD_EXIST, TargetPresence.PRESENT, LIMITS);
+        complete(incremental);
+        var incrementalResult = incremental.finish();
+        for (var unsupported : List.of(result, incrementalResult)) {
+            assertThatThrownBy(() -> counter.accept(unsupported)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(ValidationError.INVALID_CONTRACT));
+        }
+        assertThat(counter.finish("mapping", "output").clean()).isTrue();
+    }
+
+    @Test void aggregateRejectsInvalidPartitionsAndOverflowWithoutRejectingTheLargestValidCount() {
+        var invalid = new ArrayList<long[]>();
+        for (int index = 0; index < 9; index++) {
+            var negative = new long[9];
+            negative[index] = -1;
+            invalid.add(negative);
+        }
+        invalid.add(new long[]{1, 2, 0, 0, 0, 0, 0, 2, 0});
+        invalid.add(new long[]{1, 1, 2, 0, 0, 0, 0, 0, 0});
+        invalid.add(new long[]{1, 1, 1, 0, 0, 1, 0, 0, 0});
+        invalid.add(new long[]{1, 1, 0, 0, 0, 0, 0, 0, 0});
+        invalid.add(new long[]{Long.MAX_VALUE, 0, 0, 1, 0, 0, 0, 0, 0});
+        invalid.add(new long[]{1, 1, 1, 0, 1, 0, 0, 0, 0});
+        invalid.add(new long[]{1, 1, 1, 0, 0, 0, 1, 0, 0});
+        invalid.add(new long[]{Long.MAX_VALUE - 1, 0, 0, 1, 0, 0, 0, 0, 1});
+        for (var counts : invalid) {
+            assertThatThrownBy(() -> new ValidationAggregate("mapping", "output", counts[0], counts[1], counts[2],
+                    counts[3], counts[4], counts[5], counts[6], counts[7], counts[8]))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(ValidationError.INVALID_CONTRACT));
+        }
+        var largest = new ValidationAggregate("mapping", "output", Long.MAX_VALUE - 2, Long.MAX_VALUE - 2,
+                Long.MAX_VALUE - 2, 1, 1, 0, 0, 0, 1);
+        assertThat(largest.checkedRoots()).isEqualTo(Long.MAX_VALUE);
+        assertThat(largest.missingRoots()).isZero();
+        assertThat(largest.clean()).isFalse();
+        assertThat(new ValidationAggregate("mapping", "output", 2, 2, 2, 0, 0, 0, 0, 0, 0).clean()).isTrue();
+    }
+
     @Test void completedAgreementKeepsOriginalIdentityAndReadFactsWithoutConfirmation() {
         var observation = observation(ValidationMode.FULL, 7);
         var builder = builder(observation, ValidationMethod.FULL_COLUMN, SHOULD_EXIST, TargetPresence.PRESENT, LIMITS);
@@ -114,6 +207,14 @@ class ValidationRootCheckTest {
         assertThat(result.targetPresence()).isEqualTo(TargetPresence.NOT_READ);
         assertThat(result.reads()).hasSize(1);
         assertThat(result.observedAgreement()).isFalse();
+        var counter = new ValidationAggregate.Counter();
+        counter.accept(result);
+        var totals = counter.finish("mapping", "output");
+        assertThat(totals.unsettledRoots()).isOne();
+        assertThat(totals.expectedRoots()).isZero();
+        assertThat(totals.missingRoots()).isZero();
+        assertThat(totals.extraRoots()).isZero();
+        assertThat(totals.clean()).isFalse();
     }
 
     @Test void unknownParticipationCannotClaimTargetDifferenceOrCompleteParticipation() {
