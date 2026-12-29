@@ -19,6 +19,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     private transient Map<Object, Object> payloads;
     private transient Map<Object, Copy> copies;
     private transient Map<TapValue<?, ?>, Object> fallbacks;
+    private transient Map<Object, Object> registeredContainers;
+    private transient Map<Object, TapValue<?, ?>> replacedBoxes;
     private transient Map<Object, Object> refreshedBoxes;
     private transient List<Runnable> restorations;
     private transient BiFunction<Object, String, Object> refresh;
@@ -43,6 +45,16 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     void fallback(TapValue<?, ?> box) {
         if (fallbacks == null) fallbacks = new IdentityHashMap<>();
         fallbacks.putIfAbsent(box, box.getOriginValue());
+    }
+
+    // A bare reference needs its codec result. Inside the box, traverse only the payload.
+    void registeredContainer(Object payload, Object wrapper) {
+        if (registeredContainers == null) registeredContainers = new IdentityHashMap<>();
+        registeredContainers.put(payload, wrapper);
+    }
+
+    Object registeredResult(Object value) {
+        return registeredContainers == null ? value : registeredContainers.getOrDefault(value, value);
     }
 
     boolean replacedPayload(Object value) {
@@ -125,6 +137,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     // by the final image, running child conversion only for a changed payload.
     Object current(Object value, Object original, String path) {
         if (refresh == null) return value;
+        if (replacedBoxes != null && original == value && replacedBoxes.containsKey(value))
+            original = replacedBoxes.get(value);
         if (fallbacks != null && original instanceof TapValue<?, ?> box && fallbacks.containsKey(box)
                 && (box.getValue() != null || fallbacks.get(box) != box.getOriginValue())) {
             return refreshBox(box, path);
@@ -164,7 +178,16 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         return wasConverted(value) ? originals.get(value) : fallback;
     }
 
+    private void rememberReplacedBox(Object previous, Object converted) {
+        if (previous instanceof TapValue<?, ?> box
+                && (payloads != null && payloads.containsKey(box) || fallbacks != null && fallbacks.containsKey(box))) {
+            if (replacedBoxes == null) replacedBoxes = new IdentityHashMap<>();
+            replacedBoxes.put(converted, box);
+        }
+    }
+
     void changedEntry(Map<Object, Object> map, Object key, Object previous, Object converted) {
+        rememberReplacedBox(previous, converted);
         restoreLater(() -> {
             // Keep deliberate codec replacements. Only undo a slot still holding our wrapper.
             if (map.get(key) == converted && map.containsKey(key)) map.put(key, previous);
@@ -176,7 +199,10 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         int index = 0;
         for (Object value : converted) {
             Object original = previous.get(index++);
-            if (value != original) replacements.put(value, original);
+            if (value != original) {
+                replacements.put(value, original);
+                rememberReplacedBox(original, value);
+            }
         }
         restoreLater(() -> {
             // Restore our remaining values even when a codec changed or reordered other slots.
@@ -211,6 +237,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         payloads = null;
         copies = null;
         fallbacks = null;
+        registeredContainers = null;
+        replacedBoxes = null;
         refreshedBoxes = null;
         refresh = null;
         restorations = null;

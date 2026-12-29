@@ -693,6 +693,76 @@ class CopySourceValueWriterTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void repeatedDriverContainerKeepsItsReverseCodec(boolean snapshot, @TempDir Path directory) throws Exception {
+        var list = new DriverList();
+        var item = new DriverNumber(1L);
+        list.add(item);
+        var calls = new ArrayList<Object>();
+        var source = numberCodecs().registerToTapValue(DriverList.class, (raw, field) -> {
+            calls.add(raw);
+            return new TapRawValue(raw);
+        });
+        try (var writer = writer(directory, target ->
+                target.registerFromTapValue(TapRawValue.class, raw -> "raw"))) {
+            var row = new LinkedHashMap<String, Object>();
+            row.put("first", list);
+            row.put("second", list);
+            row.put("plain", List.of(1L));
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(lastInsert()).containsOnly(Map.entry("first", "raw"), Map.entry("second", "raw"),
+                    Map.entry("plain", List.of(1L)));
+            assertThat(calls).containsExactly(list);
+            assertThat(list).containsExactly(item);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void forwardedNumberKeepsItsSource(boolean snapshot, @TempDir Path directory) throws Exception {
+        var source = new TapCodecsRegistry().registerToTapValue(Long.class,
+                (raw, field) -> new TapNumberValue(((Long) raw).doubleValue()))
+                .registerToTapValue(DriverMap.class, (raw, field) -> (TapNumberValue) ((DriverMap) raw).get("n"));
+        var map = new DriverMap();
+        map.put("n", 9007199254740993L);
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(Map.of("parent", map, "direct", map.get("n"))), source));
+            assertThat(lastInsert()).containsOnly(Map.entry("parent", 9007199254740993L),
+                    Map.entry("direct", 9007199254740993L));
+            assertThat(map.get("n")).isEqualTo(9007199254740993L);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void inPlaceConversionTracksTheFallbackBox(boolean snapshot, boolean exact, @TempDir Path directory)
+            throws Exception {
+        var replacement = exact ? BigInteger.TEN.pow(38) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var box = new TapRawValue();
+        box.setOriginValue(List.of(new DriverNumber(1L)));
+        var map = new DriverMap();
+        map.put("n", box);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("data", map);
+        row.put("later", new DriverGroup(1L));
+        var source = numberCodecs().registerToTapValue(DriverMap.class, (raw, field) -> new TapMapValue((DriverMap) raw))
+                .registerToTapValue(DriverGroup.class, (raw, field) -> {
+                    box.setOriginValue(List.of(new DriverNumber(replacement)));
+                    return new TapRawValue("other");
+                });
+        try (var writer = writer(directory)) {
+            if (exact) {
+                write(writer, decode(snapshot, order(row), source));
+                assertThat(lastInsert()).containsEntry("data", Map.of("n", List.of(new BigDecimal(replacement))));
+            } else {
+                assertRejectedNumber(replacement, () -> decode(snapshot, order(row), source));
+                assertThat(writes).isEmpty();
+            }
+            assertThat(map.get("n")).isSameAs(box);
+        }
+    }
+
     @Test
     void aDirectDoubleViewCannotRoundTheOriginalNumber(@TempDir Path directory) throws Exception {
         var source = new TapCodecsRegistry();

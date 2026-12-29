@@ -43,10 +43,11 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             if (originals != null) originals.fallback(box);
             return to(box.getOriginValue(), path, nested, filter, originals);
         }
+        if (originals != null) value = originals.registeredResult(value);
         // A parent codec can mutate a retained child. Visit its current contents without
         // invoking the child's codec again or replacing its original source provenance.
         if (originals != null && originals.wasConverted(value)) {
-            Object current = originals.revisit(value);
+            Object current = value instanceof TapValue<?, ?> ? value : originals.revisit(value);
             var result = children(current, path, filter, false, originals, originals.replacedPayload(current));
             if (result != current) {
                 if (current instanceof TapValue<?, ?>) originals.converted(result, originals.original(current, current));
@@ -84,9 +85,9 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && PdkValueConversions.containerFactory(box) != null
                 && (array || registered || traversed instanceof Number || box.getValue() != traversed)) {
-            if (originals != null && registered && box.getValue() == traversed)
-                originals.converted(traversed, value);
             converted = children(box, path, filter, false, originals, false);
+            if (originals != null && registered && box.getValue() == traversed)
+                originals.registeredContainer(traversed, converted);
         }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {
             return remember(tap, value, originals);
@@ -110,7 +111,8 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             occurrence.setOriginType(tap.getOriginType());
             occurrence.setTapType((TapNumber) tap.getTapType());
             occurrence.setOriginValue(tap.getOriginValue());
-            originals.converted(occurrence, value);
+            // A container codec may forward a child already converted in this image.
+            originals.converted(occurrence, value instanceof Number ? value : originals.original(tap, value));
             return occurrence;
         }
         originals.converted(tap, value);
