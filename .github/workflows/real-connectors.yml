@@ -221,9 +221,11 @@ jobs:
         id: inputs
         run: |
           source "$RUNNER_TEMP/connector-production-deadline.sh"
+          printf '%s\n' 'Preparing to start connector snapshot resolution.' >&2
           run_connector_phase prepare "$CONNECTOR_PRODUCER_DEADLINE_NS" \
             .github/scripts/connector-cache.sh prepare --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --repo-local "$RUNNER_TEMP/connector-m2" --output "$RUNNER_TEMP/connector-inputs.json"
           key_file="$RUNNER_TEMP/connector-input-key.txt"
+          printf '%s\n' 'Preparing to start connector cache key calculation.' >&2
           run_connector_phase key job .github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json" > "$key_file"
           key=
           # A successful read stopped at a NUL. At EOF, retain the exact trailing LF.
@@ -250,11 +252,14 @@ jobs:
             tools=.connector-branch-tools/$tools
           fi
           source "$RUNNER_TEMP/connector-production-deadline.sh"
+          printf '%s\n' 'Preparing to start connector Oracle compiler preparation.' >&2
           run_connector_phase build "$CONNECTOR_PRODUCER_DEADLINE_NS" \
             python3 -B "$tools/nightly-maven-releases.py" prepare-oracle-protoc \
             "$RUNNER_TEMP/connector-enterprise-source/connectors/oracle-connector/pom.xml" "$RUNNER_TEMP/connector-m2"
+          printf '%s\n' 'Preparing to start connector JAR build.' >&2
           run_connector_phase build "$CONNECTOR_PRODUCER_DEADLINE_NS" \
             scripts/build-real-connectors.sh --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" "$RUNNER_TEMP/connectors"
+          printf '%s\n' 'Preparing to start connector JAR sealing.' >&2
           run_connector_phase seal job .github/scripts/connector-cache.sh seal --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --manifest "$RUNNER_TEMP/connector-inputs.json" --repo-local "$RUNNER_TEMP/connector-m2" --jars "$RUNNER_TEMP/connectors"
       - name: Verify exact connector jar evidence
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
