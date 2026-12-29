@@ -1345,14 +1345,23 @@ jobs:
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
           if [[ "$IMAGE_ARCH" == amd64 ]]; then
             observe() {
-              local status=0
-              "$@" || status=$?
-              if (( status >= 128 )); then
-                return "$status"
-              fi
-              if (( status != 0 )); then
-                printf 'Image smoke diagnostic failed (exit %s): %s\n' "$status" "$*" >&2
-              fi
+              python3 - "$@" <<'PYTHON'
+          import subprocess
+          import sys
+
+          command = sys.argv[1:]
+          try:
+              status = subprocess.run(command, check=False).returncode
+          except OSError as error:
+              print(f"Image smoke diagnostic could not run: {command!r}: {error}", file=sys.stderr)
+              sys.exit(0)
+
+          if status < 0:
+              print(f"Image smoke diagnostic interrupted (signal {-status}): {command!r}", file=sys.stderr)
+              sys.exit(128 - status)
+          if status:
+              print(f"Image smoke diagnostic failed (exit {status}): {command!r}", file=sys.stderr)
+          PYTHON
             }
             observe uname -r
             observe docker version
