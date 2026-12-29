@@ -1,5 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.validation.*;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
@@ -210,6 +211,222 @@ class MongoValidationReportsIT {
             var snapshot = reports.find(ref).orElseThrow();
             assertThat(snapshot.stopReason()).isEqualTo(ValidationControlStore.StopReason.MANUAL);
             assertThat(snapshot.observationsVisible()).isFalse();
+        }
+    }
+
+    @Test void directAggregatesAreFencedAndOnlyVisibleAfterSuccessfulTerminalMirror() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            for (var state : List.of(ValidationRunState.COMPLETED, ValidationRunState.STOPPED, ValidationRunState.FAILED)) {
+                var run = open(f, create.task(), "aggregate-" + state.name());
+                var access = run.reservation().access();
+                var ref = reference(run.reservation().start());
+                var totals = new ValidationAggregate("mapping", "out", 100000, 99999, 99998, 0, 0, 1, 0, 0, 0);
+                var write = new ValidationResultStore.AggregateWrite(run.run().report(), run.run().snapshot(), totals);
+                var collection = SystemCollections.VALIDATION_REPORTS.on(f.configDb);
+                var id = new Document("_id", MongoValidationAdmissionStore.reportId(run.run().identity()));
+                // Model existing external result bytes without allocating a 64 MiB payload.
+                long ceiling = MongoValidationResultStore.MAX_REPORT_BYTES - 80L * 1024;
+                collection.updateOne(id, new Document("$set", new Document("resultBytes", ceiling)));
+                assertThatThrownBy(() -> access.results().publishAggregate(write))
+                        .isInstanceOf(io.tapstate.core.common.TapstateException.class)
+                        .hasMessageContaining(ValidationError.VALUE_LIMIT_EXCEEDED.code());
+                assertThat(collection.find(id).first()).doesNotContainKey("aggregateSummaries");
+                long existing = ceiling - 16 * 1024;
+                collection.updateOne(id, new Document("$set", new Document("resultBytes", existing)));
+                assertThat(access.results().publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+                var lateRoot = rowCheck(run.run().identity(), 8, 1, Map.of("amount", 2L));
+                var lateWrite = new ValidationResultStore.RootWrite(run.run().report(), lateRoot);
+                assertThatThrownBy(() -> access.results().publish(lateWrite))
+                        .hasMessageContaining("report.mappingFinalized");
+                assertThat(access.results().publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
+                assertThat(access.reports().find(ref).orElseThrow().aggregates()).isEmpty();
+                var header = collection.find(id).first();
+                assertThat(header.getLong("resultBytes")).isEqualTo(existing + header.getLong("aggregateSummaryBytes"));
+                var failure = new ValidationTableFailure("mapping", ValidationTableFailure.Side.SOURCE,
+                        ValidationError.READ_FAILED.code(), "Read failed");
+                assertThatThrownBy(() -> access.results().publishTableFailure(new ValidationResultStore.TableFailureWrite(
+                        run.run().report(), run.run().snapshot(), failure))).hasMessageContaining("conflictingTableOutcome");
+                var conflict = new ValidationAggregate("mapping", "out", 100000, 99999, 99999, 0, 0, 0, 0, 0, 0);
+                assertThatThrownBy(() -> access.results().publishAggregate(new ValidationResultStore.AggregateWrite(
+                        run.run().report(), run.run().snapshot(), conflict))).hasMessageContaining("conflictingAggregateReplay");
+                var known = retire(run, state);
+                assertThat(access.results().publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.CLOSED_OR_EXPIRED);
+                assertThat(access.reports().find(ref).orElseThrow().aggregates()).isEmpty();
+                var window = new ValidationReportMetadata.Window(Instant.EPOCH, Instant.EPOCH.plusSeconds(10));
+                var mirror = new ValidationReports.TerminalMirror(known, Instant.EPOCH.plusSeconds(11), window, null);
+                assertThat(access.reports().mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                var saved = access.reports().find(ref).orElseThrow();
+                var sealed = collection.withDocumentClass(org.bson.RawBsonDocument.class).find(id).first();
+                // Older readers count the whole header as well as all external result bytes.
+                assertThat(sealed.getByteLength() + sealed.getInt64("resultBytes").getValue())
+                        .isLessThanOrEqualTo(MongoValidationResultStore.MAX_REPORT_BYTES);
+                assertThat(saved.retainedBytes()).isGreaterThan(existing);
+                if (state == ValidationRunState.COMPLETED) assertThat(saved.aggregates()).containsExactly(totals);
+                else assertThat(saved.aggregates()).isEmpty();
+            }
+        }
+    }
+
+    @Test void finalizedMappingAllowsOnlyReplayOfItsRecordedRoot() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var run = open(f, create.task(), "final-root");
+            var access = run.reservation().access();
+            var results = access.results();
+            var report = run.run().report();
+            var identity = run.run().identity();
+            var first = new ValidationResultStore.RootWrite(report, rowCheck(identity, 7, 1, null));
+            var latest = new ValidationResultStore.RootWrite(report, rowCheck(identity, 7, 2, Map.of("amount", 2L)));
+            var conflict = new ValidationResultStore.RootWrite(report, rowCheck(identity, 7, 2, null));
+            var newer = new ValidationResultStore.RootWrite(report, rowCheck(identity, 7, 3, null));
+            assertThat(results.publish(first)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+            assertThat(results.publish(latest)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+            var counts = new ValidationAggregate("mapping", "out", 1, 1, 0, 0, 0, 1, 0, 0, 0);
+            var summary = new ValidationResultStore.AggregateWrite(report, run.run().snapshot(), counts);
+            assertThat(results.publishAggregate(summary)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+            var ref = reference(run.reservation().start());
+            var before = access.reports().find(ref).orElseThrow();
+            assertThat(results.publish(latest)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
+            assertThat(results.publish(first)).isEqualTo(ValidationResultStore.Publication.STALE_OBSERVATION);
+            assertThatThrownBy(() -> results.publish(conflict)).hasMessageContaining("report.conflictingReplay");
+            assertThatThrownBy(() -> results.publish(newer)).hasMessageContaining("report.mappingFinalized");
+            var after = access.reports().find(ref).orElseThrow();
+            assertThat(after.rootCount()).isOne();
+            assertThat(after.retainedBytes()).isEqualTo(before.retainedBytes());
+            assertThat(results.publishAggregate(summary)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
+        }
+    }
+
+    @Test void aggregateCannotReplaceAPreviouslyRecordedMappingFailure() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var run = open(f, create.task(), "failure-before-aggregate");
+            var access = run.reservation().access();
+            var failure = new ValidationTableFailure("mapping", ValidationTableFailure.Side.SOURCE,
+                    ValidationError.READ_FAILED.code(), "Read failed");
+            assertThat(access.results().publishTableFailure(new ValidationResultStore.TableFailureWrite(
+                    run.run().report(), run.run().snapshot(), failure))).isEqualTo(ValidationResultStore.Publication.APPLIED);
+
+            var aggregate = new ValidationAggregate("mapping", "out", 2, 2, 2, 0, 0, 0, 0, 0, 0);
+            var write = new ValidationResultStore.AggregateWrite(run.run().report(), run.run().snapshot(), aggregate);
+            assertThatThrownBy(() -> access.results().publishAggregate(write)).hasMessageContaining("report.conflictingTableOutcome");
+            var report = access.reports().find(reference(run.reservation().start())).orElseThrow();
+            assertThat(report.tableFailures()).containsExactly(failure);
+            assertThat(report.aggregates()).isEmpty();
+        }
+    }
+
+    @Test void aggregatePublicationRejectsInconsistentStoredAccountingWithoutOverwritingIt() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var run = open(f, create.task(), "aggregate-accounting");
+            var access = run.reservation().access();
+            var aggregate = new ValidationAggregate("mapping", "out", 1, 1, 1, 0, 0, 0, 0, 0, 0);
+            var write = new ValidationResultStore.AggregateWrite(run.run().report(), run.run().snapshot(), aggregate);
+            var collection = SystemCollections.VALIDATION_REPORTS.on(f.configDb);
+            var id = new Document("_id", MongoValidationAdmissionStore.reportId(run.run().identity()));
+            var original = collection.find(id).first();
+            for (var invalid : List.of(new Document("countSummaries", List.of()),
+                    new Document("publicationRevision", Long.MAX_VALUE),
+                    new Document("resultBytes", MongoValidationResultStore.MAX_REPORT_BYTES + 1L),
+                    new Document("aggregateSummaryBytes", 1L),
+                    new Document("aggregateSummaries", List.of()).append("aggregateSummaryBytes", 1L))) {
+                var damaged = new Document(original);
+                damaged.putAll(invalid);
+                collection.replaceOne(id, damaged);
+                assertThatThrownBy(() -> access.results().publishAggregate(write))
+                        .isInstanceOf(io.tapstate.core.common.TapstateException.class)
+                        .hasMessageContaining(IoError.DOCUMENT_UNREADABLE.code());
+                assertThat(collection.find(id).first()).isEqualTo(damaged);
+            }
+            collection.replaceOne(id, original);
+            assertThat(access.results().publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+            var saved = collection.find(id).first();
+            // Ordinals must reference an existing mapping and use the original BSON type.
+            for (var invalid : List.of(new Document("ordinal", -1), new Document("ordinal", 1),
+                    new Document("ordinal", 0L), new Document("formatVersion", 2))) {
+                var entry = new Document(saved.getList("aggregateSummaries", Document.class).getFirst());
+                entry.putAll(invalid);
+                var entries = List.of(entry);
+                var damaged = new Document(saved);
+                damaged.put("aggregateSummaries", entries);
+                long bytes = bsonBytes(new Document("aggregateSummaries", entries));
+                damaged.put("aggregateSummaryBytes", bytes);
+                damaged.put("resultBytes", bytes);
+                collection.replaceOne(id, damaged);
+                var publisher = access.results();
+                assertThatExceptionOfType(TapstateException.class).isThrownBy(() -> publisher.publishAggregate(write))
+                        .satisfies(error -> {
+                            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                            assertThat(error.args()).containsEntry("field", "aggregate-format");
+                        });
+                assertThat(collection.find(id).first()).isEqualTo(damaged);
+            }
+            collection.replaceOne(id, saved);
+            // Same BSON width, but a present count greater than the expected count is impossible.
+            collection.updateOne(id, new Document("$set", new Document("aggregateSummaries.0.present", 2L)));
+            var corrupted = collection.find(id).first();
+            var root = new ValidationResultStore.RootWrite(run.run().report(),
+                    rowCheck(run.run().identity(), 8, 1, Map.of("amount", 2L)));
+            var failure = new ValidationResultStore.TableFailureWrite(run.run().report(), run.run().snapshot(),
+                    new ValidationTableFailure("mapping", ValidationTableFailure.Side.SOURCE,
+                            ValidationError.READ_FAILED.code(), "Read failed"));
+            var results = access.results();
+            assertCorruptAggregate(() -> results.publishAggregate(write));
+            assertCorruptAggregate(() -> results.publish(root));
+            assertCorruptAggregate(() -> results.publishTableFailure(failure));
+            var reports = access.reports();
+            var ref = reference(run.reservation().start());
+            var task = create.task();
+            org.junit.jupiter.api.Assertions.assertAll(
+                    () -> assertCorruptAggregate(() -> reports.find(ref)),
+                    () -> assertCorruptAggregate(() -> reports.recentFull(task, 12, ValidationReports.Snapshot::reference)));
+            assertThat(collection.find(id).first()).isEqualTo(corrupted);
+            collection.replaceOne(id, saved);
+            assertThat(results.publishAggregate(write)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
+        }
+    }
+
+    private static void assertCorruptAggregate(org.assertj.core.api.ThrowableAssert.ThrowingCallable operation) {
+        assertThatExceptionOfType(TapstateException.class).isThrownBy(operation).satisfies(error -> {
+            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+            assertThat(error.args()).containsEntry("field", "aggregate-counts");
+            assertThat(error.getCause()).isInstanceOfSatisfying(TapstateException.class, cause -> {
+                assertThat(cause.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                assertThat(cause.args()).containsEntry("field", "aggregate.counts");
+            });
+        });
+    }
+
+    @Test void completedAggregatesStayHiddenWhenTheReportHasNoFinishedWindow() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var run = open(f, create.task(), "aggregate-with-open-window");
+            var access = run.reservation().access();
+            var totals = new ValidationAggregate("mapping", "out", 2, 2, 2, 0, 0, 0, 0, 0, 0);
+            assertThat(access.results().publishAggregate(new ValidationResultStore.AggregateWrite(
+                    run.run().report(), run.run().snapshot(), totals))).isEqualTo(ValidationResultStore.Publication.APPLIED);
+            var known = retire(run, ValidationRunState.COMPLETED);
+            var window = new ValidationReportMetadata.Window(Instant.EPOCH, null);
+            assertThat(access.reports().mirror(new ValidationReports.TerminalMirror(
+                    known, Instant.EPOCH.plusSeconds(1), window, null))).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(access.reports().find(reference(run.reservation().start())).orElseThrow().aggregates()).isEmpty();
         }
     }
 

@@ -1,6 +1,7 @@
 package io.tapstate.spi.store;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.validation.ValidationAggregate;
 import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationRootCheck;
 import io.tapstate.core.validation.ValidationRunIdentity;
@@ -45,6 +46,15 @@ public interface ValidationResultStore {
                             && mapping.outputId().equals(check.outputId()))) throw invalid("report.countScope");
         }
     }
+    record AggregateWrite(Report report, ValidationRunSpec snapshot, ValidationAggregate aggregate) {
+        public AggregateWrite {
+            Objects.requireNonNull(aggregate);
+            if (report.run().mode() != snapshot.mode() || !report.run().specHash().equals(snapshot.fingerprint())
+                    || snapshot.task().mappings().stream().noneMatch(mapping -> ValidationAggregate.supports(snapshot, mapping)
+                    && mapping.mappingId().equals(aggregate.mappingId()) && mapping.outputId().equals(aggregate.outputId())))
+                throw invalid("report.aggregateScope");
+        }
+    }
     record TableFailureWrite(Report report, ValidationRunSpec snapshot, ValidationTableFailure failure) {
         public TableFailureWrite {
             Objects.requireNonNull(report);
@@ -69,6 +79,9 @@ public interface ValidationResultStore {
 
     /** Same CONFIG open-report fence as root publication; implementations must never create a report. */
     default Publication publishCount(CountWrite write) { throw invalid("report.countPublicationUnsupported"); }
+
+    /** Final mapping outcome, fenced by the original open report and never reconstructed on recovery. */
+    default Publication publishAggregate(AggregateWrite write) { throw invalid("report.aggregatePublicationUnsupported"); }
 
     /** Retains the failed table outcome under the original open CONFIG report fence. */
     default Publication publishTableFailure(TableFailureWrite write) { throw invalid("report.tableFailurePublicationUnsupported"); }
