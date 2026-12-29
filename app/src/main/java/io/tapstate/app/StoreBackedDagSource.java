@@ -2534,9 +2534,8 @@ final class StoreBackedDagSource implements DagSource {
             if (resolution != null) addVertices(pipeline, pipeline.sourceReference(binding), resolution, vertices);
         });
         var labels = new LinkedHashMap<String, Map<String, String>>();
-        // An incomplete observation cannot validate selectors against the full capture set.
-        var pending = resolutions.keySet().containsAll(pipeline.sourceBindings()) ? null : new HashMap<FromRef, TapstateException>();
-        for (var vertex : assignStreams(pipeline, vertices, pending, null).values()) {
+        // Progress labels describe existing captures. Only the writer requires every selector to resolve.
+        for (var vertex : assignStreams(pipeline, vertices, new HashMap<>(), null).values()) {
             labels.computeIfAbsent(vertex.sourceId(), ignored -> new LinkedHashMap<>()).put(vertex.table(), vertex.stream());
         }
         return labels;

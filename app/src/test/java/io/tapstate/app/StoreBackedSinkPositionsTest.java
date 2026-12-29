@@ -48,14 +48,14 @@ class StoreBackedSinkPositionsTest {
         }
         artifacts.save(new SourceResource("fourth", null, "fake", Map.of("host", "fourth"),
                 SourceMode.CDC, null, null, null));
-        for (boolean pending : List.of(false, true)) {
+        for (String extra : List.of("", ", '/^fourth[.]items$/'", ", '/^items$/'")) {
             artifacts.save(new io.tapstate.core.dsl.DslParser().parse("""
                     version: tapstate/v1
                     kind: pipeline
                     id: orders-pipe
                     source: [src, other, third%s]
                     serve: {from: [src.orders, other.orders%s], %s}
-                    """.formatted(pending ? ", fourth" : "", pending ? ", '/^fourth[.]items$/'" : "", writer)));
+                    """.formatted(extra.contains("fourth") ? ", fourth" : "", extra, writer)));
             assertThat(new StoreBackedSinkPositions(store).apply(PIPELINE)).containsOnly(
                     entry("src.orders", "src-position"), entry("other.orders", "other-position"),
                     entry("third.src.orders", "third-position"));
