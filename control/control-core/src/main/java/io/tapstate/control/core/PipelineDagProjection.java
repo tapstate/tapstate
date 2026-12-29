@@ -70,7 +70,7 @@ final class PipelineDagProjection {
             if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
                 var declared = tablesForTerminal(from, stepsById);
                 var missing = new LinkedHashSet<Object>();
-                if (resolved != null) resolved.unresolved().forEach(issue -> missing.add(issue.params().get("source")));
+                if (resolved != null) resolved.unresolved().forEach(issue -> missing.add(issue.params().getOrDefault("source", issue.params().get("id"))));
                 var unavailable = new LinkedHashSet<String>();
                 if (from instanceof FromClause.Flow flow && !missing.isEmpty()) {
                     for (var source : sourceSummaries) {

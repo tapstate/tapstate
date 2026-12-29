@@ -1779,12 +1779,11 @@ public final class PipelineDraftCompiler {
         if (!target.config().containsKey("rename")) {
             return new GraphTargetNames(legacyTargetRename(target, tableMappings, graph, steps), Set.of());
         }
-        if (!steps.isEmpty() || graph.inputs().getOrDefault(target.id(), List.of()).stream()
-                .anyMatch(id -> !graph.bindings().containsKey(id))) return new GraphTargetNames(
-                PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings), Set.of());
-        Object retained = target.metadata().get("retainedTableNames");
+        boolean direct = steps.isEmpty() && graph.inputs().getOrDefault(target.id(), List.of()).stream()
+                .allMatch(graph.bindings()::containsKey);
+        Object retained = direct ? target.metadata().get("retainedTableNames") : null;
         Object literals = target.metadata().get("retainedLiteralTables");
-        Set<String> selectors = retained instanceof List<?> || literals instanceof List<?>
+        Set<String> selectors = direct && (retained instanceof List<?> || literals instanceof List<?>)
                 ? graphOutputTables(target, graph, steps) : Set.of();
         Set<String> active = selectedOutputs(selectors, tableMappings.keySet(), retained);
         // Keep provenance through publication. An absent sibling is not a map entry and can
@@ -1793,7 +1792,7 @@ public final class PipelineDraftCompiler {
         if (literals instanceof List<?> hidden) {
             for (Object name : hidden) {
                 if (!(name instanceof String table) || !table.contains(".") || !tableMappings.containsKey(table)) continue;
-                if (!active.contains(table)) tableMappings.remove(table);
+                if (direct && !active.contains(table)) tableMappings.remove(table);
                 else physical.add(table);
             }
         }
@@ -1826,7 +1825,9 @@ public final class PipelineDraftCompiler {
             dynamic = true;
             var scope = discovered.apply(input.source());
             if (scope.isEmpty()) return candidate;
-            discoveredByNode.put(node, scope.get());
+            var available = new LinkedHashSet<>(input.literalTables());
+            available.addAll(scope.get());
+            discoveredByNode.put(node, available);
             scope.get().stream().filter(input::selectsTable).forEach(active::add);
         }
         if (!dynamic) return candidate;

@@ -6595,7 +6595,8 @@ final class StoreBackedDagSource implements DagSource {
                 if (resources != null) {
                     qualifiedTables = qualifiedTables(pipeline, partial);
                     // Even an invalid landing reserves its physical input measurement.
-                    partial.vertices.values().forEach(vertex -> physicalTables.add(vertex.table()));
+                    for (var vertex : partial.vertices.values())
+                        if (vertex.stream().equals(vertex.table())) physicalTables.add(vertex.table());
                     nestMeasurements = nestMeasurements(pipeline, partial, inputs, outputs, outputStreams);
                 }
             } catch (TapstateException unavailable) {
@@ -7038,9 +7039,6 @@ final class StoreBackedDagSource implements DagSource {
             var result = new LinkedHashMap<String, TargetTable>();
             for (String stream : streams) {
                 try {
-                    String table = names.get(stream).name();
-                    String key = TargetModelResolver.mappingKey(stream, table, sync.rename(), owners);
-                    if (!key.equals(table)) requireUnambiguousUnavailableSources(key);
                     result.put(stream, TargetModelResolver.renameForStream(stream, names.get(stream), sync.rename(), owners));
                 } catch (TapstateException invalid) {
                     record(invalid);

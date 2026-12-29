@@ -91,6 +91,25 @@ class RenameRulesTest {
     }
 
     @Test
+    void dynamicPlainSyncsKeepTheirClaimsAgainstRenamedWriters() {
+        var a = new SyncElement("a", "tgt", null, null, null);
+        var b = new SyncElement("b", "tgt", null, null, null);
+        for (String output : List.of("orders", "archive")) {
+            var c = new SyncElement("c", "tgt", null, new RenameSpec(Map.of("orders", output), null, null, null), null);
+            for (var sinks : List.of(List.of(a, b), List.of(a, b, c), List.of(c, a, b))) {
+                var resources = batch(List.of(), sinks, List.of("tgt"));
+                resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                        List.of(TableRef.regex(".*")), null, null));
+                resources.set(2, new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                        new ServeBlock.Inline(null, FromRef.literal("src.orders"), sinks, null, null), null, null));
+                if (sinks.contains(c) && output.equals("orders"))
+                    assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOf(DslException.class);
+                else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            }
+        }
+    }
+
+    @Test
     void qualifiedSelectionDoesNotServeItsPhysicalSibling() {
         var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("src.", ""));
         var sink = new SyncElement("a", "tgt", null, rule, null);
@@ -102,14 +121,14 @@ class RenameRulesTest {
         assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
     }
 
-    static RenameSpec[] compatibleGroups() {
-        return new RenameSpec[] { null, new RenameSpec(null, null, null, null),
-                new RenameSpec(Map.of("orders", "combined"), null, null, null) };
-    }
-
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.MethodSource("compatibleGroups")
-    void identicalExplicitKeysKeepTheirOriginalGrouping(RenameSpec rule) {
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"absent", "empty", "mapped"})
+    void identicalExplicitKeysKeepTheirOriginalGrouping(String mode) {
+        RenameSpec rule = switch (mode) {
+            case "absent" -> null;
+            case "empty" -> new RenameSpec(null, null, null, null);
+            default -> new RenameSpec(Map.of("orders", "combined"), null, null, null);
+        };
         var sink = new SyncElement("a", "tgt", null, rule, null);
         var resources = batch(List.of("orders"), List.of(sink), List.of("tgt"));
         resources.removeLast();

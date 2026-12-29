@@ -221,6 +221,10 @@ class PipelineOutputNamesTest {
         assertThat(rows.getLast().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
                 .containsExactlyInAnyOrder("orders", "customers");
         assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        for (var view : List.of(rows.getFirst(), service.get("p-broken"))) {
+            assertThat(view.dag().nodes()).anyMatch(node -> node.type().equals("target"));
+            assertThat(view.dag().edges()).isNotEmpty();
+        }
         verify(schemas).getAll(ids);
     }
 
@@ -1489,6 +1493,31 @@ class PipelineOutputNamesTest {
         lag(store, Map.of("orders", 7L));
         assertThat(catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list())
                 .allSatisfy(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(8));
+    }
+
+    @Test
+    void aPendingSiblingDoesNotHideTheKnownAlias() {
+        var store = mixedSourceStore("[orders, '/src[.]orders/']");
+        pipeline(store, "serve: {from: src.orders, sync: [{source: target, rename: {map: {src.orders: archive}}}]}");
+        assertThat(catalog(store, Clock.fixed(LAG_AT, ZoneOffset.UTC)).list())
+                .extracting(row -> row.location().collection()).containsExactly("archive");
+    }
+
+    @Test
+    void qualifiedStreamMeasurementsSurviveRepeatedDottedNames() {
+        var store = sources();
+        for (String id : List.of("src", "peer")) store.artifacts().save(new DslParser().parse(
+                "version: tapstate/v1\nkind: source\nid: " + id + "\nconnector: mongodb\ntables: [orders, src.orders]"));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, peer]
+                serve: {from: [src, peer], sync: [{source: target, rename: {map: {peer.orders: b, src.src.orders: c, peer.src.orders: d}}}]}
+                """));
+        lag(store, Map.of("src.orders", 1L, "peer.orders", 2L, "src.src.orders", 3L, "peer.src.orders", 4L));
+        assertThat(catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list())
+                .extracting(row -> row.status().eventAgeSeconds()).containsExactlyInAnyOrder(2L, 3L, 4L, 5L);
     }
 
     @Test

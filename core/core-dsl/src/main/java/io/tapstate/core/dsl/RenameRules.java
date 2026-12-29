@@ -170,9 +170,13 @@ public final class RenameRules {
         var physical = new LinkedHashSet<String>();
         for (var input : selected) physical.add(input.table());
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
+        var plain = new LinkedHashSet<String>();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
+            // A dynamic selector was previously deferred. Its first plain writer
+            // still reserves the destination against a subsequent rename.
+            boolean repeat = !renamesTables(element) && !plain.add(element.source());
             var first = new LinkedHashMap<String, String>();
             for (var input : selected) {
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename());
@@ -183,7 +187,7 @@ public final class RenameRules {
                 if (previous != null && ((open || previous.equals(key) || !physical.contains(previous) || !physical.contains(key))
                                 && explicitSharedTable(element, target, previous, key)
                                 || !renamesTables(element) && previous.equals(key))) continue;
-                claim(target, input.table(), element, i, claimed);
+                if (!repeat || declared.contains(input)) claim(target, input.table(), element, i, claimed);
             }
         }
     }

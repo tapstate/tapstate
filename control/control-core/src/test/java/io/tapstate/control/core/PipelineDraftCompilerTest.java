@@ -1354,6 +1354,30 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void explicitTablesKeepKeysDuringPartialDiscoveryAndMarkersAcrossFilters() {
+        var source = new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of("tables", List.of(
+                Map.of("table", "orders"), Map.of("table", "mysql.orders"), Map.of("table", "/items.*/", "tableKind", "regex"))), Map.of());
+        var target = new PipelineDraft.Node("t", "target", "mongo", "live_orders",
+                Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("id")),
+                        "tableMappings", List.of(Map.of("sourceTable", "mysql.orders", "targetTable", "archive"))),
+                Map.of("retainedLiteralTables", List.of("mysql.orders"), "retainedTableNames",
+                        List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))));
+        var viewport = new PipelineDraft.Viewport(0, 0, 1);
+        var filter = new PipelineDraft.Node("f", "filter", null, null, Map.of("expr", "id > 0"), Map.of());
+        var filtered = dagDraft(new PipelineDraft.Graph(List.of(source, filter, target),
+                List.of(new PipelineDraft.Edge("a", "s", "f"), new PipelineDraft.Edge("b", "f", "t")), viewport));
+        var sync = ((ServeBlock.Inline) compiler.compile(filtered).serve()).sync().getFirst();
+        assertThat(sync.rename()).isEqualTo(compiler.compileGraphModelBranch(filtered, "t").rename());
+        assertThat(sync.rename().literalTables()).containsExactly("mysql.orders");
+        var copy = dagDraft(new PipelineDraft.Graph(List.of(source, target),
+                List.of(new PipelineDraft.Edge("a", "s", "t")), viewport));
+        var resolved = PipelineDraftCompiler.resolveRetainedKeys(copy, compiler.compile(copy), null,
+                id -> java.util.Optional.of(java.util.Set.of("items")));
+        assertThat(((ServeBlock.Inline) resolved.serve()).sync().getFirst().matchFieldsByTable())
+                .containsEntry("live_orders", List.of("id"));
+    }
+
+    @Test
     void discoveredKeyBelongsOnlyToItsOwnSource() {
         var tables = Map.<String,Object>of("tables", List.of(Map.of("table", "/.*/", "tableKind", "regex")));
         var mapping = Map.of("sourceTable", "mysql.orders", "targetTable", "archive");
