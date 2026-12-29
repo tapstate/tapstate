@@ -955,24 +955,20 @@ class MongoCapturePreparationsIT {
                     pipeline.id(), CanonicalHash.of(pipeline));
             assertCode(() -> captures.inspectSharedOrigin(f.scope, other.id(), CanonicalHash.of(other)), IoError.PIPELINE_INTENT_FENCED);
             assertCode(inspect, IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
-            if (previousCache) {
-                assertThatThrownBy(() -> captures.issueFirstCreate(request)).isInstanceOfSatisfying(TapstateException.class, error -> {
-                    assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
-                    assertThat(error.args()).containsExactlyInAnyOrderEntriesOf(Map.of(
-                            "source", other.id(), "capture", original.captureId(), "pipelines", pipeline.id()));
-                    assertThat(error.getCause()).isNull();
-                });
-                assertThat(f.controls().countDocuments()).isOne();
-            }
+            assertThatThrownBy(() -> captures.issueFirstCreate(request)).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                assertThat(error.args()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                        "source", other.id(), "capture", original.captureId(), "pipelines", pipeline.id()));
+                assertThat(error.getCause()).isNull();
+            });
+            assertThat(f.controls().countDocuments()).isOne();
             assertThat(f.controls().find().first()).isEqualTo(row);
             f.controls().updateOne(new Document(), new Document("$set", new Document("sourceIdentityHash", "invalid")));
             assertCode(inspect, IoError.DOCUMENT_UNREADABLE);
-            if (previousCache) {
-                var damaged = f.controls().find().first();
-                assertCode(() -> captures.issueFirstCreate(request), IoError.DOCUMENT_UNREADABLE);
-                assertThat(f.controls().countDocuments()).isOne();
-                assertThat(f.controls().find().first()).isEqualTo(damaged);
-            }
+            var damaged = f.controls().find().first();
+            assertCode(() -> captures.issueFirstCreate(request), IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.controls().countDocuments()).isOne();
+            assertThat(f.controls().find().first()).isEqualTo(damaged);
         });
     }
 

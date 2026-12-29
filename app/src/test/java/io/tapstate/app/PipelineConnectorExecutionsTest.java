@@ -225,6 +225,48 @@ class PipelineConnectorExecutionsTest {
         verify(f.consumers, never()).detach(eq(pinned.context()), anyLong(), any());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void abandonmentPreservesTheReplacementSnapshotForAnExplicitRetry(boolean witnessed) {
+        var f = new Fixture();
+        var node = preImageSource(Map.of());
+        var original = retainPreFixCapture(f, node);
+        var replacement = new CapturePreparation(original.scope(), original.mode(),
+                "srs-recovery-" + "c".repeat(64), original.captureId(), original.sourceIdentityHash(),
+                UUID.randomUUID().toString(), CHAIN, UUID.randomUUID().toString());
+        when(f.capture.read(original.scope(), original.captureId())).thenReturn(Optional.of(replacement));
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        var origin = f.notes.originIfPresent(token).orElseThrow();
+        when(f.notes.origin(token)).thenReturn(origin);
+        when(f.connectors.resolveRetained(f.notes, token, origin)).thenReturn(ref(OLD_HASH));
+        f.publishedReplacement(node.id(), replacement);
+        var pinned = f.consumers.forPipeline(SCOPE).getFirst();
+        var fresh = f.member("second", "srs-recovery-new");
+        var sink = privateBinding(TARGET, OLD_HASH);
+        var pending = new Handoff(2, Phase.PREPARED, List.of(sink), List.of());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(), pending)));
+        if (witnessed) {
+            f.executions.joinedShared(SCOPE, 2, replacement.captureId(), null, pinned);
+            f.executions.joinedShared(SCOPE, 2, "second", null, fresh);
+        }
+        when(f.consumers.retainsUnpublishedSnapshot(pinned, replacement.captureId(), CLAIM)).thenReturn(true);
+        when(f.consumers.detach(pinned.context(), pinned.revision(), CLAIM)).thenThrow(
+                new TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN, Map.of("chain", replacement.chainId()), null));
+
+        f.executions.abandon(START, CLAIM, ACTIVE);
+        verify(f.bindings).abort(SCOPE, 2);
+        verify(f.consumers, times(witnessed ? 1 : 0)).detach(fresh.context(), fresh.revision(), CLAIM);
+        verify(f.consumers, never()).detach(pinned.context(), pinned.revision(), CLAIM);
+
+        var retry = intent(SCOPE, 3, PipelineState.RUNNING);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(),
+                new Handoff(3, Phase.REQUESTED, List.of(), List.of()))));
+        when(f.bindings.prepare(retry, List.of())).thenReturn(state(1, List.of(),
+                new Handoff(3, Phase.PREPARED, List.of(), List.of())));
+        f.executions.prepare(retry, List.of(node), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(retry, List.of());
+    }
+
     @Test
     void stopDuringReplacementWaitReleasesOnlyUnpinnedNewMembersAndForgetsTheCommand() {
         var f = new Fixture();

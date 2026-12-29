@@ -310,6 +310,16 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
                 .append("_id.bindingVersion", scope.bindingVersion()).append("_id.capture", OperatorStateText.encode(capture))).first();
     }
 
+    private static boolean matchesReservation(CapturePreparation original, Document row, CapturePreparation requested,
+            String artifactHash, String canonical, SourceResource source, SourceRef reference, String pipelineId) {
+        if (original.mode() != requested.mode() || !original.canonicalChainId().equals(requested.chainId())
+                || !Objects.equals(MongoCapturePreparationFacts.artifactHash(row), artifactHash)) return false;
+        if (original.sourceIdentityHash().equals(requested.sourceIdentityHash())) return true;
+        if (requested.mode() == CapturePreparation.Mode.SHARED_SRS && requested.chainId().equals(canonical))
+            rejectNormalizedConflict(original, source, reference, pipelineId);
+        return false;
+    }
+
     @Override public CaptureCreationResult issueFirstCreate(CapturePreparationRequest request) {
         return issueFirstCreate(request, null);
     }
@@ -361,9 +371,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             var table=SystemCollections.CAPTURE_PREPARATIONS.on(database);var existing=table.find(session,new Document("_id",MongoCapturePreparationFacts.id(scope,capture))).first();
             if(existing!=null) {
                 var retained=MongoCapturePreparationFacts.available(existing);
-                if(retained.mode()!=preparation.mode() || !retained.canonicalChainId().equals(preparation.chainId())
-                        || !Objects.equals(MongoCapturePreparationFacts.artifactHash(existing), artifactHash)
-                        || !retained.sourceIdentityHash().equals(preparation.sourceIdentityHash()))
+                if (!matchesReservation(retained, existing, preparation, artifactHash, canonical, source, reference, pipeline.id()))
                     throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
                 if (handoffCandidate(mapping, request, retained)) {
                     return new Issuance(retained,true,MongoStorageBindingStore.targetFingerprint(creation.binding().cache()),
@@ -383,13 +391,8 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
                 var prior = sharedHistory(session, scope, capture);
                 if(prior!=null) {
                     var previous=MongoCapturePreparationFacts.decode(prior);
-                    if(previous.mode()!=mode || !previous.canonicalChainId().equals(chain)
-                            || !Objects.equals(MongoCapturePreparationFacts.artifactHash(prior), artifactHash))
+                    if (!matchesReservation(previous, prior, preparation, artifactHash, canonical, source, reference, pipeline.id()))
                         throw MongoCapturePreparationFacts.unreadable();
-                    if (!previous.sourceIdentityHash().equals(preparation.sourceIdentityHash())) {
-                        if (chain.equals(canonical)) rejectNormalizedConflict(previous, source, reference, pipeline.id());
-                        throw MongoCapturePreparationFacts.unreadable();
-                    }
                 }
                 if (prior == null && mapping.containsKey("stateRebuild") && readMode == ReadMode.CDC_ONLY
                         && (sharedArtifact == null || sharedArtifact.handoffIntentRevision() == null)) {

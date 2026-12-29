@@ -177,7 +177,7 @@ final class PipelineConnectorExecutions {
     }
 
     private void rollbackJoins(PipelineIntentScope scope, long revision, WorkloadClaimFence claim,
-            Runnable guard, boolean keepPins) {
+            Runnable guard) {
         var pending = pendingJoins.get(scope.pipelineId());
         if (pending == null || !pending.scope().equals(scope) || pending.intent() != revision) return;
         var consumers = srs.srs(business(scope), guard).consumers();
@@ -185,7 +185,7 @@ final class PipelineConnectorExecutions {
             var member = join.member();
             ScopedPipelineCaptureCoordinator.requireNotLater(new ExecutionFence(scope, member.commandFence()), claim);
             if (consumers.find(member.context().key()).filter(member::equals).isEmpty()) continue;
-            if (keepPins && consumers.retainsUnpublishedSnapshot(member, join.capture(), claim)) continue;
+            if (consumers.retainsUnpublishedSnapshot(member, join.capture(), claim)) continue;
             if (consumers.detach(member.context(), member.revision(), claim).isEmpty()) throw fenced();
         }
         pendingJoins.remove(scope.pipelineId(), pending);
@@ -710,7 +710,7 @@ final class PipelineConnectorExecutions {
         var pending = state == null ? null : state.handoff();
         if (unpublishedStart(state, joins.intent()) || pending != null && pending.phase() == Phase.PREPARED
                 && pending.intentRevision() == joins.intent())
-            rollbackJoins(scope, joins.intent(), claim, guard, true);
+            rollbackJoins(scope, joins.intent(), claim, guard);
     }
 
     void stopped(PipelineIntentSnapshot intent, WorkloadClaimFence claim, Runnable guard) {
@@ -720,7 +720,7 @@ final class PipelineConnectorExecutions {
             var joins = pendingJoins.get(intent.scope().pipelineId());
             if (joins != null && joins.intent() < intent.intentRevision() && unpublishedStart(state, joins.intent())) {
                 if (PipelineRebuildCoordinator.clearsPrivateCapture(intent.desired())) forgetJoins(intent.scope(), joins.intent());
-                else rollbackJoins(intent.scope(), joins.intent(), claim, guard, true);
+                else rollbackJoins(intent.scope(), joins.intent(), claim, guard);
             }
             return;
         }
@@ -744,7 +744,7 @@ final class PipelineConnectorExecutions {
     private void settleKeepingStop(PipelineIntentSnapshot intent, ConnectorRunBindings state,
             WorkloadClaimFence claim, Runnable guard) {
         var pending = state.handoff();
-        rollbackJoins(intent.scope(), pending.intentRevision(), claim, guard, true);
+        rollbackJoins(intent.scope(), pending.intentRevision(), claim, guard);
         var pinned = detach(intent.scope(), pending.candidates(), state.effective(), claim, guard, true);
         if (pinned.isEmpty()) store(guard).abort(intent.scope(), pending.intentRevision());
         else store(guard).retainForRetry(intent, pending, pinned);
@@ -763,7 +763,7 @@ final class PipelineConnectorExecutions {
             detach(scope, pending.previous(), state.effective(), claim, guard);
             bindings.complete(scope, pending.intentRevision());
         } else {
-            rollbackJoins(scope, pending.intentRevision(), claim, guard, false);
+            rollbackJoins(scope, pending.intentRevision(), claim, guard);
             detach(scope, pending.candidates(), state.effective(), claim, guard);
             bindings.abort(scope, pending.intentRevision());
         }
@@ -774,7 +774,7 @@ final class PipelineConnectorExecutions {
         if (!(connectors instanceof LocalConnectorArtifacts)) return;
         var bindings = store(guard);
         var state = bindings.load(intent.scope()).orElse(null);
-        if (unpublishedStart(state, intent.intentRevision())) rollbackJoins(intent.scope(), intent.intentRevision(), claim, guard, true);
+        if (unpublishedStart(state, intent.intentRevision())) rollbackJoins(intent.scope(), intent.intentRevision(), claim, guard);
         if (state == null || state.handoff() == null || state.handoff().intentRevision() != intent.intentRevision()
                 || state.handoff().phase() == Phase.PUBLISHED) return;
         settle(intent.scope(), state, claim, guard);
