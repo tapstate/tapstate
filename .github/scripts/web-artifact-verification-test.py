@@ -222,6 +222,7 @@ class PackagedWebVerificationTest(unittest.TestCase):
     def test_proven_contract_activation_and_legacy_ancestry_are_required(self):
         policy = json.loads((ROOT / ".github/web-browser-compatibility.json").read_text())
         current = policy["contracts"]["op-current-v1"]
+        current.update(activated=False, evidence=[])
         capability = self.root / current["runtimeCapability"]["path"]
         capability.parent.mkdir(parents=True)
         capability.write_text(current["runtimeCapability"]["marker"])
@@ -261,6 +262,7 @@ class PackagedWebVerificationTest(unittest.TestCase):
     def test_verify_only_cannot_satisfy_formal_release_or_full_nightly(self):
         policy = json.loads((ROOT / ".github/web-browser-compatibility.json").read_text())
         current = policy["contracts"]["op-current-v1"]
+        current.update(activated=False, evidence=[])
         capability = self.root / current["runtimeCapability"]["path"]
         capability.parent.mkdir(parents=True)
         capability.write_text(current["runtimeCapability"]["marker"])

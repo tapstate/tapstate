@@ -645,7 +645,14 @@ original full-reactor Maven preparation. The source
 record keeps the workflow head and actual tested Runtime separate, marks this
 profile partial and rejects formal Nightly credit. This mode can collect proof for an
 inactive contract, emits `suite: verify-only` and `formalAcceptance: false`, and
-is excluded from full Nightly acceptance. Production Release always selects
+is excluded from full Nightly acceptance. A retained diagnostic archive can be
+reverified on the internal Feature workflow with `reverify-run-id`,
+`reverify-attempt`, `reverify-artifact-id` and a new exact
+`candidate-op-verifier-sha`. The workflow validates the original producer and
+source checks before downloading the original archive once. It verifies the ZIP
+and OCI digests, runs all three scenarios against those bytes, and retains the
+new run receipt with its separate original artifact identity. It cannot produce
+formal acceptance or upload the archive again. Production Release always selects
 formal mode and the frozen verifier. Database and gateway images use pinned
 digests and local cache; cold inbound downloads are reported separately.
 
