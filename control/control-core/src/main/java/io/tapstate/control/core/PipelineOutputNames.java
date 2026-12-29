@@ -1,6 +1,7 @@
 package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.dsl.PipelineInputs;
@@ -36,7 +37,7 @@ public interface PipelineOutputNames {
 
     /** Request-local lineage is kept separate from the output-name wire projection. */
     record Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
-            Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables, Set<String> matchedPatterns) {
+            Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables, Set<FromRef> matchedSelectors) {
         public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
                 Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables) {
             this(names, inputs, qualifiedTables, nestMeasurements, physicalTables, Set.of());
@@ -56,7 +57,7 @@ public interface PipelineOutputNames {
             qualifiedTables = Set.copyOf(qualifiedTables);
             nestMeasurements = Map.copyOf(nestMeasurements);
             physicalTables = Set.copyOf(physicalTables);
-            matchedPatterns = Set.copyOf(matchedPatterns);
+            matchedSelectors = Set.copyOf(matchedSelectors);
         }
     }
 

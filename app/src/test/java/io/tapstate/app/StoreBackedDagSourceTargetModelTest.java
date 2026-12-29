@@ -1901,15 +1901,24 @@ class StoreBackedDagSourceTargetModelTest {
         assertThat(new StoreBackedDagSource(store).writeTargets(task)).extracting(row -> row.table()).containsOnly("orders");
     }
 
-    @Test
-    void duplicateStreamLabelsNeverHideALiteralWriter() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void duplicateStreamLabelsNeverHideALiteralWriter(boolean reverse) {
         var rule = new RenameSpec(Map.of("orders_src.orders", "archive", "other.orders", "other_orders"),
                 null, "live_", null, null, List.of("orders_src.orders"));
         var sink = new SyncElement("a", "orders_dest", null, rule, null);
-        var store = dottedSources(sink);
+        var store = dottedSources(sink, reverse);
         var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
                 null, null, new ServeBlock.Inline(null, FromRef.regex(".*"), List.of(sink), null, null), null, null);
         store.artifacts().save(pipeline);
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var upstream = new PipelineResource("p", null, pipeline.sources(), List.of(), null, null, null, null);
+        var branch = new PipelineDraftCompiler.ModelBranch(upstream, List.of(FromRef.regex(".*")), rule);
+        assertThat(new StoreBackedDagSource(store).forDraftModels(inputs).draftModelOutputs("a", branch, inputs, null))
+                .anySatisfy(plan -> {
+                    assertThat(plan.diagnostic()).isEqualTo(DslError.COMPOSITION.code());
+                    assertThat(plan.deriveJson()).isNull();
+                }).noneMatch(plan -> "orders_src.orders".equals(plan.output().stream()));
         assertRefusedBeforeBinding(store, DslError.COMPOSITION);
         var report = new StoreBackedPipelineOutputNames(store, false).resolve(pipeline);
         assertThat(report.unresolved()).isNotEmpty();
@@ -1917,7 +1926,12 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     private static InMemoryStorePort dottedSources(SyncElement sink) {
-        var store = discoveredCopy(List.of("orders", "orders_src.orders"), sink);
+        return dottedSources(sink, false);
+    }
+
+    private static InMemoryStorePort dottedSources(SyncElement sink, boolean reverse) {
+        var tables = List.of("orders", "orders_src.orders");
+        var store = discoveredCopy(reverse ? tables.reversed() : tables, sink);
         store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "other"),
                 SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
         store.schemas().save(discovered("other", "mysql", new SourceTable("orders",
@@ -1926,17 +1940,21 @@ class StoreBackedDagSourceTargetModelTest {
         return store;
     }
 
-    @Test
-    void editAndWriterSelectTheSamePhysicalInputs() {
-        var rename = new RenameSpec(Map.of("other.orders", "sibling"), null, "live_", null);
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "empty", "absent"})
+    void editAndWriterSelectTheSamePhysicalInputs(String mode) {
+        var rename = switch (mode) {
+            case "active" -> new RenameSpec(Map.of("other.orders", "sibling"), null, "live_", null);
+            case "empty" -> new RenameSpec(null, null, null, null);
+            default -> null;
+        };
+        var expected = mode.equals("active") ? List.of("live_orders", "sibling") : List.of("orders");
         var sink = new SyncElement("sink", "orders_dest", null, rename, null, null, null, null,
-                Map.of("live_orders", List.of("id")));
+                Map.of(expected.getFirst(), List.of("id")));
         var flow = new FromClause.Flow(List.of(FromRef.literal("orders_src.orders"), FromRef.literal("other.orders")));
         var serve = new ServeBlock.Inline(null, flow, List.of(sink), null, null);
-        for (var tables : List.of(List.of("orders", "orders_src.orders"), List.of("orders_src.orders", "orders"))) {
-            var store = dottedSources(sink);
-            store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 0L, new SourceModel(tables.stream()
-                    .map(name -> new SourceTable(name, List.of(new SourceField("id", "INT")), List.of("id"), List.of())).toList())));
+        for (boolean reverse : List.of(false, true)) {
+            var store = dottedSources(sink, reverse);
             List<SourceRef> refs = List.of(SourceRef.bare("orders_src"), SourceRef.bare("other"));
             var upstream = new PipelineResource("p", null, refs, List.of(), null, null, null, null);
             store.artifacts().save(new PipelineResource("p", null, refs, null, null, serve, null, null));
@@ -1945,10 +1963,12 @@ class StoreBackedDagSourceTargetModelTest {
             var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
             var branch = new PipelineDraftCompiler.ModelBranch(upstream, flow.refs(), rename);
             assertThat(dag.forDraftModels(inputs).draftModelOutputs("sink", branch, inputs, null))
-                    .extracting(plan -> plan.output().table()).containsExactlyInAnyOrder("live_orders", "sibling");
+                    .extracting(plan -> plan.output().table()).containsOnlyElementsOf(expected);
+            assertThat(dag.outputNames(StoredArtifacts.requirePipeline(store.artifacts(), "p")))
+                    .extracting(row -> row.table()).containsOnlyElementsOf(expected);
             dag.validateStart("p");
             dag.dagFor("p");
-            assertThat(targets.values()).extracting(TargetTable::name).containsExactlyInAnyOrder("live_orders", "sibling");
+            assertThat(targets.values()).extracting(TargetTable::name).containsOnlyElementsOf(expected);
         }
     }
 

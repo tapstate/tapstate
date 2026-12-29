@@ -92,26 +92,13 @@ final class PipelineDagProjection {
                     var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
-                    for (String ref : unavailable) {
-                        String table = ref.substring(ref.indexOf('.') + 1);
-                        boolean unique = !(from instanceof FromClause.Flow flow) || flow.refs().stream()
-                                .filter(r -> tableForTerminal(r).equals(table)).limit(2).count() == 1;
-                        if (resolved != null && resolved.outputs().stream().anyMatch(output -> {
-                            if (!output.element().equals(key)) return false;
-                            if (!ref.contains(".") && sourceSummaries.stream().anyMatch(source ->
-                                    (key + ":" + source.binding() + "." + ref).equals(output.identity()))) return true;
-                            String binding = ref.contains(".") ? ref.substring(0, ref.indexOf('.')) : null;
-                            String mapped = TableRename.mappingKey(table, binding, sync.rename());
-                            return output.table().equals(TableRename.apply(mapped, sync.rename()))
-                                    && ((key + ":" + ref).equals(output.identity())
-                                    || unique && (key + ":" + table).equals(output.identity()));
-                        })) continue;
-                        names.add(ref);
-                    }
+                    // A different source can produce the same table name as an unresolved selector.
+                    for (String ref : unavailable)
+                        if (!projection.matchedSelectors().contains(FromRef.literal(ref))) names.add(ref);
                     if (resolved != null && from instanceof FromClause.Flow flow) {
                         for (var ref : flow.refs()) if (ref instanceof FromRef.Regex regex
                                 && (resolved.unresolved().stream().anyMatch(issue -> regex.pattern().equals(issue.params().get("regex")))
-                                || !missing.isEmpty() && !projection.matchedPatterns().contains(regex.pattern())))
+                                || !missing.isEmpty() && !projection.matchedSelectors().contains(regex)))
                             names.add(referenceLabel(ref));
                     }
                     if (names.isEmpty()) names.addAll(declared);

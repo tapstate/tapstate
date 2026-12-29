@@ -914,16 +914,19 @@ class PipelineOutputNamesTest {
         }
     }
 
-    @Test
-    void aPendingBindingIsNotTheKnownTablesOwner() {
-        var store = sources();
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aPendingBindingIsNotTheKnownTablesOwner(boolean whole) {
+        var store = mixedSourceStore("[orders]");
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: ['/ord.*/']"));
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
-                + "serve: {from: [src.orders, other.orders], sync: [{source: target, rename: {prefix: out_}}]}"));
+                + (whole ? "serve: {from: [src, other.orders], sync: [{source: target}]}"
+                : "serve: {from: [src.orders, other.orders], sync: [{source: target, rename: {prefix: out_}}]}")));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
-        assertThat(service.get("p").dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
-                .satisfies(node -> assertThat(node.tableRefs()).containsExactly("out_orders", "other.orders"));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly(whole ? "orders" : "out_orders", "other.orders"));
     }
 
     @Test
