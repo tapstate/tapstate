@@ -44,7 +44,7 @@ final class JoinReplicaChanges {
     }
 
     /** Verify the original retained record before even attempting the interrupted target effect. */
-    java.util.Optional<Envelope> interrupted() {
+    java.util.Optional<Envelope> interrupted(String savedFact) {
         return prepared.results().openEvent().map(event -> {
             var source = source(event.stream());
             var record = retained(source, event.sequence());
@@ -54,10 +54,25 @@ final class JoinReplicaChanges {
                 if (!input.stream().equals(event.stream())) return;
                 requireEventKeys(alias, record.before(), record.after(), record.rowDelta());
             });
+            // A stream also used as a dimension may refresh another fact.
+            // On a fact-only stream the interrupted operation must belong to
+            // one side of this change, including a replacement of the old key.
+            if (savedFact != null && prepared.inputs().get(factAlias).stream().equals(event.stream())
+                    && prepared.inputs().values().stream().filter(i -> i.stream().equals(event.stream())).count() == 1
+                    && !identifies(savedFact, record.before()) && !identifies(savedFact, record.after())) {
+                throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                        Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), null);
+            }
             var at = new ChainPosition(new SourceOrder(record.epoch(), event.sequence()), record.srcToken());
             return new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
                     null, Map.of(event.stream(), at)).withRowDelta(record.rowDelta());
         });
+    }
+
+    private boolean identifies(String fact, Map<String, Object> image) {
+        return image != null && factKeys.stream().allMatch(key ->
+                io.tapstate.core.event.ConvertedValue.unwrap(image.get(key)) != null)
+                && fact.equals(identity.apply(image));
     }
 
     private void requireImage(Op op, Map<String, Object> before, Map<String, Object> after) {

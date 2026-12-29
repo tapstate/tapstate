@@ -1188,21 +1188,14 @@ class MongoCacheSrsStoresIT {
                 if (keyed) next.keyedBeforeImage(pending.operation());
                 else next.clearPeers(pending.operation());
             };
-            if (changedReceipt) {
-                next.committed(pending.operation());
-                recover = () -> next.settle(pending.operation());
-            } else if (edit.equals("revision")) {
+            if (edit.equals("revision")) {
                 assertThat(rows.updateOne(owner, new Document("$set", new Document("revision", frozen.prefix() + 1)))
                         .getModifiedCount()).isOne();
-            } else if (!edit.equals("valid")) {
+            } else if (!edit.equals("valid") && !changedReceipt) {
                 var state = progress.find(position).first();
                 long onlyOpen = edit.equals("items") ? 2L : state.get("input", Document.class).getLong("size")
                         + receipts.find(new Document("_id", pending.operation())).first().getLong("size");
-                if (edit.equals("debit")) {
-                    next.committed(pending.operation());
-                    recover = () -> next.settle(pending.operation());
-                    onlyOpen++;
-                }
+                if (edit.equals("debit")) onlyOpen += previous.getLong("size") - 1;
                 String field = edit.equals("items") ? "items" : "bytes";
                 assertThat(progress.updateOne(position, new Document("$set", new Document(field, onlyOpen)))
                         .getModifiedCount()).isOne();
@@ -1219,6 +1212,21 @@ class MongoCacheSrsStoresIT {
             assertThat(rows.countDocuments(owner)).isOne();
             assertThat(next.checkpoint()).isEqualTo(frozen);
             assertThat(next.pending()).contains(pending);
+            assertThat(receipts.find(new Document("_id", pending.operation())).first()).containsEntry("target", false);
+            if (changedReceipt || edit.equals("debit")) {
+                // A receipt recorded before takeover cannot make a conflicting prior debit safe either.
+                next.committed(pending.operation());
+                assertThatThrownBy(() -> next.settle(pending.operation())).isInstanceOfSatisfying(
+                        TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                            assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                                    Map.entry("field", "join-results"));
+                        });
+                assertThat(receipts.find(new Document("_id", removed.operation())).first()).isEqualTo(previous);
+                assertThat(progress.find(position).first()).isEqualTo(retained);
+                assertThat(rows.countDocuments(owner)).isOne();
+                assertThat(next.pending()).contains(pending);
+            }
         });
     }
 

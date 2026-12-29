@@ -232,6 +232,9 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
                     && Long.valueOf(current.checkpoint().epoch()).equals(failure.get("epoch"))) {
                 values.append(MongoTerminalFailure.FIELD, new Document(failure)
                         .append("epoch", reservation.permit().checkpointEpoch()));
+            } else if (MongoTerminalFailure.replicaLoss(row)) {
+                // An inconsistent failure must not become current when STOP advances the epoch.
+                values.append(MongoTerminalFailure.FIELD, null);
             }
             access.updateState(session, row, values, true);
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, current.checkpoint().stateJson(),

@@ -199,6 +199,10 @@ an administrator can retire a stopped allocation at a recorded safe boundary.
 This includes a snapshot fact, an insert, a same-key update or a dimension
 refresh before its first dispatch. It also includes the interval after opening
 a change or settling a withdrawal and before starting the next fact.
+A rescan may have identified a later replacement on the same input stream.
+For a partially delivered fact, the last fragment must have a matching,
+settled target receipt with no other operation above the settled prefix.
+A target acknowledgement alone is insufficient.
 
 1. Use **STOP** without clearing and wait for **STOPPED**. Verify that all
    writers have exited and all previously issued writes have settled.

@@ -202,7 +202,7 @@ class JoinReplicaMatchesTest {
         var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"),
                 row -> row.get("id").toString(), () -> {});
         Assertions.assertThatThrownBy(() -> {
-            if (replay) changes.interrupted();
+            if (replay) changes.interrupted(null);
             else changes.accept(change);
         }).isInstanceOfSatisfying(TapstateException.class, failure -> {
             assertThat(failure.code().code()).isEqualTo("TS0480070");
@@ -256,7 +256,7 @@ class JoinReplicaMatchesTest {
         when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(
                 new SrsLogBounds(0, -1), Map.of(0L, logged)));
         when(store.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event("customers", 2, 0)));
-        for (Runnable attempt : List.<Runnable>of(changes::interrupted, () -> changes.accept(sparse.withRowDelta(evidence)),
+        for (Runnable attempt : List.<Runnable>of(() -> changes.interrupted(null), () -> changes.accept(sparse.withRowDelta(evidence)),
                 () -> changes.accept(sparse))) {
             Assertions.assertThatThrownBy(attempt::run)
                     .isInstanceOfSatisfying(TapstateException.class, failure -> {
@@ -296,15 +296,50 @@ class JoinReplicaMatchesTest {
             when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(
                     new SrsLogBounds(0, -1), Map.of(0L, logged)));
             if (field.equals("note")) {
-                assertThat(changes.interrupted()).isPresent();
+                assertThat(changes.interrupted(null)).isPresent();
             } else {
-                Assertions.assertThatThrownBy(changes::interrupted)
+                Assertions.assertThatThrownBy(() -> changes.interrupted(null))
                         .isInstanceOfSatisfying(TapstateException.class, failure ->
                                 assertThat(failure.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED));
             }
         }
         verify(load).requireSelectedFact(Map.of("note", old));
         verifyNoMoreInteractions(load);
+        verify(store, never()).finishEvent(any());
+    }
+
+    @Test void recoveryAcceptsBothSidesOfAMoveAndFactsAffectedThroughAnAlias() {
+        var store = mock(MongoJoinResultStore.class);
+        var prepared = shopPreparation(store, mock(JoinReplicaMatches.class));
+        var run = shopRun();
+        var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
+        var orders = new JoinReplicaPreparation.Input(binding, "src", "", "", "orders", "orders");
+        when(prepared.inputs()).thenReturn(Map.of("o", orders));
+        var log = replayLog(prepared);
+        var load = mock(JoinReplicaFullLoad.class);
+        var changes = new JoinReplicaChanges(prepared, load, new MapJoinStores(), "o", List.of("id"),
+                row -> row.get("id").toString(), () -> {});
+        when(store.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 0)));
+        var old = Map.<String, Object>of("id", 41L);
+        var next = Map.<String, Object>of("id", 42L);
+        var bounds = new SrsLogBounds(0, -1);
+        var move = new SrsLogRecord(null, Op.UPDATE, 9, old, next, 1, run.originalClaim(), 2);
+        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(bounds, Map.of(0L, move)));
+        assertThat(changes.interrupted("41")).isPresent();
+        assertThat(changes.interrupted("42")).isPresent();
+        Assertions.assertThatThrownBy(() -> changes.interrupted("43"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-recovery-input"));
+                });
+        var sparse = new SrsLogRecord(null, Op.UPDATE, 9, old, Map.of(), 1, run.originalClaim(), 2);
+        var delete = new SrsLogRecord(null, Op.DELETE, 9, old, null, 1, run.originalClaim(), 2);
+        for (var record : List.of(sparse, delete)) {
+            when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(bounds, Map.of(0L, record)));
+            assertThat(changes.interrupted("41")).isPresent();
+        }
+        when(prepared.inputs()).thenReturn(Map.of("o", orders, "manager", orders));
+        assertThat(changes.interrupted("43")).isPresent();
         verify(store, never()).finishEvent(any());
     }
 
@@ -1088,7 +1123,7 @@ class JoinReplicaMatchesTest {
         if (legacy) {
             var prior = state.fact(one);
             var failure = Assertions.catchThrowable(() -> {
-                if (interrupted) changes.interrupted();
+                if (interrupted) changes.interrupted(null);
                 else changes.accept(Envelope.update(9, "orders", Map.of(), row, null).withOrder(new SourceOrder(2, 0)));
             });
             assertThat(failure).isInstanceOfSatisfying(TapstateException.class, problem -> {
@@ -1101,7 +1136,7 @@ class JoinReplicaMatchesTest {
             verify(store, never()).finishEvent(any());
             return;
         }
-        var incoming = interrupted ? changes.interrupted().orElseThrow()
+        var incoming = interrupted ? changes.interrupted(null).orElseThrow()
                 : Envelope.update(9, "orders", Map.of(), row, null).withOrder(new SourceOrder(2, 0));
         if (invalid) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(incoming))
