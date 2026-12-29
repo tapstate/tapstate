@@ -1354,6 +1354,20 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void lookbehindSeesTheQualifiedNameDuringKeySelection() {
+        var source = new PipelineDraft.Node("s", "source", "src", "/(?<=[.])orders/", Map.of(), Map.of());
+        var fields = Map.of("live_orders", List.of("external_id"));
+        var target = new PipelineDraft.Node("t", "target", "mongo", "orders",
+                Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", fields),
+                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))));
+        var draft = dagDraft(new PipelineDraft.Graph(List.of(source, target), List.of(new PipelineDraft.Edge("a", "s", "t")),
+                new PipelineDraft.Viewport(0, 0, 1)));
+        var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null,
+                id -> java.util.Optional.of(java.util.Set.of("orders")));
+        assertThat(((ServeBlock.Inline) resolved.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(fields);
+    }
+
+    @Test
     void scopedPatternsRetainPhysicalDottedNamesMatchedByTheWriter() {
         var source = new PipelineDraft.Node("s", "source", "src", "/^orders$/", Map.of(), Map.of());
         var row = Map.of("sourceTable", "src.orders", "targetTable", "archive");
@@ -1369,7 +1383,9 @@ class PipelineDraftCompilerTest {
                 draft = dagDraft(new PipelineDraft.Graph(draft.graph().nodes(), List.of(draft.graph().edges().getFirst()),
                         draft.graph().viewport()));
             }
-            var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null,
+            var compiled = compiler.compile(draft);
+            assertThat(compiler.compileGraphModelBranch(draft, "t").pipeline().sources()).isEqualTo(compiled.sources());
+            var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiled, null,
                     id -> java.util.Optional.of(id.equals(owner.equals("disconnected") ? "peer" : owner) ? java.util.Set.of("orders", "src.orders") : java.util.Set.of("items")));
             var sync = ((ServeBlock.Inline) resolved.serve()).sync().getFirst();
             assertThat(sync.rename().literalTables()).containsExactly("src.orders");

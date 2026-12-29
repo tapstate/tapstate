@@ -1608,7 +1608,9 @@ public final class PipelineDraftCompiler {
         var outputs = new LinkedHashMap<String, List<String>>();
         var refs = graphOutputs(nodeId, graph, outputs, new HashSet<>(), steps);
         if (refs.isEmpty()) throw new IllegalArgumentException("node requires an input: " + nodeId);
-        var active = modelBindings(graph, outputs.keySet(), steps);
+        boolean dynamicCopy = NODE_TYPE_TARGET.equals(selected.type()) && directCopy(graph, nodeId)
+                && refs.stream().anyMatch(PipelineDraftCompiler::isRegexReference);
+        var active = dynamicCopy ? graph.bindings() : modelBindings(graph, outputs.keySet(), steps);
         var rename = NODE_TYPE_TARGET.equals(selected.type())
                 ? graphTargetNames(selected, graph, steps).rename() : null;
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),
@@ -1773,18 +1775,21 @@ public final class PipelineDraftCompiler {
 
     private record GraphTargetNames(RenameSpec rename, Set<String> detachedTargets) {}
 
+    private static boolean directCopy(GraphInputs graph, String target) {
+        return graph.nodes().keySet().stream().allMatch(id -> id.equals(target) || graph.bindings().containsKey(id));
+    }
+
     private static GraphTargetNames graphTargetNames(PipelineDraft.Node target, GraphInputs graph,
             Map<String, Step.Inline> steps) {
         Map<String, String> tableMappings = graphTargetMappings(target);
         if (!target.config().containsKey("rename")) {
             return new GraphTargetNames(legacyTargetRename(target, tableMappings, graph, steps), Set.of());
         }
-        boolean direct = graph.nodes().keySet().stream()
-                .allMatch(id -> id.equals(target.id()) || graph.bindings().containsKey(id));
+        boolean direct = directCopy(graph, target.id());
         Object retained = direct ? target.metadata().get("retainedTableNames") : null;
         Object literals = target.metadata().get("retainedLiteralTables");
         var inputs = direct && (retained instanceof List<?> || literals instanceof List<?>)
-                ? copyInputs(graph, target.id()) : Map.<String, InputBinding>of();
+                ? copyInputs(graph, target.id()) : Map.<String, CopyInput>of();
         Set<String> active = selectedOutputs(inputs.values(), tableMappings.keySet(), retained);
         // Keep provenance through publication. An absent sibling is not a map entry and can
         // only trigger validation if it is actually selected or discovered.
@@ -1844,27 +1849,33 @@ public final class PipelineDraftCompiler {
                 candidate.view(), narrowed, candidate.settings(), candidate.experimental());
     }
 
-    /** The writer checks scoped regular expressions against both the physical and qualified name. */
-    private static Map<String, InputBinding> copyInputs(GraphInputs graph, String target) {
-        var inputs = new LinkedHashMap<String, InputBinding>();
+    private record CopyInput(String source, String binding, Set<String> literalTables, List<Pattern> regexTables) {
+        boolean selectsTable(String table) {
+            if (literalTables.contains(table)) return true;
+            for (var pattern : regexTables) {
+                if (pattern.matcher(table).matches() || pattern.matcher(binding + "." + table).matches()
+                        || pattern.matcher(binding).matches()) return true;
+            }
+            return false;
+        }
+    }
+
+    private static Map<String, CopyInput> copyInputs(GraphInputs graph, String target) {
+        var inputs = new LinkedHashMap<String, CopyInput>();
         var scoped = new ArrayList<Pattern>();
         for (String node : graph.inputs().getOrDefault(target, List.of())) {
             var input = graphInputBinding(graph.nodes().get(node));
-            inputs.put(node, input);
-            String prefix = Pattern.quote(graph.bindings().get(node).binding()) + "\\.";
+            var binding = graph.bindings().get(node).binding();
+            inputs.put(node, new CopyInput(input.source(), binding, input.literalTables(), scoped));
+            String prefix = Pattern.quote(binding) + "\\.";
             for (var pattern : input.regexTables()) scoped.add(Pattern.compile(prefix + pattern.pattern()));
         }
-        if (scoped.isEmpty()) return inputs;
-        graph.bindings().forEach((node, ref) -> inputs.putIfAbsent(node, InputBinding.ofSingle(ref.id(), null)));
-        inputs.replaceAll((node, input) -> {
-            var patterns = new ArrayList<>(input.regexTables());
-            patterns.addAll(scoped);
-            return new InputBinding(input.source(), input.table(), input.literalTables(), patterns, input.srs());
-        });
+        if (!scoped.isEmpty()) graph.bindings().forEach((node, ref) ->
+                inputs.putIfAbsent(node, new CopyInput(ref.id(), ref.binding(), Set.of(), scoped)));
         return inputs;
     }
 
-    private static Set<String> selectedOutputs(Collection<InputBinding> inputs, Set<String> mapped, Object retained) {
+    private static Set<String> selectedOutputs(Collection<CopyInput> inputs, Set<String> mapped, Object retained) {
         Set<String> active = new LinkedHashSet<>();
         Set<String> candidates = new LinkedHashSet<>(mapped);
         if (retained instanceof List<?> entries) {
@@ -1885,7 +1896,7 @@ public final class PipelineDraftCompiler {
 
     /** Keep inactive overrides in the editable draft. Unmarked unknown fields still require validation. */
     private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename,
-            GraphInputs graph, Map<String, InputBinding> inputs, Map<String, Set<String>> discoveredByNode) {
+            GraphInputs graph, Map<String, CopyInput> inputs, Map<String, Set<String>> discoveredByNode) {
         if (!(retained instanceof List<?> entries)) return Set.of();
         Set<String> detached = new HashSet<>();
         for (Object entry : entries) {

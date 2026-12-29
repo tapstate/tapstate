@@ -92,14 +92,16 @@ final class PipelineDagProjection {
                         String table = ref.substring(ref.indexOf('.') + 1);
                         boolean unique = !(from instanceof FromClause.Flow flow) || flow.refs().stream()
                                 .filter(r -> tableForTerminal(r).equals(table)).limit(2).count() == 1;
-                        String binding = ref.contains(".") ? ref.substring(0, ref.indexOf('.'))
-                                : sourceSummaries.size() == 1 ? sourceSummaries.getFirst().binding() : null;
-                        String mapped = TableRename.mappingKey(table, binding, sync.rename());
-                        if (resolved != null && resolved.outputs().stream().anyMatch(output -> output.element().equals(key)
-                                && output.table().equals(TableRename.apply(mapped, sync.rename()))
-                                && ((key + ":" + ref).equals(output.identity())
-                                || !ref.contains(".") && (key + ":" + mapped).equals(output.identity())
-                                || unique && (key + ":" + table).equals(output.identity())))) continue;
+                        if (resolved != null && resolved.outputs().stream().anyMatch(output -> {
+                            if (!output.element().equals(key)) return false;
+                            if (!ref.contains(".") && sourceSummaries.stream().anyMatch(source ->
+                                    (key + ":" + source.binding() + "." + ref).equals(output.identity()))) return true;
+                            String binding = ref.contains(".") ? ref.substring(0, ref.indexOf('.')) : null;
+                            String mapped = TableRename.mappingKey(table, binding, sync.rename());
+                            return output.table().equals(TableRename.apply(mapped, sync.rename()))
+                                    && ((key + ":" + ref).equals(output.identity())
+                                    || unique && (key + ":" + table).equals(output.identity()));
+                        })) continue;
                         names.add(ref);
                     }
                     if (resolved != null && from instanceof FromClause.Flow flow) {

@@ -780,7 +780,7 @@ class PipelineOutputNamesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"missing", "explicit", "dynamic", "regex"})
+    @ValueSource(strings = {"missing", "explicit", "dynamic", "regex", "bare"})
     void displayedDagRetainsUnexpandedSelectorsBesideHealthyResolvedOutputs(String mode) {
         boolean healthy = !mode.equals("missing");
         boolean dynamic = mode.equals("dynamic") || mode.equals("regex");
@@ -791,7 +791,8 @@ class PipelineOutputNamesTest {
         var parser = new DslParser();
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: broken\nconnector: mongodb\ntables: ['/unavailable.*/']\n"));
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, broken]\nserve: {from: "
-                + (mode.equals("regex") ? "['/ord.*/', broken]" : dynamic ? "[src, broken]" : healthy ? "[src.orders, broken]" : "broken") + ", sync: [{id: sink, source: target, rename: {prefix: out_}}]}\n"));
+                + (mode.equals("bare") ? "[orders, broken]" : mode.equals("regex") ? "['/ord.*/', broken]" : dynamic ? "[src, broken]" : healthy ? "[src.orders, broken]" : "broken")
+                + ", sync: [{id: sink, source: target, rename: {" + (mode.equals("bare") ? "map: {src.orders: out_orders}" : "prefix: out_") + "}}]}\n"));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
