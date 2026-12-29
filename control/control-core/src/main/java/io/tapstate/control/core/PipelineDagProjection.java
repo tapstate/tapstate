@@ -62,29 +62,24 @@ final class PipelineDagProjection {
             var destinations = new LinkedHashMap<Sink, Set<String>>();
             var from = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.from()
                     : ((ServeBlock.Use) pipeline.serve()).from();
-            var declared = tablesForTerminal(from, stepsById);
             if (resolved != null) for (var output : resolved.outputs()) {
                 if (pipeline.view() != null && output.element().equals(viewId(pipeline.view()))) continue;
                 destinations.computeIfAbsent(new Sink(output.element(), output.connection()), ignored -> new LinkedHashSet<>())
                         .add(output.table());
             }
-            if (pipeline.serve() instanceof ServeBlock.Inline serve) {
-                if (serve.sync() != null) for (SyncElement sync : serve.sync()) {
+            if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
+                var declared = tablesForTerminal(from, stepsById);
+                var missing = new LinkedHashSet<Object>();
+                if (resolved != null) resolved.unresolved().forEach(issue -> missing.add(issue.params().get("source")));
+                var unavailable = sourceSummaries.stream().filter(source -> missing.contains(source.id()))
+                        .map(PipelineSourceSummary::binding).filter(declared::contains).toList();
+                for (SyncElement sync : serve.sync()) {
                     String key = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
                     var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());
-                    var unavailable = new LinkedHashSet<String>();
-                    if (resolved != null) for (var issue : resolved.unresolved()) {
-                        for (var source : sourceSummaries) {
-                            if (source.id().equals(issue.params().get("source")) && declared.contains(source.binding()))
-                                unavailable.add(source.binding());
-                        }
-                    }
                     if (names.isEmpty() && unavailable.isEmpty())
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
                     names.addAll(unavailable);
                 }
-                addPushTerminals(serve, upstreamNodes, sourceSummaries, sourceNodes, targetNodes,
-                        edges, usedEdgeIds, edgeCounts);
             }
             destinations.forEach((sink, names) -> {
                 if (names.isEmpty()) return;
@@ -94,6 +89,10 @@ final class PipelineDagProjection {
                         names.size() > 1 ? List.copyOf(names) : List.of()));
                 addWiring(from, id, upstreamNodes, sourceSummaries, sourceNodes, edges, usedEdgeIds, edgeCounts, sink.id());
             });
+            if (pipeline.serve() instanceof ServeBlock.Inline serve) {
+                addPushTerminals(serve, upstreamNodes, sourceSummaries, sourceNodes, targetNodes,
+                        edges, usedEdgeIds, edgeCounts);
+            }
         }
 
         List<PipelineDagNode> nodes = new ArrayList<>(sourceNodes.values());

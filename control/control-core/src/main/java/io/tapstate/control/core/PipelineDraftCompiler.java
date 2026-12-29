@@ -1836,19 +1836,15 @@ public final class PipelineDraftCompiler {
             // destination can reclaim a retained override, even when all owners return.
             if (source != null && output != null) detached.add(output);
         }
-        for (String table : active) {
-            if (graph.bindings().size() == 1) {
-                String binding = graph.bindings().values().iterator().next().binding();
-                detached.remove(TableRename.apply(TableRename.mappingKey(table, binding, rename, active), rename));
-                continue;
+        graph.bindings().forEach((node, ref) -> {
+            if (detached.isEmpty()) return;
+            var input = graph.bindings().size() == 1 ? null : graphInputBinding(graph.nodes().get(node));
+            for (String table : active) {
+                if (input != null && !input.selectsTable(table)) continue;
+                String key = TableRename.mappingKey(table, ref.binding(), rename, active);
+                detached.remove(TableRename.apply(key, rename));
             }
-            graph.bindings().forEach((node, ref) -> {
-                var selectors = new LinkedHashSet<String>();
-                sourceTableSelections(graph.nodes().get(node)).forEach(input -> selectors.add(input.renameKey()));
-                if (selectedOutputs(selectors, Set.of(table), null).contains(table))
-                    detached.remove(TableRename.apply(TableRename.mappingKey(table, ref.binding(), rename, active), rename));
-            });
-        }
+        });
         return Set.copyOf(detached);
     }
 

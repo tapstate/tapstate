@@ -148,19 +148,7 @@ class RenameRulesTest {
     void literalReplacementRoundTripsAndRequiresExactlyTwoOperands() {
         var parser = new DslParser();
         var writer = new CanonicalWriter();
-        String yaml = """
-                version: tapstate/v1
-                kind: pipeline
-                id: mirror
-                source: src
-                serve:
-                  from: [src.tmp_orders]
-                  sync:
-                    - source: dst
-                      rename:
-                        replace: %s
-                """;
-        var pipeline = (PipelineResource) parser.parse(yaml.formatted("{from: tmp_, to: ''}"));
+        var pipeline = (PipelineResource) parser.parse(replacementDocument("{from: tmp_, to: ''}"));
         var rule = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst().rename();
         assertThat(rule.replace().from()).isEqualTo("tmp_");
         assertThat(rule.replace().to()).isEmpty();
@@ -169,7 +157,7 @@ class RenameRulesTest {
         assertThat(canonical).contains("replace:", "from: tmp_", "to: \"\"");
         for (String invalid : List.of("{from: '', to: y}", "{to: y}", "{from: x}",
                 "{from: x, to: y, regex: true}", "[x, y]")) {
-            assertThatThrownBy(() -> parser.parse(yaml.formatted(invalid)))
+            assertThatThrownBy(() -> parser.parse(replacementDocument(invalid)))
                     .isInstanceOfSatisfying(DslException.class,
                             error -> assertThat(error.path()).contains("rename.replace"));
         }
@@ -177,7 +165,6 @@ class RenameRulesTest {
 
     @Test
     void duplicateReplacementObjectsCannotHideTheFirstRuleInEitherServeForm() {
-        var parser = new DslParser();
         for (boolean inline : List.of(true, false)) {
             String header = inline
                     ? "version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\nserve:\n  from: src\n  "
@@ -185,33 +172,30 @@ class RenameRulesTest {
             for (String first : List.of("private-first", "''")) {
                 String document = header + "sync: [{source: dst, rename: {replace: {from: " + first
                         + ", to: ''}, replace: {from: private-second, to: ''}}}]\n";
-                assertThatThrownBy(() -> parser.parse(document))
-                        .isInstanceOfSatisfying(DslException.class, error -> {
-                            assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
-                            assertThat(error.path()).isEqualTo((inline ? "serve." : "") + "sync[0].rename.replace");
-                            assertThat(error.line()).isEqualTo(inline ? 7 : 4);
-                            assertThat(error.column()).isEqualTo(document.lines().toList().getLast().lastIndexOf("replace:") + 1);
-                            assertThat(error.getMessage()).doesNotContain("private-");
-                        });
+                assertDuplicate(document, inline ? 7 : 4, (inline ? "serve." : "") + "sync[0].rename.replace");
             }
         }
     }
 
     @Test
     void replacementRejectsTheSecondOccurrenceOfEachOperandAtItsLocation() {
-        var parser = new DslParser();
         for (String field : List.of("from", "to")) {
             String document = replacementPipeline("from: old_, to: next_, " + field + ": private-value");
-            int duplicateColumn = document.lines().toList().get(6).lastIndexOf(field + ":") + 1;
-            assertThatThrownBy(() -> parser.parse(document))
-                    .isInstanceOfSatisfying(DslException.class, error -> {
-                        assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
-                        assertThat(error.path()).isEqualTo("serve.sync[0].rename.replace." + field);
-                        assertThat(error.line()).isEqualTo(7);
-                        assertThat(error.column()).isEqualTo(duplicateColumn);
-                        assertThat(error.getMessage()).doesNotContain("private-value");
-                    });
+            assertDuplicate(document, 7, "serve.sync[0].rename.replace." + field);
         }
+    }
+
+    private static void assertDuplicate(String document, int line, String path) {
+        String key = path.substring(path.lastIndexOf('.') + 1);
+        int column = document.lines().toList().get(line - 1).lastIndexOf(key + ":") + 1;
+        assertThatThrownBy(() -> new DslParser().parse(document))
+                .isInstanceOfSatisfying(DslException.class, error -> {
+                    assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                    assertThat(error.path()).isEqualTo(path);
+                    assertThat(error.line()).isEqualTo(line);
+                    assertThat(error.column()).isEqualTo(column);
+                    assertThat(error.getMessage()).doesNotContain("private-");
+                });
     }
 
     @Test
@@ -236,6 +220,10 @@ class RenameRulesTest {
     }
 
     private static String replacementPipeline(String operands) {
+        return replacementDocument("{" + operands + "}");
+    }
+
+    private static String replacementDocument(String value) {
         return """
                 version: tapstate/v1
                 kind: pipeline
@@ -243,8 +231,8 @@ class RenameRulesTest {
                 source: src
                 serve:
                   from: src
-                  sync: [{source: dst, rename: {replace: {%s}}}]
-                """.formatted(operands);
+                  sync: [{source: dst, rename: {replace: %s}}]
+                """.formatted(value);
     }
 
     @Test
