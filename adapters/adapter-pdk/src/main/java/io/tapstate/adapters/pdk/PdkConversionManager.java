@@ -40,6 +40,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     private Object to(Object value, String path, boolean nested, EntryFilter filter, PdkSourceRow originals) {
         // Apply the same traversal to a preconverted box's effective source value.
         if (value instanceof TapValue<?, ?> box && hasFallback(box)) {
+            if (originals != null) originals.fallback(box);
             return to(box.getOriginValue(), path, nested, filter, originals);
         }
         // A parent codec can mutate a retained child. Visit its current contents without
@@ -155,6 +156,10 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                         && "TapNumberValue".equals(PdkValueConversions.valueKind(raw))
                         ? remember(raw, raw, originals) : raw;
             }
+            // A codec's numeric output may be reused, including inside another raw box.
+            if (!sourceBox && originals != null && !originals.wasConverted(raw)
+                    && raw.getValue() instanceof Number number && "TapRawValue".equals(PdkValueConversions.valueKind(raw)))
+                return copyContainer(raw, factory.get(), number);
             Object payload = originals == null ? raw.getValue() : originals.revisit(raw.getValue());
             var converted = switch (payload) {
                 case TapValue<?, ?> inner -> sourceBox || hasFallback(inner) ? to(inner, path, true, filter, originals)
@@ -175,13 +180,15 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             return copyContainer(raw, factory.get(), converted);
         }
         if (value instanceof Map<?, ?> map) {
+            var input = originals == null ? map : (Map<?, ?>) originals.revisit(map);
             if (customContainer) {
                 // PDK codecs receive their registered driver class, with its original mutation
                 // semantics. Replacing a driver map with a plain map would select another codec.
-                replace(map, child, originals);
+                replace(map, input == map ? child : (key, index, item) ->
+                        child.apply(key, index, input.containsKey(key) ? input.get(key) : item), originals);
                 return map;
             }
-            Map<?, ?> converted = PdkContainerValues.map(map, child);
+            Map<?, ?> converted = PdkContainerValues.map(input, child);
             // A host copy must not opt the input into a codec for an unrelated concrete class.
             if (converted != map && codecsRegistry.getCustomToTapValueCodec(converted.getClass()) != null) {
                 return new TraversedMap(converted);
@@ -189,7 +196,9 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             return converted;
         }
         if (value instanceof Collection<?> collection) {
-            Collection<?> converted = PdkContainerValues.collection(collection, child);
+            // Reuse children visited through a box, while selecting the container codec on its source class.
+            var input = originals == null ? collection : (Collection<?>) originals.revisit(collection);
+            Collection<?> converted = PdkContainerValues.collection(input, child);
             if (customContainer) {
                 replaceCollection(collection, converted, originals);
                 return collection;

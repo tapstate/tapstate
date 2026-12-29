@@ -456,8 +456,76 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"true,true,false", "true,false,false", "false,true,false", "false,false,false",
+            "true,true,true", "true,false,true", "false,true,true", "false,false,true"})
+    void reusedRawNumberKeepsEachResult(boolean snapshot, boolean invalid, boolean nested, @TempDir Path directory)
+            throws Exception {
+        Number first = invalid ? BigInteger.TEN.pow(34).add(BigInteger.ONE) : 1L;
+        var box = new TapRawValue();
+        var calls = new ArrayList<Number>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) -> {
+            var number = ((DriverNumber) raw).value();
+            calls.add(number);
+            box.setValue(number);
+            return nested ? new TapRawValue(box) : box;
+        });
+        var row = new LinkedHashMap<String, Object>();
+        row.put("a", new DriverNumber(first));
+        row.put("b", new DriverNumber(2L));
+        try (var writer = writer(directory)) {
+            if (invalid) {
+                assertRejectedNumber(first, () -> decode(snapshot, order(row), source));
+                assertThat(writes).isEmpty();
+            } else {
+                write(writer, decode(snapshot, order(row), source));
+                assertThat(lastInsert()).containsOnly(Map.entry("a", 1L), Map.entry("b", 2L));
+                assertThat(calls).containsExactly(1L, 2L);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true,true", "true,false,true", "false,true,true", "false,false,true",
+            "true,true,false", "true,false,false", "false,true,false", "false,false,false"})
+    void sharedMembersAreConvertedOnceInEitherOrder(boolean boxedFirst, boolean custom, boolean map, @TempDir Path directory)
+            throws Exception {
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                var calls = new ArrayList<Object>();
+                var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) -> {
+                    calls.add(raw);
+                    return TapNumberValue.ofNumber(((DriverNumber) raw).value());
+                });
+                var item = new DriverNumber(1L);
+                var list = custom ? new DriverList() : new ArrayList<Object>();
+                list.add(item);
+                var entries = custom ? new DriverMap() : new LinkedHashMap<String, Object>();
+                entries.put("key", item);
+                Object shared = map ? entries : list;
+                if (custom) source.registerToTapValue(shared.getClass(), (raw, type) -> {
+                    assertThat(raw).isSameAs(shared);
+                    calls.add("container");
+                    return new TapRawValue(raw);
+                });
+                var row = new LinkedHashMap<String, Object>();
+                if (boxedFirst) row.put("boxed", new TapRawValue(shared));
+                row.put("bare", shared);
+                if (!boxedFirst) row.put("boxed", new TapRawValue(shared));
+                write(writer, decode(snapshot, order(row), source));
+                Object expected = map ? Map.of("key", 1L) : List.of(1L);
+                assertThat(lastInsert()).containsOnly(Map.entry("bare", expected), Map.entry("boxed", expected));
+                if (custom) assertThat(calls).containsExactly(item, "container");
+                else assertThat(calls).containsExactly(item);
+                if (map) assertThat(entries).containsOnly(Map.entry("key", item));
+                else assertThat(list).containsExactly(item);
+            }
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"array,true", "array,false", "map,true", "map,false", "list,true", "list,false",
-            "origin,true", "origin,false", "copy,true", "copy,false"})
+            "origin,true", "origin,false", "copy,true", "copy,false",
+            "fallback,true", "fallback,false", "append,true", "append,false"})
     void changedSourcesReachTheCallbackWithoutReturningTheEditedValue(String kind, boolean exact,
             @TempDir Path directory) throws Exception {
         var number = exact ? BigInteger.TEN.pow(38) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
@@ -480,7 +548,18 @@ class CopySourceValueWriterTest {
                     case "list" -> fields.put("data", list);
                     case "origin" -> fields.put("data", new DriverGroup(1L));
                     case "copy" -> parent.put("child", boxed);
+                    case "fallback" -> {
+                        empty.setValue(null);
+                        empty.setOriginValue(List.of(first));
+                        fields.put("data", empty);
+                    }
+                    case "append" -> {
+                        var holder = new DriverMap();
+                        holder.put("child", List.of(first));
+                        fields.put("data", holder);
+                    }
                 }
+                var retained = new ArrayList<List<Object>>();
                 fields.put("parent", parent);
                 var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) -> {
                     var n = ((DriverNumber) raw).value();
@@ -491,8 +570,16 @@ class CopySourceValueWriterTest {
                     return new TapStringValue(null);
                 }).registerToTapValue(DriverGroup.class, (raw, field) -> empty)
                         .registerToTapValue(DriverMap.class, (raw, field) -> {
+                            if (kind.equals("append") && raw != parent) {
+                                @SuppressWarnings("unchecked")
+                                var child = (List<Object>) ((TapArrayValue) ((DriverMap) raw).get("child")).getValue();
+                                retained.add(child);
+                                return new TapRawValue(child);
+                            }
                             calls.add("parent");
                             switch (kind) {
+                                case "fallback" -> empty.setOriginValue(List.of(replacement));
+                                case "append" -> retained.getFirst().add(replacement);
                                 case "array" -> array[0] = replacement;
                                 case "map" -> map.put("n", replacement);
                                 case "list" -> list.add(replacement);
@@ -519,6 +606,7 @@ class CopySourceValueWriterTest {
                         assertThat(after).containsOnly(Map.entry("parent", Map.of("child", List.of(decimal))));
                     } else {
                         Object expected = switch (kind) {
+                            case "append" -> List.of(1L, decimal);
                             case "array" -> new Object[]{decimal};
                             case "map" -> Map.of("n", decimal);
                             default -> List.of(decimal);
@@ -528,7 +616,7 @@ class CopySourceValueWriterTest {
                     }
                 }
                 var expectedCalls = switch (kind) {
-                    case "copy" -> List.of(1L, "parent", number);
+                    case "copy", "fallback", "append" -> List.of(1L, "parent", number);
                     case "array" -> List.of("array", 1L, "parent", number);
                     default -> List.of("parent", number);
                 };
