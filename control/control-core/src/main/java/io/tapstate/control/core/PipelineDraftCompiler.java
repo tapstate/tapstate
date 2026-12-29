@@ -1778,8 +1778,8 @@ public final class PipelineDraftCompiler {
     private static RenameSpec graphTargetNames(PipelineDraft.Node target, GraphInputs graph,
             Map<String, Step.Inline> steps) {
         Map<String, String> tableMappings = graphTargetMappings(target);
-        if (!target.config().containsKey("rename")) {
-            return legacyTargetRename(target, tableMappings, graph, steps);
+        if (tableMappings.isEmpty() && !target.config().containsKey("rename")) {
+            return legacyTargetRename(target, graph, steps);
         }
         boolean direct = directCopy(graph, target.id());
         Object literals = target.metadata().get("retainedLiteralTables");
@@ -1795,7 +1795,7 @@ public final class PipelineDraftCompiler {
                 else physical.add(table);
             }
         }
-        var rename = PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings);
+        var rename = PipelineRepresentation.graphRename(target.config().getOrDefault("rename", Map.of()), tableMappings);
         if (rename != null && !physical.isEmpty()) {
             rename = new RenameSpec(rename.map(), rename.caseMode(), rename.prefix(), rename.suffix(), rename.replace(),
                     physical.stream().distinct().sorted().toList());
@@ -1833,11 +1833,8 @@ public final class PipelineDraftCompiler {
         return tables;
     }
 
-    private static RenameSpec legacyTargetRename(PipelineDraft.Node target, Map<String, String> tableMappings,
-            GraphInputs graph, Map<String, Step.Inline> steps) {
-        if (!tableMappings.isEmpty()) {
-            return new RenameSpec(tableMappings, null, null, null);
-        }
+    private static RenameSpec legacyTargetRename(PipelineDraft.Node target, GraphInputs graph,
+            Map<String, Step.Inline> steps) {
         if (target.table() == null || target.table().isBlank()) {
             return null;
         }

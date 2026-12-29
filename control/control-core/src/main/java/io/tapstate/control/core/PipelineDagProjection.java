@@ -93,7 +93,7 @@ final class PipelineDagProjection {
                 String label = names.iterator().next();
                 String id = targetNodeId(sink.connection(), label);
                 // Distinct writers can show the same pending selector before any names are known.
-                if (targetNodes.containsKey(id)) id = "sync:" + sink.id() + ":" + id;
+                while (targetNodes.containsKey(id)) id += ":sync:" + sink.id();
                 targetNodes.putIfAbsent(id, new PipelineDagNode(id, "target", label, sink.connection(),
                         names.size() > 1 ? List.copyOf(names) : List.of()));
                 addWiring(from, id, upstreamNodes, sourceSummaries, sourceNodes, edges, usedEdgeIds, edgeCounts, sink.id());

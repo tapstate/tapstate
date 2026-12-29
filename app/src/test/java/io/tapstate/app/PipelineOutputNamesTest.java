@@ -764,8 +764,14 @@ class PipelineOutputNamesTest {
                 new StoreBackedPipelineOutputNames(store, false));
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.outputTargets().outputs()).isEmpty();
-            assertThat(view.dag().nodes()).filteredOn(n -> n.type().equals("target")).hasSize(2);
-            assertThat(view.dag().edges()).extracting(edge -> edge.target()).hasSize(2).doesNotHaveDuplicates();
+            var targets = view.dag().nodes().stream().filter(n -> n.type().equals("target")).toList();
+            assertThat(targets).hasSize(2).allSatisfy(node -> {
+                assertThat(node.id()).startsWith("target:target:");
+                assertThat(node.label()).isEqualTo("src");
+            });
+            assertThat(view.dag().edges()).extracting(edge -> edge.target())
+                    .containsExactlyInAnyOrderElementsOf(targets.stream().map(node -> node.id()).toList()).doesNotHaveDuplicates();
+            assertThat(view.dag().edges()).extracting(edge -> edge.label()).containsExactlyInAnyOrder("sink", "backup");
         }
     }
 

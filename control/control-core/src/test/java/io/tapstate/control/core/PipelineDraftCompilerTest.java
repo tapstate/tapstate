@@ -1372,6 +1372,23 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void aDottedExceptionNeedsNoBulkRule() {
+        var source = new PipelineDraft.Node("s", "source", "mysql", "orders",
+                Map.of("tables", List.of(Map.of("table", "orders"), Map.of("table", "mysql.orders"))), Map.of());
+        var target = new PipelineDraft.Node("t", "target", "mongo", "orders",
+                Map.of("tableMappings", List.of(Map.of("sourceTable", "mysql.orders", "targetTable", "archive"))),
+                Map.of("retainedLiteralTables", List.of("mysql.orders")));
+        var draft = dagDraft(new PipelineDraft.Graph(List.of(source, target),
+                List.of(new PipelineDraft.Edge("a", "s", "t")), new PipelineDraft.Viewport(0, 0, 1)));
+        String text = new CanonicalWriter().write(compiler.compile(draft));
+        var published = (PipelineResource) new DslParser().parse(text);
+        var rename = ((ServeBlock.Inline) published.serve()).sync().getFirst().rename();
+        assertThat(rename).isEqualTo(compiler.compileGraphModelBranch(draft, "t").rename());
+        assertThat(TableRename.apply(TableRename.mappingKey("orders", "mysql", rename), rename)).isEqualTo("orders");
+        assertThat(TableRename.apply("mysql.orders", rename)).isEqualTo("archive");
+    }
+
+    @Test
     void explicitTablesKeepKeysDuringPartialDiscoveryAndMarkersAcrossFilters() {
         var source = new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of("tables", List.of(
                 Map.of("table", "orders"), Map.of("table", "mysql.orders"), Map.of("table", "/items.*/", "tableKind", "regex"))), Map.of());
