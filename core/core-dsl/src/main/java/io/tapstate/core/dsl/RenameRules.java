@@ -217,7 +217,7 @@ public final class RenameRules {
                         var reserved = !key.equals(input.table()) && possiblePhysicalReservation(key, pipeline, byId)
                                 ? new Claim(input, element, i, input.table(), generated, dynamic) : normal;
                         var qualified = normal;
-                        if (input.qualificationUnknown()) {
+                        if (input.qualification() == Qualification.DYNAMIC) {
                             String name = binding + "." + input.physical();
                             qualified = new Claim(input, element, i, TableRename.mappingKey(name, binding, rule, physical), true, dynamic);
                         }
@@ -242,6 +242,7 @@ public final class RenameRules {
     private static List<String> possibleOwners(PublishedTable input, PipelineResource pipeline,
             Map<String, Resource> byId) {
         if (input.source() != null) return List.of(input.source());
+        if (input.qualification() == Qualification.UNOWNED) return java.util.Collections.singletonList(null);
         var bindings = new java.util.ArrayList<String>();
         for (var reference : pipeline.sources()) {
             if (input.physical() == null || !(byId.get(reference.id()) instanceof SourceResource source)
@@ -375,31 +376,43 @@ public final class RenameRules {
                 .anyMatch(entry -> candidates.containsKey(entry.getKey()) && entry.getValue().contains(name));
     }
 
-    private static String aggregateOwner(Step step, Set<String> bindings, Set<Upstream> declared,
-            Map<String, Step> steps, Map<String, List<TableRef>> selectors) {
+    private static PublishedTable aggregateOutput(String name, String assembly, Step step, Set<String> bindings,
+            Set<Upstream> declared, Map<String, Step> steps, Map<String, List<TableRef>> selectors) {
         Set<String> seen = new LinkedHashSet<>();
-        while (step != null && seen.add(step.id()) && step.from() instanceof FromClause.Flow flow
-                && flow.refs().size() == 1) {
-            var inputs = new LinkedHashSet<Upstream>();
-            if (flow.refs().getFirst() instanceof FromRef.Regex regex) {
-                var matchedSteps = new java.util.ArrayDeque<FromRef>();
-                selectMatching(regex.pattern(), declared, inputs, steps.keySet(), matchedSteps);
-                if (!matchedSteps.isEmpty()) return null;
-            } else {
-                String name = ((FromRef.Literal) flow.refs().getFirst()).ref();
-                step = steps.get(name);
-                if (step != null) continue;
-                selectLiteral(name, bindings, declared, inputs, selectors);
+        while (step != null && seen.add(step.id()) && step.from() instanceof FromClause.Flow flow) {
+            if (flow.refs().size() == 1 && flow.refs().getFirst() instanceof FromRef.Literal ref
+                    && steps.containsKey(ref.ref())) {
+                step = steps.get(ref.ref());
+                continue;
             }
-            return inputs.size() == 1 ? inputs.getFirst().source() : null;
+            var inputs = new LinkedHashSet<Upstream>();
+            for (var ref : flow.refs()) {
+                if (ref instanceof FromRef.Regex regex) {
+                    var matchedSteps = new java.util.ArrayDeque<FromRef>();
+                    selectMatching(regex.pattern(), declared, inputs, steps.keySet(), matchedSteps);
+                    if (!matchedSteps.isEmpty()) return new PublishedTable(null, name, assembly, null);
+                } else {
+                    String token = ((FromRef.Literal) ref).ref();
+                    if (steps.containsKey(token)) return new PublishedTable(null, name, assembly, null);
+                    selectLiteral(token, bindings, declared, inputs, selectors);
+                }
+            }
+            // The writer assigns no binding to an aggregate fed by distinct streams.
+            if (inputs.size() > 1 && inputs.stream().allMatch(input -> input.source() != null))
+                return new PublishedTable(null, name, assembly, null, Qualification.UNOWNED);
+            if (inputs.size() == 1 && flow.refs().size() == 1)
+                return new PublishedTable(inputs.getFirst().source(), name, assembly, null);
+            break;
         }
-        return null;
+        return new PublishedTable(null, name, assembly, null);
     }
 
+    private enum Qualification { DEFAULT, DYNAMIC, UNOWNED }
+
     private record PublishedTable(String source, String table, String assembly, String physical,
-            boolean qualificationUnknown) {
+            Qualification qualification) {
         PublishedTable(String source, String table, String assembly, String physical) {
-            this(source, table, assembly, physical, false);
+            this(source, table, assembly, physical, Qualification.DEFAULT);
         }
         boolean sameStream(PublishedTable other) {
             if (assembly != null) return assembly.equals(other.assembly());
@@ -477,14 +490,14 @@ public final class RenameRules {
                 var step = steps.get(name);
                 if (view != null) pending.add(view);
                 else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
-                    selected.add(new PublishedTable(aggregateOwner(step, bindings, declared, steps, selectors), name, name, null));
+                    selected.add(aggregateOutput(name, name, step, bindings, declared, steps, selectors));
                 } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest) {
                     String assembly = nest.root().embed() == null || nest.root().embed().isEmpty() ? null : step.id();
                     for (var root : publishedInputs(inline)) {
                         FromRef published = nestRootTable(root, steps);
                         if (published instanceof FromRef.Literal literal && steps.containsKey(literal.ref())) {
-                            selected.add(new PublishedTable(aggregateOwner(steps.get(literal.ref()), bindings, declared, steps, selectors),
-                                    literal.ref(), assembly == null ? literal.ref() : assembly, null));
+                            selected.add(aggregateOutput(literal.ref(), assembly == null ? literal.ref() : assembly,
+                                    steps.get(literal.ref()), bindings, declared, steps, selectors));
                         } else if (published instanceof FromRef.Literal literal) {
                             var physical = new LinkedHashSet<Upstream>();
                             selectLiteral(literal.ref(), bindings, established, physical, selectors);
@@ -505,7 +518,8 @@ public final class RenameRules {
                             boolean qualified = TableRename.qualifiedFact(fact, bindings, selectedByBinding);
                             physical.forEach(input -> selected.add(new PublishedTable(input.source(),
                                     qualified ? literal.ref() : input.table(), step.id(), input.table(),
-                                    !qualified && qualificationUnknown(pipeline, input, bindings, selectors))));
+                                    !qualified && qualificationUnknown(pipeline, input, bindings, selectors)
+                                            ? Qualification.DYNAMIC : Qualification.DEFAULT)));
                         }
                     }
                 } else if (step != null) pending.addAll(publishedInputs(step));

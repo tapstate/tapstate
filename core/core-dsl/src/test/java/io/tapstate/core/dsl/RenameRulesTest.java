@@ -982,6 +982,31 @@ class RenameRulesTest {
         }
     }
 
+    @Test
+    void multiStreamAggregateCannotUseAQualifiedException() {
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: src
+                        transforms:
+                          - {id: merged, type: union, from: [src.orders, src.items]}
+                          - {id: old_, type: aggregate, from: merged, key: [id], fields: {total: {count: true}}}
+                        serve:
+                          from: old_
+                          sync:
+                            - source: dst
+                              on_full_load: clear
+                              rename: {map: {src.old_: archive}, replace: {from: old_, to: ''}}
+                        """));
+        assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void aggregateOutputUsesTheBindingOfItsOnlyInput(boolean regex) {

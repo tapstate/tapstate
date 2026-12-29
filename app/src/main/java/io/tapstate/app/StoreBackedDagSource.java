@@ -7093,15 +7093,16 @@ final class StoreBackedDagSource implements DagSource {
             if (TargetModelResolver.canCollapseNames(rename)) {
                 // Replacement and case conversion cannot be inverted. Replay finite missing selections
                 // through the same routing and naming rules, keeping open selections conservative.
+                var pending = new LinkedHashSet<PendingTable>();
                 for (String source : unavailableSources) {
                     for (TapstateException missing : failures.get(source)) {
                         if (missing.code() != ActuationError.SOURCE_TABLE_NOT_DISCOVERED
                                 && missing.code() != ActuationError.SOURCE_TABLE_SPEC_UNSUPPORTED) return true;
-                        if (!(missing.args().get("table") instanceof String table)
-                                || unresolvedTableCanReachTarget(sync, source, table, target)) return true;
+                        if (!(missing.args().get("table") instanceof String table)) return true;
+                        pending.add(new PendingTable(source, table));
                     }
                 }
-                return false;
+                return pendingCanReachTarget(sync, pending, target);
             }
             Set<String> candidates = new LinkedHashSet<>();
             if (rename != null && rename.map() != null) rename.map().forEach((table, output) -> {
@@ -7158,17 +7159,32 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
 
+        private record PendingTable(String source, String table) {}
+
         private boolean unresolvedTableCanReachTarget(SyncElement sync, String source, String table, String target) {
-            if (hasKnownTable(source, table) || !maySelect(source, table)) return false;
-            // This symbolic vertex is request-local name evidence, never a runnable capture binding.
-            String marker = source + "." + table;
+            return pendingCanReachTarget(sync, Set.of(new PendingTable(source, table)), target);
+        }
+
+        private boolean pendingCanReachTarget(SyncElement sync, Set<PendingTable> pending, String target) {
+            // Resolve the entire finite selection together so a missing sibling cannot break the replay.
             Map<String, SourceVertex> possible = new LinkedHashMap<>(vertices);
-            possible.put(marker, new SourceVertex(pipeline.id(), source, pipeline.sourceReference(source).id(), table, null, table, declaredDotted));
+            Set<String> markers = new LinkedHashSet<>();
+            for (PendingTable input : pending) {
+                String source = input.source();
+                String table = input.table();
+                if (hasKnownTable(source, table) || !maySelect(source, table)) continue;
+                String marker = source + "." + table;
+                markers.add(marker);
+                possible.put(marker, new SourceVertex(pipeline.id(), source, pipeline.sourceReference(source).id(),
+                        table, null, table, declaredDotted));
+            }
+            if (markers.isEmpty()) return false;
             Map<String, Long> counts = possible.values().stream().collect(java.util.stream.Collectors.groupingBy(
                     SourceVertex::table, java.util.stream.Collectors.counting()));
             possible.replaceAll((key, vertex) -> counts.get(vertex.table()) > 1
                     ? vertex.qualified() : vertex);
-            String missingStream = possible.get(marker).stream();
+            Set<String> missingStreams = markers.stream().map(key -> possible.get(key).stream())
+                    .collect(java.util.stream.Collectors.toSet());
             Map<String, String> possibleKeys = sourceKeyByTable(possible);
             Map<String, List<String>> possibleSources = sourceKeysById(possible);
             pipeline.sourceBindings().forEach(id -> possibleSources.putIfAbsent(id, List.of()));
@@ -7190,12 +7206,12 @@ final class StoreBackedDagSource implements DagSource {
                         throw invalid;
                     }
                     // Resolved dotted streams must not be parsed again as authored references.
-                    if (stream.equals(missingStream)) return true;
+                    if (missingStreams.contains(stream)) return true;
                     if (direct.contains(stream)) continue;
                     Set<String> roots = new LinkedHashSet<>();
                     if (!collectStreams(pipeline, FromRef.literal(stream), possibleKeys, possibleSources,
                             possible, steps, roots, new HashSet<>(), StreamWalk.OUTPUT_ROOTS, ignored -> true)) return true;
-                    if (roots.contains(missingStream)) return true;
+                    if (!java.util.Collections.disjoint(roots, missingStreams)) return true;
                 }
                 return false;
             } catch (TapstateException unavailable) {

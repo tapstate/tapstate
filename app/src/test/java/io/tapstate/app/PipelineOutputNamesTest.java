@@ -1884,8 +1884,9 @@ class PipelineOutputNamesTest {
         });
     }
 
-    @Test
-    void finiteMissingSelectionsOnlyHideLagForPossibleRenameCollisions() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void finiteMissingSelectionsOnlyHideLagForPossibleRenameCollisions(boolean explicit) {
         var store = sources();
         store.artifacts().save(new DslParser().parse("""
                 version: tapstate/v1
@@ -1894,8 +1895,8 @@ class PipelineOutputNamesTest {
                 connector: mongodb
                 mode: cdc
                 config: {uri: "mongodb://localhost/input"}
-                tables: [old_orders, old_items]
-                """));
+                tables: %s
+                """.formatted(explicit ? "[old_orders, old_items, old_returns]" : "[old_orders, old_items]")));
         store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
                 new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("old_orders",
                         List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
@@ -1903,13 +1904,13 @@ class PipelineOutputNamesTest {
         for (String target : List.of("custom_lines", "orders")) {
             pipeline(store, """
                     serve:
-                      from: src
+                      from: %s
                       sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}, map: {old_items: %s}}}]
-                    """.formatted(target));
+                    """.formatted(explicit ? "[src.old_orders, src.old_items, src.old_returns]" : "src", target));
             var report = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
-            assertThat(report.unresolved()).singleElement().satisfies(problem -> {
+            assertThat(report.unresolved()).hasSize(explicit ? 2 : 1).allSatisfy(problem -> {
                 assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
-                assertThat(problem.params()).containsEntry("table", "old_items");
+                assertThat(problem.params().get("table")).isIn("old_items", "old_returns");
             });
             assertThat(report.items()).singleElement().satisfies(row -> {
                 assertThat(row.location().collection()).isEqualTo("orders");
