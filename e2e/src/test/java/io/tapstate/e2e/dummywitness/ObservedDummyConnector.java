@@ -36,6 +36,7 @@ public final class ObservedDummyConnector implements TapConnector {
     public static final Duration FIXED_INPUT_TIMEOUT = Duration.ofSeconds(25);
     private static final long RELEASE_RECHECK_NANOS = Duration.ofMillis(100).toNanos();
     private final TapConnector delegate;
+    private final ThreadLocal<String> readerIdentity = new ThreadLocal<>();
     private final Path witness;
     private final boolean countsOnly;
     private final boolean fixedInputs;
@@ -107,7 +108,7 @@ public final class ObservedDummyConnector implements TapConnector {
                     }
                 });
             } finally {
-                append("TAIL_END");
+                append("TAIL_END\t" + System.currentTimeMillis());
             }
         });
         var write = functions.getWriteRecordFunction();
@@ -198,10 +199,24 @@ public final class ObservedDummyConnector implements TapConnector {
         return new TreeMap<>(row).toString();
     }
 
+    private String readerMarker(String line) {
+        if (line.startsWith("TAIL_START\t")) {
+            String reader = UUID.randomUUID().toString();
+            readerIdentity.set(reader);
+            return line + "\t" + reader;
+        }
+        if (line.startsWith("TAIL_END\t")) {
+            String reader = readerIdentity.get();
+            readerIdentity.remove();
+            return line + "\t" + reader;
+        }
+        return line;
+    }
+
     private synchronized void append(String line) {
         // The capture thread can be interrupted on stop. Observe its exit without consuming the interrupt.
         try (var out = new FileOutputStream(witness.toFile(), true)) {
-            out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            out.write((readerMarker(line) + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
