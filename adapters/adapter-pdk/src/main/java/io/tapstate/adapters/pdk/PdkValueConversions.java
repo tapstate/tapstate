@@ -131,7 +131,10 @@ final class PdkValueConversions {
 
     private static Object carryTapValue(TapValue<?, ?> tap, Object original, String path,
             String schemaPath, ReadContext context) {
-        original = context.originals().original(tap, original);
+        var bound = context.originals().original(tap, original);
+        // A nested numeric view is bound to its PDK prototype. Keep the scalar
+        // that reached this occurrence through the enclosing codec instead.
+        if (!(original instanceof Number && bound instanceof TapValue<?, ?>)) original = bound;
         Object payload = payloadValue(tap);
         if (payload == null) {
             Object fallback = original instanceof TapValue<?, ?> previous ? previous.getOriginValue() : original;

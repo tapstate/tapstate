@@ -194,10 +194,12 @@ class CopySourceValueWriterTest {
                 list.add(new DriverNumber(1L));
                 var map = new LinkedHashMap<String, Object>(Map.of("a", list.getFirst()));
                 var array = new Object[]{list.getFirst(), null};
+                boolean unrelated = kind.startsWith("sibling");
+                String shape = kind.replace("sibling-", "");
                 boolean empty = kind.equals("empty");
                 if (empty) list.clear();
                 boolean wrapped = kind.equals("wrapped");
-                var box = new TapRawValue(switch (kind) {
+                var box = new TapRawValue(switch (shape) {
                     case "nested" -> List.of(list);
                     case "map" -> List.of(map);
                     case "array" -> List.of((Object) array);
@@ -211,12 +213,12 @@ class CopySourceValueWriterTest {
                 if (!first) values.put("shared", box);
                 var calls = new ArrayList<Object>();
                 var source = new TapCodecsRegistry().registerToTapValue(DriverMap.class, (raw, field) -> {
-                    switch (kind) {
+                    switch (shape) {
                         case "map" -> map.put("b", new DriverNumber(number));
                         case "array" -> array[1] = new DriverNumber(number);
                         default -> list.add(new DriverNumber(number));
                     }
-                    if (empty || kind.equals("sibling")) return new TapRawValue("unrelated");
+                    if (empty || unrelated) return new TapRawValue("unrelated");
                     return wrapped ? new TapMapValue((DriverMap) raw) : new TapRawValue(box.getValue());
                 }).registerToTapValue(DriverNumber.class, (raw, field) -> {
                     var n = ((DriverNumber) raw).value();
@@ -230,7 +232,7 @@ class CopySourceValueWriterTest {
                 } else {
                     write(writer, read.get());
                     var numbers = List.of(1L, new BigDecimal(number));
-                    Object expected = switch (kind) {
+                    Object expected = switch (shape) {
                         case "empty" -> List.of(new BigDecimal(number));
                         case "nested" -> List.of(numbers);
                         case "map" -> List.of(Map.of("a", 1L, "b", new BigDecimal(number)));
@@ -239,7 +241,7 @@ class CopySourceValueWriterTest {
                     };
                     var after = lastInsert();
                     assertThat(after.get("shared")).usingRecursiveComparison().isEqualTo(expected);
-                    Object other = empty || kind.equals("sibling") ? "unrelated" : expected;
+                    Object other = empty || unrelated ? "unrelated" : expected;
                     assertThat(after.get("parent")).usingRecursiveComparison().isEqualTo(wrapped ? Map.of("child", expected) : other);
                 }
                 if (empty) {
@@ -248,7 +250,7 @@ class CopySourceValueWriterTest {
                     continue;
                 }
                 assertThat(calls).containsExactly(1L, number);
-                switch (kind) {
+                switch (shape) {
                     case "map" -> assertThat(map).containsOnly(Map.entry("a", new DriverNumber(1L)), Map.entry("b", new DriverNumber(number)));
                     case "array" -> assertThat(array).containsExactly(new DriverNumber(1L), new DriverNumber(number));
                     default -> assertThat(list).containsExactly(new DriverNumber(1L), new DriverNumber(number));
@@ -432,6 +434,110 @@ class CopySourceValueWriterTest {
             }
             assertThat(map.get("child")).isSameAs(original);
             assertThat(calls).containsExactly("group", "parent", number);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void nestedDoubleViewsKeepTheOriginalSourceOccurrence(boolean snapshot, @TempDir Path directory) throws Exception {
+        var calls = new ArrayList<Long>();
+        var source = new TapCodecsRegistry().registerToTapValue(Long.class, (raw, field) -> {
+            var n = (Long) raw;
+            calls.add(n);
+            var view = new TapNumberValue(n == 3L ? 6d : n.doubleValue());
+            return new TapRawValue(n == 9007199254740992L ? new TapRawValue(view) : view);
+        });
+        var numbers = List.of(9007199254740992L, 9007199254740993L, 3L);
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(Map.of("numbers", numbers)), source));
+            assertThat(lastInsert()).containsEntry("numbers", List.of(numbers.getFirst(), numbers.get(1), 6d));
+            assertThat(calls).containsExactlyElementsOf(numbers);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"array,true", "array,false", "map,true", "map,false", "list,true", "list,false",
+            "origin,true", "origin,false", "copy,true", "copy,false"})
+    void changedSourcesReachTheCallbackWithoutReturningTheEditedValue(String kind, boolean exact,
+            @TempDir Path directory) throws Exception {
+        var number = exact ? BigInteger.TEN.pow(38) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                var calls = new ArrayList<Object>();
+                var replacement = new DriverNumber(number);
+                var first = new DriverNumber(1L);
+                var array = new DriverNumber[]{first};
+                var map = new LinkedHashMap<String, Object>();
+                var list = new ArrayList<Object>();
+                var empty = new TapRawValue(List.of());
+                var boxed = new TapRawValue(List.of(first));
+                boxed.setOriginValue(List.of(replacement));
+                var parent = new DriverMap();
+                var fields = new LinkedHashMap<String, Object>();
+                switch (kind) {
+                    case "array" -> fields.put("data", array);
+                    case "map" -> fields.put("data", map);
+                    case "list" -> fields.put("data", list);
+                    case "origin" -> fields.put("data", new DriverGroup(1L));
+                    case "copy" -> parent.put("child", boxed);
+                }
+                fields.put("parent", parent);
+                var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) -> {
+                    var n = ((DriverNumber) raw).value();
+                    calls.add(n);
+                    return TapNumberValue.ofNumber(n);
+                }).registerToTapValue(DriverNumber[].class, (raw, field) -> {
+                    calls.add("array");
+                    return new TapStringValue(null);
+                }).registerToTapValue(DriverGroup.class, (raw, field) -> empty)
+                        .registerToTapValue(DriverMap.class, (raw, field) -> {
+                            calls.add("parent");
+                            switch (kind) {
+                                case "array" -> array[0] = replacement;
+                                case "map" -> map.put("n", replacement);
+                                case "list" -> list.add(replacement);
+                                case "origin" -> {
+                                    empty.setValue(null);
+                                    empty.setOriginValue(List.of(replacement));
+                                }
+                                case "copy" -> {
+                                    ((TapRawValue) ((DriverMap) raw).get("child")).setValue(null);
+                                    return new TapMapValue((DriverMap) raw);
+                                }
+                            }
+                            return new TapRawValue("other");
+                        });
+                var input = order(fields);
+                if (!exact) {
+                    assertRejectedNumber(number, () -> decode(snapshot, input, source));
+                    assertThat(writes).isEmpty();
+                } else {
+                    write(writer, decode(snapshot, input, source));
+                    var decimal = new BigDecimal(number);
+                    var after = lastInsert();
+                    if (kind.equals("copy")) {
+                        assertThat(after).containsOnly(Map.entry("parent", Map.of("child", List.of(decimal))));
+                    } else {
+                        Object expected = switch (kind) {
+                            case "array" -> new Object[]{decimal};
+                            case "map" -> Map.of("n", decimal);
+                            default -> List.of(decimal);
+                        };
+                        assertThat(after.get("data")).usingRecursiveComparison().isEqualTo(expected);
+                        assertThat(after).containsEntry("parent", "other");
+                    }
+                }
+                var expectedCalls = switch (kind) {
+                    case "copy" -> List.of(1L, "parent", number);
+                    case "array" -> List.of("array", 1L, "parent", number);
+                    default -> List.of("parent", number);
+                };
+                assertThat(calls).containsExactlyElementsOf(expectedCalls);
+                if (kind.equals("copy")) {
+                    assertThat(parent.get("child")).isSameAs(boxed);
+                    assertThat(boxed.getValue()).isEqualTo(List.of(first));
+                }
+            }
         }
     }
 

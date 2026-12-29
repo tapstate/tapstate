@@ -26,8 +26,9 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             try {
                 replace(map, (key, index, value) -> to(value,
                         PdkContainerValues.childPath("", key, index), false, filter, originals));
-                if (originals != null) originals.onRefresh((payload, path) ->
-                        children(payload, path, filter, false, originals, false));
+                if (originals != null) originals.onRefresh((payload, path) -> payload instanceof TapValue<?, ?>
+                        ? to(payload, path, true, filter, originals)
+                        : children(payload, path, filter, false, originals, false));
             } catch (StopFilterException stopped) {
                 // Honor the PDK iterator's early-stop contract.
             }
@@ -61,7 +62,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         Object traversed = array ? value : children(value, path, filter, custom, originals, true);
         boolean registered = custom || traversed != value && retainContainerClass(traversed);
         if (registered) checkPrecision(traversed);
-        if (originals != null && traversed != value && !registered
+        if (originals != null && !registered
                 && (value instanceof Collection<?> || value instanceof Map<?, ?>)) {
             originals.container(value, traversed);
         }
@@ -71,7 +72,11 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if ((array || registered) && (converted == null || converted == traversed
                 || converted instanceof TapValue<?, ?> tap && PdkValueConversions.payloadValue(tap) == null)) {
             var fallback = children(traversed, path, filter, false, originals, true);
-            if (originals != null) originals.converted(fallback, value);
+            if (originals != null) {
+                if (array || value instanceof Collection<?> || value instanceof Map<?, ?>)
+                    originals.container(value, fallback);
+                originals.converted(fallback, value);
+            }
             return fallback;
         }
         // A driver codec can introduce children even when it returns the original container.
@@ -206,6 +211,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             TapValue<?, ?> source, TapValue<V, T> copy, Object converted) {
         copy.setValue((V) converted);
         copy.setOriginType(source.getOriginType());
+        copy.setOriginValue(source.getOriginValue());
         copy.setTapType((T) source.getTapType());
         return copy;
     }

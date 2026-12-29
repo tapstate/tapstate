@@ -18,6 +18,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     private transient Map<Object, Object> originals;
     private transient Map<Object, Object> payloads;
     private transient Map<Object, Copy> copies;
+    private transient Map<Object, Object> refreshedBoxes;
     private transient List<Runnable> restorations;
     private transient BiFunction<Object, String, Object> refresh;
 
@@ -104,14 +105,19 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     }
 
     void onRefresh(BiFunction<Object, String, Object> refresh) {
-        if (copies != null) this.refresh = refresh;
+        if (copies != null || payloads != null) this.refresh = refresh;
     }
 
     // A sibling codec can edit a source without returning it. Recheck copies reached
     // by the final image, running child conversion only for a changed payload.
     Object current(Object value, String path) {
-        if (refresh == null || !(value instanceof Map<?, ?> || value instanceof Collection<?>
-                || value instanceof Object[])) return value;
+        if (refresh == null) return value;
+        if (replacedPayload(value)) {
+            if (refreshedBoxes == null) refreshedBoxes = new IdentityHashMap<>();
+            if (!refreshedBoxes.containsKey(value)) refreshedBoxes.put(value, refresh.apply(value, path));
+            return refreshedBoxes.get(value);
+        }
+        if (!(value instanceof Map<?, ?> || value instanceof Collection<?> || value instanceof Object[])) return value;
         var previous = current(value);
         var latest = revisit(value);
         if (previous == latest) return previous;
@@ -183,6 +189,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         originals = null;
         payloads = null;
         copies = null;
+        refreshedBoxes = null;
         refresh = null;
         restorations = null;
         if (failure != null) throw failure;
