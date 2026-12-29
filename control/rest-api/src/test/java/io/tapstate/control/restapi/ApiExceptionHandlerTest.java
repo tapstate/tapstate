@@ -20,6 +20,8 @@ import io.tapstate.core.dsl.DslError;
 import io.tapstate.messages.MessageCatalog;
 import io.tapstate.spi.store.IoError;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -238,7 +240,26 @@ class ApiExceptionHandlerTest {
         assertThat(response.getBody().message()).contains("inventory", "parts", "numeric key precision");
         assertThat(response.getBody().solution()).containsSubsequence("Stop all linked pipelines",
                 "STOPPED", "signed retirement", "CLEAR", "keep the state",
-                "Manually rebuild the shared replica", "ready", "STOP", "CLEAR", "target rows", "full load");
+                "Manually rebuild the shared replica", "ready", "STOP",
+                "Retire any signed allocation", "CLEAR", "target rows", "full load");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"zh-CN", "zh-TW"})
+    void settledJoinsAlsoRequireRetirementInBothChineseLocales(String language) {
+        RequestAttributes previous = RequestContextHolder.getRequestAttributes();
+        try {
+            var request = new MockHttpServletRequest();
+            request.addHeader("Accept-Language", language);
+            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+            var response = handler.handle(new TapstateException(IoError.JOIN_REPLICA_REBUILD_REQUIRED,
+                    Map.of("source", "inventory", "table", "parts"), null));
+            assertThat(response.getBody().solution()).containsSubsequence("STOPPED", "\u9000\u5f79", "CLEAR",
+                    language.equals("zh-CN") ? "\u5c31\u7eea" : "\u5c31\u7dd2", "STOP", "\u9000\u5f79", "CLEAR");
+        } finally {
+            if (previous == null) RequestContextHolder.resetRequestAttributes();
+            else RequestContextHolder.setRequestAttributes(previous);
+        }
     }
 
     @Test void joinUpgradeExplainsTheExplicitRecoveryWithoutChangingTheTarget() {

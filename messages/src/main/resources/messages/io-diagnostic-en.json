@@ -297,6 +297,6 @@
   },
   "TS0480074": {
     "message": "Join cannot verify numeric key precision in the shared dimension replica for source {source}, table {table}.",
-    "solution": "Stop all linked pipelines and settle any pending writes. For an open signed Join, wait for STOPPED, obtain signed retirement and complete CLEAR before rebuilding. If blocked, keep the state and contact support. Manually rebuild the shared replica and wait for it to be ready. For remaining affected Joins, run STOP and CLEAR. Check existing target rows before starting a full load."
+    "solution": "Stop all linked pipelines and settle any pending writes. For an open signed Join, wait for STOPPED, obtain signed retirement and complete CLEAR before rebuilding. If blocked, keep the state and contact support. Manually rebuild the shared replica and wait for it to be ready. For remaining affected Joins, run STOP. Retire any signed allocation before CLEAR. Check existing target rows before starting a full load."
   }
 }
