@@ -2531,27 +2531,67 @@ class PipelineOutputNamesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void displayedDagRetainsUnexpandedSelectorsBesideHealthyResolvedOutputs(boolean healthy) {
-        var store = sources();
+    @ValueSource(strings = {"missing", "explicit", "dynamic"})
+    void displayedDagRetainsUnexpandedSelectorsBesideHealthyResolvedOutputs(String mode) {
+        boolean healthy = !mode.equals("missing");
+        boolean dynamic = mode.equals("dynamic");
+        var store = dynamic ? mixedSourceStore("['/ord.*/']") : sources();
+        if (dynamic) store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
         var parser = new DslParser();
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: broken\nconnector: mongodb\ntables: ['/unavailable.*/']\n"));
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, broken]\nserve: {from: "
-                + (healthy ? "[src.orders, broken]" : "broken") + ", sync: [{id: sink, source: target, rename: {prefix: out_}}]}\n"));
+                + (dynamic ? "[src, broken]" : healthy ? "[src.orders, broken]" : "broken") + ", sync: [{id: sink, source: target, rename: {prefix: out_}}]}\n"));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
-        var view = service.get("p");
-        assertThat(view.outputTargets().unresolved()).anySatisfy(problem ->
-                assertThat(problem.params()).containsEntry("source", "broken"));
-        assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
-            if (healthy) {
-                assertThat(node.label()).isEqualTo("out_orders");
-                assertThat(node.tableRefs()).contains("out_orders", "broken");
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.outputTargets().unresolved()).anySatisfy(problem ->
+                    assertThat(problem.params()).containsEntry("source", "broken"));
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
+                if (healthy) {
+                    assertThat(node.label()).isEqualTo("out_orders");
+                    assertThat(node.tableRefs()).containsExactly("out_orders", "broken");
+                } else {
+                    assertThat(node.label()).isEqualTo("broken");
+                    assertThat(node.id()).isEqualTo("target:target:broken");
+                }
+            });
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void incompleteAggregatesDoNotHideOrMisnameHealthyOutputs(boolean union) {
+        var store = mixedSourceStore(union ? "[orders, items, returns]" : "[orders, items]");
+        var flow = pipeline(store, """
+                transforms:
+                  %s- {id: totals, type: aggregate, from: %s, key: [id], fields: {total: {count: true}}}
+                serve:
+                  from: [src.orders, totals]
+                  sync: [{id: sink, source: target, on_full_load: clear, rename: {map: {src.totals: archive}, prefix: live_}}]
+                """.formatted(union ? "- {id: grouped, type: union, from: [src.orders, src.items, src.returns]}\n  " : "",
+                        union ? "grouped" : "src"));
+        var tables = union ? List.of("orders", "items", "returns") : List.of("orders", "items");
+        var dag = new StoreBackedDagSource(store);
+        for (int n : List.of(tables.size() - 1, tables.size())) {
+            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", n,
+                    new io.tapstate.spi.store.SourceModel(tables.subList(0, n).stream().map(name ->
+                            new io.tapstate.spi.store.SourceTable(name, List.of(new io.tapstate.spi.store.SourceField("id", "long")),
+                                    List.of("id"), List.of())).toList())));
+            var result = dag.outputNameResult(flow);
+            if (n < tables.size()) {
+                assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table)
+                        .contains("live_orders").doesNotContain("archive");
+                assertThat(result.unresolved()).anySatisfy(problem ->
+                        assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code()));
             } else {
-                assertThat(node.label()).isEqualTo("broken");
-                assertThat(node.id()).isEqualTo("target:target:broken");
+                assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table)
+                        .containsExactlyInAnyOrder("live_orders", "live_totals");
+                assertThat(dag.writeTargets(flow)).extracting(target -> target.table())
+                        .containsExactlyInAnyOrder("live_orders", "live_totals");
             }
-        });
+        }
     }
 
     private static final Instant LAG_AT = Instant.parse("2026-10-29T00:00:00Z");

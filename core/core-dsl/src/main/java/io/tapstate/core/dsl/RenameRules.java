@@ -208,8 +208,8 @@ public final class RenameRules {
                 for (var owner : choice.owners().entrySet()) {
                     String binding = owner.getKey();
                     for (var input : owner.getValue()) {
-                        boolean dynamic = binding != null && (openSelection
-                                || input.physical() != null && !declared.contains(new Upstream(binding, input.physical())));
+                        boolean dynamic = openSelection || binding != null && input.physical() != null
+                                && !declared.contains(new Upstream(binding, input.physical()));
                         String key = TableRename.mappingKey(input.table(), binding, rule, physical);
                         boolean generated = input.physical() != null && !input.table().equals(input.physical())
                                 && !input.table().equals(input.source());
@@ -241,8 +241,11 @@ public final class RenameRules {
 
     private static List<String> possibleOwners(PublishedTable input, PipelineResource pipeline,
             Map<String, Resource> byId) {
-        if (input.qualification() == Qualification.OPEN_AGGREGATE)
-            return java.util.Arrays.asList(input.source(), null);
+        if (!input.possibleBindings().isEmpty()) {
+            var choices = new java.util.ArrayList<>(input.possibleBindings());
+            choices.add(null);
+            return choices;
+        }
         if (input.source() != null) return List.of(input.source());
         if (input.qualification() == Qualification.UNOWNED) return java.util.Collections.singletonList(null);
         var bindings = new java.util.ArrayList<String>();
@@ -385,18 +388,18 @@ public final class RenameRules {
         Set<String> seen = new LinkedHashSet<>();
         var pending = new java.util.ArrayDeque<>(flow.refs());
         var inputs = new LinkedHashSet<Upstream>();
-        boolean open = false;
+        Set<String> open = new LinkedHashSet<>();
         while (!pending.isEmpty()) {
             var ref = pending.removeFirst();
             if (ref instanceof FromRef.Regex regex) {
-                open |= bindings.stream().anyMatch(binding -> openBinding(binding, selectors));
+                bindings.stream().filter(binding -> openBinding(binding, selectors)).forEach(open::add);
                 selectMatching(regex.pattern(), declared, inputs, steps.keySet(), pending);
                 continue;
             }
             String token = ((FromRef.Literal) ref).ref();
             Step branch = steps.get(token);
             if (branch == null) {
-                open |= bindings.contains(token) && openBinding(token, selectors);
+                if (bindings.contains(token) && openBinding(token, selectors)) open.add(token);
                 selectLiteral(token, bindings, declared, inputs, selectors);
             } else if (seen.add(token)) {
                 if (!(branch instanceof Step.Inline inline)
@@ -408,8 +411,10 @@ public final class RenameRules {
         if (inputs.size() > 1 && inputs.stream().allMatch(input -> input.source() != null))
             return new PublishedTable(null, name, assembly, null, Qualification.UNOWNED);
         if (inputs.size() == 1 && inputs.getFirst().source() != null)
-            return new PublishedTable(inputs.getFirst().source(), name, assembly, null,
-                    open ? Qualification.OPEN_AGGREGATE : Qualification.DEFAULT);
+            return new PublishedTable(inputs.getFirst().source(), name, assembly, null, Qualification.DEFAULT,
+                    open.isEmpty() ? Set.of() : Set.of(inputs.getFirst().source()));
+        if (inputs.isEmpty() && !open.isEmpty())
+            return new PublishedTable(null, name, assembly, null, Qualification.DEFAULT, Set.copyOf(open));
         return unresolved;
     }
 
@@ -418,10 +423,13 @@ public final class RenameRules {
         return tables == null || tables.isEmpty() || tables.stream().anyMatch(TableRef.Regex.class::isInstance);
     }
 
-    private enum Qualification { DEFAULT, DYNAMIC, UNOWNED, OPEN_AGGREGATE }
+    private enum Qualification { DEFAULT, DYNAMIC, UNOWNED }
 
     private record PublishedTable(String source, String table, String assembly, String physical,
-            Qualification qualification) {
+            Qualification qualification, Set<String> possibleBindings) {
+        PublishedTable(String source, String table, String assembly, String physical, Qualification qualification) {
+            this(source, table, assembly, physical, qualification, Set.of());
+        }
         PublishedTable(String source, String table, String assembly, String physical) {
             this(source, table, assembly, physical, Qualification.DEFAULT);
         }

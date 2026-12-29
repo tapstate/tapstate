@@ -983,6 +983,59 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"src", "other"})
+    void onlyReachableBindingsCanOwnAggregates(String owner) {
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/ord.*/']\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: [items]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: [src, other]
+                        transforms: [{id: old_, type: aggregate, from: src, key: [id], fields: {total: {count: true}}}]
+                        view: {id: managed, from: other.items, primary_key: id}
+                        serve:
+                          from: old_
+                          sync: [{id: sink, source: dst, on_full_load: clear, rename: {map: {%s.old_: archive}, replace: {from: old_, to: ''}}}]
+                        """.formatted(owner)));
+        if (owner.equals("src")) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void plainAggregateSharingDefersOpenSelection(boolean reverse) {
+        var parser = new DslParser();
+        var source = parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/.*/']\n");
+        var sink = parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n");
+        for (boolean overlap : List.of(false, true)) {
+            var pipeline = parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source: src
+                    transforms:
+                      - {id: merged, type: union, from: [src.orders, src.items]}
+                      - {id: totals, type: aggregate, from: merged, key: [id], fields: {total: {count: true}}}
+                    serve:
+                      from: totals
+                      sync:
+                        - {id: %s, source: dst, on_full_load: clear}
+                        - {id: %s, source: dst, on_full_load: clear}
+                    """.formatted(reverse ? "two" : "one", reverse ? "one" : "two")
+                    + (overlap ? "    - {id: third, source: dst, on_full_load: clear, rename: {map: {totals: totals}}}\n" : ""));
+            var resources = List.of(source, sink, pipeline);
+            if (!overlap) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"direct", "mapped", "dynamic"})
     void multiStreamAggregateCannotUseAQualifiedException(String route) {
         boolean mapped = route.equals("mapped");

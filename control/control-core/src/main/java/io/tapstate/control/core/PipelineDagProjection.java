@@ -217,11 +217,12 @@ final class PipelineDagProjection {
                     if (!discovered.isEmpty()) {
                         var displayed = new LinkedHashSet<>(discovered);
                         if (!resolved.unresolved().isEmpty()) sourceTables.stream()
-                                .filter(table -> table.kind() == NameKind.SELECTOR).map(PublishedTable::name).forEach(displayed::add);
+                                .filter(table -> unresolvedSelector(table, pipeline, resolved))
+                                .map(PublishedTable::name).forEach(displayed::add);
                         targetTables = List.copyOf(displayed);
                     }
                     else if (!resolved.unresolved().isEmpty()) {
-                        targetTables = sourceTables.stream().filter(table -> table.kind() == NameKind.SELECTOR)
+                        targetTables = sourceTables.stream().filter(table -> unresolvedSelector(table, pipeline, resolved))
                                 .map(PublishedTable::name).distinct().toList();
                         if (targetTables.isEmpty()) {
                             var references = serve.from() instanceof FromClause.Flow flow ? flow.refs()
@@ -310,6 +311,15 @@ final class PipelineDagProjection {
     }
 
     private enum NameKind { PHYSICAL, QUALIFIED, SELECTOR }
+
+    private static boolean unresolvedSelector(PublishedTable table, PipelineResource pipeline,
+            PipelineOutputNames.Result resolved) {
+        if (table.kind() != NameKind.SELECTOR) return false;
+        if (table.binding() == null) return true;
+        String source = pipeline.sourceReference(table.binding()).id();
+        return resolved.unresolved().stream().anyMatch(problem -> source.equals(problem.params().get("source"))
+                || table.binding().equals(problem.params().get("source")));
+    }
 
     private record PublishedTable(String binding, String name, NameKind kind) {
         PublishedTable(String binding, String name) {

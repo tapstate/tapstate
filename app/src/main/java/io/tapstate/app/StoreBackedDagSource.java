@@ -7029,6 +7029,9 @@ final class StoreBackedDagSource implements DagSource {
                 boolean passthrough = passthroughNestRoot(step) != null;
                 boolean aggregate = step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate;
                 if (roots.isEmpty() || !passthrough && !aggregate && roots.size() != 1) return;
+                // The complete writer may have a different owner. Isolate this route before
+                // strict owner resolution can discard unrelated, already resolved outputs.
+                if (aggregate && !unresolvedSources(List.of(root)).isEmpty()) return;
                 requireStableAssemblyName(step, roots);
                 assemblies.add(step.id());
                 if (passthrough) {
@@ -7120,7 +7123,7 @@ final class StoreBackedDagSource implements DagSource {
         /** A known target stays independent only when undiscovered tables cannot be renamed into it. */
         private boolean unresolvedTargetPossible(SyncElement sync, String target) {
             if (withheldDestinations.getOrDefault(sync.source(), Set.of()).contains(target)) return true;
-            Set<String> unavailableSources = unresolvedSyncSources();
+            Set<String> unavailableSources = unresolvedSources(refsOf(((ServeBlock.Inline) pipeline.serve()).from()));
             if (unavailableSources.isEmpty()) return false;
             var rename = sync.rename();
             if (TargetModelResolver.canCollapseNames(rename)) {
@@ -7161,7 +7164,7 @@ final class StoreBackedDagSource implements DagSource {
             return false;
         }
 
-        private Set<String> unresolvedSyncSources() {
+        private Set<String> unresolvedSources(java.util.Collection<FromRef> references) {
             if (failures.isEmpty()) return Set.of();
             Set<String> unavailable = new LinkedHashSet<>();
             java.util.function.Predicate<FromRef> observe = ref -> {
@@ -7182,7 +7185,7 @@ final class StoreBackedDagSource implements DagSource {
             };
             try {
                 Set<String> roots = new LinkedHashSet<>();
-                for (FromRef ref : refsOf(((ServeBlock.Inline) pipeline.serve()).from())) {
+                for (FromRef ref : references) {
                     if (!collectStreams(pipeline, ref, keys, sources, vertices, steps, roots,
                             new HashSet<>(), StreamWalk.OUTPUT_ROOTS, observe)) return Set.copyOf(failures.keySet());
                 }
