@@ -508,6 +508,208 @@ class ScopedEngineLifecycleActuatorTest {
         return intent;
     }
 
+    @Test void anUncertainDeferredSubmissionPublishesItsOriginalSafeFailureAndCannotSubmitAgain() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        var cause = new java.io.IOException("connection reset at mongodb://operator:submission-secret@db.test/state");
+        var uncertain = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", cause.getMessage()), cause);
+        when(engine.submitRun(eq("p"), any(), anyMap(), any(), any(OperatorRunManifest.class))).thenThrow(uncertain);
+
+        try (var consumer = new StampedStartConsumer(intent, queue, capacity, bindings)) {
+            consumer.driver.reconcile();
+
+            consumer.assertFailed(IoError.STORE_UNAVAILABLE.code(), uncertain);
+            assertThat(uncertain.getCause()).isSameAs(cause);
+            assertThat(uncertain.getCause().getMessage()).contains("submission-secret");
+            var published = consumer.observations.read("p").orElseThrow();
+            assertThat(published.failure().params()).containsKey("detail");
+            assertThat(published.failure().params().get("detail")).doesNotContain("submission-secret");
+            assertThat(submissions.hasPending("p")).isTrue();
+            assertThat(submissions.canRetryStart(intent, held.get())).isFalse();
+            when(engine.captureRun("p")).thenReturn(Optional.empty());
+
+            consumer.driver.reconcile();
+
+            assertThat(consumer.passes).hasSize(2);
+            assertThat(consumer.unavailable).hasSize(1);
+            assertThat(consumer.store.read("p")).hasValue(publishedCheckpoint(consumer));
+            assertThat(consumer.observations.read("p").orElseThrow().failure()).isEqualTo(published.failure());
+            assertThat(consumer.observations.read("p").orElseThrow().metrics())
+                    .containsEntry("reconcileFailuresInARow", 1L);
+            assertThat(consumer.committed).hasSize(1);
+            assertThat(consumer.causes).containsExactly(uncertain);
+            verify(consumer.store).fail(eq("p"), eq(4L), any(), any());
+            verify(engine).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+        }
+    }
+
+    @Test void aDeferredCapacityReleaseFailurePublishesItsPrimaryCauseAndCannotRestartOnTheNextPass() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        var cause = new java.io.IOException("release reply lost at mongodb://operator:release-secret@db.test/state");
+        var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", cause.getMessage()), cause);
+        var cleanup = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "cleanup release unavailable"),
+                new java.io.IOException("cleanup reply lost"));
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture")))
+                .when(bindings).prepare(eq(intent), anyList(), any(), any());
+        doThrow(unavailable).doThrow(cleanup).doNothing().when(capacity).release(SCOPE, claim(3), 3);
+
+        try (var consumer = new StampedStartConsumer(intent, queue, capacity, bindings)) {
+            consumer.driver.reconcile();
+
+            consumer.assertFailed(IoError.STORE_UNAVAILABLE.code(), unavailable);
+            assertThat(unavailable.getCause()).isSameAs(cause);
+            assertThat(unavailable.getSuppressed()).containsExactly(cleanup);
+            assertThat(cleanup.getCause()).hasMessage("cleanup reply lost");
+            var failure = consumer.observations.read("p").orElseThrow().failure();
+            assertThat(failure.params()).containsKey("detail");
+            assertThat(failure.params().get("detail")).doesNotContain("release-secret");
+            assertThat(submissions.canRetryStart(intent, held.get())).isFalse();
+            assertThat(submissions.hasPending("p")).isFalse();
+
+            consumer.driver.reconcile();
+
+            assertThat(consumer.passes).hasSize(2);
+            assertThat(consumer.unavailable).isEmpty();
+            assertThat(consumer.store.read("p")).hasValue(publishedCheckpoint(consumer));
+            assertThat(consumer.observations.read("p").orElseThrow().failure()).isEqualTo(failure);
+            assertThat(consumer.committed).hasSize(1);
+            assertThat(consumer.causes.stream().filter(java.util.Objects::nonNull)).containsExactly(unavailable);
+            verify(consumer.store).fail(eq("p"), eq(4L), any(), any());
+            verify(capacity, times(2)).release(SCOPE, claim(3), 3);
+            verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "scope", "intent", "desired", "claim", "owner", "boot", "execution", "topology"})
+    void aDeferredIdentityMismatchPublishesTheStartRefusalWithoutSubmitting(String changed) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var originalIntent = deferStampedStart(queue, capacity, bindings);
+        var original = held.get();
+        var scope = changed.equals("scope") ? new PipelineIntentScope("cluster", 1, "cache", "p", 2) : SCOPE;
+        var desired = changed.equals("desired")
+                ? new DesiredState("p", PipelineState.RUNNING, "changed", false, null, true, 3L) : originalIntent.desired();
+        var intent = new PipelineIntentSnapshot(scope, changed.equals("intent") ? 4 : 3, desired);
+        var owner = new WorkloadOwner(changed.equals("owner") ? "other" : OWNER.nodeId(),
+                changed.equals("boot") ? "other" : OWNER.bootId());
+        held.set(new WorkloadClaimFence(original.key(), owner, changed.equals("claim") ? 4 : original.claimGeneration(),
+                changed.equals("execution") ? 3 : original.executionGeneration(),
+                changed.equals("topology") ? 8 : original.topologyRevision()));
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(ownership.proveClaim(eq(scope), any())).thenAnswer(call -> held.get().equals(call.getArgument(1)));
+        when(ownership.proveStartClaim(eq(scope), any())).thenAnswer(call -> held.get().equals(call.getArgument(1)));
+
+        try (var consumer = new StampedStartConsumer(intent, queue, capacity, bindings)) {
+            consumer.driver.reconcile();
+
+            var refused = consumer.causes.getFirst();
+            consumer.assertFailed(LifecycleError.START_BLOCKED.code(), refused);
+            assertThat(refused).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(LifecycleError.START_BLOCKED));
+            var failure = consumer.observations.read("p").orElseThrow().failure();
+            assertThat(failure.params()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "pipeline", "p", "count", "1", "check", "cluster-capacity", "subject", "submitted-execution-unproven"));
+            assertThat(submissions.canRetryStart(originalIntent, original)).isFalse();
+
+            consumer.driver.reconcile();
+
+            assertThat(consumer.passes).hasSize(2);
+            assertThat(consumer.store.read("p")).hasValue(publishedCheckpoint(consumer));
+            assertThat(consumer.observations.read("p").orElseThrow().failure()).isEqualTo(failure);
+            assertThat(consumer.committed).hasSize(1);
+            verify(consumer.store).fail(eq("p"), eq(4L), any(), any());
+            verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+        }
+    }
+
+    private static CheckpointDoc publishedCheckpoint(StampedStartConsumer consumer) {
+        return new CheckpointDoc("p", StateJson.of(PipelineState.FAILED), 5, consumer.failedAt);
+    }
+
+    private final class StampedStartConsumer implements AutoCloseable {
+        private final InMemoryStateStore store = spy(new InMemoryStateStore());
+        private final InMemoryObservationStore observations = new InMemoryObservationStore();
+        private final List<ObservationFailure> committed = new ArrayList<>();
+        private final List<Throwable> causes = new ArrayList<>();
+        private final List<PipelineConvergencePass> passes = new ArrayList<>();
+        private final List<PipelineConvergencePass> unavailable = new ArrayList<>();
+        private final Instant failedAt = Instant.parse("2026-12-29T12:00:00Z");
+        private final ConvergenceDriver driver;
+
+        private StampedStartConsumer(PipelineIntentSnapshot intent, ClusterRecoveryStore queue,
+                ClusterCapacityStore capacity, PipelineConnectorExecutions bindings) {
+            store.create("p", StateJson.of(PipelineState.RUNNING), Instant.EPOCH);
+            for (int epoch = 0; epoch < 4; epoch++)
+                store.compareAndSwap("p", epoch, StateJson.of(PipelineState.RUNNING), Instant.EPOCH);
+            var scope = intent.scope();
+            when(views.pipelineStates(scope)).thenReturn(store);
+            when(views.pipelineStates(eq(scope), any(), any())).thenAnswer(call -> {
+                call.getArgument(2, Runnable.class).run();
+                assertThat(call.getArgument(1, WorkloadClaimFence.class)).isEqualTo(held.get());
+                return store;
+            });
+            when(views.pipelineObservations(scope)).thenReturn(observations);
+            when(views.pipelineObservations(eq(scope), any(), any())).thenAnswer(call -> {
+                call.getArgument(2, Runnable.class).run();
+                assertThat(call.getArgument(1, WorkloadClaimFence.class)).isEqualTo(held.get());
+                return observations;
+            });
+            when(ownership.permit(scope)).thenAnswer(call -> {
+                var current = held.get();
+                return new PipelineActuationOwnership.Permit(true, new WorkloadClaim(current.key(), current.owner(),
+                        current.claimGeneration(), current.executionGeneration(), current.topologyRevision(), Instant.MAX,
+                        current.executionGeneration(), current.claimGeneration(), Set.of(current.owner().nodeId()), 0, false));
+            });
+            when(ownership.enterPass(scope)).thenAnswer(call -> mock(PipelineActuationOwnership.Pass.class));
+            var intents = mock(PipelineIntentStore.class);
+            when(intents.pipelineIds()).thenReturn(List.of("p"));
+            when(intents.loadForActuation("p")).thenReturn(Optional.of(intent));
+            var alerts = new PipelineAlertFeed() {
+                public void expecting(PipelineConvergencePass current) {}
+                public void published(PipelineConvergencePass current, io.tapstate.core.lifecycle.Observation reading, Throwable failure) {
+                    causes.add(failure);
+                }
+                public void unavailable(PipelineConvergencePass current) { unavailable.add(current); }
+                public void retain(java.util.Collection<String> ids) {}
+            };
+            var recovery = new DurableClusterRebuildAdmission(queue, new ClusterProperties(), null, null, null,
+                    ownership, engine, Duration.ZERO);
+            var ports = new ConvergenceDriver.ScopedPorts(intents, views, () -> {}, current -> {
+                passes.add(current);
+                current.metricState().observeCheckpoints((written, failure) -> {
+                    assertThat(store.read("p")).contains(written);
+                    if (failure != null) committed.add(failure);
+                }, ignored -> {});
+                return stampedStartActuator(current, queue, capacity, bindings);
+            }, recovery::forPass, ignored -> {}, alerts);
+            var clock = Clock.fixed(failedAt, ZoneOffset.UTC);
+            var converger = new io.tapstate.runtime.scheduler.PipelineConverger(mock(DesiredStore.class), store,
+                    mock(LifecycleActuator.class), clock);
+            var publisher = new io.tapstate.runtime.scheduler.ObservationPublisher(store, observations);
+            driver = ConvergenceDriver.scoped(converger, publisher, null, io.tapstate.spi.metrics.MetricsExport.none(),
+                    () -> true, ownership, ports);
+        }
+
+        private void assertFailed(String code, Throwable cause) {
+            assertThat(store.read("p")).hasValue(publishedCheckpoint(this));
+            assertThat(committed).singleElement().satisfies(failure -> assertThat(failure.code()).isEqualTo(code));
+            var observation = observations.read("p").orElseThrow();
+            assertThat(observation.state()).isEqualTo(PipelineState.FAILED);
+            assertThat(observation.failure()).isEqualTo(committed.getFirst());
+            assertThat(causes).containsExactly(cause);
+        }
+
+        @Override public void close() { driver.close(); }
+    }
+
     @ParameterizedTest
     @CsvSource({"120, 1, true", "121, 1, false", "120, 2, false"})
     void aStampedStartLeavesTheJobAloneWhenItsReceiptIsIneligible(long recordedJob, long recordedExecution, boolean sameSubmission) {
