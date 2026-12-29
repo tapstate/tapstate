@@ -848,6 +848,23 @@ final class InProcessServer implements ServerHandle {
         return false;
     }
 
+    /** Records a release after the real browser has finished closing its subscription. */
+    void observeTailReleases(Runnable released) throws ReflectiveOperationException {
+        var business = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
+        var service = business.getBean(io.tapstate.control.core.DataBrowserService.class);
+        var probe = io.tapstate.control.core.DataBrowserService.class.getDeclaredField("tailProbe");
+        probe.setAccessible(true);
+        var original = (io.tapstate.runtime.probe.DataBrowserTailProbe) probe.get(service);
+        io.tapstate.runtime.probe.DataBrowserTailProbe observed = (config, request, listener) -> {
+            var subscription = original.tail(config, request, listener);
+            return () -> {
+                subscription.close();
+                released.run();
+            };
+        };
+        probe.set(service, observed);
+    }
+
     /** Interleave one real write after the first inventory read, leaving any recheck untouched. */
     AutoCloseable afterStartInventory(String pipeline, Runnable action) throws ReflectiveOperationException {
         var business = (ConfigurableApplicationContext) field(nativeBusiness(), "context");

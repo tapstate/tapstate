@@ -7,11 +7,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -53,6 +59,8 @@ class TailIT {
      * test that asked the product how many it allows would agree with it however wrong it was.
      */
     private static final int CEILING = 16;
+    private static final int POOLED_QUERIES = 1;
+    private static final int SIMULTANEOUS_FOLLOWS = CEILING - POOLED_QUERIES;
 
     /**
      * Cursor movement up over the lines already drawn - what the in-place view writes to put its next
@@ -67,6 +75,8 @@ class TailIT {
     @TempDir
     private Path dataDirectory;
 
+    private final Map<Integer, String> notes = new LinkedHashMap<>();
+    private final AtomicInteger released = new AtomicInteger();
     private String previousConnectorsDir;
 
     @BeforeAll
@@ -76,7 +86,7 @@ class TailIT {
 
     @BeforeEach
     void publishTheConnectorJar() {
-        E2eConnectorJar.buildInto(connectorJars, E2eConnectorJar.BROWSABLE_CONNECTOR_ID);
+        E2eConnectorJar.buildTailUpdateInto(connectorJars);
         previousConnectorsDir = System.setProperty("tapstate.e2e.connectors-dir", connectorJars.toString());
     }
 
@@ -90,13 +100,14 @@ class TailIT {
     }
 
     @Test
-    void reportsAChangeToARowNothingWasHoldingAndGivesTheInstanceBackAfterwards() {
+    void reportsAChangeToARowNothingWasHoldingAndGivesTheInstanceBackAfterwards() throws IOException, ReflectiveOperationException {
         seed(SEEDED_ROWS);
 
         try (PreparedNativeStore storage = PreparedNativeStore.create(USER, PASSWORD);
-             ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+             InProcessServer server = InProcessServer.startPrepared(storage)) {
             ControlPlane control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
+            server.observeTailReleases(released::incrementAndGet);
             String connector = E2eConnectorJar.BROWSABLE_CONNECTOR_ID;
             control.registerConnector(connector, ConnectorJars.bytesFor(connector));
             control.apply(Map.of("src_rows.tap.yml", sourceYaml()));
@@ -104,14 +115,31 @@ class TailIT {
             // (1) A change to a row nobody named reaches a tail. Driven on a pipe on purpose: this is
             // the command that is meant to work in one, and it is the difference the refusal that
             // watch gives in a pipe points at.
-            try (CliProcess tail = CliProcess.onAPipe(Map.of("TAPSTATE_PASSWORD", PASSWORD),
-                    "-c", server.baseUrl().toString(), "-u", USER,
-                    "tail", SOURCE_ID + "." + COLLECTION)) {
-                awaitFollowing(control);
-                change(CHANGED_ROW);
-                tail.awaitOutput(seen -> seen.contains(marker(CHANGED_ROW)), TIMEOUT,
-                        "the change to row " + CHANGED_ROW + " to reach a tail of the whole collection");
+            try {
+                try (CliProcess tail = CliProcess.onAPipe(Map.of("TAPSTATE_PASSWORD", PASSWORD),
+                        "-c", server.baseUrl().toString(), "-u", USER,
+                        "tail", SOURCE_ID + "." + COLLECTION)) {
+                    awaitFollowing(tail);
+                    change(CHANGED_ROW);
+                    tail.awaitOutput(seen -> seen.contains(marker(CHANGED_ROW)), TIMEOUT,
+                            "the change to row " + CHANGED_ROW + " to reach a tail of the whole collection");
+                    assertThat(tail.alive()).as("the tail stays open after showing the update").isTrue();
+                    Files.createFile(dataDirectory.resolve(TailUpdateCsvConnector.ARM_CLOSE));
+                }
+
+                // Hold the real connector's stop while the next same-source follow is attempted.
+                await(() -> Files.exists(dataDirectory.resolve(TailUpdateCsvConnector.CLOSING)),
+                        "the CLI connector to enter stop");
+                try (ControlPlane.Follow refused = control.follow(SOURCE_ID, COLLECTION, null)) {
+                    assertThat(refused.awaitClose(TIMEOUT, "a refusal while the CLI connector is closing"))
+                            .isEqualTo("1008 TS0060024");
+                }
+                assertThat(released.get()).as("the CLI slot is still held during the refusal").isZero();
+            } finally {
+                Files.createFile(dataDirectory.resolve(TailUpdateCsvConnector.RELEASE_CLOSE));
             }
+            await(() -> released.get() == 1, "the CLI follow to return its slot");
+            seed(SEEDED_ROWS);
 
             // (2) The control group, and the reason (1) says anything. The same event, watched by the
             // other command holding a different row, must not show up - otherwise "tail follows the
@@ -152,87 +180,124 @@ class TailIT {
                         .containsPattern(CURSOR_UP);
             }
 
-            // (3) The place it held is given back. Taking every place, releasing them, and asking again
-            // is the only way to read a count this face does not publish - and it is the shape the leak
-            // actually has, since what a leaked follow costs is somebody else's request, later.
-            List<ControlPlane.Follow> holding = new ArrayList<>();
-            try {
-                for (int taken = 0; taken < CEILING; taken++) {
-                    holding.add(control.follow(SOURCE_ID, COLLECTION, null));
-                }
-                // The cap is real, which is what makes releasing it mean something - without this the
-                // last assertion would pass just as well on a host that had no cap at all. Read off
-                // the close rather than the open: the handshake succeeds and the refusal follows it,
-                // so a caller expecting the connection to fail would see nothing wrong here.
-                try (ControlPlane.Follow refused = control.follow(SOURCE_ID, COLLECTION, null)) {
-                    assertThat(refused.awaitClose(TIMEOUT, "the refusal of a follow past the ceiling"))
-                            .as("what the product said when every place was already taken")
-                            .contains("TS0060033");
-                }
-            } finally {
-                holding.forEach(ControlPlane.Follow::close);
-            }
-            // Not merely accepted - actually working. A follow that opened and then sat deaf would
-            // pass an "it was not refused" assertion while holding nothing anybody could use.
-            try (ControlPlane.Follow afterwards = control.follow(SOURCE_ID, COLLECTION, null)) {
-                change(2);
-                afterwards.awaitFrame(frame -> true, TIMEOUT,
-                        "a change on a follow opened after every earlier one was closed");
-            }
+            verifyCapacity(control);
         }
     }
 
-    /**
-     * Waits until the follow behind the command is actually running, by changing a row it is not being
-     * asked about and watching that arrive.
-     *
-     * <p>Without this the change under test could be made before the stream started, and the case would
-     * fail reporting that a tail does not report changes - which would be a true sentence about a
-     * product that works. The row used is the first one, and the assertion below is about the fourth.
-     */
-    private void awaitFollowing(ControlPlane control) {
-        long deadline = System.nanoTime() + TIMEOUT.toNanos();
-        try (ControlPlane.Follow probe = control.follow(SOURCE_ID, COLLECTION, null)) {
-            int nudge = 0;
-            while (System.nanoTime() - deadline < 0) {
-                change(1, "waking-" + nudge++);
-                if (!probe.frames().isEmpty()) {
-                    return;
-                }
-                sleep();
+    private void verifyCapacity(ControlPlane control) {
+        List<ControlPlane.Follow> holding = new ArrayList<>();
+        try {
+            for (int taken = 0; taken < SIMULTANEOUS_FOLLOWS; taken++) {
+                holding.add(control.follow(SOURCE_ID, COLLECTION, null));
             }
+            await(() -> fixtureCount(TailUpdateCsvConnector.READY_PREFIX) == CEILING,
+                    "the fifteen capacity follows to finish sampling their starting rows");
+            assertThat(fixtureCount(TailUpdateCsvConnector.QUERY_PREFIX))
+                    .as("the pooled query instances used for collection checks")
+                    .isEqualTo(POOLED_QUERIES);
+
+            String pulse = "all-follows-update";
+            change(3, pulse);
+            long deadline = System.nanoTime() + TIMEOUT.toNanos();
+            for (int index = 0; index < holding.size(); index++) {
+                holding.get(index).awaitFrame(frame -> isUpdate(frame, 3, "row-3", pulse),
+                        Duration.ofNanos(Math.max(0, deadline - System.nanoTime())),
+                        "capacity follow " + (index + 1) + " to receive the same row update");
+            }
+            try (ControlPlane.Follow refused = control.follow(SOURCE_ID, COLLECTION, null)) {
+                assertThat(refused.awaitClose(TIMEOUT, "the refusal of a follow past the ceiling"))
+                        .isEqualTo("1008 TS0060033");
+            }
+
+            // Leave all the other reservations in use. Only releasing this one can make room.
+            holding.removeFirst().close();
+            await(() -> released.get() == 2, "one capacity follow to return its slot");
+            try (ControlPlane.Follow afterwards = control.follow(SOURCE_ID, COLLECTION, null)) {
+                await(() -> fixtureCount(TailUpdateCsvConnector.READY_PREFIX) == CEILING + 1,
+                        "the replacement follow to finish sampling its starting rows");
+                change(2);
+                afterwards.awaitFrame(frame -> isUpdate(frame, 2, "row-2", marker(2)), TIMEOUT,
+                        "the replacement follow to receive a fresh change");
+            }
+        } finally {
+            holding.forEach(ControlPlane.Follow::close);
         }
-        throw new AssertionError("no change reached a follow within " + TIMEOUT
-                + ", so nothing here could tell a stream that had not started from one with nothing to say");
+        await(() -> released.get() == CEILING + 1, "all successful follows to return their slots");
+    }
+
+    private static boolean isUpdate(Map<String, Object> frame, int row, String oldNote, String newNote) {
+        String id = String.valueOf(row);
+        return "UPDATE".equals(frame.get("kind"))
+                && frame.get("before") instanceof Map<?, ?> before
+                && frame.get("after") instanceof Map<?, ?> after
+                && id.equals(before.get("id"))
+                && id.equals(after.get("id"))
+                && oldNote.equals(before.get("note"))
+                && newNote.equals(after.get("note"));
+    }
+
+    private void awaitFollowing(CliProcess tail) {
+        String readiness = "tail-ready-";
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        for (int nudge = 0; System.nanoTime() - deadline < 0; nudge++) {
+            if (tail.output().contains(readiness)) {
+                return;
+            }
+            if (!tail.alive()) {
+                break;
+            }
+            change(1, readiness + nudge);
+            sleep();
+        }
+        if (!tail.output().contains(readiness)) {
+            throw new AssertionError("the CLI did not receive its row 1 readiness update within " + TIMEOUT
+                    + "; it had written:\n" + tail.output());
+        }
+    }
+
+    private int fixtureCount(String prefix) {
+        try (var paths = Files.list(dataDirectory)) {
+            return Math.toIntExact(paths.filter(path -> path.getFileName().toString().startsWith(prefix)).count());
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
+    private static void await(BooleanSupplier condition, String what) {
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        while (System.nanoTime() - deadline < 0) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            sleep();
+        }
+        throw new AssertionError("waited " + TIMEOUT + " for " + what);
     }
 
     private void seed(int rows) {
-        StringBuilder csv = new StringBuilder("id,note\n");
         for (int row = 1; row <= rows; row++) {
-            csv.append(row).append(',').append("row-").append(row).append('\n');
+            notes.put(row, "row-" + row);
         }
-        write(csv.toString());
+        writeRows();
     }
 
-    /** Rewrites the collection with one row carrying a value nothing else in it has. */
     private void change(int row) {
         change(row, marker(row));
     }
 
     private void change(int row, String note) {
+        notes.replace(row, note);
+        writeRows();
+    }
+
+    private void writeRows() {
         StringBuilder csv = new StringBuilder("id,note\n");
-        for (int each = 1; each <= SEEDED_ROWS; each++) {
-            csv.append(each).append(',').append(each == row ? note : "row-" + each).append('\n');
-        }
-        write(csv.toString());
+        notes.forEach((row, note) -> csv.append(row).append(',').append(note).append('\n'));
+        FileEndpoints.replaceTable(dataDirectory.resolve(COLLECTION + ".csv"), csv.toString());
     }
 
     private static String marker(int row) {
         return "changed-row-" + row;
-    }
-
-    private void write(String csv) {
-        FileEndpoints.replaceTable(dataDirectory.resolve(COLLECTION + ".csv"), csv);
     }
 
     private String sourceYaml() {
