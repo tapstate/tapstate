@@ -16,6 +16,7 @@ final class MongoTerminalFailure {
     private static final String PARAMS = "params";
     private static final String DIAGNOSTIC = "diagnostic";
     private static final int MAX_SUMMARY_BYTES = 8 * 1024;
+    private static final int FIRST_CLIP_LENGTH = 256;
     private static final int MAX_RECORD_BYTES = 256 * 1024;
 
     private MongoTerminalFailure() { }
@@ -25,7 +26,7 @@ final class MongoTerminalFailure {
                 .append(CLAIM_GENERATION, claim.claimGeneration()).append(EXECUTION_GENERATION, claim.executionGeneration())
                 .append("code", failure.code()).append(PARAMS, new Document(new LinkedHashMap<>(failure.params())));
         if (size(value) > MAX_SUMMARY_BYTES) {
-            for (int characters = 256; characters > 0 && size(value) > MAX_SUMMARY_BYTES; characters /= 2) {
+            for (int characters = FIRST_CLIP_LENGTH; characters > 0 && size(value) > MAX_SUMMARY_BYTES; characters /= 2) {
                 var params = new Document();
                 for (var entry : failure.params().entrySet()) params.put(entry.getKey(), clip(entry.getValue(), characters));
                 value.put(PARAMS, params);
@@ -84,6 +85,11 @@ final class MongoTerminalFailure {
 
     private static int size(Document value) {
         return MongoConnectionDiagnostic.bsonSize(new Document(FIELD, value));
+    }
+
+    // With just source and table the first clipping pass always fits the summary.
+    static boolean possiblyClippedReplicaName(String text) {
+        return text.endsWith("...") && text.codePointCount(0, text.length()) == FIRST_CLIP_LENGTH + 3;
     }
 
     private static String clip(String text, int characters) {

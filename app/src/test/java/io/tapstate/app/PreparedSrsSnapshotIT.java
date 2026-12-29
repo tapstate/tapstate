@@ -266,8 +266,15 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"COMPLETE_UPDATE", "COMPLETE_MOVE", "SAME_FRONTIER",
-            "LATER_FRONTIER", "INVALID_WRITER", "INVALID_ROW"})
+            "LATER_FRONTIER", "INVALID_WRITER", "INVALID_ROW", "ZERO_RECEIPT", "CHANGED_RECEIPT",
+            "ABSENT_PROOF", "INCOMPLETE_POSITION", "OTHER_POSITION", "SCAN_POSITION"})
     void conflictingEvidenceStopsBeforeTheInterruptedWrite(JoinScenario scenario) throws Exception {
+        replicaJoin(scenario);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"ELLIPSIS_TABLE", "DOT_TABLE", "CLIPPED_LINE", "CLIPPED_STORE"})
+    void stoppedReplicaLossDistinguishesNamesFromClippedText(JoinScenario scenario) throws Exception {
         replicaJoin(scenario);
     }
 
@@ -627,10 +634,22 @@ class PreparedSrsSnapshotIT {
         EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, KEYED_RETIREMENT,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, REFUSED_INPUT, REFUSED_DIMENSION, LOST_AT_OPEN, AFTER_OPEN, AFTER_WITHDRAWAL, SAME_LINK, DIMENSION_EVENT, BEFORE_FACT, AFTER_PRIVATE, SNAPSHOT_PHASE, REPLACEMENT, SETTLED_PAGE, TORN_STOP, SETTLED_WITHDRAWAL, SCAN_WITHDRAWAL, PEER_WITHDRAWAL, CHANGED_FACT,
         HOT_DECIMAL, COMPLETE_UPDATE, COMPLETE_MOVE, SAME_FRONTIER, LATER_FRONTIER, INVALID_WRITER, INVALID_ROW,
+        ELLIPSIS_TABLE, DOT_TABLE, CLIPPED_LINE, CLIPPED_STORE,
+        ZERO_RECEIPT, CHANGED_RECEIPT, ABSENT_PROOF, INCOMPLETE_POSITION, OTHER_POSITION, SCAN_POSITION,
         TRIGGER_CONFLICT, TRIGGER_DELETE, TRIGGER_INCOMPLETE, TRIGGER_IMAGE, SETTLED_KEY, SETTLED_COUNT, SETTLED_KEY_DESIRED, SETTLED_COUNT_DESIRED, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, RETAINED, NO_INSERT_IMAGE, NO_UPDATE_IMAGE, NO_DELETE_IMAGE, EXTRA_INSERT_IMAGE, EXTRA_DELETE_IMAGE, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
         COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ, UNAUTHORIZED_ROLLBACK, RECEIPT_ROLLBACK, TARGET_REFUSAL, TARGET_LOOKUP,
         ARRAY_INTEGER, ARRAY_DECIMAL, BOX_INTEGER, BOX_DECIMAL;
+
+        String dimensionTable() {
+            return switch (this) {
+                case ELLIPSIS_TABLE -> "orders\u2026";
+                case DOT_TABLE -> "orders...";
+                case CLIPPED_LINE -> "orders \u2026";
+                case CLIPPED_STORE -> "a".repeat(256) + "...";
+                default -> "t2";
+            };
+        }
 
         boolean invalidImage() {
             return this == NO_INSERT_IMAGE || this == NO_UPDATE_IMAGE || this == NO_DELETE_IMAGE
@@ -672,16 +691,16 @@ class PreparedSrsSnapshotIT {
                 || this == OPEN_FRAGMENT_NEGATIVE || this == OPEN_FRAGMENT_LIMIT; }
         boolean invalidFragment() { return this == FRAGMENT_TYPE || this == FRAGMENT_ABSENT
                 || openFragment(); }
-        boolean conflictingFrontier() { return this == SAME_FRONTIER || this == LATER_FRONTIER; }
+        boolean conflictingFrontier() { return this == SAME_FRONTIER || this == LATER_FRONTIER || this == INCOMPLETE_POSITION || this == OTHER_POSITION; }
         boolean completeUpdate() { return this == COMPLETE_UPDATE || this == COMPLETE_MOVE; }
         boolean triggerConflict() {
-            return completeUpdate() || conflictingFrontier() || this == TRIGGER_CONFLICT || this == TRIGGER_DELETE || this == TRIGGER_INCOMPLETE || this == TRIGGER_IMAGE;
+            return this == ABSENT_PROOF || completeUpdate() || conflictingFrontier() || this == TRIGGER_CONFLICT || this == TRIGGER_DELETE || this == TRIGGER_INCOMPLETE || this == TRIGGER_IMAGE;
         }
         boolean settledOnly() {
-            return this == INVALID_WRITER || this == INVALID_ROW || this == SETTLED_KEY || this == SETTLED_COUNT || this == SETTLED_KEY_DESIRED || this == SETTLED_COUNT_DESIRED;
+            return this == ZERO_RECEIPT || this == CHANGED_RECEIPT || this == INVALID_WRITER || this == INVALID_ROW || this == SETTLED_KEY || this == SETTLED_COUNT || this == SETTLED_KEY_DESIRED || this == SETTLED_COUNT_DESIRED;
         }
         boolean damagedIntent() {
-            return openOnly() || triggerConflict() || settledOnly() || this == PRIOR_RECEIPT_KEY || this == PRIOR_RECEIPT_COUNT
+            return this == SCAN_POSITION || openOnly() || triggerConflict() || settledOnly() || this == PRIOR_RECEIPT_KEY || this == PRIOR_RECEIPT_COUNT
                     || this == OPEN_CHANGED_ID || this == OPEN_CHANGED_ORIGIN || missingStage() || invalidFragment() || this == MISSING_KEY || this == NULL_KEY || this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
                     || this == KEYED_MODE || this == COUNTED_MODE
                     || this == KEYED_WRITER || this == COUNTED_WRITER || this == REPLAY_OWNER || changedPrior() || this == INVALID_INT32 || this == INVALID_FLOAT32
@@ -731,7 +750,7 @@ class PreparedSrsSnapshotIT {
         boolean countedAlias = scenario.name().startsWith("ALIAS_COUNT");
         boolean countedOwner = scenario == JoinScenario.ACK_COUNTED_OWNER;
         boolean taggedPeer = scenario.taggedPeer();
-        boolean countedIntent = scenario == JoinScenario.COUNTED_MODE
+        boolean countedIntent = scenario == JoinScenario.COUNTED_MODE || scenario == JoinScenario.ZERO_RECEIPT
                 || scenario.triggerConflict() || scenario == JoinScenario.OPEN_CHANGED_ID || scenario == JoinScenario.OPEN_CHANGED_ORIGIN
                 || scenario == JoinScenario.COUNTED_WRITER || scenario == JoinScenario.STAGED_TOTAL || scenario == JoinScenario.COUNTED_REVISION
                 || scenario == JoinScenario.PRIOR_RECEIPT_COUNT || scenario == JoinScenario.SETTLED_COUNT || scenario == JoinScenario.SETTLED_COUNT_DESIRED
@@ -788,11 +807,12 @@ class PreparedSrsSnapshotIT {
         boolean legacyKeyed = scenario == JoinScenario.LEGACY_KEYED || scenario == JoinScenario.EARLIER_KEYED;
         boolean sampled = scenario == JoinScenario.SAMPLED_DIMENSION;
         boolean wideKey = json || legacyKeyed || scenario == JoinScenario.WIDE_KEY;
-        withFixture(f -> {
+        String dimensionTable = scenario.dimensionTable();
+        withFixture(-1L, false, dimensionTable, f -> {
             var run = f.run;
             var cache = run.cacheScope();
             var keys = new LinkedHashMap<String, SrsModelKey>();
-            for (String name : List.of("t1", "t2")) {
+            for (String name : List.of("t1", dimensionTable)) {
                 var key = new SrsModelKey(f.chain(), name, cache.cacheIncarnation(), 1, 0);
                 var fields = sampled
                         ? List.of(new SourceField("id", "varchar", TapstateType.STRING),
@@ -809,19 +829,19 @@ class PreparedSrsSnapshotIT {
             var pinned = consumers.progress(run.context()).orElseThrow();
             Runnable assertPinned = () -> assertThat(consumers.progress(run.context())).contains(pinned);
             var source = new SourceResource("source", null, "fixture", Map.of(), null, null, null, null);
-            var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("t1", -1L, "t2", -1L));
+            var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("t1", -1L, dimensionTable, -1L));
             var inputs = Map.of("o", new JoinReplicaPreparation.Input(binding, source, "t1", "t1", sampled),
-                    "c", new JoinReplicaPreparation.Input(binding, source, "t2", "t2", sampled));
+                    "c", new JoinReplicaPreparation.Input(binding, source, dimensionTable, "t2", sampled));
             var capture = f.stores.chains().load(f.chain()).orElseThrow().captureId();
-            var identity = NativeSrsManagement.identity(source, capture, "t2");
+            var identity = NativeSrsManagement.identity(source, capture, dimensionTable);
             var settings = org.mockito.Mockito.mock(SrsReplicaSettingsStore.class);
             var key = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("id"));
             org.mockito.Mockito.when(settings.get(identity)).thenReturn(
                     Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
-            var id = new SrsReplicaId(cache, "source", capture, "", "", "t2");
+            var id = new SrsReplicaId(cache, "source", capture, "", "", dimensionTable);
             var controls = f.domain.srsReplicaControls(cache, () -> {});
             var reserved = controls.reserveFirst(id, 1);
-            var point = new SrsTableCheckpoint(keys.get("t2"), -1);
+            var point = new SrsTableCheckpoint(keys.get(dimensionTable), -1);
             var building = reserved.startBuild("job", 1, point);
             assertThat(controls.replace(reserved, building)).isTrue();
             var columns = List.of(new io.tapstate.core.sql.SourceColumn("code",
@@ -2086,7 +2106,7 @@ class PreparedSrsSnapshotIT {
                 return;
             }
             if (keyedRetirement || switch (scenario) {
-                case AFTER_OPEN, AFTER_WITHDRAWAL, SAME_LINK, DIMENSION_EVENT, BEFORE_FACT, AFTER_PRIVATE, SNAPSHOT_PHASE,
+                case ELLIPSIS_TABLE, DOT_TABLE, CLIPPED_LINE, CLIPPED_STORE, AFTER_OPEN, AFTER_WITHDRAWAL, SAME_LINK, DIMENSION_EVENT, BEFORE_FACT, AFTER_PRIVATE, SNAPSHOT_PHASE,
                         REPLACEMENT, SETTLED_PAGE, SETTLED_WITHDRAWAL, SCAN_WITHDRAWAL, PEER_WITHDRAWAL, TORN_STOP -> true;
                 default -> false;
             }) {
@@ -2124,20 +2144,20 @@ class PreparedSrsSnapshotIT {
                 f.stores.log().storeAll(SrsRingbuffer.ringName(f.chain(), "t1"), 0, events);
                 var previousNumber = new ConvertedValue(25d, null, "TapNumberValue", null, null);
                 var image = Map.<String, Object>of("id", 99L, "code", 8L, "amount", previousNumber);
-                var ring = SrsRingbuffer.ringName(f.chain(), "t2");
+                var ring = SrsRingbuffer.ringName(f.chain(), dimensionTable);
                 var changed = Map.<String, Object>of("id", 3L, "code", 7L);
-                var dim = Envelope.insert(1L, "t2", changed, null).withOrder(new SourceOrder(1, 0));
+                var dim = Envelope.insert(1L, dimensionTable, changed, null).withOrder(new SourceOrder(1, 0));
                 if (dimension) {
                     f.stores.log().storeAll(ring, 0, List.of(
                             new SrsLogRecord("customer", Op.INSERT, 1L, null, changed, 0, f.capture, 1)));
-                    applyDimension(controls, id, key, f.stores.models().require(keys.get("t2")).table(), dim, 1);
+                    applyDimension(controls, id, key, f.stores.models().require(keys.get(dimensionTable)).table(), dim, 1);
                 }
                 int seq = dimension ? 1 : 0;
                 f.stores.log().storeAll(ring, seq, List.of(
                         new SrsLogRecord("dimension", Op.INSERT, 2L, null, image, 0, f.capture, 1)));
                 Runnable replayLoss = () -> {
-                    var event = Envelope.insert(2L, "t2", f.stores.log().load(ring, seq).orElseThrow().after(), null);
-                    applyDimension(controls, id, key, f.stores.models().require(keys.get("t2")).table(), event, 0);
+                    var event = Envelope.insert(2L, dimensionTable, f.stores.log().load(ring, seq).orElseThrow().after(), null);
+                    applyDimension(controls, id, key, f.stores.models().require(keys.get(dimensionTable)).table(), event, 0);
                 };
                 var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
                         row -> row.get("id").toString(), () -> {
@@ -2172,7 +2192,7 @@ class PreparedSrsSnapshotIT {
                 }
                 assertThat(lost).isInstanceOfSatisfying(TapstateException.class, e -> {
                     assertThat(e.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED);
-                    assertThat(e.args()).containsOnly(Map.entry("source", "source"), Map.entry("table", "t2"));
+                    assertThat(e.args()).containsOnly(Map.entry("source", "source"), Map.entry("table", dimensionTable));
                 });
                 assertThat(results.pending()).isEmpty();
                 assertThat(results.openEvent().isPresent()).isEqualTo(!snapshot);
@@ -2484,8 +2504,9 @@ class PreparedSrsSnapshotIT {
                 boolean freshInput = offsetKey || scenario == JoinScenario.OVERSIZED;
                 if (scenario == JoinScenario.OPEN_CHANGED_ORIGIN || scenario.triggerConflict()) {
                     results.finishScan(scan);
-                    var insert = new MongoJoinResultStore.Event("t1", 1, 0);
-                    f.stores.log().storeAll(SrsRingbuffer.ringName(f.chain(), "t1"), 0, List.of(
+                    long start = scenario == JoinScenario.INCOMPLETE_POSITION ? 1 : 0;
+                    var insert = new MongoJoinResultStore.Event("t1", 1, start);
+                    f.stores.log().storeAll(SrsRingbuffer.ringName(f.chain(), "t1"), start, List.of(
                             scenario.completeUpdate()
                                     ? new SrsLogRecord("update", Op.UPDATE, 1L,
                                             Map.of("id", scenario == JoinScenario.COMPLETE_MOVE ? 40L : 41L,
@@ -2497,7 +2518,7 @@ class PreparedSrsSnapshotIT {
                                     : new SrsLogRecord("insert", Op.INSERT, 1L, null, Map.of("id",
                                     scenario == JoinScenario.TRIGGER_CONFLICT ? 42L : 41L, "code",
                                     scenario == JoinScenario.TRIGGER_IMAGE ? 8L : 7L), 0, f.capture, 1)));
-                    assertThat(results.beginEvent(insert, -1)).isTrue();
+                    assertThat(results.beginEvent(insert, start - 1)).isTrue();
                     results.beginFact(factId, image, scenario == JoinScenario.COMPLETE_UPDATE ? null : insert);
                 } else if (!freshInput) results.beginFact(factId, image);
                 if (full) {
@@ -2547,9 +2568,17 @@ class PreparedSrsSnapshotIT {
                 var takeover = submitted.get();
                 if (scenario != JoinScenario.AMBIGUOUS) {
                     var receipts = SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
-                    if (scenario.conflictingFrontier()) {
+                    if (scenario == JoinScenario.ABSENT_PROOF) {
+                        assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(
+                                new Document("fact", factId), new Document("$unset", new Document("stage", 1)))
+                                .getModifiedCount()).isOne();
+                    }
+                    if (scenario.conflictingFrontier() || scenario == JoinScenario.SCAN_POSITION) {
                         var settled = new Document("stream", "t1").append("epoch", 1L)
-                                .append("sequence", scenario == JoinScenario.SAME_FRONTIER ? 0L : 1L);
+                                .append("sequence", scenario == JoinScenario.LATER_FRONTIER ? 1L : 0L);
+                        if (scenario == JoinScenario.INCOMPLETE_POSITION) settled.remove("epoch");
+                        if (scenario == JoinScenario.OTHER_POSITION) settled.putAll(new Document("stream", "t2").append("epoch", 1));
+                        if (scenario == JoinScenario.SCAN_POSITION) settled.remove("sequence");
                         assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(
                                 new Document("fact", factId), new Document("$set",
                                         new Document("settledThrough", List.of(settled)))).getModifiedCount()).isOne();
@@ -2561,6 +2590,8 @@ class PreparedSrsSnapshotIT {
                     }
                     if (scenario.settledOnly() || scenario == JoinScenario.PRIOR_RECEIPT_KEY || scenario == JoinScenario.PRIOR_RECEIPT_COUNT) {
                         var edit = switch (scenario) {
+                            case ZERO_RECEIPT -> new Document("count", 0L);
+                            case CHANGED_RECEIPT -> new Document("row", new Binary(JoinStateEncoding.encodeRow(Map.of("code", 9L))));
                             case INVALID_WRITER -> new Document("writer", "x".repeat(36));
                             case INVALID_ROW -> {
                                 var row = receipts.find(new Document("fragment", 1L)).first().get("row", Binary.class);
@@ -2724,7 +2755,8 @@ class PreparedSrsSnapshotIT {
                         event = Envelope.read(1L, "t1", row, null).withOrder(SourceOrder.snapshotRow(1));
                     }
                     var progressRows = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
-                    boolean admissionFailure = scenario.conflictingFrontier() || scenario.openOnly() || scenario.settledOnly()
+                    boolean admissionFailure = scenario == JoinScenario.ABSENT_PROOF || scenario == JoinScenario.SCAN_POSITION
+                            || scenario.conflictingFrontier() || scenario.openOnly() || scenario.settledOnly()
                             || scenario == JoinScenario.TRIGGER_INCOMPLETE || scenario == JoinScenario.OPEN_CHANGED_ORIGIN
                             || scenario == JoinScenario.OPEN_CHANGED_ID;
                     var retained = admissionFailure ? progressRows.find(new Document("fact", factId)).first() : null;
@@ -2975,16 +3007,24 @@ class PreparedSrsSnapshotIT {
         String pipeline = run.scope().pipelineId();
         var states = f.domain.pipelineStates(run.scope(), run.originalClaim(), () -> {});
         var stops = (StateStore.StopReservations) states;
-        if (scenario != JoinScenario.LOST_AT_OPEN)
-            states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(),
-                    PipelineFailures.of(pipeline, lost, Map.of("truncated", true)));
+        if (scenario != JoinScenario.LOST_AT_OPEN) {
+            // Exercise both existing clipping paths with the same text as a real anchor.
+            var failure = switch (scenario) {
+                case CLIPPED_LINE -> PipelineFailures.of(pipeline, new TapstateException(
+                        IoError.JOIN_REPLICA_REBUILD_REQUIRED, Map.of("source", "source", "table", "orders\nextra"), null));
+                case CLIPPED_STORE -> new io.tapstate.core.lifecycle.ObservationFailure(
+                        IoError.JOIN_REPLICA_REBUILD_REQUIRED.code(), Map.of("source", "source", "table", "a".repeat(9000)));
+                default -> PipelineFailures.of(pipeline, lost, Map.of("truncated", true));
+            };
+            states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(), failure);
+        }
         var failed = stops.readStop(pipeline);
         assertRetirementBlocked(() -> retire.prepare(purpose, "allocation", expires));
         assertThat(f.domain.pipelineTerminalFailureCode(run.scope(), failed.checkpoint(), () -> {}))
                 .contains(IoError.JOIN_REPLICA_REBUILD_REQUIRED.code());
         var observations = f.domain.pipelineObservations(run.scope(), run.originalClaim(), () -> {});
         assertThat(observations.read(pipeline).orElseThrow().failure().params())
-                .containsOnly(Map.entry("source", "source"), Map.entry("table", "t2"));
+                .containsOnly(Map.entry("source", "source"), Map.entry("table", scenario.dimensionTable()));
         var intents = f.configuration.intents();
         var running = intents.load(pipeline).orElseThrow();
         assertThat(intents.compareAndSet(run.scope(), running.intentRevision(),
@@ -3022,7 +3062,7 @@ class PreparedSrsSnapshotIT {
             assertThat(states.read(pipeline)).contains(stoppedAt);
             return;
         }
-        if (scenario == JoinScenario.TORN_STOP) {
+        if (scenario == JoinScenario.TORN_STOP || scenario == JoinScenario.CLIPPED_LINE || scenario == JoinScenario.CLIPPED_STORE) {
             assertRetirementBlocked(() -> retire.prepare(purpose, "allocation", expires));
             assertThat(progress.find(new Document("_id.destination", "physical")).first()).isEqualTo(saved);
             assertThat(owners.find(new Document("run.destination", "physical")).first()).isEqualTo(owner);
@@ -3094,6 +3134,23 @@ class PreparedSrsSnapshotIT {
                     var conflict = progress.find(progressId).first();
                     assertRetirementBlocked(action, "settledThrough");
                     assertThat(progress.find(progressId).first()).isEqualTo(conflict);
+                    progress.replaceOne(progressId, saved);
+                }
+            }
+            if (scenario == JoinScenario.SETTLED_PAGE) {
+                var key = new Document("_id", saved.get("stage", Document.class).get("operation"));
+                var receipt = replay.find(key).first();
+                assertThat(receipt).containsEntry("count", 1L);
+                replay.updateOne(key, new Document("$set", new Document("count", 0L)));
+                assertRetirementBlocked(action, "live contribution");
+                replay.replaceOne(key, receipt);
+            }
+            if (scenario == JoinScenario.SAME_LINK || scenario == JoinScenario.SNAPSHOT_PHASE) {
+                for (var position : List.of(new Document("stream", "t2").append("sequence", 0L),
+                        new Document("stream", "t2").append("epoch", 1).append("sequence", 0L),
+                        new Document("stream", "t2").append("epoch", 1L).append("sequence", -1L))) {
+                    progress.updateOne(progressId, new Document("$set", new Document("settledThrough", List.of(position))));
+                    assertRetirementBlocked(action, "invalid position");
                     progress.replaceOne(progressId, saved);
                 }
             }
@@ -3194,7 +3251,7 @@ class PreparedSrsSnapshotIT {
         assertThat(intents.compareAndSetClearingStop(run.scope(), stopped.intentRevision(), clear))
                 .isEqualTo(PipelineIntentStore.ClearingStopWrite.SAVED);
         var next = new PipelinePreparationInputs(clear.revision(), Map.of("source", CanonicalHash.of(f.source)),
-                Map.of("source", Set.of("t1", "t2")), List.of());
+                Map.of("source", Set.of("t1", scenario.dimensionTable())), List.of());
         var reset = f.configuration.rebuilds().begin(new PipelineRebuildRequest("manual-clear",
                 intents.load(pipeline).orElseThrow(), run.originalClaim(), stoppedAt.epoch(), next));
         var consumers = f.stores.consumers();
@@ -3388,7 +3445,7 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.getString("code")).isEqualTo("TS0480004");
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field",
-                                scenario == JoinScenario.OPEN_INVALID_INPUT || scenario.invalidImage()
+                                scenario == JoinScenario.OPEN_INVALID_INPUT || scenario == JoinScenario.SCAN_POSITION || scenario.invalidImage()
                                         || scenario.triggerConflict() || scenario == JoinScenario.OPEN_CHANGED_ID || scenario == JoinScenario.OPEN_CHANGED_ORIGIN
                                         ? "join-recovery-input" : "join-results"));
             } else if (scenario == JoinScenario.OVERSIZED) {
@@ -4183,6 +4240,11 @@ class PreparedSrsSnapshotIT {
         withFixture(-1L, false, scenario);
     }
     private static void withFixture(long childThrough, boolean transferOwner, Scenario scenario) throws Exception {
+        withFixture(childThrough, transferOwner, "t2", scenario);
+    }
+
+    private static void withFixture(long childThrough, boolean transferOwner, String dimensionTable, Scenario scenario)
+            throws Exception {
         var state = new ConcurrentHashMap<String,Object>();
         for (String key : List.of("reads","earlyReads","inits","discoveries","stops","streams")) state.put(key,new AtomicInteger());
         state.put("streamEnded",new java.util.concurrent.CountDownLatch(1)); state.put("streamOffset",new AtomicReference<>());
@@ -4207,13 +4269,13 @@ class PreparedSrsSnapshotIT {
                 var claims = domain.workloadClaims(scope); var owner = new WorkloadOwner("node","boot");
                 var node = WorkloadClaimFence.from(claims.acquire(new WorkloadClaimKey("cluster",WorkloadClaimType.NODE_SESSION,"node"),owner,1,Duration.ofMinutes(2)).claim());
                 var source = new SourceResource("source",null,"fixture",Map.of(),io.tapstate.core.model.SourceMode.CDC,
-                        Set.of("t1","t2").stream().sorted().<io.tapstate.core.model.TableRef>map(io.tapstate.core.model.TableRef::literal).toList(),new io.tapstate.core.model.Srs("chain","retention",null,null,true),null);
+                        Set.of("t1",dimensionTable).stream().sorted().<io.tapstate.core.model.TableRef>map(io.tapstate.core.model.TableRef::literal).toList(),new io.tapstate.core.model.Srs("chain","retention",null,null,true),null);
                 configuration.artifacts().create(source);
                 var pipeline = new PipelineResource("pipeline",null,List.of(io.tapstate.core.model.SourceRef.spec("source",true)),null,null,null,null,null);
                 configuration.artifacts().create(pipeline);
                 var physical = new PipelineIntentScope("cluster",scope.bindingVersion(),scope.cacheIncarnation(),"pipeline",1);
                 configuration.intents().compareAndSet(physical,0,new DesiredState("pipeline",PipelineState.RUNNING,CanonicalHash.of(pipeline),false));
-                var inputs=PipelinePreparationInputs.of(physical,pipeline,Map.of("source",source),Map.of("source",Set.of("t1","t2")));
+                var inputs=PipelinePreparationInputs.of(physical,pipeline,Map.of("source",source),Map.of("source",Set.of("t1",dimensionTable)));
                 var grant = ((FirstPipelineCreationResult.Issued)configuration.preparations().issueFirstCreate(physical,node,inputs)).creation();
                 var preparations = domain.pipelinePreparations(scope,() -> {});
                 var receipt = preparations.seed(preparations.reserveFirst(grant,Duration.ofMinutes(2)),configuration.preparations(),Instant.parse("2026-10-19T00:00:00Z"));
@@ -4229,9 +4291,9 @@ class PreparedSrsSnapshotIT {
                 stores.chains().prepare(chain,"retention",capture);
                 stores.chains().openEpoch(chain,0,capture).orElseThrow();
                 var context = new SrsConsumerContext(new SrsConsumerKey(chain,"pipeline","source"),1);
-                var member = stores.consumers().attach(context,0,Set.of("t1","t2"),pipelineFence).orElseThrow();
+                var member = stores.consumers().attach(context,0,Set.of("t1",dimensionTable),pipelineFence).orElseThrow();
                 stores.consumers().startReadingAfter(context,member.revision(),0,"t1",-1,pipelineFence);
-                stores.consumers().startReadingAfter(context,member.revision(),1,"t2",childThrough,pipelineFence);
+                stores.consumers().startReadingAfter(context,member.revision(),1,dimensionTable,childThrough,pipelineFence);
                 scenario.run(new Fixture(domain,stores,SrsConsumerRun.of(physical,member),capture,state,observer.getDatabase(cache), configuration, node, source, endpoint));
                 assertThat(observer.getDatabase(config).listCollectionNames()).doesNotContain("srs_models","srs_consumer_offsets");
             } finally { observer.getDatabase(cache).drop(); observer.getDatabase(config).drop(); }

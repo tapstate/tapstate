@@ -378,14 +378,15 @@ public final class MongoJoinResultStore {
         if ((state.containsKey("fact") || state.containsKey("event"))
                 && !Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
             throw access.unreadable("join-recovery-input");
-        if (!validOpenEvent(state) || state.containsKey("stage") && !stageMatches(state))
+        if (!validPositions(state) || (state.containsKey("fact") || state.containsKey("event")
+                || state.containsKey("stage")) && !stageMatches(state))
             throw access.unreadable("join-recovery-input");
         // With no pending effect, replay cannot check the preceding receipt before writing.
         if (state.containsKey("input") && !state.containsKey("pending") && fragment(state) > 0) {
             var key = new Document("run", run).append("batch", state.getLong("prefix") + 1)
                     .append("fragment", state.get("fragment"));
             var settled = replay.find(session, key).first();
-            if (settled == null || !confirmedFragment(access.database, state, settled))
+            if (settled == null || !confirmedFragment(session, access.database, state, settled))
                 throw access.unreadable("join-results");
         }
         old.remove("application");
@@ -1517,7 +1518,8 @@ public final class MongoJoinResultStore {
         if (owner.containsKey("pending")) return false;
         var state = CACHE_JOIN_PROGRESS.on(database).find(session, new Document("_id", owner.get("run"))).first();
         if (state == null) return !owner.containsKey("writer") && owner.getLong("revision") == 0;
-        if (!Integer.valueOf(1).equals(state.get("version")) || state.containsKey("pending")) return false;
+        if (!Integer.valueOf(1).equals(state.get("version")) || state.containsKey("pending")
+                || !validPositions(state)) return false;
         if (!(state.get("prefix") instanceof Long prefix) || prefix < 0 || prefix == Long.MAX_VALUE
                 || !(state.get("fragment") instanceof Long fragment) || fragment < 0 || fragment == Long.MAX_VALUE)
             return false;
@@ -1538,19 +1540,36 @@ public final class MongoJoinResultStore {
             // One settled receipt survives until private confirmation. A second row
             // above the prefix, even in another batch, disproves this boundary.
             var rows = replay.find(session, later).limit(2).into(new java.util.ArrayList<>());
-            if (rows.size() != 1 || !confirmedFragment(database, state, rows.getFirst())) return false;
+            if (rows.size() != 1 || !confirmedFragment(session, database, state, rows.getFirst())) return false;
         }
         return stoppedForReplica(session, database, scope, state);
     }
 
-    private static boolean confirmedFragment(MongoDatabase database, Document state, Document receipt) {
+    private static boolean confirmedFragment(ClientSession session, MongoDatabase database,
+            Document state, Document receipt) {
         return state.get("stage") instanceof Document proof && proof.get("operation") instanceof String operation
                 && operation.equals(receipt.get("_id"))
                 && Long.valueOf(state.getLong("prefix") + 1).equals(receipt.get("batch"))
                 && state.get("fragment").equals(receipt.get("fragment"))
                 && settledReceipt(receipt, state, state.getString("contract").startsWith(KEYED_CONTRACT))
                 && receipt.get("size") instanceof Long size && size <= PAGE_BYTES && size == encodedSize(receipt, database)
-                && validBudget(state, 2, size + state.get("input", Document.class).getLong("size"));
+                && validBudget(state, 2, size + state.get("input", Document.class).getLong("size"))
+                && matchesContribution(session, database, state, receipt);
+    }
+
+    // Settlement changes this one key atomically with the last receipt. Restarting
+    // the open fact can change the attempt without changing that contribution.
+    private static boolean matchesContribution(ClientSession session, MongoDatabase database,
+            Document state, Document receipt) {
+        var id = new Document("run", state.get("_id")).append("fact", receipt.get("fact"))
+                .append("value", receipt.get("value"));
+        var live = CACHE_JOIN_RESULTS.on(database).find(session, new Document("_id", id)).first();
+        if (receipt.getLong("count") == 0) return live == null;
+        return live != null && Integer.valueOf(1).equals(live.get("version")) && Boolean.TRUE.equals(live.get("active"))
+                && id.get("run").equals(live.get("run")) && receipt.get("fact").equals(live.get("fact"))
+                && receipt.get("value").equals(live.get("value")) && receipt.get("row").equals(live.get("row"))
+                && receipt.get("count").equals(live.get("count")) && receipt.get("keyed").equals(live.get("keyed"))
+                && receipt.get("batch").equals(live.get("revision"));
     }
 
     // Record the triggering event separately from the optional insertion origin.
@@ -1589,20 +1608,24 @@ public final class MongoJoinResultStore {
 
     // The snapshot floor can supply the starting position. A stored settlement for
     // the same stream must still precede the event awaiting private confirmation.
-    private static boolean validOpenEvent(Document state) {
-        if (!state.containsKey("event")) return true;
-        if (!(state.get("event") instanceof Document event)
-                || !(event.get("stream") instanceof String stream) || stream.isBlank()
-                || !(event.get("epoch") instanceof Long epoch) || epoch < 1
-                || !(event.get("sequence") instanceof Long sequence) || sequence < 0
-                || !(state.getOrDefault("settledThrough", java.util.List.of()) instanceof java.util.List<?> positions))
+    private static boolean validPositions(Document state) {
+        if (!(state.getOrDefault("settledThrough", java.util.List.of()) instanceof java.util.List<?> positions))
             return false;
+        if (state.containsKey("event") && !validPosition(state.get("event"))) return false;
+        var event = state.get("event", Document.class);
         for (var position : positions) {
-            if (!(position instanceof Document row) || !(row.get("stream") instanceof String source)) return false;
-            if (stream.equals(source) && (!(row.get("sequence") instanceof Long last) || last < 0 || last >= sequence))
-                return false;
+            if (!validPosition(position)) return false;
+            var row = (Document) position;
+            if (event != null && event.get("stream").equals(row.get("stream"))
+                    && row.getLong("sequence") >= event.getLong("sequence")) return false;
         }
         return true;
+    }
+
+    private static boolean validPosition(Object value) {
+        return value instanceof Document row && row.get("stream") instanceof String stream && !stream.isBlank()
+                && row.get("epoch") instanceof Long epoch && epoch > 0
+                && row.get("sequence") instanceof Long sequence && sequence >= 0;
     }
 
     private static boolean safeBoundary(MongoDatabase database, Document state) {
@@ -1611,7 +1634,6 @@ public final class MongoJoinResultStore {
                 || !(state.get("complete") instanceof Boolean complete) || complete != state.containsKey("event")
                 || !stageMatches(state)
                 || !(state.get("scan") instanceof Long scan) || scan <= 0) return false;
-        if (!validOpenEvent(state)) return false;
         if (!state.containsKey("fact"))
             return complete && state.getLong("fragment") == 0 && !state.containsKey("attempt") && !state.containsKey("input")
                     && !state.containsKey("candidateItems") && !state.containsKey("candidateBytes")
@@ -1658,8 +1680,8 @@ public final class MongoJoinResultStore {
         var failure = MongoTerminalFailure.read(stopped, claim, epoch);
         if (failure == null || !IoError.JOIN_REPLICA_REBUILD_REQUIRED.code().equals(failure.code())
                 || !failure.params().keySet().equals(java.util.Set.of("source", "table"))
-                || failure.params().values().stream().anyMatch(s -> s.isBlank() || s.endsWith("...")
-                        || s.endsWith("\u2026") || s.equals("[diagnostic unavailable]")))
+                || failure.params().values().stream().anyMatch(s -> s.isBlank() || s.endsWith(" \u2026")
+                        || MongoTerminalFailure.possiblyClippedReplicaName(s) || s.equals("[diagnostic unavailable]")))
             return false;
         var cache = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
         try {
@@ -1750,7 +1772,7 @@ public final class MongoJoinResultStore {
 
     private Document state(ClientSession session) {
         var state = checked(progress.find(session, new Document("_id", run)).first());
-        if (!validOpenEvent(state)) throw access.unreadable("join-recovery-input");
+        if (!validPositions(state)) throw access.unreadable("join-recovery-input");
         if (state.containsKey("fact")) attempt(state);
         return state;
     }
