@@ -806,7 +806,20 @@ public final class MongoJoinResultStore {
         checkReplacement.accept(prior.get("row", Binary.class).getData(), replacement);
     }
 
-    public record KeyedBefore(byte[] row, boolean acknowledged) {}
+    public record KeyedBefore(byte[] row, boolean acknowledged) {
+        @Override public boolean equals(Object other) {
+            return other instanceof KeyedBefore peer && Arrays.equals(row, peer.row)
+                    && acknowledged == peer.acknowledged;
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(acknowledged, Arrays.hashCode(row));
+        }
+
+        @Override public String toString() {
+            return "KeyedBefore[rowBytes=" + rowBytes(row) + ", acknowledged=" + acknowledged + "]";
+        }
+    }
 
     /** Until settlement the active keyed image is the previous delivery. A durable target
      * receipt already covers the replacement even if the contribution has not advanced. */

@@ -1424,11 +1424,13 @@ class MongoCacheSrsStoresIT {
                 var pendingPrior = second.keyedBeforeImage(changed.operation()).orElseThrow();
                 assertThat(pendingPrior.row()).isEqualTo(priorImage);
                 assertThat(pendingPrior.acknowledged()).isFalse();
+                assertThat(second.keyedBeforeImage(changed.operation())).contains(pendingPrior);
                 second.committed(changed.operation());
                 var acknowledged = second.pending().orElseThrow();
                 var confirmedPrior = second.keyedBeforeImage(acknowledged.operation()).orElseThrow();
                 assertThat(confirmedPrior.row()).isEqualTo(priorImage);
                 assertThat(confirmedPrior.acknowledged()).isTrue();
+                assertThat(confirmedPrior).isNotEqualTo(pendingPrior);
                 priorImage = bytes;
                 second.settle(acknowledged.operation());
             }
