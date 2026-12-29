@@ -210,7 +210,8 @@ final class PipelineDagProjection {
                                 : TableRename.destination(table.name(), table.binding(), sync.rename(), physical,
                                         table.kind() == NameKind.QUALIFIED))
                         .distinct().toList();
-                if (resolved != null && TableRename.active(sync.rename())) {
+                // Discovery can expand a binding beyond its literal declarations even without a rename.
+                if (resolved != null) {
                     String element = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
                     var discovered = resolved.outputs().stream().filter(output -> output.element().equals(element)
                             && output.connection().equals(sync.source())).map(PipelineOutputNames.Output::table).distinct().toList();
@@ -221,7 +222,7 @@ final class PipelineDagProjection {
                                 .map(PublishedTable::name).forEach(displayed::add);
                         targetTables = List.copyOf(displayed);
                     }
-                    else if (!resolved.unresolved().isEmpty()) {
+                    else if (TableRename.active(sync.rename()) && !resolved.unresolved().isEmpty()) {
                         targetTables = sourceTables.stream().filter(table -> unresolvedSelector(table, pipeline, resolved))
                                 .map(PublishedTable::name).distinct().toList();
                         if (targetTables.isEmpty()) {

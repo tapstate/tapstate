@@ -748,6 +748,28 @@ class PipelineOutputNamesTest {
         });
     }
 
+    @Test
+    void clearedRulesKeepDiscoveredTargets() {
+        var store = mixedSourceStore("[orders, '/old_.*/']");
+        var names = List.of("orders", "old_items");
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(names.stream().map(name -> new io.tapstate.spi.store.SourceTable(name,
+                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())).toList())));
+        var resolver = new StoreBackedPipelineOutputNames(store, false);
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null, resolver);
+        for (String rule : List.of(", rename: {prefix: live_}", "", ", rename: {}")) {
+            var flow = pipeline(store, "serve: {from: src, sync: [{id: sink, source: target" + rule + "}]}\n");
+            var expected = rule.contains("prefix") ? List.of("live_orders", "live_old_items") : names;
+            assertThat(new StoreBackedDagSource(store).writeTargets(flow)).extracting(t -> t.table())
+                    .containsExactlyElementsOf(expected);
+            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+                assertThat(view.outputTargets().outputs()).extracting(t -> t.table()).containsExactlyElementsOf(expected);
+                assertThat(view.dag().nodes()).filteredOn(n -> n.type().equals("target")).singleElement()
+                        .satisfies(node -> assertThat(node.tableRefs()).containsExactlyElementsOf(expected));
+            }
+        }
+    }
+
     private static InMemoryStorePort mixedSourceStore(String selectors) {
         var store = sources();
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mongodb\nmode: cdc\ntables: "
