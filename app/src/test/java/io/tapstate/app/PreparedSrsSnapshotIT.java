@@ -1744,6 +1744,8 @@ class PreparedSrsSnapshotIT {
                 return;
             }
             if (selectedFloat || nativeKey || orderedKey) {
+                var factId = binding.snapshotEpoch() + "/" + Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(RowKeyV1.encode(Map.of("key", List.of(41L))));
                 try (load) {
                     var codecs = new TapCodecsRegistry();
                     var projected = amountReader(codecs);
@@ -1823,15 +1825,17 @@ class PreparedSrsSnapshotIT {
                         assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
                         return;
                     }
-                    assertThat(load.fact("41", projected.apply(25L))).isTrue();
+                    Function<Object, Map<String, Object>> retained = amount ->
+                            factImage(codecs, Map.of("id", 41L, "code", 7L, "amount", amount));
+                    assertThat(load.fact(factId, retained.apply(25L))).isTrue();
                     assertThat(targetRows).containsExactly(Map.of("code", 25L));
                     calls.clear();
-                    assertThat(load.fact("41", projected.apply(25L))).isTrue();
+                    assertThat(load.fact(factId, retained.apply(25L))).isTrue();
                     assertThat(calls).containsExactly("lookup");
                     calls.clear();
                     var prefix = results.checkpoint().prefix();
-                    var changed = projected.apply(TapNumberValue.ofNumber(25L));
-                    var problem = catchThrowable(() -> load.fact("41", changed));
+                    var changed = retained.apply(TapNumberValue.ofNumber(25L));
+                    var problem = catchThrowable(() -> load.fact(factId, changed));
                     assertThat(targetRows).containsExactly(Map.of("code", 25L));
                     assertThat(problem).isInstanceOfSatisfying(TapstateException.class, failure -> {
                         assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
@@ -1841,7 +1845,7 @@ class PreparedSrsSnapshotIT {
                     assertThat(calls).isEmpty();
                     assertThat(results.pending().isPresent()).isEqualTo(scenario.evictedKey());
                     assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
-                    assertThat(privateState.fact("41")).containsEntry("amount", 25L);
+                    assertThat(privateState.fact(factId)).containsEntry("amount", 25L);
                 }
                 // The same numeric target image can already have a durable receipt before settlement.
                 if (scenario == JoinScenario.EVICTED_ACK) results.committed(results.pending().orElseThrow().operation());
@@ -1857,7 +1861,7 @@ class PreparedSrsSnapshotIT {
                 assertThat(takeover.prepared().results().checkpoint()).isEqualTo(retained);
                 assertThat(takeover.prepared().results().pending()).isEqualTo(retainedOperation);
                 assertThat(targetRows).containsExactly(Map.of("code", 25L));
-                assertThat(privateState.fact("41")).containsEntry("amount", 25L);
+                assertThat(privateState.fact(factId)).containsEntry("amount", 25L);
                 assertPinned.run();
                 return;
             }
