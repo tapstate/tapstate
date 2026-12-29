@@ -12,16 +12,21 @@ import io.tapstate.core.logging.PipelineAttribution;
 
 import org.slf4j.MDC;
 
+import java.io.ByteArrayOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.ObjectOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -153,10 +158,29 @@ public final class ObservedMongoConnector implements TapConnector {
                             ? sourceStartSecond(offset) : offset);
                     appendTailObservation(tail, start);
                 }
+                Path calls = witness.resolveSibling(witness.getFileName() + ".delegate-calls");
+                String call = Files.exists(calls) ? UUID.randomUUID().toString() : null;
                 try {
                     // An opt-in fixture barrier pins cursor selection before source backlog forwarding.
                     awaitTailRelease(witness.resolveSibling(witness.getFileName() + ".hold-tail"));
-                    stream.streamRead(context, tables, offset, size, consumer);
+                    Path oldReopenHold = witness.resolveSibling(witness.getFileName() + ".hold-old-only-reopen");
+                    String oldTable = heldTable(oldReopenHold, tables);
+                    if (oldTable != null && tables.equals(List.of(oldTable))) awaitTailRelease(oldReopenHold);
+                    Path newcomerHold = witness.resolveSibling(witness.getFileName() + ".hold-newcomer-tail");
+                    String heldTable = heldTable(newcomerHold, tables);
+                    boolean fresh = Files.exists(witness.resolveSibling(witness.getFileName() + ".fresh-start"));
+                    if (heldTable != null && (!fresh || tables.equals(List.of(heldTable)))) {
+                        awaitTailRelease(newcomerHold, witness.resolveSibling(witness.getFileName() + ".newcomer-gate"),
+                                call == null ? UUID.randomUUID().toString() : call, heldTable, offset,
+                                fresh ? sourceStartSecond(offset) : null);
+                    }
+                    if (call != null) appendTailObservation(calls, "ENTER " + call + " " + Instant.now()
+                            + " " + String.join(",", tables));
+                    try {
+                        stream.streamRead(context, tables, offset, size, consumer);
+                    } finally {
+                        if (call != null) appendTailObservation(calls, "EXIT " + call + " " + Instant.now());
+                    }
                 } finally {
                     if (observe) {
                         appendTailObservation(tail, "END");
@@ -213,20 +237,60 @@ public final class ObservedMongoConnector implements TapConnector {
         }
     }
 
+    static String heldTable(Path hold, List<String> tables) throws IOException {
+        try {
+            String table = Files.readString(hold);
+            return tables.contains(table) ? table : null;
+        } catch (NoSuchFileException released) {
+            return null;
+        }
+    }
+
     private static void awaitTailRelease(Path hold) throws IOException, InterruptedException {
+        awaitTailRelease(hold, null, null, null, null);
+    }
+
+    static void awaitTailRelease(Path hold, Path journal, String call, String table, Object offset)
+            throws IOException, InterruptedException {
+        awaitTailRelease(hold, journal, call, table, offset, null);
+    }
+
+    private static void awaitTailRelease(Path hold, Path journal, String call, String table, Object offset,
+            Long startSecond) throws IOException, InterruptedException {
         if (!Files.exists(hold)) return;
         try (var changes = hold.getFileSystem().newWatchService()) {
             hold.toAbsolutePath().getParent().register(changes, StandardWatchEventKinds.ENTRY_DELETE);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
-            while (Files.exists(hold)) {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) throw new AssertionError("tail fixture barrier was not released");
-                var changed = changes.poll(remaining, TimeUnit.NANOSECONDS);
-                if (changed != null) {
-                    changed.pollEvents();
-                    if (!changed.reset() && Files.exists(hold)) throw new AssertionError("tail fixture directory disappeared");
+            boolean held = journal != null && Files.exists(hold);
+            if (held) appendTailObservation(journal, "HELD " + call + " " + table + " " + encodedResume(offset)
+                    + (startSecond == null ? "" : " " + startSecond));
+            boolean released = false;
+            try {
+                while (Files.exists(hold)) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) throw new AssertionError("tail fixture barrier was not released");
+                    var changed = changes.poll(remaining, TimeUnit.NANOSECONDS);
+                    if (changed != null) {
+                        changed.pollEvents();
+                        if (!changed.reset() && Files.exists(hold))
+                            throw new AssertionError("tail fixture directory disappeared");
+                    }
                 }
+                released = true;
+            } finally {
+                if (held) appendTailObservation(journal, (released ? "RELEASED " : "ABORTED ") + call);
             }
+        }
+    }
+
+    // The held call reports the position it will actually pass to the connector.
+    private static String encodedResume(Object offset) throws IOException {
+        if (offset == null) return "-";
+        // Use the same serialization as the persisted connector position.
+        try (var bytes = new ByteArrayOutputStream(); var out = new ObjectOutputStream(bytes)) {
+            out.writeObject(offset);
+            out.flush();
+            return Base64.getEncoder().encodeToString(bytes.toByteArray());
         }
     }
 

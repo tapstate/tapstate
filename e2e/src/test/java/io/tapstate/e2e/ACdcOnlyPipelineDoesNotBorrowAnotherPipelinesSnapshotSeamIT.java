@@ -2,10 +2,15 @@ package io.tapstate.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.testsupport.DockerGate;
@@ -13,16 +18,25 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.slf4j.LoggerFactory;
 
 /**
  * A new CDC-only consumer chooses its own ring cursor without replacing the shared source checkpoint.
@@ -58,6 +72,7 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
     private static final String MOVES_THE_CHAIN_ON = fixedWidthMarker("moves-the-chain-on");
     private static final String WHILE_STOPPED = fixedWidthMarker("written-while-the-seam-owner-was-stopped");
     private static final String BEFORE_START = fixedWidthMarker("written-before-cdc-only-start");
+    private static final String BEFORE_START_AFTER_RESUME = fixedWidthMarker("written-after-resume-while-held");
     private static final String AFTER_START = fixedWidthMarker("written-after-cdc-only-start");
 
     @BeforeAll
@@ -95,12 +110,19 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
         String targetUri = SharedMongo.replicaSetUrl("cdc_own_start_target_" + suffix);
         Path witness = temporary.resolve("mongo-writes");
         Path tail = temporary.resolve("mongo-writes.tail");
+        Path gateJournal = temporary.resolve("mongo-writes.newcomer-gate");
+        Path delegateJournal = temporary.resolve("mongo-writes.delegate-calls");
+        Path oldReopenHold = temporary.resolve("mongo-writes.hold-old-only-reopen");
+        if (clearState) Files.createFile(delegateJournal);
         byte[] connector = ObservedMongoConnectorJar.build(ConnectorJars.bytesFor("mongodb"), witness);
 
         try (PreparedNativeStore storage = PreparedNativeStore.create(); MongoClient source = MongoClients.create(sourceUri);
                 MongoEndpoints mongo = new MongoEndpoints();
                 ServerHandle server = tier.launch(storage);
-                StoreDocuments documents = StoreDocuments.nativeSrsAt(storage.cacheUri())) {
+                StoreDocuments documents = StoreDocuments.nativeSrsAt(storage.cacheUri());
+                var cache = clearState ? null : MongoClients.create(storage.cacheUri());
+                var jobs = new FixtureJobLog(server);
+                AutoCloseable releaseOldReopen = () -> Files.deleteIfExists(oldReopenHold)) {
             seed(source, sourceDatabase, FIRST_COLLECTION, SNAPSHOT_ROW);
             ControlPlane control = connected(server, storage, connector);
 
@@ -115,9 +137,11 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
             Await.until("the seam-owning pipeline to land its snapshot", TIMEOUT,
                     () -> names(mongo, target, FIRST_COLLECTION).contains(SNAPSHOT_ROW),
                     () -> names(mongo, target, FIRST_COLLECTION).toString());
-            Await.until("the seam-owning pipeline's tail to open", TIMEOUT,
-                    () -> tailLines(tail).size() == 1 && tailLines(tail).getFirst().startsWith("START "),
-                    () -> tailLines(tail).toString());
+            if (!clearState) {
+                Await.until("the seam-owning pipeline's tail to open", TIMEOUT,
+                        () -> tailLines(tail).size() == 1 && tailLines(tail).getFirst().startsWith("START "),
+                        () -> tailLines(tail).toString());
+            }
 
             String chain = Await.answered("the seam owner's source-qualified mining chain", TIMEOUT, () -> {
                 List<String> candidates = documents.miningChainIds().stream()
@@ -145,13 +169,43 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
             }
 
             var originalScope = NativePipelineScopes.current(storage, FIRST_PIPELINE);
+            Checkpoint beforeStop = clearState ? null : checkpoint(documents.chain(chain)).orElseThrow();
+            RetainedStopWitness retained = clearState ? null : new RetainedStopWitness(
+                    Await.answered("the seam owner's exact pipeline execution", TIMEOUT,
+                            () -> activePipelineExecution(jobs.lines())),
+                    ownerAck(documents, chain));
+            OldTail oldTail = clearState
+                    ? Await.answered("the original Source delegate and its physical execution", TIMEOUT,
+                            () -> originalTail(chain, documents.chain(chain), jobs.lines(), tailLines(delegateJournal)))
+                    : null;
+            if (clearState && !freshCapture) {
+                // Preserve the cleared fixture's shared checkpoint until its newcomer table is subscribed.
+                Files.writeString(oldReopenHold, FIRST_COLLECTION);
+            }
+            Instant stopRequestedAt = Instant.now();
             control.stop(FIRST_PIPELINE, clearState);
-            awaitState(control, FIRST_PIPELINE, PipelineState.STOPPED);
-            Await.until("the seam-owning pipeline's tail to return", TIMEOUT,
-                    () -> tailLines(tail).size() == 2 && tailLines(tail).getLast().equals("END"),
-                    () -> tailLines(tail).toString());
+            long stoppedAt = 0L;
+            if (oldTail != null) {
+                StopObservation stopped = Await.answered("the first STOPPED observation for the cleared owner", TIMEOUT,
+                        () -> control.state(FIRST_PIPELINE).filter(PipelineState.STOPPED::equals)
+                                .map(state -> new StopObservation(Instant.now().plus(TIMEOUT),
+                                        System.nanoTime() + TIMEOUT.toNanos())));
+                long remaining = stopped.deadlineNanos() - System.nanoTime();
+                assertThat(remaining).as("the original 90-second tail return observation").isPositive();
+                Await.until("the original physical Source delegate to exit", Duration.ofNanos(remaining),
+                        () -> observedBy(stopped.deadlineNanos(), System::nanoTime,
+                                () -> oldTailReturned(oldTail, tailLines(delegateJournal), jobs.lines(),
+                                        stopRequestedAt, stopped.deadline())),
+                        () -> "old=" + oldTail + ", calls=" + tailLines(delegateJournal));
+            } else {
+                stoppedAt = Await.answered("the first STOPPED observation for the retained owner", TIMEOUT,
+                        () -> control.state(FIRST_PIPELINE).filter(PipelineState.STOPPED::equals)
+                                .map(state -> System.nanoTime()));
+            }
 
             long beforeStartSecond = 0;
+            var events = cache == null ? null : cache.getDatabase(storage.cacheDatabase()).getCollection("srs_events");
+            var ownerMarker = new AtomicReference<Document>();
             if (clearState) {
                 NativePipelineScopes.awaitCleared(control, storage, originalScope, TIMEOUT);
                 String originalConsumer = SrsConsumerId.of(FIRST_PIPELINE, FIRST_SOURCE).value();
@@ -171,8 +225,29 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                 assertThat(documents.chain(chain)).as("keeping state retains the shared checkpoint").isNotNull();
                 assertThat(ownerConsumer(documents, chain)).as("keeping state retains the source's own consumer")
                         .isNotNull();
-                insert(source, sourceDatabase, SECOND_COLLECTION, 2, BEFORE_START);
-                insert(source, sourceDatabase, FIRST_COLLECTION, 3, WHILE_STOPPED);
+                assertThat(documents.chain(chain).getList("servingTables", String.class)).containsExactly(FIRST_COLLECTION);
+                BsonTimestamp early = insertAt(source, sourceDatabase, SECOND_COLLECTION, 2, BEFORE_START);
+                BsonTimestamp later = insertAt(source, sourceDatabase, FIRST_COLLECTION, 3, WHILE_STOPPED);
+                assertThat(early).as("the unsubscribed row precedes the old table's captured row").isLessThan(later);
+                var marker = new Document("_id.ring", SrsRingbuffer.ringName(chain, FIRST_COLLECTION))
+                        .append("op", "i").append("after.oid", 3L).append("after.name", WHILE_STOPPED);
+                long deadline = stoppedAt + TIMEOUT.toNanos();
+                long remaining = deadline - System.nanoTime();
+                assertThat(remaining).as("the original 90-second stop observation after both writes").isPositive();
+                Await.until("the original pipeline Job to exit and the enabled Source to mine the stopped-period row",
+                        Duration.ofNanos(remaining), () -> observedBy(deadline, System::nanoTime, () -> {
+                            var mined = events.find(marker).first();
+                            var oldChain = documents.chain(chain);
+                            if (!stoppedPipelineAndLiveSource(retained.execution(), jobs.lines(),
+                                    markerConfirmed(mined, beforeStop, checkpoint(oldChain).orElse(null)))
+                                    || !checkpointCovers(oldChain, FIRST_COLLECTION, mined)) return false;
+                            ownerMarker.set(mined);
+                            return true;
+                        }),
+                        () -> "execution=" + retained.execution() + ", chain=" + chain);
+                assertRetainedConsumerStopped(control, storage, originalScope, documents, chain, retained, mongo, target);
+                assertThat(System.nanoTime() - deadline).as("all stop observations use the original deadline")
+                        .isLessThanOrEqualTo(0L);
             }
             var newcomer = workspace(
                     SECOND_SOURCE, SECOND_TARGET, SECOND_PIPELINE, SECOND_COLLECTION,
@@ -181,47 +256,102 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                 // Clearing retires private state. A new key asks for a fresh capture on the same database.
                 newcomer.compute(SECOND_SOURCE + ".tap.yml", (file, yaml) -> yaml + "srs: { key: fresh_after_clear }\n");
             }
-            control.apply(newcomer);
-            control.discoverSchema(
-                    SECOND_SOURCE, "mongodb", Map.of("uri", sourceUri, "database", sourceDatabase));
+            Path newcomerHold = witness.resolveSibling(witness.getFileName() + ".hold-newcomer-tail");
             long preStartSourceSecond = beforeStartSecond;
             if (freshCapture) {
-                // This connector uses whole seconds. Put the pre-start write strictly before that boundary.
+                // Source apply can itself launch the fresh log. Establish the cut before either entry point.
                 Await.until("the present request to be in a later second than the source write", TIMEOUT,
                         () -> Instant.now().getEpochSecond() > preStartSourceSecond,
                         () -> "source second=" + preStartSourceSecond);
-                Files.writeString(witness.resolveSibling(witness.getFileName() + ".observe-start-second"), "");
+                Files.createFile(witness.resolveSibling(witness.getFileName() + ".fresh-start"));
             }
-            Path hold = witness.resolveSibling(witness.getFileName() + ".hold-tail");
-            Files.writeString(hold, "");
+            Files.writeString(newcomerHold, SECOND_COLLECTION);
+            HeldDelivery delivery = null;
+            ClearedNewTail newTail = null;
             try {
+                control.apply(newcomer);
+                control.discoverSchema(
+                        SECOND_SOURCE, "mongodb", Map.of("uri", sourceUri, "database", sourceDatabase));
+                HeldTail held = null;
+                Long heldEpoch = null;
+                if (retained != null) {
+                    held = Await.answered("the Source expansion to hold its physical resume position", TIMEOUT,
+                            () -> heldInvocation(tailLines(gateJournal), SECOND_COLLECTION));
+                    var expanded = documents.chain(chain);
+                    assertThat(pinnedExpansion(held, expanded, ownerMarker.get()))
+                            .as("the expanded tail resumes from the sealed checkpoint covering the old table marker")
+                            .isTrue();
+                    heldEpoch = expanded.getLong("epoch");
+                    assertThat(documents.consumerMembership(chain, SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value()))
+                            .as("the newcomer has not registered before its pre-start row").isNull();
+                    insert(source, sourceDatabase, SECOND_COLLECTION, 4, BEFORE_START_AFTER_RESUME);
+                    assertThat(heldInvocation(tailLines(gateJournal), SECOND_COLLECTION)).contains(held);
+                }
                 control.lifecycle(SECOND_PIPELINE, LifecycleVerb.START);
                 awaitState(control, SECOND_PIPELINE, PipelineState.RUNNING);
-                Await.until("the CDC-only pipeline's tail to open", TIMEOUT,
-                        () -> tailLines(tail).size() == 3 && tailLines(tail).getLast().startsWith("START "),
-                        () -> tailLines(tail).toString());
-
                 var newcomerScope = NativePipelineScopes.current(storage, SECOND_PIPELINE);
                 String newcomerChain = Await.answered("the newcomer's own cursor before source replay", TIMEOUT,
-                        () -> documents.miningChainIds().stream()
-                                .filter(id -> hasInitialCursor(documents, id, newcomerScope)).findFirst());
-                if (freshCapture) {
-                    assertThat(newcomerChain).isNotEqualTo(chain);
-                    assertThat(Long.parseLong(tailLines(tail).getLast().substring("START ".length())))
-                            .as("the real connector reads from a source second after the pre-start insert")
-                            .isGreaterThan(preStartSourceSecond);
+                        () -> {
+                            var candidates = documents.miningChainIds().stream()
+                                    .filter(id -> hasInitialCursor(documents, id, newcomerScope)).toList();
+                            if (candidates.size() != 1) return Optional.empty();
+                            return candidates.stream().findFirst();
+                        });
+                if (retained == null) {
+                    if (freshCapture) assertThat(newcomerChain).isNotEqualTo(chain);
+                    else assertThat(newcomerChain).isEqualTo(chain);
+                    newTail = Await.answered("the held newcomer delegate and its physical execution", TIMEOUT, () ->
+                            heldInvocation(tailLines(gateJournal), SECOND_COLLECTION).flatMap(opening ->
+                                    currentLogExecution(jobs.lines(), newcomerChain).map(execution ->
+                                            new ClearedNewTail(newcomerChain, documents.chain(newcomerChain).getLong("epoch"),
+                                                    execution, opening))));
+                    assertThat(newTail.execution()).isNotEqualTo(oldTail.execution());
+                    assertThat(newTail.held().call()).isNotEqualTo(oldTail.call());
+                    if (freshCapture) {
+                        assertThat(documents.chain(newcomerChain).getList("servingTables", String.class))
+                                .containsExactly(SECOND_COLLECTION);
+                        assertThat(newTail.held().startSecond()).as("the fresh connector's own start second")
+                                .isNotNull().isGreaterThan(preStartSourceSecond);
+                    }
                 } else {
                     assertThat(newcomerChain).isEqualTo(chain);
+                        String consumer = SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value();
+                        var membership = documents.consumerMembership(chain, consumer);
+                        var cursor = documents.consumerOffset(chain, consumer);
+                        assertThat(hasInitialCursor(membership, cursor, chain, newcomerScope))
+                                .as("the membership and initial cursor still identify the same newcomer state").isTrue();
+                        var expanded = documents.chain(chain);
+                        assertThat(pinnedExpansion(held, expanded, ownerMarker.get()))
+                                .as("the captured resume position still belongs to the live expansion").isTrue();
+                        assertThat(expanded.getLong("epoch")).isEqualTo(heldEpoch);
+                        delivery = new HeldDelivery(held, heldEpoch, membership.get("_id", Document.class),
+                                newcomerScope, membership.getLong("revision"),
+                                cursor.getList("ringDoneThrough", Document.class).getFirst().getLong("sequence"));
+                        assertThat(events.find(newcomerInsert(chain, 4, BEFORE_START_AFTER_RESUME)).first())
+                                .as("the post-resume pre-start row must still be upstream of the held tail").isNull();
+                        assertThat(heldInvocation(tailLines(gateJournal), SECOND_COLLECTION))
+                                .as("the same resume call is still held after the same-chain cursor is installed")
+                                .contains(held);
                 }
             } finally {
-                Files.deleteIfExists(hold);
+                Files.deleteIfExists(newcomerHold);
             }
             insert(source, sourceDatabase, SECOND_COLLECTION, clearState ? 2 : 3, AFTER_START);
-            Await.until("the change written after the CDC-only start to reach the target", TIMEOUT,
-                    () -> names(mongo, target, SECOND_COLLECTION).contains(AFTER_START),
-                    () -> "rows=" + names(mongo, target, SECOND_COLLECTION)
-                            + ", state=" + control.state(SECOND_PIPELINE)
-                            + ", logs=" + control.logs(SECOND_PIPELINE));
+            if (retained == null) {
+                var actual = newTail;
+                Await.until("the selected newcomer delegate to enter and deliver the post-start change", TIMEOUT,
+                        () -> releasedInvocation(tailLines(gateJournal), SECOND_COLLECTION, actual.held())
+                                && enteredInExecution(tailLines(delegateJournal), jobs.lines(), actual.held().call(),
+                                        SECOND_COLLECTION, actual.chain(), actual.execution())
+                                && sameCaptureEpoch(documents.chain(actual.chain()), actual.epoch())
+                                && currentLogExecution(jobs.lines(), actual.chain()).filter(actual.execution()::equals).isPresent()
+                                && names(mongo, target, SECOND_COLLECTION).contains(AFTER_START),
+                        () -> "rows=" + names(mongo, target, SECOND_COLLECTION)
+                                + ", state=" + control.state(SECOND_PIPELINE)
+                                + ", logs=" + control.logs(SECOND_PIPELINE));
+            } else {
+                awaitNewcomerDelivery(storage, documents, events, chain, delivery, gateJournal, mongo, target);
+            }
 
             if (freshCapture) {
                 assertThat(names(mongo, target, SECOND_COLLECTION)).containsExactly(AFTER_START);
@@ -231,8 +361,11 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                         .containsExactly(AFTER_START, BEFORE_START);
             } else {
                 assertThat(names(mongo, target, SECOND_COLLECTION))
-                        .as("the held chain replays from its checkpoint, past the older snapshot-seam row")
-                        .containsExactly(AFTER_START, BEFORE_START);
+                        .as("the held chain replays the post-resume insert but excludes both older newcomer rows")
+                        .containsExactly(AFTER_START, BEFORE_START_AFTER_RESUME);
+                assertThat(stoppedPipelineAndLiveSource(retained.execution(), jobs.lines(), true))
+                        .as("no replacement owner Job has been started before the explicit restart").isTrue();
+                assertRetainedConsumerStopped(control, storage, originalScope, documents, chain, retained, mongo, target);
                 control.lifecycle(FIRST_PIPELINE, LifecycleVerb.START);
                 awaitState(control, FIRST_PIPELINE, PipelineState.RUNNING);
                 Await.until("the retained consumer to deliver its stopped-period change", TIMEOUT,
@@ -248,11 +381,305 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
         }
     }
 
+    private static BsonTimestamp insertAt(MongoClient client, String database, String table, int id, String name) {
+        try (var session = client.startSession()) {
+            client.getDatabase(database).getCollection(table).insertOne(session, row(id, name));
+            return Objects.requireNonNull(session.getOperationTime(), "Mongo insert operation time");
+        }
+    }
+
+    private static Document newcomerInsert(String chain, long id, String name) {
+        return new Document("_id.ring", SrsRingbuffer.ringName(chain, SECOND_COLLECTION))
+                .append("op", "i").append("after.oid", id).append("after.name", name);
+    }
+
+    static boolean checkpointCovers(Document chain, String table, Document event) {
+        if (chain == null || event == null) return false;
+        var checkpoint = chain.get("checkpoint", Document.class);
+        if (checkpoint == null) return false;
+        long sequence = event.get("_id", Document.class).getLong("seq");
+        return checkpoint.getList("tables", Document.class, List.of()).stream()
+                .anyMatch(row -> table.equals(row.getString("table"))
+                        && row.get("sequence") instanceof Number covered && covered.longValue() >= sequence);
+    }
+
+    static boolean pinnedExpansion(HeldTail held, Document chain, Document marker) {
+        if (chain == null || marker == null || "-".equals(held.token())) return false;
+        var checkpoint = chain.get("checkpoint", Document.class);
+        return checkpoint != null && held.token().equals(checkpoint.getString("token"))
+                && chain.getLong("epoch") > marker.getLong("epoch")
+                && chain.getList("servingTables", String.class).containsAll(List.of(FIRST_COLLECTION, SECOND_COLLECTION))
+                && checkpointCovers(chain, FIRST_COLLECTION, marker);
+    }
+
+    record HeldDelivery(HeldTail tail, long epoch, Document consumerKey, PipelineIntentScope scope,
+                        long membershipRevision, long cursor) { }
+
+    private static void awaitNewcomerDelivery(PreparedNativeStore storage, StoreDocuments documents,
+            MongoCollection<Document> events, String chain,
+            HeldDelivery original, Path gateJournal, MongoEndpoints mongo, EndpointAddress target) {
+        String consumer = SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value();
+        var pre = new AtomicReference<Document>();
+        var post = new AtomicReference<Document>();
+        var preQuery = newcomerInsert(chain, 4, BEFORE_START_AFTER_RESUME).append("epoch", original.epoch());
+        var postQuery = newcomerInsert(chain, 3, AFTER_START).append("epoch", original.epoch());
+        Await.until("the held call to release and both rows to be acknowledged by the original newcomer",
+                TIMEOUT, () -> {
+                    if (pre.get() == null) pre.set(events.find(preQuery).first());
+                    if (post.get() == null) post.set(events.find(postQuery).first());
+                    var membership = documents.consumerMembership(chain, consumer);
+                    var offset = documents.consumerOffset(chain, consumer);
+                    var expanded = documents.chain(chain);
+                    var progress = offset == null ? null : offset.get("progress", Document.class);
+                    var ack = progress == null ? null : progress.getList("sinkAckedByTable", Document.class, List.of())
+                            .stream().filter(row -> SECOND_COLLECTION.equals(row.getString("table")))
+                            .map(row -> row.get("position", Document.class)).findFirst().orElse(null);
+                    return releasedInvocation(tailLines(gateJournal), SECOND_COLLECTION, original.tail())
+                            && sameDelivery(original, expanded, membership, offset,
+                                    NativePipelineScopes.current(storage, SECOND_PIPELINE))
+                            && ackedAfter(pre.get(), original.cursor(), original.epoch(), ack)
+                            && ackedAfter(post.get(), original.cursor(), original.epoch(), ack)
+                            && ringSequence(pre.get()) < ringSequence(post.get())
+                            && names(mongo, target, SECOND_COLLECTION).containsAll(List.of(BEFORE_START_AFTER_RESUME, AFTER_START));
+                }, () -> "chain=" + chain + ", call=" + original.tail().call() + ", epoch=" + original.epoch()
+                        + ", membership revision=" + original.membershipRevision() + ", initial cursor=" + original.cursor()
+                        + ", pre=" + pre.get() + ", post=" + post.get());
+    }
+
+    static boolean sameDelivery(HeldDelivery original, Document expanded, Document membership, Document cursor,
+            PipelineIntentScope currentScope) {
+        return expanded != null && membership != null && cursor != null && original.scope().equals(currentScope)
+                && Long.valueOf(original.epoch()).equals(expanded.get("epoch"))
+                && original.consumerKey().equals(membership.get("_id")) && original.consumerKey().equals(cursor.get("_id"))
+                && Boolean.FALSE.equals(membership.getBoolean("detached"))
+                && Long.valueOf(original.scope().stateGeneration()).equals(membership.get("stateGeneration"))
+                && Long.valueOf(original.scope().stateGeneration()).equals(cursor.get("stateGeneration"))
+                && Long.valueOf(original.membershipRevision()).equals(membership.get("revision"))
+                && Long.valueOf(original.membershipRevision()).equals(cursor.get("membershipRevision"));
+    }
+
+    static boolean ackedAfter(Document event, long cursor, long epoch, Document ack) {
+        if (event == null || ack == null || !Long.valueOf(epoch).equals(event.get("epoch"))
+                || !Long.valueOf(epoch).equals(ack.get("epoch"))) return false;
+        long sequence = ringSequence(event);
+        return sequence > cursor && ack.get("sequence") instanceof Number confirmed && confirmed.longValue() >= sequence;
+    }
+
+    private static long ringSequence(Document event) {
+        return event.get("_id", Document.class).getLong("seq");
+    }
+
+    private record RetainedStopWitness(String execution, List<Document> ack) { }
+
+    private static void assertRetainedConsumerStopped(ControlPlane control, PreparedNativeStore storage,
+            PipelineIntentScope scope, StoreDocuments documents, String chain, RetainedStopWitness original,
+            MongoEndpoints mongo, EndpointAddress target) {
+        assertThat(control.state(FIRST_PIPELINE)).contains(PipelineState.STOPPED);
+        assertThat(NativePipelineScopes.current(storage, FIRST_PIPELINE)).isEqualTo(scope);
+        assertThat(ownerAck(documents, chain)).isEqualTo(original.ack());
+        assertThat(names(mongo, target, FIRST_COLLECTION)).containsExactly(MOVES_THE_CHAIN_ON, SNAPSHOT_ROW);
+    }
+
+    private static List<Document> ownerAck(StoreDocuments documents, String chain) {
+        var cursor = ownerConsumer(documents, chain);
+        assertThat(cursor).as("the retained owner's original cursor").isNotNull();
+        var ack = cursor.get("progress", Document.class).getList("sinkAckedByTable", Document.class).stream()
+                .filter(row -> FIRST_COLLECTION.equals(row.getString("table"))).toList();
+        assertThat(ack).as("the retained owner's prior acknowledgement").hasSize(1);
+        return ack;
+    }
+
+    static boolean markerConfirmed(Document event, Checkpoint original, Checkpoint current) {
+        return event != null && original != null && current != null
+                && event.get("epoch", Number.class) != null
+                && event.get("epoch", Number.class).longValue() == original.epoch()
+                && current.epoch() == original.epoch() && current.sequence() > original.sequence();
+    }
+
+    private static final String PIPELINE_START = "Start execution of job '" + FIRST_PIPELINE + "', execution ";
+    private static final String PIPELINE_END = "Execution of job '" + FIRST_PIPELINE + "', execution ";
+    private static final String STOP_CAUSE = " got terminated, reason=com.hazelcast.jet.impl.exception.CancellationByUserException";
+
+    private static List<String> executions(List<String> lines) {
+        var start = Pattern.compile(Pattern.quote(PIPELINE_START) + "([a-zA-Z0-9-]+) from coordinator");
+        return lines.stream().map(start::matcher).filter(java.util.regex.Matcher::find)
+                .map(match -> match.group(1)).distinct().toList();
+    }
+
+    static Optional<String> activePipelineExecution(List<String> lines) {
+        var ids = executions(lines);
+        return ids.size() == 1 && lines.stream().noneMatch(line -> line.contains(PIPELINE_END + ids.getFirst() + " "))
+                ? Optional.of(ids.getFirst()) : Optional.empty();
+    }
+
+    static boolean stoppedPipelineAndLiveSource(String execution, List<String> lines, boolean markerCaptured) {
+        return markerCaptured && executions(lines).equals(List.of(execution))
+                && lines.stream().anyMatch(line -> line.contains(PIPELINE_END + execution + STOP_CAUSE));
+    }
+
+    static boolean observedBy(long deadline, LongSupplier now, BooleanSupplier observation) {
+        return now.getAsLong() - deadline <= 0 && observation.getAsBoolean() && now.getAsLong() - deadline <= 0;
+    }
+
+    record HeldTail(String call, String token, Long startSecond) {
+        HeldTail(String call, String token) { this(call, token, null); }
+    }
+
+    static Optional<HeldTail> heldInvocation(List<String> events, String table) {
+        var starts = events.stream().map(line -> line.split(" ", 5))
+                .filter(fields -> fields.length >= 4 && fields[0].equals("HELD") && fields[2].equals(table))
+                .map(fields -> new HeldTail(fields[1], fields[3], fields.length == 5 ? Long.valueOf(fields[4]) : null)).toList();
+        if (starts.size() != 1) return Optional.empty();
+        HeldTail held = starts.getFirst();
+        return events.contains("RELEASED " + held.call()) || events.contains("ABORTED " + held.call())
+                ? Optional.empty() : Optional.of(held);
+    }
+
+    static boolean releasedInvocation(List<String> events, String table, HeldTail original) {
+        String released = "RELEASED " + original.call();
+        int releaseIndex = events.indexOf(released);
+        if (releaseIndex < 0 || releaseIndex != events.lastIndexOf(released)
+                || events.contains("ABORTED " + original.call())) return false;
+        return heldInvocation(events.subList(0, releaseIndex), table).filter(original::equals).isPresent()
+                && events.subList(releaseIndex + 1, events.size()).stream().noneMatch(line -> {
+                    var fields = line.split(" ", 4);
+                    return fields.length == 4 && fields[0].equals("HELD") && fields[2].equals(table);
+                });
+    }
+
+    private record StopObservation(Instant deadline, long deadlineNanos) { }
+
+    record OldTail(String chain, long epoch, String execution, String call, Instant entered) { }
+
+    private record ClearedNewTail(String chain, long epoch, String execution, HeldTail held) { }
+
+    private static Optional<OldTail> originalTail(String chain, Document state, List<String> jobs, List<String> calls) {
+        if (state == null || !state.getList("servingTables", String.class).equals(List.of(FIRST_COLLECTION))) {
+            return Optional.empty();
+        }
+        var entered = calls.stream().map(line -> line.split(" ", 4))
+                .filter(row -> row.length == 4 && row[0].equals("ENTER") && row[3].equals(FIRST_COLLECTION)).toList();
+        if (entered.size() != 1 || logExecutions(jobs, chain).size() != 1
+                || !delegateExits(calls, entered.getFirst()[1]).isEmpty()) return Optional.empty();
+        var entry = entered.getFirst();
+        Instant enteredAt = Instant.parse(entry[2]);
+        return currentLogExecution(jobs, chain)
+                .filter(execution -> logTime(jobs, logStart(chain) + execution + " from coordinator")
+                        .filter(at -> !at.isAfter(enteredAt)).isPresent())
+                .map(execution -> new OldTail(chain, state.getLong("epoch"), execution, entry[1], enteredAt));
+    }
+
+    private static Optional<Instant> delegateEntry(List<String> calls, String call, String table) {
+        var entries = calls.stream().map(line -> line.split(" ", 4))
+                .filter(row -> row.length == 4 && row[0].equals("ENTER") && row[1].equals(call)).toList();
+        if (entries.size() != 1 || !List.of(entries.getFirst()[3].split(",")).contains(table)) return Optional.empty();
+        return Optional.of(Instant.parse(entries.getFirst()[2]));
+    }
+
+    static boolean enteredInExecution(List<String> calls, List<String> jobs, String call, String table,
+            String chain, String execution) {
+        return delegateEntry(calls, call, table)
+                .filter(entered -> logTime(jobs, logStart(chain) + execution + " from coordinator")
+                        .filter(started -> !started.isAfter(entered)).isPresent())
+                .isPresent();
+    }
+
+    private static List<Instant> delegateExits(List<String> calls, String id) {
+        String prefix = "EXIT " + id + " ";
+        return calls.stream().filter(line -> line.startsWith(prefix))
+                .map(line -> Instant.parse(line.substring(prefix.length()))).toList();
+    }
+
+    static boolean oldTailReturned(OldTail old, List<String> calls, List<String> jobs, Instant requested, Instant deadline) {
+        if (!old.entered().isBefore(requested) || delegateEntry(calls, old.call(), FIRST_COLLECTION).filter(old.entered()::equals).isEmpty()
+                || !calls.contains("ENTER " + old.call() + " " + old.entered() + " " + FIRST_COLLECTION)) return false;
+        var exits = delegateExits(calls, old.call());
+        if (exits.size() != 1 || exits.getFirst().isBefore(requested) || exits.getFirst().isAfter(deadline)) return false;
+        return logTime(jobs, logEnd(old.chain(), old.execution()))
+                .filter(at -> !at.isBefore(exits.getFirst().truncatedTo(ChronoUnit.MILLIS))).isPresent();
+    }
+
+    static boolean sameCaptureEpoch(Document chain, long epoch) {
+        return chain != null && Long.valueOf(epoch).equals(chain.get("epoch"));
+    }
+
+    static Optional<String> currentLogExecution(List<String> lines, String chain) {
+        var active = logExecutions(lines, chain).stream().filter(id -> !terminatedLog(lines, chain, id)).toList();
+        return active.size() == 1 ? Optional.of(active.getFirst()) : Optional.empty();
+    }
+
+    private static List<String> logExecutions(List<String> lines, String chain) {
+        var start = Pattern.compile(Pattern.quote(logStart(chain))
+                + "([a-zA-Z0-9-]+) from coordinator");
+        return lines.stream().map(start::matcher).filter(java.util.regex.Matcher::find)
+                .map(match -> match.group(1)).distinct().toList();
+    }
+
+    private static boolean terminatedLog(List<String> lines, String chain, String id) {
+        return lines.stream().anyMatch(line -> line.contains(logEnd(chain, id)));
+    }
+
+    private static String logStart(String chain) {
+        return "Start execution of job 'tapstate.srs.log." + chain + "', execution ";
+    }
+
+    private static String logEnd(String chain, String id) {
+        return "Execution of job 'tapstate.srs.log." + chain + "', execution " + id + " got terminated";
+    }
+
+    private static Optional<Instant> logTime(List<String> lines, String message) {
+        var matching = lines.stream().filter(line -> line.contains(message)).distinct().toList();
+        if (matching.size() != 1) return Optional.empty();
+        String line = matching.getFirst();
+        int end = line.indexOf(' ');
+        if (end < 0) return Optional.empty();
+        try {
+            return Optional.of(Instant.parse(line.substring(0, end)));
+        } catch (java.time.format.DateTimeParseException missingTimestamp) {
+            return Optional.empty();
+        }
+    }
+
+    private static final class FixtureJobLog implements AutoCloseable {
+        private final ServerHandle server;
+        private final Logger logger;
+        private final ConcurrentLinkedQueue<String> lines = new ConcurrentLinkedQueue<>();
+        private final AppenderBase<ILoggingEvent> observer = new AppenderBase<>() {
+            @Override protected void append(ILoggingEvent event) {
+                var line = event.getFormattedMessage();
+                if (line.contains(PIPELINE_START) || line.contains(PIPELINE_END) || line.contains("tapstate.srs.log.")) {
+                    lines.add(event.getInstant() + " " + line);
+                }
+            }
+        };
+
+        FixtureJobLog(ServerHandle server) {
+            this.server = server;
+            logger = server instanceof InProcessServer
+                    ? (Logger) LoggerFactory.getLogger("com.hazelcast.jet.impl") : null;
+            if (logger != null) {
+                observer.start();
+                logger.addAppender(observer);
+            }
+        }
+
+        List<String> lines() {
+            return server instanceof RealProcessServer process ? tailLines(process.output()) : List.copyOf(lines);
+        }
+
+        @Override public void close() {
+            if (logger != null) {
+                logger.detachAppender(observer);
+                observer.stop();
+            }
+        }
+    }
+
     private static String fixedWidthMarker(String role) {
         return "%-80s".formatted(role);
     }
 
-    private record Checkpoint(String token, long epoch, long sequence) { }
+    record Checkpoint(String token, long epoch, long sequence) { }
 
     private static Optional<Checkpoint> checkpoint(Document chain) {
         Document checkpoint = chain == null ? null : chain.get("checkpoint", Document.class);
@@ -280,6 +707,11 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
         String id = SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value();
         Document membership = documents.consumerMembership(chain, id);
         Document cursor = documents.consumerOffset(chain, id);
+        return hasInitialCursor(membership, cursor, chain, scope);
+    }
+
+    private static boolean hasInitialCursor(Document membership, Document cursor, String chain, PipelineIntentScope scope) {
+        String id = SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value();
         var key = new Document("cacheIncarnation", scope.cacheIncarnation()).append("chain", chain).append("consumer", id);
         if (membership == null || cursor == null || !key.equals(membership.get("_id")) || !key.equals(cursor.get("_id"))
                 || !SECOND_PIPELINE.equals(membership.getString("pipelineId"))
