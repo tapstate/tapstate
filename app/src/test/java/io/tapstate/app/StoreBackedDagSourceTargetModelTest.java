@@ -2067,6 +2067,16 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void aQualifiedKeyCannotHideAReplacementCollision() {
+        String dotted = "orders_src.orders";
+        var sink = new SyncElement("sink", "orders_dest", null,
+                new RenameSpec(Map.of(dotted, dotted), null, null, null, stripOld().rename().replace()), null);
+        var tables = List.of("orders", dotted);
+        for (var order : List.of(tables, tables.reversed()))
+            assertRefusedBeforeBinding(discoveredCopy(order, sink), DslError.COMPOSITION);
+    }
+
+    @Test
     void anUnrelatedExceptionPreservesBothOrdersInputs() {
         var sink = new SyncElement("sink", "orders_dest", null,
                 new RenameSpec(Map.of("customers", "clients"), null, null, null), null);

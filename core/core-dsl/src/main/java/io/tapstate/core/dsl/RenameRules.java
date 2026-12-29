@@ -177,16 +177,20 @@ public final class RenameRules {
             // Dynamic and reusable selections defer plain writer checks. Keep
             // the first claim so a renamed writer still cannot overlap it.
             boolean repeat = !renamesTables(element) && !plain.add(element.source());
-            var first = new LinkedHashMap<String, String>();
+            record Claim(String key, String table) {}
+            var first = new LinkedHashMap<String, Claim>();
             for (var input : selected) {
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename());
                 String target = TableRename.apply(key, element.rename());
-                String previous = first.putIfAbsent(target, key);
-                // Compare against the first physical owner even when a qualified alias came first.
-                if (previous != null && !physical.contains(previous) && physical.contains(key)) first.put(target, key);
-                if (previous != null && ((open || previous.equals(key) || !physical.contains(previous) || !physical.contains(key))
-                                && explicitSharedTable(element, target, previous, key)
-                                || previous.equals(key) && key.equals(target))) continue;
+                var current = new Claim(key, input.table());
+                var previous = first.putIfAbsent(target, current);
+                if (previous != null) {
+                    if (target.equals(previous.table()) && target.equals(input.table())) continue;
+                    // Compare against the first physical owner even when a qualified alias came first.
+                    if (!physical.contains(previous.key()) && physical.contains(key)) first.put(target, current);
+                    if ((open || previous.key().equals(key) || !physical.contains(previous.key()) || !physical.contains(key))
+                            && explicitSharedTable(element, target, previous.key(), key)) continue;
+                }
                 if (!repeat || (!open && pipeline.serve() instanceof ServeBlock.Inline)) claim(target, input.table(), element, i, claimed);
             }
         }

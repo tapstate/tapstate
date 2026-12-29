@@ -91,6 +91,22 @@ class RenameRulesTest {
     }
 
     @Test
+    void aQualifiedKeyCannotHideAReplacementCollision() {
+        var rule = new RenameSpec(Map.of("src.orders", "src.orders"), null, null, null, new RenameSpec.Replacement("old_", ""));
+        var sinks = List.of(new SyncElement("s", "tgt", null, rule, null));
+        var tables = List.of("orders", "src.orders");
+        for (var order : List.of(tables, tables.reversed())) {
+            var resources = batch(tables, sinks, List.of("tgt"));
+            resources.removeLast();
+            var from = new FromClause.Flow(order.stream().map(name -> (FromRef) FromRef.literal("src." + name)).toList());
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                    new ServeBlock.Inline(null, from, sinks, null, null), null, null));
+            assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
+    @Test
     void aRetainedExceptionDoesNotSplitUnchangedSharedTables() {
         var sink = new SyncElement("a", "tgt", null, new RenameSpec(Map.of("customers", "clients"), null, null, null), null);
         var resources = batch(List.of("orders"), List.of(sink), List.of("tgt"));
