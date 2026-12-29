@@ -172,12 +172,6 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         Set<Object> filed = ordinal == REGISTRATIONS
                 ? filedReferencesIn(inbox) : new LinkedHashSet<>();
         for (Object item; (item = inbox.peek()) != null; ) {
-            // The prepared root cannot leave its discovery stage before this lookup acknowledges
-            // the same reverse reference. Its ordinary READ copy carries no separate obligation.
-            if (ordinal == REGISTRATIONS && preparedRead(item)) {
-                inbox.remove();
-                continue;
-            }
             if (ordinal == REGISTRATIONS && registerSnapshotBatch(inbox, filed)) {
                 if (!flush()) return;
                 continue;
@@ -223,6 +217,12 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
 
     /** ADD-only snapshot copies share I/O; deletes and departures retain their original ordering. */
     private boolean registerSnapshotBatch(Inbox inbox, Set<Object> filed) {
+        // The prepared root cannot leave its discovery stage before this lookup acknowledges
+        // the same reverse reference. Its ordinary READ copy carries no separate obligation.
+        if (preparedRead(inbox.peek())) {
+            inbox.remove();
+            return true;
+        }
         List<Registration> registrations = nextRegistrations(inbox);
         if (registrations.size() < 2) return false;
         Map<Object, Set<Object>> additions = new LinkedHashMap<>();
@@ -395,6 +395,10 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         owingNothing.clear();
     }
 
+    private boolean needsRegistration(Object item) {
+        return !(item instanceof SettledPositions) && !preparedRead(item);
+    }
+
     /**
      * Which row keys this drain will address are filed already, asked for in one request.
      *
@@ -410,7 +414,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         Collection<Object> named = new LinkedHashSet<>();
         Set<List<Object>> arrivals = new LinkedHashSet<>();
         for (Object item : inbox) {
-            if (!(item instanceof SettledPositions) && !preparedRead(item)) {
+            if (needsRegistration(item)) {
                 Envelope event = (Envelope) item;
                 List<Object> key = referenceKey(event, NestKeys.rowOf(event));
                 if (matchesNothing(key)) continue;
