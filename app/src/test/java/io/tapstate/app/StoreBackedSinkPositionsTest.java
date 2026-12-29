@@ -46,16 +46,20 @@ class StoreBackedSinkPositionsTest {
             artifacts.save(source);
             seedAck(store, source, id + "-position");
         }
-        artifacts.save(new io.tapstate.core.dsl.DslParser().parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: orders-pipe
-                source: [src, other, third]
-                serve: {from: [src.orders, other.orders], %s}
-                """.formatted(writer)));
-        assertThat(new StoreBackedSinkPositions(store).apply(PIPELINE)).containsOnly(
-                entry("src.orders", "src-position"), entry("other.orders", "other-position"),
-                entry("third.src.orders", "third-position"));
+        artifacts.save(new SourceResource("fourth", null, "fake", Map.of("host", "fourth"),
+                SourceMode.CDC, null, null, null));
+        for (boolean pending : List.of(false, true)) {
+            artifacts.save(new io.tapstate.core.dsl.DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: orders-pipe
+                    source: [src, other, third%s]
+                    serve: {from: [src.orders, other.orders%s], %s}
+                    """.formatted(pending ? ", fourth" : "", pending ? ", '/^fourth[.]items$/'" : "", writer)));
+            assertThat(new StoreBackedSinkPositions(store).apply(PIPELINE)).containsOnly(
+                    entry("src.orders", "src-position"), entry("other.orders", "other-position"),
+                    entry("third.src.orders", "third-position"));
+        }
     }
 
     @Test

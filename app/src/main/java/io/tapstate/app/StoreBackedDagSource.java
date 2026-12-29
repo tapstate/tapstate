@@ -2521,7 +2521,7 @@ final class StoreBackedDagSource implements DagSource {
                 failures.computeIfAbsent(binding, ignored -> new ArrayList<>()).add(unavailable);
             }
         }
-        return assignStreams(pipeline, vertices, partial, editTerminal);
+        return assignStreams(pipeline, vertices, partial == null ? null : partial.selectorFailures, editTerminal);
     }
 
     // Progress and recovery must use the same labels as the graph, including
@@ -2534,14 +2534,16 @@ final class StoreBackedDagSource implements DagSource {
             if (resolution != null) addVertices(pipeline, pipeline.sourceReference(binding), resolution, vertices);
         });
         var labels = new LinkedHashMap<String, Map<String, String>>();
-        for (var vertex : assignStreams(pipeline, vertices, null, null).values()) {
+        // An incomplete observation cannot validate selectors against the full capture set.
+        var pending = resolutions.keySet().containsAll(pipeline.sourceBindings()) ? null : new HashMap<FromRef, TapstateException>();
+        for (var vertex : assignStreams(pipeline, vertices, pending, null).values()) {
             labels.computeIfAbsent(vertex.sourceId(), ignored -> new LinkedHashMap<>()).put(vertex.table(), vertex.stream());
         }
         return labels;
     }
 
     private static Map<String, SourceVertex> assignStreams(PipelineResource pipeline, Map<String, SourceVertex> vertices,
-            PartialOutputStreams partial, FromClause editTerminal) {
+            Map<FromRef, TapstateException> selectorFailures, FromClause editTerminal) {
         Map<String, Long> counts = vertices.values().stream().collect(java.util.stream.Collectors.groupingBy(
                 SourceVertex::table, java.util.stream.Collectors.counting()));
         vertices.replaceAll((key, vertex) -> counts.get(vertex.table()) > 1
@@ -2563,8 +2565,8 @@ final class StoreBackedDagSource implements DagSource {
                 try {
                     selected.addAll(upstreams(ref, keys, sources, vertices, Set.of()));
                 } catch (TapstateException failure) {
-                    if (partial == null) throw failure;
-                    partial.selectorFailures.put(ref, failure);
+                    if (selectorFailures == null) throw failure;
+                    selectorFailures.put(ref, failure);
                 }
             }
             // Keep the complete capture roster for the execution fence. An unselected
@@ -6794,7 +6796,8 @@ final class StoreBackedDagSource implements DagSource {
         for (FromRef ref : refsOf(serve.from())) {
             Set<String> matched = new LinkedHashSet<>();
             partial.collect(ref, matched, new HashSet<>());
-            if (matched.isEmpty() && (directCopy || ref instanceof FromRef.Regex)) unmatchedSelectors.add(ref);
+            if (matched.isEmpty() && !(ref instanceof FromRef.Literal literal && partial.steps.contains(literal.ref()))
+                    && inlineViewNamed(pipeline, ref) == null) unmatchedSelectors.add(ref);
             streams.addAll(matched);
         }
         if (directCopy) rejectDuplicateStreams(vertices, streams, partial::record);
