@@ -298,15 +298,18 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         // Both live withdrawals and interrupted effects load an image from storage.
         // Verify it belongs to this contribution before mutating peers or the target.
         var identity = effect.keyed() ? selectedIdentity(row) : countedKey(row, effect.row());
-        Map<String, Object> previous = effect.keyed()
-                ? store.keyedBeforeImage(effect.operation()).map(this::resultRow).orElse(null) : null;
         requireIdentity(effect.identity(), identity);
-        if (previous != null) requireIdentity(effect.identity(), selectedIdentity(previous));
-        if (delivery == Delivery.REPLAY && previous != null) writer.requireSameKey(previous, row);
+        var replacement = effect.keyed() ? store.keyedBeforeImage(effect.operation())
+                .map(before -> new PdkJoinWriter.Replacement(resultRow(before.row()), before.acknowledged()))
+                .orElse(null) : null;
+        if (replacement != null) {
+            requireIdentity(effect.identity(), selectedIdentity(replacement.prior()));
+            if (delivery == Delivery.REPLAY) writer.requireSameKey(replacement.prior(), row);
+        }
         // Only a resumed operation can have surviving comparison markers.
         if (delivery == Delivery.REPLAY && !effect.keyed()) store.clearPeers(effect.operation());
         var peers = peers(effect, delivery);
-        writer.reconcile(row, effect.desired(), peers, peers::checkFence, previous);
+        writer.reconcile(row, effect.desired(), peers, peers::checkFence, replacement);
         store.committed(effect.operation());
         store.settle(effect.operation());
     }

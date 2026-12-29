@@ -9,7 +9,6 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.RowValueError;
-import io.tapstate.runtime.engine.EngineError;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.runtime.engine.join.JoinStoresBinding;
@@ -178,7 +177,8 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
         }
 
         private TapstateException recordRefusal(TapstateException failure) {
-            if (targetFailure != null && targetFailure.cause() == failure) {
+            boolean transactional = targetFailure != null && targetFailure.cause() == failure;
+            if (transactional && targetFailure.publicFailure() != null) {
                 // Jet logs and serializes the failure, including the connector's cause.
                 // Keep the owner's redacted trace and expose only its catalog parameters.
                 var safe = targetFailure.publicFailure().params();
@@ -187,20 +187,13 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                         args.put(key, safe.getOrDefault(key, "[diagnostic unavailable]")));
                 refusal = failure.withoutCause(args);
                 targetFailure = new FailureFact(refusal, targetFailure.diagnostic(), targetFailure.publicFailure());
-            } else if (REFUSALS.contains(failure.code()) || failedFenceCleanup(failure)) {
+            } else if (transactional || REFUSALS.contains(failure.code())) {
                 // A failed rollback can attach raw connector text to an otherwise safe refusal.
                 refusal = failure.getSuppressed().length == 0 ? failure : failure.withoutCause(failure.args());
             } else {
                 throw failure;
             }
             return refusal;
-        }
-
-        // Preserve synchronous admission refusals. A failed rollback at the final
-        // fence must reach the failure registry without its suppressed connector text.
-        private static boolean failedFenceCleanup(TapstateException failure) {
-            return failure.getSuppressed().length != 0 && (failure.code() == EngineError.EXECUTION_NOT_AUTHORIZED
-                    || failure.code() == IoError.WORKLOAD_CLAIM_FENCED);
         }
 
         private CompletionStage<WriteResult> deliver(List<Envelope> records) {

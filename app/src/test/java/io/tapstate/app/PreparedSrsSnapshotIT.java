@@ -253,7 +253,7 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"FENCE_ROLLBACK", "CLAIM_ROLLBACK", "AUTH_ROLLBACK", "RECEIPT_ROLLBACK"})
+    @EnumSource(value = JoinScenario.class, names = {"FENCE_ROLLBACK", "CLAIM_ROLLBACK", "STORE_ROLLBACK", "UNAUTHORIZED_ROLLBACK", "AUTH_ROLLBACK", "RECEIPT_ROLLBACK"})
     void rollbackKeepsTheTerminalRefusalSafe(JoinScenario scenario, @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
     }
@@ -278,7 +278,11 @@ class PreparedSrsSnapshotIT {
                         .map(damage -> org.junit.jupiter.params.provider.Arguments.of(scenario, damage)));
     }
 
-    private enum AttemptDamage { MISSING, NUMBER, ARRAY, POSITIVE, PROGRESS }
+    private enum AttemptDamage {
+        MISSING, NUMBER, ARRAY, POSITIVE, PROGRESS, TRUNCATED, TRUNCATED_PROGRESS;
+
+        boolean progress() { return this == PROGRESS || this == TRUNCATED_PROGRESS; }
+    }
 
     @Test void anEmptySnapshotProtectsARejectedLookup(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(JoinScenario.EMPTY, dir);
@@ -292,8 +296,11 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.OVERSIZED);
     }
 
-    @Test void evictionBeforeLookupProtectsBothFreshAndResumedReplacements(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
-        replicaJoin(JoinScenario.EVICTED_KEY, dir);
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void evictionBeforeLookupProtectsBothFreshAndResumedReplacements(boolean acknowledged,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(acknowledged ? JoinScenario.EVICTED_ACK : JoinScenario.EVICTED_KEY, dir);
     }
 
     @Test void nativeKeyReplacementCannotAbandonTheOriginalRow(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
@@ -514,10 +521,10 @@ class PreparedSrsSnapshotIT {
         MISSING_KEY, NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE,
         EXCESS_COUNT, WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR,
         OLD_DIMENSION, SAMPLED_DIMENSION,
-        EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY, EVICTED_KEY,
+        EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
-        COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, RECEIPT_ROLLBACK, TARGET_REFUSAL, TARGET_LOOKUP,
+        COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, UNAUTHORIZED_ROLLBACK, RECEIPT_ROLLBACK, TARGET_REFUSAL, TARGET_LOOKUP,
         ARRAY_INTEGER, ARRAY_DECIMAL, BOX_INTEGER, BOX_DECIMAL;
 
         List<Number> numericPair() {
@@ -540,6 +547,7 @@ class PreparedSrsSnapshotIT {
             };
         }
 
+        boolean evictedKey() { return this == EVICTED_KEY || this == EVICTED_ACK; }
         boolean changedPrior() { return this == INCOMPLETE_PRIOR || this == WRONG_PRIOR || this == NATIVE_PRIOR || this == ACK_WRONG_PRIOR; }
         boolean conflictingMetadata() {
             return this == RAW_ZONE_PAIR || this == RAW_OFFSET_PAIR || this == NUMBER_CLOCK || this == EXACT_CLOCK
@@ -636,7 +644,7 @@ class PreparedSrsSnapshotIT {
         boolean nested = scenario == JoinScenario.NESTED_KEY || scenario == JoinScenario.NESTED_OWNER;
         boolean conflict = scenario == JoinScenario.JSON_OWNER || scenario == JoinScenario.NESTED_OWNER;
         boolean nativeKey = alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey
-                || scenario == JoinScenario.NATIVE_KEY || scenario == JoinScenario.EVICTED_KEY || scenario == JoinScenario.NATIVE_MAP;
+                || scenario == JoinScenario.NATIVE_KEY || scenario.evictedKey() || scenario == JoinScenario.NATIVE_MAP;
         boolean json = scenario == JoinScenario.CURRENT_NUMBER || selectedFloat || orderedKey || nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
         boolean legacyKeyed = scenario == JoinScenario.LEGACY_KEYED || scenario == JoinScenario.EARLIER_KEYED;
         boolean sampled = scenario == JoinScenario.SAMPLED_DIMENSION;
@@ -870,7 +878,7 @@ class PreparedSrsSnapshotIT {
                                 delivery ? List.of("code", "amount") : List.of("code"),
                                 withdrawals, switch (scenario) {
                                     case RECEIPT_ROLLBACK -> JoinFault.MISSING_RECEIPT;
-                                    case EVICTED_KEY -> JoinFault.EVICT_KEY_MODEL;
+                                    case EVICTED_KEY, EVICTED_ACK -> JoinFault.EVICT_KEY_MODEL;
                                     default -> JoinFault.NONE;
                                 }));
             } else {
@@ -888,6 +896,10 @@ class PreparedSrsSnapshotIT {
                             }, () -> {
                                 if (!revoked.get()) return;
                                 if (scenario == JoinScenario.CLAIM_ROLLBACK) throw ThreeLayerStorePort.refused();
+                                if (scenario == JoinScenario.STORE_ROLLBACK)
+                                    throw new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "MongoTimeoutException"), null);
+                                if (scenario == JoinScenario.UNAUTHORIZED_ROLLBACK)
+                                    throw new TapstateException(IoError.STORE_UNAUTHORIZED, Map.of(), null);
                                 if (scenario == JoinScenario.AUTH_ROLLBACK)
                                     throw new TapstateException(io.tapstate.runtime.engine.EngineError.EXECUTION_NOT_AUTHORIZED,
                                             Map.of("pipeline", run.scope().pipelineId()), null);
@@ -1090,6 +1102,7 @@ class PreparedSrsSnapshotIT {
                             yield new Document("attempt", switch (attemptDamage) {
                                 case NUMBER -> 1;
                                 case ARRAY, PROGRESS -> List.of(attempt);
+                                case TRUNCATED, TRUNCATED_PROGRESS -> "x";
                                 case MISSING -> "";
                                 case null, default -> attempt;
                             });
@@ -1103,7 +1116,7 @@ class PreparedSrsSnapshotIT {
                         default -> new Document("row", new org.bson.types.Binary(
                                 io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", wrong))));
                     };
-                    if (attemptDamage == AttemptDamage.PROGRESS) {
+                    if (attemptDamage != null && attemptDamage.progress()) {
                         collection = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
                         selector = new Document("fact", "41");
                     }
@@ -1131,7 +1144,7 @@ class PreparedSrsSnapshotIT {
                                 Map.entry("field", "join-results"));
                     });
                     assertThat(collection.find(selector).first()).isEqualTo(retained);
-                    if (attemptDamage == AttemptDamage.PROGRESS) {
+                    if (attemptDamage != null && attemptDamage.progress()) {
                         assertThat(retained.getLong("prefix")).isEqualTo(prefix);
                         assertThat(retained.getString("pending")).isEqualTo(pendingOperation.orElseThrow().operation());
                     } else {
@@ -1782,10 +1795,12 @@ class PreparedSrsSnapshotIT {
                                 Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
                     });
                     assertThat(calls).isEmpty();
-                    assertThat(results.pending().isPresent()).isEqualTo(scenario == JoinScenario.EVICTED_KEY);
+                    assertThat(results.pending().isPresent()).isEqualTo(scenario.evictedKey());
                     assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
                     assertThat(privateState.fact("41")).containsEntry("amount", 25L);
                 }
+                // The same numeric target image can already have a durable receipt before settlement.
+                if (scenario == JoinScenario.EVICTED_ACK) results.committed(results.pending().orElseThrow().operation());
                 var retained = results.checkpoint();
                 var retainedOperation = results.pending();
                 var renewed = open.get().orElseThrow().results();
@@ -1793,12 +1808,13 @@ class PreparedSrsSnapshotIT {
                 signer.update(renewed.prepare(destination.contract(), "allocation", expires));
                 renewed.submit(destination.contract(), signer.sign());
                 var takeover = submitted.get();
-                verifyTerminal(f, plan, takeover, sinks, privateState,
+                var terminalFailure = catchThrowable(() -> verifyTerminal(f, plan, takeover, sinks, privateState,
                         Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
-                                .withOrder(SourceOrder.snapshotRow(1)), scenario);
+                                .withOrder(SourceOrder.snapshotRow(1)), scenario));
+                assertThat(calls).as("target rows %s", targetRows).isEmpty();
+                assertThat(terminalFailure).isNull();
                 assertThat(takeover.prepared().results().checkpoint()).isEqualTo(retained);
                 assertThat(takeover.prepared().results().pending()).isEqualTo(retainedOperation);
-                assertThat(calls).isEmpty();
                 assertThat(targetRows).containsExactly(Map.of("code", 25L));
                 assertThat(privateState.fact("41")).containsEntry("amount", 25L);
                 assertThat(consumers.progress(run.context())).contains(pinned);
@@ -2504,6 +2520,8 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.toString()).doesNotContain("07:45:12", "+05:45");
             } else if (scenario.name().endsWith("_ROLLBACK")) {
                 var expected = switch (scenario) {
+                    case STORE_ROLLBACK -> IoError.STORE_UNAVAILABLE.code();
+                    case UNAUTHORIZED_ROLLBACK -> IoError.STORE_UNAUTHORIZED.code();
                     case AUTH_ROLLBACK -> io.tapstate.runtime.engine.EngineError.EXECUTION_NOT_AUTHORIZED.code();
                     case CLAIM_ROLLBACK -> IoError.WORKLOAD_CLAIM_FENCED.code();
                     case RECEIPT_ROLLBACK -> io.tapstate.adapters.pdk.ConnectorError.TARGET_IDENTITY_CHECK_FAILED.code();
@@ -2511,7 +2529,10 @@ class PreparedSrsSnapshotIT {
                 };
                 assertThat(terminal.getString("code")).isEqualTo(expected);
                 var params = terminal.get("params", Document.class);
-                if (scenario == JoinScenario.CLAIM_ROLLBACK) assertThat(params).isEmpty();
+                if (scenario == JoinScenario.CLAIM_ROLLBACK || scenario == JoinScenario.UNAUTHORIZED_ROLLBACK)
+                    assertThat(params).isEmpty();
+                else if (scenario == JoinScenario.STORE_ROLLBACK)
+                    assertThat(params).containsOnly(Map.entry("detail", "MongoTimeoutException"));
                 else if (scenario == JoinScenario.RECEIPT_ROLLBACK)
                     assertThat(params).containsOnly(Map.entry("connector", "demo"), Map.entry("table", "physical"),
                             Map.entry("detail", "missing target write receipt"));
@@ -2521,7 +2542,7 @@ class PreparedSrsSnapshotIT {
                                 .contains(expected).doesNotContain("private-rollback-record"));
                 assertThat(terminal.toString()).doesNotContain("private-rollback-record");
             } else if (scenario == JoinScenario.TARGET_REFUSAL || scenario == JoinScenario.NATIVE_KEY
-                    || scenario == JoinScenario.EVICTED_KEY || scenario == JoinScenario.NATIVE_PRIOR) {
+                    || scenario.evictedKey() || scenario == JoinScenario.NATIVE_PRIOR) {
                 assertThat(terminal.getString("code")).isEqualTo(io.tapstate.adapters.pdk.ConnectorError.TARGET_IDENTITY_CHECK_FAILED.code());
                 assertThat(terminal.get("params", Document.class)).containsOnly(Map.entry("connector", "demo"),
                         Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));

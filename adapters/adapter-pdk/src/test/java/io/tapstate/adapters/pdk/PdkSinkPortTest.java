@@ -438,11 +438,12 @@ class PdkSinkPortTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void joinReplacementRechecksTheActiveModelAfterEviction(boolean atDispatchFence, @TempDir Path dir) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"false,false,false", "true,false,false", "true,true,false", "true,true,true"})
+    void joinReplacementRechecksTheActiveModelAfterEviction(boolean atDispatchFence, boolean acknowledged,
+            boolean stable, @TempDir Path dir) throws Exception {
         var field = new io.tapdata.entity.schema.TapField("id", "varchar");
         var table = new io.tapdata.entity.schema.TapTable("orders").add(field);
-        var original = Map.<String, Object>of("id", "25", "value", "old");
+        var original = Map.<String, Object>of("id", "25", "value", acknowledged ? "new" : "old");
         java.util.function.Function<Number, Map<String, Object>> image = number -> TapEventCodec.decodeChange(
                 TapInsertRecordEvent.create().table("orders").after(Map.of("id",
                         new io.tapdata.entity.schema.value.TapRawValue(number), "value", "new")),
@@ -454,7 +455,7 @@ class PdkSinkPortTest {
             var observed = new AtomicReference<io.tapdata.entity.schema.TapField>();
             connector.codecs().registerFromTapValueV2(io.tapdata.entity.schema.value.TapRawValue.class, (value, column) -> {
                 observed.set(column);
-                return column != field && value.getValue() instanceof Integer ? "int:25" : "25";
+                return !stable && column != field && value.getValue() instanceof Integer ? "int:25" : "25";
             });
             connector.functions().supportQueryByAdvanceFilter((ctx, filter, model, consumer) -> {
                 target.calls.add("lookup");
@@ -469,8 +470,14 @@ class PdkSinkPortTest {
                 var failure = org.assertj.core.api.Assertions.catchThrowable(
                         () -> writer.reconcile(next, 1, new RetainedJoinPeers(), () -> {
                             if (atDispatchFence) connector.runtimeModels.invalidate();
-                        }, prior));
+                        }, new PdkJoinWriter.Replacement(prior, acknowledged)));
                 assertThat(observed.get()).isNotNull().isNotSameAs(field);
+                if (stable) {
+                    assertThat(failure).isNull();
+                    assertThat(target.calls).containsExactly("lookup");
+                    assertThat(target.rows).containsExactly(original);
+                    return;
+                }
                 assertThat(target.calls).as("rows %s", target.rows).isEmpty();
                 assertThat(target.rows).containsExactly(original);
                 assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
@@ -505,6 +512,32 @@ class PdkSinkPortTest {
                         Map.entry("table", "orders"), Map.entry("detail", "missing target write receipt"));
                 assertThat(observed.get().diagnostic()).isNotEmpty();
                 assertThat(observed.get().diagnostic().toString()).doesNotContain("private-rollback-record");
+            }
+        }
+    }
+
+    @Test
+    void aFailedFenceKeepsItsPrimaryCauseAndRollbackInsideTheWriter(@TempDir Path dir) throws Exception {
+        try (var target = new JoinTransactionTarget(describedCountingSink(dir), List.of())) {
+            var rollback = new IllegalStateException("private-rollback-record");
+            target.connector.functions().supportTransactionRollbackFunction(ctx -> {
+                target.calls.add("rollback");
+                throw rollback;
+            });
+            var primary = new TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE,
+                    Map.of("detail", "MongoTimeoutException"), null);
+            var observed = new AtomicReference<io.tapstate.core.common.FailureFact>();
+            var checks = new AtomicInteger();
+            try (var writer = target.writer(List.of("id"))) {
+                writer.onFailure(observed::set);
+                assertThatThrownBy(() -> writer.reconcile(Map.of("id", 25L, "value", "new"), 1,
+                        new RetainedJoinPeers(), () -> {
+                            if (checks.incrementAndGet() == 2) throw primary;
+                        })).isSameAs(primary);
+                assertThat(primary.getSuppressed()).containsExactly(rollback);
+                assertThat(target.calls).containsExactly("lookup", "begin", "insert", "rollback");
+                assertThat(observed.get()).isNotNull();
+                assertThat(observed.get().cause()).isSameAs(primary);
             }
         }
     }
@@ -3039,6 +3072,56 @@ class PdkSinkPortTest {
             var receipt = await(writer, List.of(insert(1)));
             assertThat(receipt.written()).isZero();
             assertThat(receipt.acknowledgedRows()).isEqualTo(1);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void selectedDocumentIdentityUsesOneModelWithinAnUpdate(boolean unique, @TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var target = new TargetTable("orders", List.of(new TargetField("number", "int", true),
+                new TargetField("_id", "varchar", false)), List.of(), null, List.of("number"), null, unique, false);
+        var run = new PdkSinkPreparations.RunModels();
+        var config = new SinkConfig("mongodb-atlas", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, target,
+                new io.tapstate.core.model.PipelineNode("pipeline", "sink"));
+        var store = org.mockito.Mockito.mock(io.tapstate.spi.store.SinkPreparationStore.class);
+        var ready = org.mockito.Mockito.mock(io.tapstate.spi.store.SinkPreparationStore.Snapshot.class);
+        org.mockito.Mockito.when(ready.phase()).thenReturn(io.tapstate.spi.store.SinkPreparationStore.Phase.READY);
+        org.mockito.Mockito.when(store.load(org.mockito.Mockito.any())).thenReturn(ready);
+        var receipts = new PdkSinkPreparations(store,
+                new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "pipeline", 7),
+                config.node(), io.tapstate.core.model.PipelineNode.Purpose.SYNC,
+                config.onFullLoad(), config.fullLoad(), new PdkSinkPreparations.OpeningFacts(run));
+        var connection = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        connection.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+            var empty = new io.tapdata.pdk.apis.entity.FilterResults();
+            empty.setResults(List.of());
+            consumer.accept(empty);
+        });
+        var fields = new java.util.ArrayList<io.tapdata.entity.schema.TapField>();
+        connection.codecs().registerFromTapValueV2(io.tapdata.entity.schema.value.TapRawValue.class, (raw, field) -> {
+            fields.add(field);
+            if (fields.size() == 1) run.cache.invalidate();
+            return field == fields.getFirst() ? "initial" : "changed";
+        });
+        var rows = new java.util.ArrayList<Object>();
+        try (run; var writer = new PdkSinkWriter(connection, (context, events, table, result) -> {
+            for (var event : events) {
+                if (event instanceof io.tapdata.entity.event.dml.TapUpdateRecordEvent update)
+                    rows.add(update.getAfter().get("_id"));
+                else rows.add(((io.tapdata.entity.event.dml.TapDeleteRecordEvent) event).getBefore().get("_id"));
+            }
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, (long) events.size(), 0L));
+        }, config, Map.of("orders", target), null, true, null,
+                io.tapstate.core.model.PipelineNode.Purpose.SYNC, receipts)) {
+            var id = new io.tapdata.entity.schema.value.TapRawValue(25);
+            var input = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create().table("orders")
+                    .before(Map.of("number", unique ? 1L : 2L, "_id", id)).after(Map.of("number", 2L, "_id", id));
+            var change = TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of());
+            await(writer, List.of(change));
+            assertThat(rows).containsExactlyElementsOf(unique ? List.of("initial", "initial") : List.of("initial"));
+            assertThat(fields).hasSize(unique ? 4 : 2).doesNotContainNull();
+            assertThat(fields).allSatisfy(field -> assertThat(field).isSameAs(fields.getFirst()));
         }
     }
 }

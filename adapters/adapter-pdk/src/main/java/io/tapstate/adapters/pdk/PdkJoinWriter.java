@@ -99,13 +99,16 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     public record Peer(String identity, Map<String, Object> image, long count) {}
 
+    /** A receipt suppresses a second replacement, but not validation of the native predicate. */
+    public record Replacement(Map<String, Object> prior, boolean acknowledged) {}
+
     /** The dispatch fence is checked inside the serialized interval, including on replay. */
     public void reconcile(Map<String, Object> projection, long desired, Peers peers, Runnable fence) {
         reconcile(projection, desired, peers, fence, null);
     }
 
     public synchronized void reconcile(Map<String, Object> projection, long desired, Peers peers, Runnable fence,
-            Map<String, Object> previous) {
+            Replacement replacement) {
         try {
             if (stopped || desired < 0 || !keys.isEmpty() && desired > 1 || !projection.keySet().containsAll(fields))
                 throw refused("invalid Join dispatch");
@@ -114,8 +117,10 @@ public final class PdkJoinWriter implements AutoCloseable {
                 active = descriptor.get();
                 var encoded = targetRow(projection);
                 // Admission may have used a model that has since been evicted.
-                if (previous != null && !unchangedKey(previous, projection))
-                    requireSamePredicate(targetRow(previous), encoded);
+                var prior = replacement == null ? null : replacement.prior();
+                if (prior != null && !unchangedKey(prior, projection))
+                    requireSamePredicate(targetRow(prior), encoded);
+                var previous = replacement == null || replacement.acknowledged() ? null : prior;
                 var current = new Group();
                 long siblings = variants(encoded, peers, current, false);
                 read(projection, encoded, peers, false, current);
@@ -167,7 +172,14 @@ public final class PdkJoinWriter implements AutoCloseable {
                     functions.getTransactionCommitFunction().commit(connector.context());
                 } catch (Throwable failure) {
                     try { functions.getTransactionRollbackFunction().rollback(connector.context()); }
-                    catch (Throwable rollback) { failure.addSuppressed(rollback); }
+                    catch (Throwable rollback) {
+                        failure.addSuppressed(rollback);
+                        // Identify a failed transactional fence independently of its domain code.
+                        // Connector failures are projected by report() below.
+                        if (failureObserver != null && failure instanceof TapstateException coded
+                                && !(coded.code() instanceof ConnectorError))
+                            failureObserver.accept(new FailureFact(coded));
+                    }
                     throw failure;
                 }
                 var after = read(projection, encoded, peers, true);

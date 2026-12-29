@@ -724,6 +724,87 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {2, 3})
+    void aRepeatedPageMustIncreaseTheSettledCount(long edited) throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var store = joinAcquisition(f, pipeline, issuer, authority).get();
+            store.startScan();
+            store.beginFact("order", new byte[]{1});
+            var counted = new MongoJoinResultStore.Change("order", "red", new byte[]{2}, 1, false);
+            store.stage(counted);
+            var first = store.dispatch(store.staged().orElseThrow());
+            store.committed(first.operation());
+            store.settle(first.operation());
+            store.stage(counted);
+            var next = store.dispatch(store.staged().orElseThrow());
+            assertThat(next.desired()).isEqualTo(2);
+            store.clearPeers(next.operation());
+            var results = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            var owner = new Document("active", true).append("fact", "order");
+            assertThat(results.updateOne(owner, new Document("$set", new Document("count", edited)))
+                    .getModifiedCount()).isOne();
+            var before = store.checkpoint();
+            assertThatThrownBy(() -> store.clearPeers(next.operation())).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                        Map.entry("field", "join-results"));
+            });
+            assertThat(store.checkpoint()).isEqualTo(before);
+            assertThat(store.pending().orElseThrow().operation()).isEqualTo(next.operation());
+            assertThat(results.find(owner).first().getLong("count")).isEqualTo(edited);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"delete", "delete-array", "replace-array"})
+    void aRemainingWithdrawalCannotHideBehindTheOpenAttempt(String edit) throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var store = joinAcquisition(f, pipeline, issuer, authority).get();
+            store.startScan();
+            store.beginFact("order", new byte[]{1});
+            for (var key : List.of("red", "blue")) {
+                store.stage(new MongoJoinResultStore.Change("order", key, new byte[]{2}, 1, true));
+                var effect = store.dispatch(store.staged().orElseThrow());
+                store.committed(effect.operation());
+                store.settle(effect.operation());
+            }
+            store.confirmPrivate("order", true);
+            boolean deleting = edit.startsWith("delete");
+            store.beginFact("order", deleting ? new byte[0] : new byte[]{3});
+            var first = store.dispatch(store.stale().orElseThrow());
+            store.committed(first.operation());
+            store.settle(first.operation());
+            assertThat(store.stale()).isPresent();
+            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+            var before = progress.find().first();
+            var attempt = before.getString("attempt");
+            var results = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            var owner = new Document("active", true).append("fact", "order");
+            var damage = new Document("attempt", edit.endsWith("array") ? List.of(attempt) : attempt);
+            assertThat(results.updateOne(owner, new Document("$set", damage)).getModifiedCount()).isOne();
+            var saved = results.find(owner).first();
+            var stale = org.assertj.core.api.Assertions.catchThrowable(store::stale);
+            var confirmation = org.assertj.core.api.Assertions.catchThrowable(() -> store.confirmPrivate("order", !deleting));
+            assertThat(java.util.Arrays.asList(stale, confirmation)).allSatisfy(error ->
+                    assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                                Map.entry("field", "join-results"));
+                    }));
+            assertThat(progress.find().first()).isEqualTo(before);
+            assertThat(results.find(owner).first()).isEqualTo(saved);
+        });
+    }
+
     @Test void oneCandidateRevisionCanSpanMultipleReplayWindows() throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
@@ -1191,10 +1272,14 @@ class MongoCacheSrsStoresIT {
             for (var bytes : List.of(new byte[]{4}, keyed.row())) {
                 second.restartFact("41@2");
                 var changed = second.dispatch(new MongoJoinResultStore.Change("41@2", "new-key", bytes, 1, true));
-                assertThat(second.keyedBeforeImage(changed.operation()).orElseThrow()).isEqualTo(priorImage);
+                var pendingPrior = second.keyedBeforeImage(changed.operation()).orElseThrow();
+                assertThat(pendingPrior.row()).isEqualTo(priorImage);
+                assertThat(pendingPrior.acknowledged()).isFalse();
                 second.committed(changed.operation());
                 var acknowledged = second.pending().orElseThrow();
-                assertThat(second.keyedBeforeImage(acknowledged.operation())).isEmpty();
+                var confirmedPrior = second.keyedBeforeImage(acknowledged.operation()).orElseThrow();
+                assertThat(confirmedPrior.row()).isEqualTo(priorImage);
+                assertThat(confirmedPrior.acknowledged()).isTrue();
                 priorImage = bytes;
                 second.settle(acknowledged.operation());
             }

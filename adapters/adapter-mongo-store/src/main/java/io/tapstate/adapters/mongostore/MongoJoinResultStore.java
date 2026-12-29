@@ -778,9 +778,11 @@ public final class MongoJoinResultStore {
         checkReplacement.accept(prior.get("row", Binary.class).getData(), replacement);
     }
 
+    public record KeyedBefore(byte[] row, boolean acknowledged) {}
+
     /** Until settlement the active keyed image is the previous delivery. A durable target
      * receipt already covers the replacement even if the contribution has not advanced. */
-    public Optional<byte[]> keyedBeforeImage(String operation) {
+    public Optional<KeyedBefore> keyedBeforeImage(String operation) {
         return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
             requireWriter(session);
             var progress = state(session);
@@ -813,11 +815,7 @@ public final class MongoJoinResultStore {
                 return Optional.empty();
             }
             if (previous == null || head.get("row").equals(previous.get("row"))) return Optional.empty();
-            if (head.getBoolean("target")) {
-                verifyReplacement(previous, head.get("row", Binary.class).getData());
-                return Optional.empty();
-            }
-            return Optional.of(previous.get("row", Binary.class).getData());
+            return Optional.of(new KeyedBefore(previous.get("row", Binary.class).getData(), head.getBoolean("target")));
         });
     }
 
@@ -886,7 +884,8 @@ public final class MongoJoinResultStore {
                 if (row.getBoolean("keyed") || !sameCountedRow(head.get("row", Binary.class), row))
                     throw access.unreadable("join-results");
                 if (head.get("fact").equals(row.get("fact"))) {
-                    if (head.getLong("count") == 0L && sameAttempt(row, state))
+                    // Staging another page adds at least one occurrence to this attempt.
+                    if (sameAttempt(row, state) && head.getLong("count") <= row.getLong("count"))
                         throw access.unreadable("join-results");
                     // A receipt confirms the proposed total. The prior total must still fit.
                     addCount(others, row.getLong("count"));
@@ -1176,8 +1175,11 @@ public final class MongoJoinResultStore {
         // staged rows even when the duplicated active flag is missing.
         var settled = new Document("_id", range).append("_id.value", new Document("$exists", true))
                 .append("_id.staged", new Document("$exists", false));
-        var filter = new Document("$or", java.util.List.of(owner.append("active", true), settled))
-                .append("attempt", new Document("$ne", state.get("attempt")));
+        var filter = new Document("$or", java.util.List.of(owner.append("active", true), settled));
+        // A deletion has no new contributions. On replacement compare whole values:
+        // scalar query equality would also skip a malformed array containing this attempt.
+        if (!deletion(state))
+            filter.append("$expr", new Document("$ne", java.util.List.of("$attempt", state.get("attempt"))));
         var row = results.find(session, filter).first();
         return row == null ? null : checkedOwner(row, state);
     }
@@ -1400,9 +1402,14 @@ public final class MongoJoinResultStore {
     }
 
     private String attempt(Document record) {
-        if (!(record.get("attempt") instanceof String value) || value.isBlank())
-            throw access.unreadable("join-results");
-        return value;
+        if (record.get("attempt") instanceof String value) {
+            try {
+                if (UUID.fromString(value).toString().equals(value)) return value;
+            } catch (IllegalArgumentException invalid) {
+                // The parser message can include the stored value.
+            }
+        }
+        throw access.unreadable("join-results");
     }
 
     private boolean sameAttempt(Document row, Document state) {

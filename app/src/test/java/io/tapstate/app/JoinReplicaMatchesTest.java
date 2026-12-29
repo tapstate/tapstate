@@ -677,7 +677,7 @@ class JoinReplicaMatchesTest {
         for (var invalid : List.of(selected, new byte[]{-1},
                 io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 42L, "label", "old")),
                 io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(nullKey))) {
-            when(store.keyedBeforeImage("op")).thenReturn(Optional.of(invalid));
+            when(store.keyedBeforeImage("op")).thenReturn(Optional.of(new MongoJoinResultStore.KeyedBefore(invalid, false)));
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> load.resume("41", null))
                     .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
                         assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
@@ -687,12 +687,13 @@ class JoinReplicaMatchesTest {
         verifyNoInteractions(writer);
         verify(store, never()).committed(any());
         verify(store, never()).settle(any());
-        when(store.keyedBeforeImage("op")).thenReturn(Optional.of(
-                io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(before)));
+        when(store.keyedBeforeImage("op")).thenReturn(Optional.of(new MongoJoinResultStore.KeyedBefore(
+                io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(before), false)));
         assertThat(load.resume("41", null)).isTrue();
         var order = inOrder(writer, store);
         order.verify(writer).requireSameKey(before, after);
-        order.verify(writer).reconcile(eq(after), eq(1L), any(), any(), eq(before));
+        order.verify(writer).reconcile(eq(after), eq(1L), any(), any(),
+                eq(new io.tapstate.adapters.pdk.PdkJoinWriter.Replacement(before, false)));
         order.verify(store).committed("op");
         order.verify(store).settle("op");
     }
