@@ -292,6 +292,7 @@ class NativeSrsManagementTest {
             "nest-running,false", "nest-running,true", "join-paused,false", "join-paused,true",
             "versioned,false", "versioned,true", "versioned-default,false", "versioned-default,true",
             "repeat-default,false", "repeat-default,true", "predecessor,false", "predecessor,true",
+            "independent,false", "independent,true", "independent-only,false", "predecessor-running,true",
             "attached-copy,false", "attached-other,true", "attached-changed,false", "attached-missing,true",
             "intermediate,false", "intermediate,true",
             "foreign-base,false", "foreign-base,true", "unpublished,false", "unpublished,true",
@@ -304,8 +305,10 @@ class NativeSrsManagementTest {
     void onlyTheOriginalStoppedReaderCanRetireItsHistoricalReplica(String scenario, boolean pendingChange) {
         var f = new Fixture();
         boolean initialVersion = scenario.equals("versioned-undiscovered");
+        boolean independent = scenario.startsWith("independent");
+        boolean predecessor = independent || scenario.startsWith("predecessor");
         boolean intermediate = scenario.equals("intermediate");
-        var source = intermediate || scenario.equals("repeat-default") || scenario.equals("predecessor")
+        var source = intermediate || scenario.equals("repeat-default") || predecessor
                 ? new SourceResource(SOURCE, null, "mongodb", Map.of("database", "events", "preImage", true),
                         SourceMode.CDC, List.of(TableRef.literal(TABLE)), new Srs("orders", "3d", null, null, true), null)
                 : f.source;
@@ -333,11 +336,11 @@ class NativeSrsManagementTest {
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         when(f.port.scope(pipeline.id())).thenReturn(scope);
         String hash = "a".repeat(64);
-        boolean versioned = initialVersion || intermediate || Set.of("versioned-default", "versioned", "repeat-default", "predecessor", "foreign-base", "unpublished").contains(scenario);
+        boolean versioned = initialVersion || intermediate || predecessor || Set.of("versioned-default", "versioned", "repeat-default", "foreign-base", "unpublished").contains(scenario);
         var successor = versioned ? SourceCaptureIdentity.versionedSharedChain(base, hash,
-                initialVersion ? null : PipelineConnectorExecutions.discriminator(scope, intermediate ? 5 : 1)) : base;
+                initialVersion || independent ? null : PipelineConnectorExecutions.discriminator(scope, intermediate ? 5 : 1)) : base;
         var chain = intermediate ? SourceCaptureIdentity.versionedSharedChain(base, "b".repeat(64),
-                PipelineConnectorExecutions.discriminator(scope, 3)) : scenario.equals("predecessor") ? base : successor;
+                PipelineConnectorExecutions.discriminator(scope, 3)) : predecessor ? base : successor;
         var capture = SourceCaptureIdentity.sharedCapture(chain);
         if (versioned) {
             var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, successor), 1);
@@ -394,12 +397,28 @@ class NativeSrsManagementTest {
         var checkpoint = mock(io.tapstate.core.lifecycle.CheckpointDoc.class);
         when(checkpoint.stateJson()).thenReturn(switch (scenario) {
             case "paused", "join-paused" -> "PAUSED";
-            case "running", "nest-running" -> "RUNNING";
+            case "running", "nest-running", "independent", "predecessor-running" -> "RUNNING";
             default -> "STOPPED";
         });
         if (!scenario.equals("unknown")) when(state.read(pipeline.id())).thenReturn(Optional.of(checkpoint));
         if (scenario.equals("pending")) when(desired.read(pipeline.id())).thenReturn(Optional.of(
                 new DesiredState(pipeline.id(), PipelineState.RUNNING, "next", false)));
+        if (scenario.equals("independent")) {
+            var owner = new PipelineResource("original", null, List.of(ref), List.of(step), null, null, null, null);
+            when(f.artifacts.list()).thenReturn(List.of(source, pipeline, owner));
+            var original = new PipelineIntentScope("cluster", 1, "cache", owner.id(), 1);
+            when(f.port.scope(owner.id())).thenReturn(original);
+            var stopped = mock(io.tapstate.core.lifecycle.CheckpointDoc.class);
+            when(stopped.stateJson()).thenReturn("STOPPED");
+            when(state.read(owner.id())).thenReturn(Optional.of(stopped));
+            var key = new SrsConsumerKey(chain, owner.id(), ref.binding());
+            var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                    owner.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
+            var attached = new SrsConsumerMembership(new SrsConsumerContext(key, 1), 1, false, Set.of(TABLE), fence);
+            when(f.consumers.forPipeline(original)).thenReturn(List.of(attached));
+            when(f.consumers.attachedWithChain(chain, f.chains)).thenReturn(new SrsConsumerStore.AttachedChain(
+                    new SrsConsumerTopology(CACHE.businessScope(), chain, 2, List.of(attached)), root));
+        }
         if (scenario.startsWith("attached-")) {
             boolean other = scenario.equals("attached-other");
             var inputSource = other ? saved("secondary", true) : source;
@@ -440,18 +459,24 @@ class NativeSrsManagementTest {
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
-        if (initialVersion || Set.of("attached-copy", "attached-other", "undiscovered", "stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
+        if (initialVersion || Set.of("independent", "attached-copy", "attached-other", "undiscovered", "stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
             assertThat(edit.get()).hasValueSatisfying(view -> {
                 assertThat(view.state()).isEqualTo(DISABLED);
+                assertThat(view.capture()).isEqualTo(capture);
+                assertThat(view.keyVersion()).isEqualTo(currentVersion);
                 assertThat(view.rebuildOnEnable()).isEqualTo(pendingChange);
                 assertThat(view.dependents()).isOne();
             });
+            if (independent) {
+                var other = NativeSrsManagement.identity(source, SourceCaptureIdentity.sharedCapture(successor), TABLE);
+                verify(f.settings, never()).compareAndSave(eq(other), anyLong(), anyBoolean(), any());
+            }
             if (scenario.startsWith("attached-")) verify(f.cache).retainedSourceRoutes(any(), any());
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
         boolean fenced = Set.of("stale", "ahead", "gap", "building", "writing").contains(scenario);
-        if (fenced || Set.of("attached-missing", "attached-changed", "running", "paused", "nest-running", "join-paused", "pending", "unknown").contains(scenario))
+        if (fenced || Set.of("predecessor-running", "attached-missing", "attached-changed", "running", "paused", "nest-running", "join-paused", "pending", "unknown").contains(scenario))
             assertThatThrownBy(edit::get).isInstanceOfSatisfying(TapstateException.class,
                     error -> assertThat(error.code()).isEqualTo(fenced
                             ? IoError.WORKLOAD_CLAIM_FENCED : IoError.SRS_REPLICA_IN_USE));

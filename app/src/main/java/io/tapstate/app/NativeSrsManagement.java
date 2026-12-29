@@ -389,6 +389,9 @@ final class NativeSrsManagement implements SrsManagementViews {
                         if (!LegacySharedCapture.provesBase(binding, base) || !source.connector().equals(binding.connectorId())
                                 || !successor.context().key().miningChainId().equals(binding.chainId())
                                 || !successor.tables().contains(id.table())) continue;
+                        // First joins use the artifact alone. A handoff also includes the reader and intent revision.
+                        if (binding.chainId().equals(SourceCaptureIdentity.versionedSharedChain(base, binding.sha256(), null)))
+                            continue;
                     }
                 } else if (onAnotherLog(member, preparation)) continue;
                 else if (preparation.canonicalChainId().equals(PipelineSourceConfig.directCoordinate(node, source))) {
