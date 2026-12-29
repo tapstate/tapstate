@@ -362,6 +362,45 @@ class SharedSrsObservationRoutingTest {
             assertThat(finding.behavior()).isEqualTo(io.tapstate.control.core.StartFinding.Behavior.WARN);
             assertThat(finding.params()).doesNotContainKey("first");
         });
+        if (!upgrade && !authored && !versioned) {
+            // A first shared join after direct delivery has no dormant shared cursor.
+            when(consumers.findMembership(key)).thenReturn(Optional.empty());
+            when(consumers.forPipeline(scope)).thenReturn(List.of());
+            when(consumers.planningProgress(scope, chain, Set.of("input")))
+                    .thenReturn(Optional.of(new SrsConsumerStore.PlanningProgress(state, List.of())));
+            var models = port.startPlanningSrs().models();
+            when(models.publishedForNewSnapshot(chain, Map.of("orders", ring))).thenReturn(Optional.of(Map.of()));
+            when(log.bounds(ring)).thenReturn(new SrsLogBounds(10, 9));
+            var cdc = new PipelineResource("flow", null, List.of(ref), null, null, null,
+                    new Settings(null, null, null, null, ReadMode.CDC_ONLY, "earliest"), null);
+            var channel = DirectChannelPreparation.of(scope, saved, SourceRef.spec("input", false),
+                    ReadMode.CDC_ONLY, "earliest", Set.of("orders"));
+            when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(new PipelinePreparationInputs(
+                    shared.pipelineHash(), shared.sourceHashes(), shared.selectedTables(), List.of(channel)));
+            var first = new NativeCdcStartAssessment(port, cdc, scope, () -> {}, local, () -> List.of(input));
+            var completed = mock(PipelinePreparation.class);
+            when(completed.phase()).thenReturn(PipelinePreparation.Phase.COMPLETE);
+            when(completed.scope()).thenReturn(scope);
+            when(configuration.preparations().read(scope.pipelineId())).thenReturn(Optional.of(completed));
+            assertThat(first.evaluate(clock, clock.instant().plusSeconds(3), false)).singleElement().satisfies(finding -> {
+                assertThat(finding.behavior()).isEqualTo(io.tapstate.control.core.StartFinding.Behavior.WARN);
+                assertThat(finding.code()).isEqualTo(io.tapstate.control.core.StartCheckCode.CDC_BEFORE_IMAGE_UNVERIFIED);
+                assertThat(finding.params()).containsEntry("reason", "evidence-unverified").doesNotContainKeys("first", "last");
+                var catalog = io.tapstate.messages.MessageCatalog.bundled();
+                io.tapstate.control.core.StartCheckMessages text = (code, params) -> catalog.render(code, params).message();
+                assertThat(text.renderText(finding.code(), finding.params())).contains("input/orders", "expand", "UPDATE");
+            });
+            when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(shared);
+            assertThat(first.evaluate(clock, clock.instant().plusSeconds(3), false)).singleElement().satisfies(finding ->
+                    assertThat(finding.params()).containsEntry("first", 10L));
+            when(configuration.preparations().read(scope.pipelineId())).thenReturn(Optional.of(
+                    new PipelinePreparation(scope.pipelineId(), 2, PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
+            assertThat(first.evaluate(clock, clock.instant().plusSeconds(3), false)).singleElement().satisfies(finding ->
+                    assertThat(finding.params()).containsEntry("first", 10L));
+            when(consumers.findMembership(key)).thenReturn(Optional.of(member));
+            when(consumers.planningProgress(scope, chain, Set.of("input")))
+                    .thenReturn(Optional.of(new SrsConsumerStore.PlanningProgress(state, List.of(progress))));
+        }
         when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(shared);
         var pending = log.cdcCapabilityRanges(ring, 10, 10);
         when(log.cdcCapabilityRanges(ring, 10, 10)).thenAnswer(call -> {
