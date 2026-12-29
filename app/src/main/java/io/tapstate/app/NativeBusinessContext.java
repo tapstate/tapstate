@@ -1230,12 +1230,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         @Bean(destroyMethod = "close") NativeSharedSrsRecovery nativeSharedSrsRecovery(NativeBusinessContext owner,
                 PipelineActuationOwnership ownership,NodeSessionLease node,Engine engine,EngineLifecycleActuator actuator,
                 PipelineCaptureCoordinator captures,HazelcastInstance member,HazelcastExecutionPlans plans,
-                ArtifactMutationService.PipelineDeletion deletion) {
+                ArtifactMutationService.PipelineDeletion deletion, ConnectorProvisioner connectors) {
             if(!(captures instanceof ScopedPipelineCaptureCoordinator nativeCaptures))throw ThreeLayerStorePort.refused();
             Runnable active=() -> {if(!owner.available())throw StorageRuntime.unavailable();owner.memberStorage.requireNode();};
             return new NativeSharedSrsRecovery(owner.configuration,owner.original.cache(),owner.original.preparation().authScope(),
                     ownership,() -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused),active,engine,actuator,
-                    new HazelcastOperatorReadiness(member,Duration.ofSeconds(30)),plans,nativeCaptures,member);
+                    new HazelcastOperatorReadiness(member,Duration.ofSeconds(30)),plans,nativeCaptures,member,connectors);
         }
         @Bean PipelinePositionService.WriteBack nativeSourcePositions(NativeBusinessContext owner,
                 PipelineChains chains, LivePipelines live, AuditGate audit, PipelineActuationOwnership ownership,

@@ -36,6 +36,7 @@ class SharedSrsRecoveryInspectorTest {
             SourceCaptureIdentity.sharedCapture(canonical),SourceCaptureIdentity.physical(input.connector(),input.config()),UUID.randomUUID().toString());
     private final StorageRecoveryCommands.Selection selection=new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.SHARED_SRS,Set.of(),canonical,canonical);
     private final SharedSrsRecoverySnapshot snapshot;
+    private final io.tapstate.adapters.pdk.ConnectorProvisioner connectors = mock(io.tapstate.adapters.pdk.ConnectorProvisioner.class);
     private final SharedSrsRecoveryInspector inspector;
 
     SharedSrsRecoveryInspectorTest() {
@@ -64,7 +65,7 @@ class SharedSrsRecoveryInspectorTest {
         snapshot=new SharedSrsRecoverySnapshot(previous,new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,previous.captureId()),OWNER,1,0,1),
                 "b".repeat(64),members,pipelines);
         when(consumers.inspectSharedRecovery(previous)).thenReturn(snapshot);
-        inspector=new SharedSrsRecoveryInspector(configuration,cache,BUSINESS,() -> {});
+        inspector=new SharedSrsRecoveryInspector(configuration,cache,BUSINESS,() -> {},connectors);
     }
     private PipelineResource pipeline(String id) { return pipeline(id, Map.of()); }
     private PipelineResource pipeline(String id, Map<String, Object> nodeConfig) {
@@ -142,7 +143,26 @@ class SharedSrsRecoveryInspectorTest {
                 : ConnectorNoteOrigin.capture(input.connector(), ref.contentHash(), PipelineSourceConfig.settings(localA, input)));
         when(captures.read(BUSINESS, prepared.captureId())).thenReturn(Optional.of(prepared));
         when(consumers.inspectSharedRecovery(prepared)).thenReturn(observed);
+        when(connectors.resolve(saved.connector(), ref.contentHash())).thenReturn(ref);
+        if (switchedToDirect) {
+            var old = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "fixture.Connector", "1.0", null,
+                    ref.spec().replace("boolean", "string"), ref.contentHash(), false);
+            var prior = ConnectorNoteOrigin.capturePipeline(saved.connector(), old, saved.config(), Map.of());
+            assertThat(ConnectorNoteOrigin.sourcePreImageMatches(prior, ref, saved.config(), options)).isFalse();
+            when(notes.origin(token)).thenReturn(prior);
+            assertThatThrownBy(() -> inspector.inspect(selected)).isInstanceOfSatisfying(TapstateException.class, failure ->
+                    assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+            verifyNoInteractionsExceptRead();
+            when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capturePipeline(saved.connector(), ref, saved.config(), Map.of()));
+        }
         var manifest = inspector.inspect(selected);
+        clearInvocations(connectors);
+        inspector.requireConfiguration(manifest);
+        verifyNoInteractions(connectors);
+        if (switchedToDirect) {
+            inspector.requireConfiguration(manifest, true);
+            verify(connectors, atLeastOnce()).resolve(saved.connector(), ref.contentHash());
+        }
         assertThat(manifest.affectedPipelineIds()).containsExactly("a", "b");
         assertThat(manifest.definitionHashes()).containsEntry("input", CanonicalHash.of(saved));
         assertThat(input.config()).doesNotContainKey("preImage");

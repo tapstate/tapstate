@@ -154,13 +154,15 @@ final class NativePipelineRecovery {
         requireOriginalMatchFields(pipeline, recovered.targets());
         var contexts=new LinkedHashMap<String,SourceResource>();
         var nodeConfigs=new LinkedHashMap<String,Map<String,Object>>();
-        var repeated = new HashSet<String>();
+        var sharedDefaults = new HashSet<String>();
         for(var ref:pipeline.sources()) {
             var namespace = RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE);
             contexts.put(namespace, PipelineSourceConfig.effective(ref,sources.get(ref.id())));
             nodeConfigs.put(namespace, ref.nodeConfig());
             if (ref instanceof SourceRef.Spec spec && spec.srs() && readMode(authored) != ReadMode.SNAPSHOT_ONLY
-                    && PipelineSourceConfig.sharedReference(ref, sources.get(ref.id())) != ref) repeated.add(namespace);
+                    && sources.get(ref.id()).config().get("preImage") instanceof Boolean
+                    && (ref.nodeConfig().isEmpty() || PipelineSourceConfig.sharedReference(ref, sources.get(ref.id())) != ref))
+                sharedDefaults.add(namespace);
         }
         if(pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync()!=null)for(var sync:serve.sync())
             contexts.put(RequiredNoteOwner.namespace(new PipelineNode(id,PipelineConnectorNodes.syncNodeId(sync)),PipelineNode.Purpose.SYNC),StoredArtifacts.requireSource(snapshot,sync.source()));
@@ -174,11 +176,10 @@ final class NativePipelineRecovery {
             var origin=notes.origin(token);var source=entry.getValue();
             var requested = nodeConfigs.get(entry.getKey());
             boolean exact = ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(), source.config(), requested);
-            if (!exact && (!repeated.contains(entry.getKey()) || !ConnectorNoteOrigin.matches(
-                    origin, source.connector(), origin.artifactHash(), source.config(), Map.of()))) throw fenced();
+            if (!exact && !sharedDefaults.contains(entry.getKey())) throw fenced();
             var retained = connectors.resolveRetained(notes, token, origin);
-            if (!exact && (!ConnectorNoteOrigin.inheritsNodeSettings(source.connector(), retained, source.config(), requested)
-                    || !ConnectorNoteOrigin.sourcePreImageMatches(origin, retained, source.config(), requested))) throw fenced();
+            if (!exact && PipelineConnectorExecutions.inheritedOptions(source.connector(), source.config(),
+                    requested, retained, origin) == null) throw fenced();
             String prior=hashes.putIfAbsent(source.connector(),origin.artifactHash());if(prior!=null && !prior.equals(origin.artifactHash()))throw fenced();
         }
         ConnectorProvisioner pinned=fixed(hashes);

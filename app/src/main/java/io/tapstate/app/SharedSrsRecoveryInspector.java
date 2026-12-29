@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
+import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.control.core.ArtifactError;
 import io.tapstate.control.core.LivePipelines;
 import io.tapstate.core.common.JsonWriter;
@@ -21,8 +22,11 @@ final class SharedSrsRecoveryInspector {
     private final MongoCacheDomain cache;
     private final CacheBusinessScope business;
     private final Runnable active;
+    private final ConnectorProvisioner connectors;
 
-    SharedSrsRecoveryInspector(MongoConfigurationDomain configuration,MongoCacheDomain cache,CacheBusinessScope business,Runnable active) {
+    SharedSrsRecoveryInspector(MongoConfigurationDomain configuration,MongoCacheDomain cache,CacheBusinessScope business,
+            Runnable active, ConnectorProvisioner connectors) {
+        this.connectors = Objects.requireNonNull(connectors);
         this.configuration=Objects.requireNonNull(configuration);this.cache=Objects.requireNonNull(cache);
         this.business=Objects.requireNonNull(business);this.active=Objects.requireNonNull(active);
     }
@@ -44,6 +48,11 @@ final class SharedSrsRecoveryInspector {
     }
 
     StorageRecoveryCommands.Manifest manifest(StorageRecoveryCommands.Selection selection,SharedSrsRecoverySnapshot observed,long revision) {
+        return manifest(selection, observed, revision, true);
+    }
+
+    private StorageRecoveryCommands.Manifest manifest(StorageRecoveryCommands.Selection selection,
+            SharedSrsRecoverySnapshot observed, long revision, boolean verifyArtifact) {
         active.run();requireSelection(selection,observed.previous());
         var artifacts=ReadOnlyArtifactSnapshot.capture(configuration.artifacts());
         var definitions=definitions(artifacts,observed);
@@ -67,6 +76,13 @@ final class SharedSrsRecoveryInspector {
                     && !authored.equals(selection.canonicalChain()))
                     || !SourceCaptureIdentity.physical(source.connector(),settings).equals(observed.previous().sourceIdentityHash())
                     || !ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),settings,selected.nodeConfig()))throw fenced();
+            if (verifyArtifact && selected != ref) {
+                var artifact = connectors.resolve(source.connector(), origin.artifactHash());
+                if (!ConnectorNoteOrigin.inheritsNodeSettings(source.connector(), artifact, settings, ref.nodeConfig())
+                        || !ConnectorNoteOrigin.sourcePreImageMatches(origin, artifact, settings, ref.nodeConfig()))
+                    throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT,
+                            Map.of("source", source.id(), "capture", observed.previous().captureId(), "pipelines", key.pipelineId()), null);
+            }
         }
         for(var resource:artifacts.list())if(resource instanceof SourceResource source) {
             String key = source.srs() == null ? null : source.srs().key();
@@ -84,7 +100,11 @@ final class SharedSrsRecoveryInspector {
 
     /** No SRS/CACHE business reads, connector calls or member RPC: usable inside the original CONFIG guard. */
     void requireConfiguration(StorageRecoveryCommands.Manifest original) {
-        var actual=manifest(original.selection(),original.sharedSrs(),original.configurationRevision());
+        requireConfiguration(original, false);
+    }
+
+    void requireConfiguration(StorageRecoveryCommands.Manifest original, boolean verifyArtifact) {
+        var actual=manifest(original.selection(),original.sharedSrs(),original.configurationRevision(),verifyArtifact);
         if(!original.definitionHashes().equals(actual.definitionHashes()) || !original.dependencyHash().equals(actual.dependencyHash()))throw fenced();
         for(var pipeline:original.sharedSrs().pipelines().values()) {
             String id=pipeline.scope().pipelineId();

@@ -984,7 +984,7 @@ final class PipelineConnectorExecutions {
             if (returning == null && node != authored && !inherited) throw settingsConflict(scope, authored);
             if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), authored.nodeConfig())) {
                 boolean equivalent = old.chainId() == null
-                        ? inheritedDirectOptions(authored.connectorId(), authored.settings(), authored.nodeConfig(), ref, origin) != null
+                        ? inheritedOptions(authored.connectorId(), authored.settings(), authored.nodeConfig(), ref, origin) != null
                         : inherited && ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), Map.of());
                 if (!equivalent) throw rebuildRequired(scope);
             }
@@ -1010,7 +1010,7 @@ final class PipelineConnectorExecutions {
         return selectArtifactBinding(scope, revision, node, old, hash, fixed, guard);
     }
 
-    private static Map<String, Object> inheritedDirectOptions(String connectorId, Map<String, Object> settings,
+    static Map<String, Object> inheritedOptions(String connectorId, Map<String, Object> settings,
             Map<String, Object> requested, ConnectorRef artifact, RequiredNoteOrigin origin) {
         if (requested == null || !(settings.get("preImage") instanceof Boolean value)) return null;
         var explicit = Map.<String, Object>of("preImage", value);
@@ -1027,7 +1027,7 @@ final class PipelineConnectorExecutions {
         if (binding == null || binding.chainId() != null || !binding.sha256().equals(origin.artifactHash())
                 || !binding.connectorId().equals(origin.connectorId())) return null;
         var artifact = connectors.resolve(binding.connectorId(), binding.sha256());
-        var options = inheritedDirectOptions(binding.connectorId(), settings, requested, artifact, origin);
+        var options = inheritedOptions(binding.connectorId(), settings, requested, artifact, origin);
         return options != null && LegacySharedCapture.published(scope, binding.nodeId(),
                 srs.srs(business(scope), guard).consumers()).isPresent() ? options : null;
     }

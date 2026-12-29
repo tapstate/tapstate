@@ -371,6 +371,9 @@ class StorageControlDispatcherTest {
         f.inspectionFailure = new TapstateException(code, fields, cause);
         assertMasked(() -> f.dispatcher().dispatch("storage.recovery.plan", f.admin(),
                 Map.of("scope", "CLUSTER", "pipelineIds", List.of())));
+        assertMasked(() -> f.dispatcher().dispatch("storage.recovery.plan", f.admin(),
+                Map.of("scope", "SHARED_SRS", "pipelineIds", List.of(),
+                        "canonicalChain", "canonical", "physicalChain", "physical")));
         var caller = StorageControlAccess.ordinary(StorageBinding.Mode.OP, SCOPE, f.admin().cache(),
                 TapstatePrincipal.humanJwt(new VerifiedToken("admin", Scope.ADMIN)), null, () -> { throw f.inspectionFailure; });
         assertMasked(() -> f.dispatcher().dispatch("storage.status", caller, Map.of()));

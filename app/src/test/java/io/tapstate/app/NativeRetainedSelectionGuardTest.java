@@ -144,9 +144,10 @@ class NativeRetainedSelectionGuardTest {
         verifyNoInteractions(f.captures);
     }
 
-    @Test
-    void completedRecoveryRestartsWithItsAuthoredOrigin() {
-        var f = new Fixture(true);
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void completedRecoveryRestartsWithItsAuthoredOrigin(boolean explicit) {
+        var f = new Fixture(true, explicit);
         var summary = new PipelineCacheRecovery(java.util.UUID.randomUUID().toString(), null, f.scope);
         when(f.summaries.readForCaptureStartup("flow")).thenReturn(Optional.of(summary));
         var notes = mock(RequiredNoteStore.class);
@@ -156,7 +157,7 @@ class NativeRetainedSelectionGuardTest {
         String hash = "a".repeat(64);
         var artifact = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null, null, hash, false);
         when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
-                f.source.connector(), artifact, f.source.config(), Map.of("preImage", true)));
+                f.source.connector(), artifact, f.source.config(), explicit ? Map.of("preImage", true) : Map.of()));
         when(f.configuration.recoveryCommands()).thenReturn(mock(StorageRecoveryCommands.class));
         doReturn(new PipelineCachePreparations.RetainedSinks(false, List.of())).when(f.preparer)
                 .verifyRetainedSourcesAndInspectSinks(eq(f.scope), eq(f.inputs), eq(ReadMode.SNAPSHOT_AND_CDC), eq(f.fence), any());
@@ -165,8 +166,12 @@ class NativeRetainedSelectionGuardTest {
                 "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", hash, false);
         when(f.connectors.resolveRetained(eq(notes), any(), any())).thenReturn(inherited);
         when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
-                f.source.connector(), inherited, f.source.config(), Map.of()));
+                f.source.connector(), inherited, f.source.config(), explicit ? Map.of() : Map.of("preImage", true)));
         assertThat(f.inspect().connectorHashes()).containsExactlyEntriesOf(Map.of(f.source.connector(), hash));
+        when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
+                f.source.connector(), artifact, f.source.config(), explicit ? Map.of() : Map.of("preImage", true)));
+        assertThatThrownBy(f::inspect).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
         when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
                 f.source.connector(), inherited, f.source.config(), Map.of("preImage", false)));
         assertThatThrownBy(f::inspect).isInstanceOfSatisfying(TapstateException.class,
@@ -318,7 +323,9 @@ class NativeRetainedSelectionGuardTest {
 
         Fixture() { this(false); }
 
-        Fixture(boolean repeat) {
+        Fixture(boolean repeat) { this(repeat, repeat); }
+
+        Fixture(boolean repeat, boolean explicit) {
             var parser = new DslParser();
             source = (SourceResource) parser.parse("""
                     version: tapstate/v1
@@ -335,7 +342,7 @@ class NativeRetainedSelectionGuardTest {
                     id: flow
                     source: [{id: input, srs: true%s}]
                     settings: {read_mode: snapshot_and_cdc}
-                    """.formatted(repeat ? ", nodeConfig: {preImage: true}" : ""));
+                    """.formatted(explicit ? ", nodeConfig: {preImage: true}" : ""));
             var artifacts = mock(ArtifactStore.class);
             when(artifacts.list()).thenReturn(List.of(source, pipeline));
             snapshot = ReadOnlyArtifactSnapshot.capture(artifacts);

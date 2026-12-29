@@ -106,10 +106,20 @@ class PipelineDirectPreparationIT {
     @Test void aQuarantinedSharedRingReopensAtItsActualHighWatermarkWithoutRestoringBusinessAccess() {
         nativeSharedRecoveryCase("ring-reopen");
     }
+    @Test void sharedRecoveryRefusesAnOriginWithoutTheRequiredPreImageBeforeRetiringOffsets() {
+        nativeSharedRecoveryCase("incompatible");
+    }
     private void nativeSharedRecoveryCase(String mode) {
         withFixture(true, f -> {
             f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.SNAPSHOT_AND_CDC,"latest",null));
+            if (mode.equals("incompatible")) {
+                var source = f.source();
+                var settings = new LinkedHashMap<>(source.config());
+                settings.put("preImage", true);
+                f.configuration.artifacts().save(new SourceResource(source.id(), source.metadata(), source.connector(),
+                        settings, source.mode(), source.tables(), source.srs(), source.execution(), source.experimental()));
+            }
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());
             var claims=f.cache.workloadClaims(f.business());
@@ -147,7 +157,26 @@ class PipelineDirectPreparationIT {
                 var auth=f.configuration.bindings().cachePreparation().orElseThrow().authScope();
                 var selection=new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.SHARED_SRS,Set.of(),chain,chain);
                 try(var recovery=new NativeSharedSrsRecovery(configuration,f.cache,auth,ownership,() -> f.node,ACTIVE,engine,actuator,
-                        new HazelcastOperatorReadiness(member,Duration.ofSeconds(10)),mock(HazelcastExecutionPlans.class),coordinator,member)) {
+                        new HazelcastOperatorReadiness(member,Duration.ofSeconds(10)),mock(HazelcastExecutionPlans.class),coordinator,member,fixtureProvisioner())) {
+                    if (mode.equals("incompatible")) {
+                        var reader = new PipelineResource("flow", null,
+                                List.of(new SourceRef.Spec("input", true, Map.of("preImage", true))),
+                                null, null, null, f.pipeline().settings(), null);
+                        f.configuration.artifacts().save(reader);
+                        // A normal cursor read would require the model bodies removed by this fixture.
+                        var retained = List.of("srs_consumers", "srs_consumer_offsets", "srs_events", "srs_chains");
+                        var rows = new LinkedHashMap<String, List<Document>>();
+                        for (var name : retained) {
+                            var before = f.cacheDatabase.getCollection(name).find().into(new ArrayList<>());
+                            assertThat(before).isNotEmpty();
+                            rows.put(name, before);
+                        }
+                        assertCode(() -> recovery.inspect(selection), IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                        assertThat(configuration.recoveryCommands().current(auth)).isEmpty();
+                        rows.forEach((name, before) -> assertThat(f.cacheDatabase.getCollection(name).find()
+                                .into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(before));
+                        return;
+                    }
                     var manifest=recovery.inspect(selection);var h0=f.configuration.recoveryCommands().guardedBy(() -> recovery.requirePlanningCurrent(manifest)).plan(auth,manifest,null,null);
                     assertThatThrownBy(() -> recovery.requireFinalized(h0.manifest())).isInstanceOf(TapstateException.class);
                     var h1=recovery.prepared(h0,ACTIVE);assertThat(h1.operationId()).isEqualTo(h0.operationId());
