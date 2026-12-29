@@ -22,6 +22,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /** One capture-owned, member-local Jet Job for a physical shared log chain. */
@@ -77,6 +78,9 @@ public final class SrsLogJob {
 
     public Job job() { return job; }
 
+    /** Jet tried to run this registration again without an explicit stop by the owner. */
+    public boolean restarted() { return opening.restarted && !opening.stopping.get(); }
+
     public NativeSrsCaptureRunUnit.Tail opened() {
         try {
             return opening.started.join();
@@ -95,11 +99,12 @@ public final class SrsLogJob {
     }
 
     private static final class Opening {
-        final Supplier<NativeSrsCaptureRunUnit.Tail> source;
+        final AtomicReference<Supplier<NativeSrsCaptureRunUnit.Tail>> source;
         final AtomicBoolean stopping = new AtomicBoolean();
         final CompletableFuture<NativeSrsCaptureRunUnit.Tail> started = new CompletableFuture<>();
+        volatile boolean restarted;
 
-        Opening(Supplier<NativeSrsCaptureRunUnit.Tail> source) { this.source = source; }
+        Opening(Supplier<NativeSrsCaptureRunUnit.Tail> source) { this.source = new AtomicReference<>(source); }
     }
 
     private static final class LocalSupplier implements ProcessorSupplier {
@@ -137,10 +142,17 @@ public final class SrsLogJob {
         @Override public boolean complete() {
             if (opening.stopping.get()) return true;
             if (tail == null) {
+                // The supplier holds one epoch and start position. A new Jet execution must
+                // release the job name so the owner can reopen from the current checkpoint.
+                var source = opening.source.getAndSet(null);
+                if (source == null) {
+                    opening.restarted = true;
+                    return true;
+                }
                 try {
                     // Time opening the physical reader once. The tail runs outside this processor.
                     long started = timer.begin();
-                    tail = opening.source.get();
+                    tail = source.get();
                     timer.end(started);
                     opening.started.complete(tail);
                 } catch (RuntimeException | Error failure) {

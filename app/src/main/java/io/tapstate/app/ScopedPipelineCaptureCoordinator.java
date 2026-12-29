@@ -1775,7 +1775,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var owner = source.owner;
         requireSession(session);
         if (owner != live.owner || owner.stopping || owner.ended.get() || owner.physical != live
-                || !live.live.get() || owner.retry.waiting() || owner.drainingReports() || live.jobFailedOnTopologyChange())
+                || !live.live.get() || owner.retry.waiting() || owner.drainingReports() || live.needsTopologyReopen())
             throw new RingNotOpenYet(new CaptureId(source.prepared.captureId()));
         return owner;
     }
@@ -2691,12 +2691,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 if (owner.physical == this && live.get()) owner.retry.recovered();
             }
         }
-        // The opening future only reports startup. Jet can later close the tail without a source failure.
-        boolean jobFailedOnTopologyChange() {
+        // Jet can fail the job or restart the same registration after closing the original tail.
+        boolean needsTopologyReopen() {
             if (tail == null || logJob == null || !live.get()) return false;
             var completion = logJob.job().getFuture();
-            return completion.state() == Future.State.FAILED
-                    && completion.exceptionNow() instanceof com.hazelcast.jet.core.TopologyChangedException;
+            return switch (completion.state()) {
+                case SUCCESS -> logJob.restarted();
+                case FAILED -> completion.exceptionNow() instanceof com.hazelcast.jet.core.TopologyChangedException;
+                default -> false;
+            };
         }
         void require(){owner.require();if(!live.get())throw refused();}
         void finishCheckpointing() { if (tail != null) tail.finishCheckpointing(); }
@@ -3343,7 +3346,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (owner.openingWaiters != 0) return;
         var physical = owner.physical;
         var current = owner.controlStores;
-        boolean reopen = physical != null && physical.jobFailedOnTopologyChange();
+        boolean reopen = physical != null && physical.needsTopologyReopen();
         if (owner.ended.get() || owner.drainingReports() || owner.retry.waiting() || current == null
                 || physical == null || !physical.live.get() || physical.tail == null || physical.failureFact().isPresent() || reopen) {
             owner.openingSource = (physical == null || reopen) && !owner.sourceDemand.isEmpty()
@@ -3448,7 +3451,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (failure.isEmpty()) {
                 if (owner.retry.waiting()) {
                     recoverSharedRead(owner, physical, openingFailure);
-                } else if (sample == null && physical != null && physical.jobFailedOnTopologyChange()) {
+                } else if (sample == null && physical != null && physical.needsTopologyReopen()) {
                     // Only an exclusive owner operation may replace a job. A retention sample can
                     // race a topology change, so let the next tick reserve the source opening.
                     if (retireSharedReader(owner, physical)) {

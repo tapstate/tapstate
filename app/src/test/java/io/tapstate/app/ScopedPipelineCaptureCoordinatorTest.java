@@ -3237,7 +3237,8 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
     @ParameterizedTest
-    @ValueSource(strings = {"surviving-owner", "fenced", "missing-checkpoint", "cancelled", "source-failed"})
+    @ValueSource(strings = {"surviving-owner", "fenced", "missing-checkpoint", "cancelled", "source-failed",
+            "restarted", "completed", "unrelated-failure"})
     void onlyTheCurrentAuthorizedLogJobCanReopenAfterATopologyChange(String scenario) throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
@@ -3258,9 +3259,15 @@ class ScopedPipelineCaptureCoordinatorTest {
             var sourceFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
             if (scenario.equals("fenced")) when(f.authorization.requireCapture(BUSINESS, fence)).thenThrow(fenced);
             if (scenario.equals("source-failed")) held.tail().health().fail(sourceFailure);
-            var resume = scenario.equals("surviving-owner") ? expectSharedReopen(f, held, "saved-cut") : null;
-            if (scenario.equals("cancelled")) completion.cancel(false);
-            else completion.completeExceptionally(new com.hazelcast.jet.core.TopologyChangedException());
+            var resume = scenario.equals("surviving-owner") || scenario.equals("restarted")
+                    ? expectSharedReopen(f, held, "saved-cut") : null;
+            when(log.restarted()).thenReturn(scenario.equals("restarted"));
+            switch (scenario) {
+                case "cancelled" -> completion.cancel(false);
+                case "completed", "restarted" -> completion.complete(null);
+                case "unrelated-failure" -> completion.completeExceptionally(sourceFailure);
+                default -> completion.completeExceptionally(new com.hazelcast.jet.core.TopologyChangedException());
+            }
 
             org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
             awaitOwnerOperations(f);
