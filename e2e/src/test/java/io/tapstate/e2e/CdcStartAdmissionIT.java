@@ -341,6 +341,7 @@ class CdcStartAdmissionIT {
         var recordings = List.of(recording, noneRecording, fullRecording);
         var declarations = new java.util.concurrent.CountDownLatch(4);
         var published = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        var interruptedReaders = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
         var readerWait = new java.util.concurrent.CountDownLatch(1);
         try (var storage = PreparedNativeStore.create()) {
             MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
@@ -350,12 +351,14 @@ class CdcStartAdmissionIT {
                         if (!CONNECTOR.equals(config.connectorId())
                                 || !(config.settings().get("recordingKey") instanceof String key)
                                 || !recordings.contains(key)) return;
-                        if (published.add(key + "/" + String.join(",", config.streams()))) declarations.countDown();
+                        String reader = key + "/" + String.join(",", config.streams());
+                        if (published.add(reader)) declarations.countDown();
                         // Let subscription close mark delivery closed before interrupting the parked worker.
                         try {
                             readerWait.await();
                         } catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
+                            interruptedReaders.add(reader);
                             var stopping = new java.util.concurrent.CancellationException("fixture reader interrupted");
                             stopping.initCause(interrupted);
                             throw stopping;
@@ -410,8 +413,22 @@ class CdcStartAdmissionIT {
                 try (var target = MongoClients.create(storage.masterUri())) {
                     assertThat(target.getDatabase(storage.masterDatabase()).listCollectionNames().into(new ArrayList<>())).isEmpty();
                 }
+                // Normal Source retirement cancels subscriptions before host shutdown drains callbacks.
+                disableNestSourceLog(control, "root_none", "parents", "NONE", noneRecording);
+                disableNestSourceLog(control, "root_partial", "parents", "PARTIAL", recording);
+                disableNestSourceLog(control, "root_full", "parents", "FULL", fullRecording);
+                disableNestSourceLog(control, "child_full", "children", "FULL", recording);
+                var sourceIds = List.of("root_none", "root_partial", "root_full", "child_full");
+                Await.until("the four shared CDC subscriptions to close before host shutdown", Duration.ofSeconds(10),
+                        () -> interruptedReaders.equals(published) && sourceIds.stream().allMatch(source ->
+                                "STOPPED".equals(control.srsDetails(source, "").get("logState"))),
+                        () -> "interrupted readers: " + interruptedReaders + ", Source logs: "
+                                + sourceIds.stream().map(source -> control.srsDetails(source, "").get("logState")).toList());
             }
             assertThat(recordings).allSatisfy(key -> assertThat(System.getProperty(key + ".reader")).isNull());
+            try (var target = MongoClients.create(storage.masterUri())) {
+                assertThat(target.getDatabase(storage.masterDatabase()).listCollectionNames().into(new ArrayList<>())).isEmpty();
+            }
         } finally {
             for (String key : recordings) {
                 for (String suffix : List.of(".probe", ".probe.parents", ".probe.children", ".reader", ".writes")) {
@@ -419,6 +436,16 @@ class CdcStartAdmissionIT {
                 }
             }
         }
+    }
+
+    private static void disableNestSourceLog(ControlPlane control, String source, String table, String before,
+            String recording) {
+        String path = "/api/sources/" + source;
+        var current = control.sourceRequest("GET", path, null, null, 200);
+        control.sourceRequest("PUT", path, Map.of("id", source, "connector", CONNECTOR, "mode", "cdc",
+                "config", nestConfig(table, before, recording),
+                "tables", List.of(Map.of("type", "literal", "name", table)), "srs", Map.of("enabled", false)),
+                current.headers().firstValue("ETag").orElseThrow(), 200);
     }
 
     @Test
