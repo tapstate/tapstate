@@ -378,7 +378,8 @@ public final class MongoJoinResultStore {
         if ((state.containsKey("fact") || state.containsKey("event"))
                 && !Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
             throw access.unreadable("join-recovery-input");
-        if (state.containsKey("stage") && !stageMatches(state)) throw access.unreadable("join-recovery-input");
+        if (!validOpenEvent(state) || state.containsKey("stage") && !stageMatches(state))
+            throw access.unreadable("join-recovery-input");
         // With no pending effect, replay cannot check the preceding receipt before writing.
         if (state.containsKey("input") && !state.containsKey("pending") && fragment(state) > 0) {
             var key = new Document("run", run).append("batch", state.getLong("prefix") + 1)
@@ -972,7 +973,9 @@ public final class MongoJoinResultStore {
         return receipt != null && Integer.valueOf(1).equals(receipt.get("version"))
                 && Boolean.TRUE.equals(receipt.get("settled")) && Boolean.TRUE.equals(receipt.get("target"))
                 && state.getString("fact").equals(receipt.get("fact")) && Boolean.valueOf(keyed).equals(receipt.get("keyed"))
-                && validCounts(receipt, state, keyed);
+                && receipt.get("batch") instanceof Long && receipt.get("fragment") instanceof Long
+                && receipt.get("value") instanceof String && receipt.get("row") instanceof Binary
+                && validUuid(receipt.get("writer")) && validCounts(receipt, state, keyed);
     }
 
     private static boolean validCounts(Document row, Document state, boolean keyed) {
@@ -1584,16 +1587,31 @@ public final class MongoJoinResultStore {
         return expected.equals(proof);
     }
 
+    // The snapshot floor can supply the starting position. A stored settlement for
+    // the same stream must still precede the event awaiting private confirmation.
+    private static boolean validOpenEvent(Document state) {
+        if (!state.containsKey("event")) return true;
+        if (!(state.get("event") instanceof Document event)
+                || !(event.get("stream") instanceof String stream) || stream.isBlank()
+                || !(event.get("epoch") instanceof Long epoch) || epoch < 1
+                || !(event.get("sequence") instanceof Long sequence) || sequence < 0
+                || !(state.getOrDefault("settledThrough", java.util.List.of()) instanceof java.util.List<?> positions))
+            return false;
+        for (var position : positions) {
+            if (!(position instanceof Document row) || !(row.get("stream") instanceof String source)) return false;
+            if (stream.equals(source) && (!(row.get("sequence") instanceof Long last) || last < 0 || last >= sequence))
+                return false;
+        }
+        return true;
+    }
+
     private static boolean safeBoundary(MongoDatabase database, Document state) {
         if (!(state.get("contract") instanceof String contract)
                 || !(contract.startsWith(KEYED_CONTRACT) || contract.startsWith(COUNTED_CONTRACT))
                 || !(state.get("complete") instanceof Boolean complete) || complete != state.containsKey("event")
                 || !stageMatches(state)
                 || !(state.get("scan") instanceof Long scan) || scan <= 0) return false;
-        if (complete && (!(state.get("event") instanceof Document event)
-                || !(event.get("stream") instanceof String stream) || stream.isBlank()
-                || !(event.get("epoch") instanceof Long epoch) || epoch < 1
-                || !(event.get("sequence") instanceof Long sequence) || sequence < 0)) return false;
+        if (!validOpenEvent(state)) return false;
         if (!state.containsKey("fact"))
             return complete && state.getLong("fragment") == 0 && !state.containsKey("attempt") && !state.containsKey("input")
                     && !state.containsKey("candidateItems") && !state.containsKey("candidateBytes")
@@ -1732,6 +1750,7 @@ public final class MongoJoinResultStore {
 
     private Document state(ClientSession session) {
         var state = checked(progress.find(session, new Document("_id", run)).first());
+        if (!validOpenEvent(state)) throw access.unreadable("join-recovery-input");
         if (state.containsKey("fact")) attempt(state);
         return state;
     }
@@ -1752,14 +1771,17 @@ public final class MongoJoinResultStore {
     }
 
     private String requireUuid(Document record, String field) {
-        if (record.get(field) instanceof String value) {
-            try {
-                if (UUID.fromString(value).toString().equals(value)) return value;
-            } catch (IllegalArgumentException invalid) {
-                // The parser message can include the stored value.
-            }
-        }
+        if (validUuid(record.get(field))) return record.getString(field);
         throw access.unreadable("join-results");
+    }
+
+    private static boolean validUuid(Object candidate) {
+        try {
+            return candidate instanceof String value && UUID.fromString(value).toString().equals(value);
+        } catch (IllegalArgumentException invalid) {
+            // The parser message can include the stored value.
+            return false;
+        }
     }
 
     private boolean sameAttempt(Document row, Document state) {

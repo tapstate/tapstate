@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.adapters.mongostore.MongoJoinResultStore.Event;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.RowDelta;
@@ -16,9 +17,12 @@ import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsModelKey;
 
+import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 
 /** One ordered writer settles a complete original event before its caller may release a position. */
@@ -78,11 +82,13 @@ final class JoinReplicaChanges {
         boolean before = hasKey(record.before()) && fact.equals(identity.apply(record.before()));
         boolean after = hasKey(record.after()) && fact.equals(identity.apply(record.after()));
         if (!before && !after) return false;
+        // Only a complete source image can be compared directly with the staged fact.
+        boolean complete = record.op() == Op.INSERT || record.rowDelta() != null && record.rowDelta().completeImages();
         // A sparse update with only one key keeps the existing identity.
         if (record.op() == Op.UPDATE && (before && after || !hasKey(record.before()) || !hasKey(record.after())))
-            return !withdrawal && origin.isEmpty();
+            return !withdrawal && origin.isEmpty() && (!complete || sameImage(input, record.after()));
         if (after) return !withdrawal && origin.filter(event::equals).isPresent()
-                && (record.op() != Op.INSERT || sameInsertion(input, record.after()));
+                && (!complete || sameImage(input, record.after()));
         if (withdrawal) return origin.isEmpty();
         // Only a later insertion found during a rescan can keep the old side alive.
         if (origin.isEmpty() || event.equals(origin.get())) return false;
@@ -90,14 +96,36 @@ final class JoinReplicaChanges {
         if (replacement.epoch() != origin.get().epoch() || replacement.op() != Op.INSERT) return false;
         requireRecoveryKeys(factAlias, replacement.after());
         return hasKey(replacement.after()) && fact.equals(identity.apply(replacement.after()))
-                && sameInsertion(input, replacement.after());
+                && sameImage(input, replacement.after());
     }
 
-    private boolean sameInsertion(byte[] input, Map<String, Object> after) {
-        // INSERT saves the complete source row. The encoding compares binary leaves by value.
-        // A rescan may have matched an equal map with different field order.
+    private boolean sameImage(byte[] input, Map<String, Object> after) {
         return java.util.Arrays.equals(input, JoinStateEncoding.encodeRow(after))
-                || JoinReplicaFullLoad.decode(prepared.pipeline(), input, "join-recovery-input").equals(after);
+                || sameStoredValue(JoinReplicaFullLoad.decode(prepared.pipeline(), input, "join-recovery-input"), after);
+    }
+
+    // A hot row can retain trailing zeros that the durable Decimal128 image cannot encode.
+    // Match only the scale adjustment required by its coefficient and exponent bounds.
+    private static boolean sameStoredValue(Object saved, Object stored) {
+        if (Objects.deepEquals(saved, stored)) return true;
+        if (saved instanceof BigDecimal hot && stored instanceof BigDecimal durable) {
+            int scale = Math.clamp((long) hot.scale() - Math.max(0, hot.precision() - 34), -6111, 6176);
+            return durable.scale() == scale && hot.compareTo(durable) == 0;
+        }
+        if (saved instanceof ConvertedValue a && stored instanceof ConvertedValue b) {
+            return Objects.equals(a.valueKind(), b.valueKind()) && Objects.equals(a.originType(), b.originType())
+                    && Objects.equals(a.typeDescription(), b.typeDescription())
+                    && Objects.equals(a.temporalDescription(), b.temporalDescription())
+                    && sameStoredValue(a.value(), b.value());
+        }
+        if (saved instanceof Map<?, ?> a && stored instanceof Map<?, ?> b)
+            return a.keySet().equals(b.keySet()) && a.entrySet().stream()
+                    .allMatch(entry -> sameStoredValue(entry.getValue(), b.get(entry.getKey())));
+        if (saved instanceof List<?> a && stored instanceof List<?> b && a.size() == b.size()) {
+            for (int i = 0; i < a.size(); i++) if (!sameStoredValue(a.get(i), b.get(i))) return false;
+            return true;
+        }
+        return false;
     }
 
     private boolean hasKey(Map<String, Object> image) {
