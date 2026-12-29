@@ -1200,19 +1200,22 @@ final class ThreeLayerStorePort implements StorePort {
             boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
                     || failure.code() == IoError.CACHE_BUSINESS_FENCED;
             if (!retiredScope) throw failure;
-            PipelineStateMapping latest;
-            try {
-                latest = currentMapping(pipeline);
-            } catch (TapstateException recheck) {
-                // An unreadable mapping cannot establish that the workload fence was stale.
-                if (failure.code() != IoError.WORKLOAD_CLAIM_FENCED) throw recheck;
-                if (failure != recheck) failure.addSuppressed(recheck);
-                throw failure;
-            }
-            if (mapping.equals(latest)) throw failure;
+            if (mapping.equals(recheckAfterFence(pipeline, failure))) throw failure;
             return Optional.empty();
         }
     }
+
+    private PipelineStateMapping recheckAfterFence(String pipeline, TapstateException failure) {
+        try {
+            return currentMapping(pipeline);
+        } catch (TapstateException recheck) {
+            // An unreadable mapping cannot establish that the workload fence was stale.
+            if (failure.code() != IoError.WORKLOAD_CLAIM_FENCED) throw recheck;
+            if (failure != recheck) failure.addSuppressed(recheck);
+            throw failure;
+        }
+    }
+
     private static Optional<Observation> startFailure(String pipeline, MongoConfigurationDomain.PipelineDisplayHeader header) {
         var refusal = header.startAdmissionFailure();
         if (refusal != null) {

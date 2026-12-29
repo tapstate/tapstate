@@ -330,11 +330,11 @@ class NativeStopCompletionIT {
                 Instant end = Instant.now();
                 var response = control.sourceRequest("GET", "/api/pipelines/" + pipeline
                         + "/metrics/node-history?from=" + end.minusSeconds(120) + "&to=" + end, null, null, 200);
-                var history = (Map<?, ?>) JsonReader.parse(response.body());
-                assertThat(history.get("status")).isEqualTo("UNAVAILABLE");
-                assertThat(history.get("executions")).isEqualTo(List.of());
-                assertThat(history.get("points")).isEqualTo(List.of());
-                assertThat(history.get("selectedExecution")).isNull();
+                assertThat(Document.parse(response.body()))
+                        .containsEntry("status", "UNAVAILABLE")
+                        .containsEntry("executions", List.of())
+                        .containsEntry("points", List.of())
+                        .containsEntry("selectedExecution", null);
             } finally {
                 mappings.updateOne(new Document("_id", pipeline).append("operationId", "explain-clearing-stop"),
                         new Document("$set", new Document("phase", "ACTIVE").append("operationId", null)));

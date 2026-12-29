@@ -79,6 +79,35 @@ class ThreeLayerObservationTest {
         assertThatThrownBy(() -> f.port.state().read("pipeline")).isInstanceOf(TapstateException.class);
     }
 
+    @ParameterizedTest @EnumSource(value = PipelineStateMapping.Phase.class, names = {"REBUILDING", "RETIRING"})
+    void transitionalHistoryNeverOpensTheCache(PipelineStateMapping.Phase phase) {
+        var f = new Fixture();
+        f.mapping.set(new PipelineStateMapping("pipeline", 1, phase, "transition"));
+        var view = f.history();
+        assertThat(view.status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
+        assertThat(view.points()).isEmpty();
+        verifyNoInteractions(f.cache);
+    }
+
+    @Test void stableHistorySkipsUnassignedCacheAndPreservesPreparedSelectionMetadata() {
+        var f = new Fixture();
+        var prepared = f.preparations.read("pipeline");
+        when(f.preparations.read("pipeline")).thenReturn(Optional.of(new PipelinePreparation("pipeline", 1,
+                PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.NO_RETAINED_SAMPLES);
+        verifyNoInteractions(f.cache);
+
+        when(f.preparations.read("pipeline")).thenReturn(prepared);
+        var history = mock(MongoCacheNodeMetricsStore.class);
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
+        when(history.select(any(), any(), isNull(), anyList(), anyInt(), any()))
+                .thenReturn(new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), true));
+        var view = f.history();
+        assertThat(view.status()).isEqualTo(PipelineNodeHistoryQuery.Status.NO_RETAINED_SAMPLES);
+        assertThat(view.truncated()).isTrue();
+        verify(f.cache, only()).pipelineNodeMetrics(eq(f.scope), isNull(), any());
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void historyDiscardsResultsAndFencesOnlyWhenItsGenerationChanges(boolean fenced) {
         var f = new Fixture();
@@ -92,9 +121,7 @@ class ThreeLayerObservationTest {
             return new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), false);
         });
 
-        var query = new NativeNodeHistoryQuery(new ArtifactQueryService(f.artifacts), f.port,
-                Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
-        var view = query.read("pipeline", Instant.EPOCH.minusSeconds(60), Instant.EPOCH, null, List.of());
+        var view = f.history();
         assertThat(view.status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
         assertThat(view.points()).isEmpty();
         verify(f.cache, only()).pipelineNodeMetrics(eq(f.scope), isNull(), any());
@@ -112,10 +139,7 @@ class ThreeLayerObservationTest {
             }
             throw refusal;
         });
-        var query = new NativeNodeHistoryQuery(new ArtifactQueryService(f.artifacts), f.port,
-                Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
-        assertThatThrownBy(() -> query.read("pipeline", Instant.EPOCH.minusSeconds(60), Instant.EPOCH, null, List.of()))
-                .isSameAs(refusal);
+        assertThatThrownBy(f::history).isSameAs(refusal);
     }
 
     @Test void explainUsesTheActiveCheckpointToDistinguishClosingFromStopped() {
@@ -546,6 +570,12 @@ class ThreeLayerObservationTest {
                 new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.ACTIVE, null));
         final Observation observed = new Observation("pipeline", PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null, Instant.EPOCH);
         final ThreeLayerStorePort port;
+        PipelineNodeHistoryQuery.View history() {
+            var query = new NativeNodeHistoryQuery(new ArtifactQueryService(artifacts), port,
+                    Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
+            return query.read("pipeline", Instant.EPOCH.minusSeconds(60), Instant.EPOCH, null, List.of());
+        }
+
         PipelineIntentSnapshot stopIntent() {
             return new PipelineIntentSnapshot(scope, 2, new DesiredState("pipeline", PipelineState.STOPPED, "hash", true));
         }

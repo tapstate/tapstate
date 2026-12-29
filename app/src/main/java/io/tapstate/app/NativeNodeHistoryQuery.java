@@ -59,6 +59,10 @@ final class NativeNodeHistoryQuery implements PipelineNodeHistoryQuery {
             }
             throw unavailable;
         }
+        return project(found, begin, end, cutoff);
+    }
+
+    private static View project(MongoCacheNodeMetricsStore.Selection found, Instant begin, Instant end, Instant cutoff) {
         var selected = found.selected();
         var executions = new ArrayList<>(found.executions().stream().map(NativeNodeHistoryQuery::graph).toList());
         if (selected != null && found.executions().stream().noneMatch(selected::equals)) executions.add(graph(selected));
