@@ -302,6 +302,213 @@ class ScopedEngineLifecycleActuatorTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"true, true", "false, true", "true, false", "false, false"})
+    void aStampedStartCanRetryItsOwnUnsubmittedCaptureAcrossPasses(boolean waitingForBindings, boolean stoppedInThisPass) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var desired = new DesiredState("p", PipelineState.RUNNING, "hash", false, null, true, 3L);
+        var intent = new PipelineIntentSnapshot(SCOPE, 3, desired);
+        var states = mock(StateStore.class);
+        when(views.pipelineStates(SCOPE)).thenReturn(states);
+        when(states.read("p")).thenReturn(Optional.of(new CheckpointDoc("p", "RUNNING", 4, Instant.EPOCH)));
+        when(dags.prepareStart(any(PipelineConvergencePass.class), eq("cache")))
+                .thenAnswer(call -> withDemand(preparation, new ClusterCapacity(3, 2, 1, 1, 32, 64)));
+        when(previous.isCarryingAJob()).thenReturn(false);
+        when(submitted.jobId()).thenReturn(120L);
+        var waiting = new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"));
+        if (waitingForBindings) {
+            doThrow(waiting).doThrow(waiting).doNothing().when(bindings).prepare(eq(intent), anyList(), any(), any());
+        } else {
+            doThrow(waiting).doThrow(waiting).doNothing().when(fixedCapture)
+                    .startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        }
+        var first = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        if (!stoppedInThisPass) {
+            var oldAuthority = new WorkloadClaimFence(claim(1).key(), new WorkloadOwner("predecessor", "old-boot"), 2, 1, 7);
+            when(previous.operatorManifest()).thenReturn(new OperatorRunManifest("p", new ExecutionFence(SCOPE, oldAuthority), List.of()));
+            when(capacity.submitted(SCOPE, claim(1))).thenReturn(Optional.of(new ClusterCapacityStore.Submitted(
+                    1, pass.intent().desired(), oldAuthority, 1, 119, List.of(), true, true)));
+        }
+        var actor = stampedStartActuator(first, queue, capacity, bindings);
+        if (stoppedInThisPass) actor.stop("p", false);
+        actor.start("p");
+        assertThat(held.get()).isEqualTo(claim(2));
+        verify(capacity).release(SCOPE, claim(2), 2);
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+
+        var second = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        stampedStartActuator(second, queue, capacity, bindings).start("p");
+        assertThat(held.get()).isEqualTo(claim(3));
+        verify(capacity).release(SCOPE, claim(3), 3);
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+
+        var third = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        stampedStartActuator(third, queue, capacity, bindings).start("p");
+        assertThat(held.get()).isEqualTo(claim(4));
+        verify(engine).submitRun(eq("p"), any(), anyMap(), any(), eq(manifest(4)));
+        verify(capacity).recordSubmitted(intent, claim(4), 120);
+        verify(capacity, times(stoppedInThisPass ? 0 : 1)).submitted(any(), any());
+
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var afterSubmission = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        assertThatThrownBy(() -> stampedStartActuator(afterSubmission, queue, capacity, bindings).start("p"))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.args()).containsEntry("subject", "submitted-execution-unproven"));
+        verify(engine).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    private ScopedEngineLifecycleActuator stampedStartActuator(PipelineConvergencePass current,
+            ClusterRecoveryStore queue, ClusterCapacityStore capacity, PipelineConnectorExecutions bindings) {
+        when(ownership.alignStartClaim(current.scope(), current.claim())).thenReturn(Optional.of(current.claim()));
+        var recovery = new DurableClusterRebuildAdmission(queue, new ClusterProperties(), null, null, null,
+                ownership, engine, Duration.ZERO);
+        var local = ports(bindings);
+        var withRecovery = new ScopedEngineLifecycleActuator.Ports(local.operators(), local.releaseHot(), local.rebuild(),
+                local.plans(), local.capturePreparationLease(), bindings, capacity, recovery, ignored -> false);
+        return new ScopedEngineLifecycleActuator(current, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), withRecovery, submissions);
+    }
+
+    @Test void anUnsubmittedStampedStartKeepsItsProofWhilePlanningAndCapacityArePending() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        var waiting = new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"));
+        var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
+        when(dags.prepareStart(any(PipelineConvergencePass.class), eq("cache")))
+                .thenThrow(waiting).thenThrow(waiting).thenAnswer(call -> withDemand(preparation, demand));
+        when(capacity.reserve(intent, claim(2), 3, List.of("node"), demand))
+                .thenReturn(Optional.of(new ClusterCapacityStore.Refusal("p", null, "native-view-unproven")), Optional.empty());
+        for (int attempt = 0; attempt < 3; attempt++) {
+            var current = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+            stampedStartActuator(current, queue, capacity, bindings).start("p");
+            assertThat(held.get()).isEqualTo(claim(2));
+        }
+        var ready = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        stampedStartActuator(ready, queue, capacity, bindings).start("p");
+        assertThat(held.get()).isEqualTo(claim(3));
+        verify(engine).submitRun(eq("p"), any(), anyMap(), any(), eq(manifest(3)));
+        verify(capacity).recordSubmitted(intent, claim(3), 120);
+        verify(capacity, never()).submitted(any(), any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "scope", "intent", "desired", "claim", "owner", "boot", "execution", "topology"})
+    void anUnsubmittedStampedStartCannotAuthorizeAnotherCommand(String changed) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        var original = held.get();
+        var scope = changed.equals("scope") ? new PipelineIntentScope("cluster", 1, "cache", "p", 2) : SCOPE;
+        var desired = changed.equals("desired")
+                ? new DesiredState("p", PipelineState.RUNNING, "changed", false, null, true, 3L) : intent.desired();
+        var candidateIntent = new PipelineIntentSnapshot(scope, changed.equals("intent") ? 4 : 3, desired);
+        var owner = new WorkloadOwner(changed.equals("owner") ? "other" : OWNER.nodeId(),
+                changed.equals("boot") ? "other" : OWNER.bootId());
+        var candidate = new WorkloadClaimFence(original.key(), owner,
+                changed.equals("claim") ? 4 : original.claimGeneration(),
+                changed.equals("execution") ? 3 : original.executionGeneration(),
+                changed.equals("topology") ? 8 : original.topologyRevision());
+        held.set(candidate);
+        when(ownership.proveClaim(eq(scope), any())).thenAnswer(call -> held.get().equals(call.getArgument(1)));
+        when(ownership.proveStartClaim(eq(scope), any())).thenAnswer(call -> held.get().equals(call.getArgument(1)));
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var states = views.pipelineStates(SCOPE);
+        when(views.pipelineStates(scope)).thenReturn(states);
+        var current = new PipelineConvergencePass(candidateIntent, candidate, views, () -> {});
+
+        assertThatThrownBy(() -> stampedStartActuator(current, queue, capacity, bindings).start("p"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(LifecycleError.START_BLOCKED);
+                    assertThat(failure.args()).containsEntry("subject", "submitted-execution-unproven");
+                });
+        assertThat(submissions.canRetryStart(intent, original)).as("a stale command cannot revive its proof").isFalse();
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    @Test void anUnsubmittedStampedStartLosesItsProofBeforeAnUncertainSubmission() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        var uncertain = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+        when(engine.submitRun(eq("p"), any(), anyMap(), any(), any(OperatorRunManifest.class))).thenThrow(uncertain);
+        var current = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        assertThatThrownBy(() -> stampedStartActuator(current, queue, capacity, bindings).start("p")).isSameAs(uncertain);
+        assertThat(submissions.canRetryStart(intent, held.get())).isFalse();
+        assertThat(submissions.hasPending("p")).isTrue();
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var retry = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        assertThatThrownBy(() -> stampedStartActuator(retry, queue, capacity, bindings))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        verify(engine).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    @Test void anUnsubmittedStampedStartRequiresItsCapacityReleaseToFinish() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+        doThrow(unavailable).when(capacity).release(SCOPE, claim(2), 2);
+
+        assertThatThrownBy(() -> deferStampedStart(queue, capacity, bindings)).isSameAs(unavailable);
+
+        var desired = new DesiredState("p", PipelineState.RUNNING, "hash", false, null, true, 3L);
+        assertThat(submissions.canRetryStart(new PipelineIntentSnapshot(SCOPE, 3, desired), claim(2))).isFalse();
+        assertThat(submissions.hasPending("p")).isFalse();
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    @Test void aForeignStartCannotDiscardEitherPipelinesUnsubmittedProof() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        var foreignScope = new PipelineIntentScope("cluster", 1, "cache", "foreign", 1);
+        var foreignIntent = new PipelineIntentSnapshot(foreignScope, 3,
+                new DesiredState("foreign", PipelineState.RUNNING, "hash", false, null, true, 3L));
+        var foreignClaim = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                "foreign"), OWNER, 3, 2, 7);
+        submissions.deferStart(foreignIntent, foreignClaim);
+        var current = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        var actor = stampedStartActuator(current, queue, capacity, bindings);
+
+        assertThatThrownBy(() -> actor.start("foreign")).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+
+        assertThat(submissions.canRetryStart(intent, claim(2))).isTrue();
+        assertThat(submissions.canRetryStart(foreignIntent, foreignClaim)).isTrue();
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    private PipelineIntentSnapshot deferStampedStart(ClusterRecoveryStore queue, ClusterCapacityStore capacity,
+            PipelineConnectorExecutions bindings) {
+        var desired = new DesiredState("p", PipelineState.RUNNING, "hash", false, null, true, 3L);
+        var intent = new PipelineIntentSnapshot(SCOPE, 3, desired);
+        var states = mock(StateStore.class);
+        when(views.pipelineStates(SCOPE)).thenReturn(states);
+        when(states.read("p")).thenReturn(Optional.of(new CheckpointDoc("p", "RUNNING", 4, Instant.EPOCH)));
+        when(dags.prepareStart(any(PipelineConvergencePass.class), eq("cache")))
+                .thenAnswer(call -> withDemand(preparation, new ClusterCapacity(3, 2, 1, 1, 32, 64)));
+        when(previous.isCarryingAJob()).thenReturn(false);
+        when(submitted.jobId()).thenReturn(120L);
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"))).doNothing()
+                .when(bindings).prepare(eq(intent), anyList(), any(), any());
+        var first = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        var actor = stampedStartActuator(first, queue, capacity, bindings);
+        actor.stop("p", false);
+        actor.start("p");
+        assertThat(held.get()).isEqualTo(claim(2));
+        verify(capacity).release(SCOPE, claim(2), 2);
+        return intent;
+    }
+
+    @ParameterizedTest
     @CsvSource({"120, 1, true", "121, 1, false", "120, 2, false"})
     void aStampedStartLeavesTheJobAloneWhenItsReceiptIsIneligible(long recordedJob, long recordedExecution, boolean sameSubmission) {
         var queue = mock(ClusterRecoveryStore.class);
