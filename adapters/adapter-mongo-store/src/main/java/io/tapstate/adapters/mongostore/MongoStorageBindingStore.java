@@ -700,8 +700,12 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     }
 
     AlertHostFacts admittedAlertHost(ClientSession session, boolean includeDelivery, MongoReadBudget budget) {
+        return admittedAlertHost(session, includeDelivery, budget, null);
+    }
+
+    AlertHostFacts admittedAlertHost(ClientSession session, boolean includeDelivery, MongoReadBudget budget, String comment) {
         if(!MongoBindingReadFacts.supported(client))return null;
-        var facts=MongoBindingReadFacts.alertHost(session,database,includeDelivery,budget);var cluster=facts.identity();
+        var facts=MongoBindingReadFacts.alertHost(session,database,includeDelivery,budget,comment);var cluster=facts.identity();
         requireClusterIdentity(cluster);long version=cluster.getLong(BINDING_VERSION);
         // An unbound installation retains its full original admission checks.
         if(version==0)return null;

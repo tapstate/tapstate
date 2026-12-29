@@ -77,9 +77,9 @@ final class MongoBindingReadFacts {
     record AlertHost(Document identity,Document setup,Document binding,Document schema,Document version,Document recovery,Document key,
             Boolean deliveryIntentsEmpty) { }
     static AlertHost alertHost(ClientSession session,com.mongodb.client.MongoDatabase database) {
-        return alertHost(session, database, false, null);
+        return alertHost(session, database, false, null, null);
     }
-    static AlertHost alertHost(ClientSession session,com.mongodb.client.MongoDatabase database, boolean includeDelivery, MongoReadBudget budget) {
+    static AlertHost alertHost(ClientSession session,com.mongodb.client.MongoDatabase database, boolean includeDelivery, MongoReadBudget budget, String comment) {
         var identity=SystemCollections.CONFIG_CLUSTER_IDENTITY.on(database);
         var setup=SystemCollections.STORAGE_SETUP.on(database);var binding=SystemCollections.STORAGE_BINDING.on(database);
         var schema=SystemCollections.SCHEMA_MIGRATIONS.on(database);var version=SystemCollections.CONFIGURATION_VERSION.on(database);
@@ -89,7 +89,9 @@ final class MongoBindingReadFacts {
                 probe(schema,"schema",2,captured()),probe(version,"version",2,captured()),
                 probe(recovery,"recovery",2,captured()),probe(key,"key",2,captured())));
         if (includeDelivery) pipeline.add(probe(SystemCollections.ALERT_DELIVERY_INTENTS.on(database), "delivery", 1, presence()));
-        var row=timed(identity, budget).aggregate(session,pipeline).first();
+        var aggregate = timed(identity, budget).aggregate(session, pipeline);
+        if (comment != null) aggregate = aggregate.comment(comment);
+        var row = aggregate.first();
         if(row==null)return new AlertHost(null,null,null,null,null,null,null,null);
         return new AlertHost(unpack(session,row,identity,SINGLETON_ID,budget),
                 singleton(session,row.getList("setup",Document.class),setup,SINGLETON_ID,budget),

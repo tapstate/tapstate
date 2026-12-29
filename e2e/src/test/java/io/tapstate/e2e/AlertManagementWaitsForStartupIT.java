@@ -138,7 +138,7 @@ class AlertManagementWaitsForStartupIT {
             var lastSummary = new AtomicReference<>("no samples");
             var observedGapMs = new AtomicLong();
             try {
-                Await.until("idle alert delivery polling to back off beyond 3s with zero planning schedule scans",
+                Await.until("idle alert planner and delivery polling to back off for at least 3s with zero planning schedule scans",
                         Duration.ofSeconds(25), () -> {
                             var profiles = db.getCollection("system.profile")
                                     .find(new Document("ns", new Document("$in", List.of(scheduleNs, identityNs))))
@@ -233,7 +233,8 @@ class AlertManagementWaitsForStartupIT {
 
     private static boolean isPlannerIdleHostAggregate(String database, Document profile) {
         Document command = hostAggregateCommand(database, profile);
-        if (command == null || command.get("maxTimeMS") == null || command.containsKey("txnNumber")) return false;
+        if (command == null || !"tapstate.alert.planning.poll".equals(command.get("comment"))
+                || command.get("maxTimeMS") == null || command.containsKey("txnNumber")) return false;
         List<Document> pipeline = command.getList("pipeline", Document.class);
         return pipeline != null && hasLookup(pipeline, "recovery")
                 && hasLookup(pipeline, "schema") && hasLookup(pipeline, "key")
