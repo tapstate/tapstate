@@ -108,11 +108,14 @@ class SharedPostgresSlotRetentionIT {
                     .as("q's next start still finds the slot: clearing p let go of nothing of the chain's")
                     .containsExactly(first);
 
-            recordSlot(tier, chain, "before-last-pipeline-clear", PostgresSlots.only(source));
+            var beforeLastClear = activeOriginalSlot(source, first, "last pipeline clear");
+            recordSlot(tier, chain, "before-last-pipeline-clear", beforeLastClear);
             control.stop(q, true);
             awaitState(control, q, PipelineState.STOPPED);
             awaitConsumers(documents, chain, Set.of());
-            recordSlot(tier, chain, "last-pipeline-cleared", awaitSourceReader(control, source, first, capture));
+            var afterLastClear = awaitSourceReader(control, source, first, capture);
+            recordSlot(tier, chain, "last-pipeline-cleared", afterLastClear);
+            assertSameReaderAcrossClear("last pipeline clear", beforeLastClear, afterLastClear);
             recordSlot(tier, chain, "source-log-stopped", stopSourceReader(control, source, first, capture));
 
             // ---- clearing and starting again, as restart --rerun does -------------------------------
@@ -131,11 +134,14 @@ class SharedPostgresSlotRetentionIT {
             awaitConsumers(documents, chain, Set.of(pConsumer));
 
             // ---- clearing a pipeline alone on its chain --------------------------------------------
-            recordSlot(tier, chain, "before-solitary-pipeline-clear", PostgresSlots.only(source));
+            var beforeSolitaryClear = activeOriginalSlot(source, first, "solitary pipeline clear");
+            recordSlot(tier, chain, "before-solitary-pipeline-clear", beforeSolitaryClear);
             control.stop(p, true);
             awaitState(control, p, PipelineState.STOPPED);
             awaitConsumers(documents, chain, Set.of());
-            recordSlot(tier, chain, "solitary-pipeline-cleared", awaitSourceReader(control, source, first, capture));
+            var afterSolitaryClear = awaitSourceReader(control, source, first, capture);
+            recordSlot(tier, chain, "solitary-pipeline-cleared", afterSolitaryClear);
+            assertSameReaderAcrossClear("solitary pipeline clear", beforeSolitaryClear, afterSolitaryClear);
             recordSlot(tier, chain, "solitary-source-log-stopped", stopSourceReader(control, source, first, capture));
         }
     }
@@ -253,6 +259,21 @@ class SharedPostgresSlotRetentionIT {
     private static boolean originalSlotHasActivity(List<PostgresSlots.Slot> slots, String name, boolean active) {
         return slots.size() == 1 && slots.getFirst().name().equals(name)
                 && slots.getFirst().active() == active && (slots.getFirst().activePid() != null) == active;
+    }
+
+    private static PostgresSlots.Slot activeOriginalSlot(Map<String, Object> source, String name, String phase) {
+        var slot = PostgresSlots.only(source);
+        assertThat(originalSlotHasActivity(List.of(slot), name, true))
+                .as("%s requires an active reader on original slot %s before the clear: %s", phase, name, slot)
+                .isTrue();
+        return slot;
+    }
+
+    private static void assertSameReaderAcrossClear(String phase, PostgresSlots.Slot before,
+            PostgresSlots.Slot after) {
+        assertThat(after.activePid())
+                .as("%s must keep the original reader: before=%s, after=%s", phase, before, after)
+                .isEqualTo(before.activePid());
     }
 
     private static void recordSlot(Tiers tier, String chain, String phase, PostgresSlots.Slot slot) {
