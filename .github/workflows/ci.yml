@@ -38,6 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs-only: ${{ steps.scope.outputs.docs-only }}
+      transport-changed: ${{ steps.transport.outputs.changed }}
       matrix: ${{ steps.scope.outputs.matrix || steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +62,23 @@ jobs:
             echo 'CI scope: full CI selected (no verified PR base classifier)'
             echo 'docs-only=false' >> "$GITHUB_OUTPUT"
           fi
+      - name: Select pull requests changing the Central transport
+        id: transport
+        if: steps.scope.outputs.docs-only != 'true'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TIP: ${{ github.event.pull_request.head.sha }}
+        run: |
+          selected=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$TIP" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            changed=$(git diff --name-only --no-renames "$BASE...$TIP" -- \
+              .github/scripts/maven-central/ .github/scripts/setup-ci-maven.sh .mvn/wrapper/maven-wrapper.properties)
+            binding=$(git diff --name-only --no-renames -G 'MAVEN_VERSION|MAVEN_SHA512' "$BASE...$TIP" -- \
+              .github/workflows/maven-dependency-cache.yml)
+            if [[ -n "$changed$binding" ]]; then selected=true; fi
+          fi
+          echo "changed=$selected" >> "$GITHUB_OUTPUT"
       - name: CI change-scope controls
         if: steps.scope.outputs.docs-only != 'true'
         run: python3 .github/scripts/ci-change-scope-smoke.py
@@ -161,10 +179,14 @@ jobs:
       - name: Set up pinned Maven
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME" --verify
       - uses: ./.github/actions/restore-maven-dependencies
         id: seed
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
       - name: Resolve and seal this run's dependencies
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
@@ -218,6 +240,9 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - uses: actions/download-artifact@v4
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
@@ -444,6 +469,9 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - name: Check secret availability
         if: needs.shard-plan.outputs.docs-only != 'true'
         id: guard
@@ -1287,6 +1315,9 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - uses: ./.github/actions/download-maven-inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
@@ -1312,3 +1343,24 @@ jobs:
         run: |
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
           bash deploy/docker/image-smoke.sh --build
+
+      - name: Check Central proxy routing on both Maven distributions (amd64)
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.event_name == 'pull_request') }}
+        env:
+          TRANSPORT_CHANGED: ${{ needs.shard-plan.outputs.transport-changed }}
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          case "$TRANSPORT_CHANGED:$IMAGE_ARCH" in
+            true:amd64)
+              log=$(mktemp "$RUNNER_TEMP/central-routes.XXXXXXXX")
+              bash .github/scripts/maven-central/proxy-smoke.sh "$MAVEN_HOME" > "$log" || { cat "$log"; exit 1; }
+              cat "$log"
+              for version in 3.10.0 3.9.16; do
+                for route in settings system; do
+                  grep -Fxq "Maven $version: $route loopback CONNECT and HTTP 403 verified" "$log"
+                done
+              done
+              ;;
+            false:amd64|false:arm64|true:arm64) echo 'No proxy checks on this leg' ;;
+            *) echo 'Invalid transport selection or architecture' >&2; exit 1 ;;
+          esac
