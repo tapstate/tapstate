@@ -1,4 +1,4 @@
-"""Run one producer phase within the runner's shared monotonic deadline."""
+"""Run a cancellable producer phase with its assigned budget."""
 
 import argparse
 import os
@@ -38,17 +38,24 @@ def stop_group(process):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=('prepare', 'build'))
-    parser.add_argument('deadline_ns', type=int)
+    parser.add_argument('phase', choices=('prepare', 'build', 'key', 'seal'))
+    parser.add_argument('budget', help='monotonic deadline in nanoseconds, or job for key and seal')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not args.command:
         parser.error('expected a producer command')
 
-    remaining = args.deadline_ns - time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-    if remaining <= 0:
-        print(f'Connector producer deadline reached before {args.phase}.', file=sys.stderr)
-        return 124
+    deadline_ns = None
+    if args.phase in ('prepare', 'build'):
+        try:
+            deadline_ns = int(args.budget)
+        except ValueError:
+            parser.error('prepare and build require a monotonic deadline in nanoseconds')
+        if time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= deadline_ns:
+            print(f'Connector producer deadline reached before {args.phase}.', file=sys.stderr)
+            return 124
+    elif args.budget != 'job':
+        parser.error('key and seal require the job budget')
 
     # Install handlers before creating the process group but deliver any signal
     # received during spawn only after we know the group ID for cleanup.
@@ -70,10 +77,13 @@ def main():
         process = subprocess.Popen(args.command, start_new_session=True)
         if received is not None:
             raise Interrupted(received)
-        remaining = max(0, args.deadline_ns - time.clock_gettime_ns(time.CLOCK_MONOTONIC))
-        status = process.wait(timeout=remaining / 1_000_000_000)
+        timeout = None
+        if deadline_ns is not None:
+            remaining = max(0, deadline_ns - time.clock_gettime_ns(time.CLOCK_MONOTONIC))
+            timeout = remaining / 1_000_000_000
+        status = process.wait(timeout=timeout)
         # wait(0) can report a process that already exited during spawn.
-        if status == 0 and time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= args.deadline_ns:
+        if status == 0 and deadline_ns is not None and time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= deadline_ns:
             raise subprocess.TimeoutExpired(args.command, 0)
         return status if status >= 0 else 128 - status
     except subprocess.TimeoutExpired:

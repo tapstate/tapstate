@@ -315,7 +315,10 @@ jobs:
         env:
           HIT: ${{ steps.prewarm-readback.outputs.cache-hit }}
         run: |
-          test "$HIT" = true
+          if [[ "$HIT" != true ]]; then
+            echo "::error::Prewarm connector cache did not restore an exact hit."
+            exit 1
+          fi
           manifest="$RUNNER_TEMP/connector-inputs.json"
           python3 -B - "$RUNNER_TEMP/connectors/connector-cache-manifest.json" "$manifest" <<'PYCODE'
           import json
@@ -324,7 +327,11 @@ jobs:
           record = json.loads(Path(sys.argv[1]).read_text())
           Path(sys.argv[2]).write_text(json.dumps(record['provenance']))
           PYCODE
-          test "$(.github/scripts/connector-cache.sh key --manifest "$manifest")" = "$KEY"
+          restored_key=$(.github/scripts/connector-cache.sh key --manifest "$manifest")
+          if [[ "$restored_key" != "$KEY" ]]; then
+            echo "::error::Restored prewarm connector contents do not match the verified producer key."
+            exit 1
+          fi
           .github/scripts/connector-cache.sh verify --manifest "$manifest" --jars "$RUNNER_TEMP/connectors"
 
   assemble:

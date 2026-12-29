@@ -838,8 +838,9 @@ with TemporaryDirectory() as tmp:
     scripts = work / '.github/scripts'
     scripts.mkdir(parents=True)
     (work / 'scripts').mkdir()
-    shutil.copyfile(root / '.github/scripts/connector-production-deadline.py',
-                    scripts / 'connector-production-deadline.py')
+    deadline_helpers = ('connector-production-deadline.py', 'connector-production-deadline.sh')
+    for filename in deadline_helpers:
+        shutil.copyfile(root / '.github/scripts' / filename, scripts / filename)
     (scripts / 'nightly-maven-releases.py').write_text('raise SystemExit(0)\n')
     fake_build = work / 'scripts/build-real-connectors.sh'
     fake_build.write_text('#!/bin/bash\n: > "$RUNNER_TEMP/started"\nif [[ "$BUILD_STATUS" == 143 ]]; then kill -TERM "$PPID"; fi\nsleep "$BUILD_DELAY"\nexit "$BUILD_STATUS"\n')
@@ -854,7 +855,8 @@ with TemporaryDirectory() as tmp:
     assert deadline_name == 'CONNECTOR_PRODUCER_DEADLINE_NS'
     assert 2990 * 10**9 < int(value) - clock() <= 3000 * 10**9
     # Only the runner copy in RUNNER_TEMP survives checkout of a historical source.
-    (scripts / 'connector-production-deadline.py').unlink()
+    for filename in deadline_helpers:
+        (scripts / filename).unlink()
     for seconds, delay, status, files, expected, started, sealed in (
         (10, 0, 0, 7, 0, True, True),
         (10, 0, 47, 7, 47, True, False),
