@@ -999,8 +999,9 @@ class PipelineOutputNamesTest {
         assertThat(dag.writeTargets(task)).extracting(row -> row.table()).containsExactlyInAnyOrder("archive", "clients");
     }
 
-    @Test
-    void pendingDirectInputStaysBesideAFilterUntilDiscovery() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pendingDirectInputStaysBesideAFilterUntilDiscovery(boolean filtered) {
         var store = sources();
         var parser = new DslParser();
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\nmode: cdc\ntables: ['/cust.*/']"));
@@ -1009,16 +1010,17 @@ class PipelineOutputNamesTest {
                 kind: pipeline
                 id: p
                 source: [src, other]
-                transforms: [{id: f, type: filter, from: src.orders, expr: 'true'}]
-                serve: {from: [f, other.customers], sync: [{source: target}]}
-                """));
+                transforms: [{id: f, type: filter, from: %s, expr: 'true'}]
+                serve: {from: [%s], sync: [{source: target}]}
+                """.formatted(filtered ? "other.customers" : "src.orders", filtered ? "src.orders, f" : "f, other.customers")));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
-        for (String expected : List.of("other.customers", "customers")) {
+        for (boolean discovered : List.of(false, true)) {
+            String expected = discovered || filtered ? "customers" : "other.customers";
             for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
                 assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
                         .satisfies(node -> assertThat(node.tableRefs()).containsExactly("orders", expected));
-            if (expected.equals("customers")) break;
+            if (discovered) break;
             store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("other", "mongodb", 0L,
                     new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customers",
                             List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));

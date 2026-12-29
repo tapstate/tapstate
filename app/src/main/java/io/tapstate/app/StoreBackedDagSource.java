@@ -6795,8 +6795,7 @@ final class StoreBackedDagSource implements DagSource {
         for (FromRef ref : refsOf(serve.from())) {
             Set<String> matched = new LinkedHashSet<>();
             partial.collect(ref, matched, new HashSet<>());
-            if (matched.isEmpty() && !(ref instanceof FromRef.Literal literal && partial.steps.contains(literal.ref()))
-                    && inlineViewNamed(pipeline, ref) == null) unmatchedSelectors.add(ref);
+            if (matched.isEmpty() && inlineViewNamed(pipeline, ref) == null) unmatchedSelectors.add(ref);
             streams.addAll(matched);
         }
         if (directCopy) rejectDuplicateStreams(vertices, streams, partial::record);

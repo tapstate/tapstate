@@ -75,14 +75,19 @@ final class PipelineDagProjection {
             if (syncs != null) {
                 var declared = tablesForTerminal(from, stepsById);
                 var pending = new LinkedHashSet<String>();
-                // Only the resolver knows which selectors contributed an actual output.
+                var pendingSteps = new LinkedHashSet<String>();
+                // Keep the original declaration behind a step until that branch resolves.
                 if (projection != null && from instanceof FromClause.Flow flow)
-                    for (var ref : flow.refs()) if (projection.unmatchedSelectors().contains(ref))
-                        pending.add(referenceLabel(ref));
+                    for (var ref : flow.refs()) if (projection.unmatchedSelectors().contains(ref)) {
+                        if (ref instanceof FromRef.Literal literal && stepsById.containsKey(literal.ref()))
+                            collectTablesForRef(ref, stepsById, new LinkedHashSet<>(), pendingSteps);
+                        else pending.add(referenceLabel(ref));
+                    }
                 for (SyncElement sync : syncs) {
                     String key = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
                     var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());
                     names.addAll(pending);
+                    pendingSteps.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
                     if (names.isEmpty()) names.addAll(declared);
