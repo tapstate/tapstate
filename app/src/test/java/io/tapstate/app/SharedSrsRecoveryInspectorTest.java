@@ -108,11 +108,13 @@ class SharedSrsRecoveryInspectorTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"selected", "direct", "unused", "snapshot", "unresolved", "wildcard", "partial", "wildcard-unused", "wildcard-edited"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selected", "direct", "unused", "snapshot", "unresolved", "wildcard", "partial",
+            "wildcard-remaining", "wildcard-unused", "wildcard-other", "wildcard-edited", "wildcard-stale"})
     void onlySelectedSharedInputsMustBeAbleToResubscribeAfterPipelineClear(String mode) {
         var second = new SourceResource("second", null, input.connector(), Map.of("host", "second.invalid"),
                 input.mode(), switch (mode) {
-                    case "wildcard", "wildcard-unused", "wildcard-edited" -> List.of(TableRef.regex(".*"));
+                    case "wildcard-remaining" -> List.of(TableRef.regex("orders|quiet"));
+                    case "wildcard", "wildcard-unused", "wildcard-other", "wildcard-edited", "wildcard-stale" -> List.of(TableRef.regex(".*"));
                     case "partial" -> List.of(TableRef.literal("quiet"), TableRef.regex("ord.*"));
                     default -> List.of(TableRef.literal(mode.equals("unused") ? "quiet" : "orders"));
                 }, null, null);
@@ -123,23 +125,35 @@ class SharedSrsRecoveryInspectorTest {
         store.artifacts().saveAll(List.of(second, reader));
         var schemas = mock(SchemaStore.class);
         when(cache.schemas(eq(BUSINESS), any())).thenReturn(schemas);
-        if (mode.equals("unresolved") || mode.equals("wildcard-edited")) {
+        if (mode.equals("unresolved") || mode.startsWith("wildcard-") && !mode.equals("wildcard-stale")) {
+            String discovered = mode.equals("wildcard-remaining") ? "quiet" : "changed";
             when(schemas.get("second")).thenReturn(Optional.of(new DiscoveredSourceModel("second", input.connector(), 1,
-                    new SourceModel(List.of(new SourceTable("changed", List.of(new SourceField("id", "INT")), List.of("id"), List.of()))))));
+                    new SourceModel(List.of(new SourceTable(discovered, List.of(new SourceField("id", "INT")), List.of("id"), List.of()))))));
         }
         if (mode.startsWith("wildcard") || mode.equals("partial")) {
             var scope = snapshot.pipelines().get("a").scope();
-            var prior = mode.equals("wildcard-edited") ? new PipelineResource("a", null, reader.sources(), null,
+            var prior = Set.of("wildcard-edited", "wildcard-stale").contains(mode) ? new PipelineResource("a", null, reader.sources(), null,
                     new ViewBlock.Inline("view-a", FromRef.literal("second.changed"), "id", null,
                             WriteMode.UPSERT, OnFullLoad.APPEND), null, null, null) : reader;
+            Set<String> previous = switch (mode) {
+                case "wildcard-unused" -> Set.of();
+                case "wildcard-other" -> Set.of("quiet");
+                default -> Set.of("orders");
+            };
             when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(PipelinePreparationInputs.of(scope, prior,
-                    Map.of("input", input, "second", second), Map.of("input", Set.of("orders"), "second", mode.endsWith("unused") ? Set.of() : Set.of("orders"))));
+                    Map.of("input", input, "second", second), Map.of("input", Set.of("orders"), "second", previous)));
         }
-        if (Set.of("selected", "unresolved", "wildcard", "partial").contains(mode)) {
+        if (Set.of("selected", "unresolved", "wildcard", "partial", "wildcard-remaining").contains(mode)) {
             assertThatThrownBy(() -> inspector.inspect(selection)).isInstanceOfSatisfying(TapstateException.class, error -> {
                 assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
                 assertThat(error.args()).containsEntry("source", "second").containsEntry("pipelines", "a");
             });
+            assertThatThrownBy(() -> inspector.manifest(selection, snapshot, 10L))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        } else if (mode.equals("wildcard-stale")) {
+            assertThatThrownBy(() -> inspector.inspect(selection)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(ThreeLayerStorePort.refused().code()));
         } else {
             var manifest = inspector.inspect(selection);
             clearInvocations(cache, connectors);

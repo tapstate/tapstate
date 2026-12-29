@@ -182,12 +182,16 @@ final class SharedSrsRecoveryInspector {
                     var model = discoveries.computeIfAbsent(source.id(), id -> cache.schemas(business, active).get(id));
                     var names = SourceTableSelection.forOutputNames(source, SourceDiscovery.matched(model, source));
                     tables = PipelineTableSelection.forOutputNames(pipeline, ref, names.tables());
-                    if (tables.isEmpty() && !names.unresolved().isEmpty()) {
+                    // A different table can satisfy the regex while a selected table is absent.
+                    if (tables.isEmpty()) {
                         var retained = retainedTables.getOrDefault(scope.pipelineId(), Map.of()).get(ref.binding());
                         if (retained == null) {
                             if (routes == null) routes = cache.retainedSourceRoutes(scope, active);
                             if (!routes.pipelineHash().equals(CanonicalHash.of(authored))
-                                    || !CanonicalHash.of(source).equals(routes.sourceHashes().get(ref.binding()))) throw fenced();
+                                    || !CanonicalHash.of(source).equals(routes.sourceHashes().get(ref.binding()))) {
+                                if (!names.unresolved().isEmpty()) throw fenced();
+                                continue;
+                            }
                             retained = routes.selectedTables().get(ref.binding());
                         }
                         tables = PipelineTableSelection.forOutputNames(pipeline, ref, retained.stream()
