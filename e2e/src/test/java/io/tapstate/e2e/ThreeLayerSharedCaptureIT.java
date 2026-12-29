@@ -324,34 +324,44 @@ class ThreeLayerSharedCaptureIT {
             Await.until("real CDC after the new Mongo full",columnBound,() -> columnRows(mongo,source).equals(columnRows(mongo,target)),
                     () -> "target="+columnRows(mongo,target));
             Await.answered("the new-model CDC acknowledgement",columnBound,() -> control.durablePosition(pipeline,"orders").filter(value -> !value.equals(fullAck)));
-            var root=Await.answered("the checkpoint to reference the explicit full's sampled model",columnBound,() -> {
-                var current=cache.getCollection("srs_chains").find(new Document("_id",chain)).first();
-                if(current==null || current.get("resumeOverride")!=null
-                        || !(current.get("checkpoint") instanceof Document sampledCheckpoint)
-                        || sampledCheckpoint.getLong("epoch")<snapshot.getLong("snapshotEpoch")) return Optional.empty();
-                return sampledCheckpoint.getList("tables",Document.class).stream()
-                        .filter(table -> "orders".equals(table.getString("table")) && modelKey.equals(table.get("model"))
-                                && table.getLong("sequence")>=model.getLong("ddlSequence"))
-                        .findFirst().map(table -> current);
-            });
-            assertThat(root.get("resumeOverride")).isNull();
-            var checkpoint=root.get("checkpoint",Document.class);
-            assertThat(checkpoint.getLong("epoch")).isGreaterThanOrEqualTo(snapshot.getLong("snapshotEpoch"));
-            var tableCheckpoint=checkpoint.getList("tables",Document.class).stream().filter(value -> "orders".equals(value.getString("table"))).findFirst().orElseThrow();
-            assertThat(tableCheckpoint.get("model")).isEqualTo(modelKey);
-            assertThat(tableCheckpoint.getLong("sequence")).isGreaterThanOrEqualTo(model.getLong("ddlSequence"));
-            assertThat(root).containsEntry("consumerCount",1L);
-            for(var old:oldModels) {
-                var retained=cache.getCollection("srs_models").find(new Document("_id",old.get("_id"))).first();
-                if(retained!=null) {assertThat(retained).isEqualTo(old);continue;}
-                var contextId=new Document(old.get("_id",Document.class));contextId.remove("modelVersion");
-                var context=cache.getCollection("srs_model_contexts").find(new Document("_id",contextId)).first();assertThat(context).isNotNull();
-                var nextId=new Document(modelKey);nextId.remove("modelVersion");
-                assertThat(context).containsEntry("nextContext",nextId).containsEntry("nextSequence",model.getLong("ddlSequence"));
-                var bounds=cache.getCollection("srs_log_bounds").find(new Document("_id","srs-log-bounds:"+old.getString("ringName"))).first();assertThat(bounds).isNotNull();
-                assertThat(bounds.getLong("trimmedThrough")).isGreaterThanOrEqualTo(context.getLong("nextSequence")-1);
-            }
+            assertFullCheckpoint(cache,chain,columnBound,snapshot,modelKey,model);
+            assertPreviousModelsRetainedOrTrimmed(cache,oldModels,modelKey,model);
             assertThat(membership(cache,pipeline,"input")).containsEntry("stateGeneration",2L);
+        }
+    }
+
+    private static void assertFullCheckpoint(MongoDatabase cache, String chain, Duration columnBound,
+            Document snapshot, Document modelKey, Document model) {
+        var root=Await.answered("the checkpoint to reference the explicit full's sampled model",columnBound,() -> {
+            var current=cache.getCollection("srs_chains").find(new Document("_id",chain)).first();
+            if(current==null || current.get("resumeOverride")!=null
+                    || !(current.get("checkpoint") instanceof Document sampledCheckpoint)
+                    || sampledCheckpoint.getLong("epoch")<snapshot.getLong("snapshotEpoch")) return Optional.empty();
+            return sampledCheckpoint.getList("tables",Document.class).stream()
+                    .filter(table -> "orders".equals(table.getString("table")) && modelKey.equals(table.get("model"))
+                            && table.getLong("sequence")>=model.getLong("ddlSequence"))
+                    .findFirst().map(table -> current);
+        });
+        assertThat(root.get("resumeOverride")).isNull();
+        var checkpoint=root.get("checkpoint",Document.class);
+        assertThat(checkpoint.getLong("epoch")).isGreaterThanOrEqualTo(snapshot.getLong("snapshotEpoch"));
+        var tableCheckpoint=checkpoint.getList("tables",Document.class).stream().filter(value -> "orders".equals(value.getString("table"))).findFirst().orElseThrow();
+        assertThat(tableCheckpoint.get("model")).isEqualTo(modelKey);
+        assertThat(tableCheckpoint.getLong("sequence")).isGreaterThanOrEqualTo(model.getLong("ddlSequence"));
+        assertThat(root).containsEntry("consumerCount",1L);
+    }
+
+    private static void assertPreviousModelsRetainedOrTrimmed(MongoDatabase cache, List<Document> oldModels,
+            Document modelKey, Document model) {
+        for(var old:oldModels) {
+            var retained=cache.getCollection("srs_models").find(new Document("_id",old.get("_id"))).first();
+            if(retained!=null) {assertThat(retained).isEqualTo(old);continue;}
+            var contextId=new Document(old.get("_id",Document.class));contextId.remove("modelVersion");
+            var context=cache.getCollection("srs_model_contexts").find(new Document("_id",contextId)).first();assertThat(context).isNotNull();
+            var nextId=new Document(modelKey);nextId.remove("modelVersion");
+            assertThat(context).containsEntry("nextContext",nextId).containsEntry("nextSequence",model.getLong("ddlSequence"));
+            var bounds=cache.getCollection("srs_log_bounds").find(new Document("_id","srs-log-bounds:"+old.getString("ringName"))).first();assertThat(bounds).isNotNull();
+            assertThat(bounds.getLong("trimmedThrough")).isGreaterThanOrEqualTo(context.getLong("nextSequence")-1);
         }
     }
 

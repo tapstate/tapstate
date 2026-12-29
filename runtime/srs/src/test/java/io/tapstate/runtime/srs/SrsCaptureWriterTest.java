@@ -1010,6 +1010,27 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @ParameterizedTest @EnumSource(SourceModelComparison.class)
+    void theLiveTailUsesTheStreamPolicyWhenAFieldIsReorderedOrRemoved(SourceModelComparison comparison) {
+        var f = new Fixture();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var id = new SourceField("id", "int");
+        var note = new SourceField("note", "string");
+        var observed = new HashMap<>(f.actual);
+        observed.put("orders", new SourceTable("orders", List.of(id, note), List.of("id"), List.of()));
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member)) {
+            var tail = unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.present(), writer -> {
+                f.beforeSourceStart = () -> writer.prepare(observed, comparison);
+                return f.port(writer, new AtomicReference<>(), false);
+            }, () -> {});
+            var reordered = new SourceTable("orders", List.of(note, id), List.of("id"), List.of());
+            assertThat(tail.usesSampledModels()).isEqualTo(comparison == SourceModelComparison.SAMPLED_DOCUMENT);
+            assertThat(tail.differsFrom(Map.of("orders", reordered))).isEqualTo(comparison == SourceModelComparison.DECLARED_STRUCTURE);
+            assertThat(tail.differsFrom(f.actual)).as("the note field was removed").isTrue();
+            assertThat(tail.differsFrom(Map.of("unserved", table("unserved")))).isFalse();
+        }
+    }
+
     @Test void aLiveDocumentStreamCanPublishChangedFieldsAtAnExplicitFullCut() {
         var f = new Fixture();
         var writer = f.writer();

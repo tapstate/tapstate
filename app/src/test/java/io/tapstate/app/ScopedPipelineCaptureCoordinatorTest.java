@@ -3829,7 +3829,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         return full;
     }
 
-    @ParameterizedTest @ValueSource(strings = {"ordinary", "shared", "sibling", "unchanged"})
+    @ParameterizedTest @ValueSource(strings = {"ordinary", "shared", "sibling", "unchanged", "resume", "extra-table", "replica"})
     void aSampledReaderKeepsTheLiveLogWithoutAnExclusiveChangedFull(String scenario) {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var held = ownedShared(f);
@@ -3846,21 +3846,80 @@ class ScopedPipelineCaptureCoordinatorTest {
                 return true;
             });
             when(held.tail().usesSampledModels()).thenReturn(true);
-            if ("ordinary".equals(scenario)) {
-                when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenReturn(Optional.empty());
-            } else if ("shared".equals(scenario)) {
-                var shared = new SrsChainState(held.chain(), live.captureId(), live.retention(), live.epoch(),
-                        live.requestedTables(), live.servingTables(), 0, null, null, 2, 2);
-                when(stores.chains().load(held.chain())).thenReturn(Optional.of(shared));
-            } else if ("sibling".equals(scenario)) {
-                retainSourceLog(f, held, "other");
-            } else {
-                when(held.tail().differsFrom(anyMap())).thenReturn(false);
+            switch (scenario) {
+                case "ordinary" -> when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenReturn(Optional.empty());
+                case "sibling" -> retainSourceLog(f, held, "other");
+                case "unchanged" -> when(held.tail().differsFrom(anyMap())).thenReturn(false);
+                case "replica" -> {
+                    var replicas = mock(NativeSrsReplicaCoordinator.class);
+                    when(replicas.enabledTables("input", live.captureId())).thenReturn(Set.of("orders"));
+                    f.coordinator.withReplicas(replicas);
+                }
+                case "shared", "resume", "extra-table" -> {
+                    long readers = "shared".equals(scenario) ? 2 : 1;
+                    var tables = "extra-table".equals(scenario) ? Set.of("orders", "quiet") : live.servingTables();
+                    var resume = "resume".equals(scenario) ? new SourceResumeOverride("cut", live.epoch(), Instant.EPOCH) : null;
+                    var chain = new SrsChainState(held.chain(), live.captureId(), live.retention(), live.epoch(),
+                            tables, tables, 0, null, null, readers, readers, resume);
+                    when(stores.chains().load(held.chain())).thenReturn(Optional.of(chain));
+                }
+                default -> throw new AssertionError(scenario);
             }
             var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
             restart.startCapture("flow", f.snapshot(), f.models());
             assertThat(restart.captureBindings().logged().get("input").snapshotEpoch()).isEqualTo(live.epoch());
             verify(stores.consumers(), never()).inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), any());
+            verify(held.tail(), never()).replaceOnPublication(any());
+            verify(held.tail(), never()).close();
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aDeclaredChangeStillRequiresAnExclusiveProvenClear(boolean shared) {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            prepareLiveChange(f, held, "input");
+            if (shared) retainSourceLog(f, held, "other");
+            else when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenReturn(Optional.empty());
+            var consumers = f.sources.srs(BUSINESS, () -> {}).consumers();
+            clearInvocations(consumers);
+
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models()))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_FULL_PREPARATION_UNPROVEN));
+            verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
+            verify(consumers, never()).inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), any());
+            verify(held.tail(), never()).replaceOnPublication(any());
+            verify(held.tail(), never()).close();
+        }
+    }
+
+    @Test void aReplicaEnabledAfterInspectionPreventsPausingTheSampledTail() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var full = prepareLiveChange(f, held, "input");
+            when(held.tail().usesSampledModels()).thenReturn(true);
+            var replicas = mock(NativeSrsReplicaCoordinator.class);
+            var enabled = new AtomicBoolean();
+            when(replicas.enabledTables("input", held.preparation().captureId()))
+                    .thenAnswer(call -> enabled.get() ? Set.of("orders") : Set.of());
+            f.coordinator.withReplicas(replicas);
+            var consumers = f.sources.srs(BUSINESS, () -> {}).consumers();
+            when(consumers.inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), any())).thenAnswer(call -> {
+                enabled.set(true);
+                return full;
+            });
+
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models()))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_FULL_PREPARATION_UNPROVEN));
+            assertThat(enabled).isTrue();
             verify(held.tail(), never()).replaceOnPublication(any());
             verify(held.tail(), never()).close();
         }

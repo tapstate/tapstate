@@ -1713,14 +1713,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         bindOpener(originalOwner, session, source);
         Supplier<Optional<CompletedPipelineFull>> completed = () -> stores.completedFull().find(
                 session.original.scope(), session.inputs, PipelineInputClosure.dependencyHashes(artifacts, authored, session.inputs));
-        var live = originalOwner.physical;
-        if (live != null && live.live.get() && live.tail != null && session.snapshot
-                && source.expectedModels() != null && before.servingTables().containsAll(source.selected.tables())) {
-            // Recovery can finish the writer before it detaches the physical tail.
-            requireAvailableTail(session, source, live);
-            if (needsInitialBaseline(retained) && live.tail.differsFrom(source.expectedModels())
-                    && prepareLiveReplacement(session, source, before, retained, node, live, completed)) return;
-        }
+        if (prepareLiveReplacement(session, source, before, retained, node, originalOwner.physical, completed)) return;
         try {
             if (stores.sources().supportsAdmittedCaptureStartup()) {
                 var opened = stores.sources().withCaptureStartup(stores.scope(), () -> ensureTail(source.owner, true, startupTail, session.openingFailure::set));
@@ -1760,15 +1753,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private boolean prepareLiveReplacement(Session session, Source source, SrsChainState before,
             SrsConsumerProgress retained, WorkloadClaimFence node, Physical live,
             Supplier<Optional<CompletedPipelineFull>> completed) {
+        if (live == null || !live.live.get() || live.tail == null || !session.snapshot
+                || source.expectedModels() == null || !before.servingTables().containsAll(source.selected.tables())) return false;
+        // Recovery can finish the writer before it detaches the physical tail.
+        requireAvailableTail(session, source, live);
+        if (!needsInitialBaseline(retained) || !live.tail.differsFrom(source.expectedModels())) return false;
+
         // A different document sample alone must not displace a peer or block an ordinary attachment.
-        boolean sampled = live.tail.usesSampledModels();
-        if (!exclusiveLiveOwner(session, source, live) || before.consumerCount() != 1 || before.resumeOverride() != null
-                || !before.servingTables().equals(source.expectedModels().keySet())) {
-            if (sampled) return false;
-            throw modelUnproven(source);
-        }
-        var full = completed.get();
-        if (sampled && full.isEmpty()) return false;
+        boolean exclusive = exclusiveLiveOwner(session, source, live) && before.consumerCount() == 1
+                && before.resumeOverride() == null && before.servingTables().equals(source.expectedModels().keySet());
+        var full = exclusive ? completed.get() : Optional.<CompletedPipelineFull>empty();
+        if (full.isEmpty() && live.tail.usesSampledModels()) return false;
         source.freshFull = source.srs.consumers().inspectLiveFreshFull(
                 full.orElseThrow(() -> modelUnproven(source)), source.consumer, retained.revision(),
                 node, source.owner.fence, before);
@@ -2224,12 +2219,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                             output,
                             guard);
         else {
-            if (source.replacing != null) {
-                // An earlier source may have released the monitor during retirement.
-                if (!exclusiveLiveOwner(session, source, source.replacing)) throw modelUnproven(source);
-                source.freshFull = source.replacing.tail.replaceOnPublication(source.freshFull);
-                source.replacementStarted = true;
-            }
+            beginLiveReplacement(session, source);
             source.run =
                     runtime.beginSnapshot(
                             source.consumer,
@@ -2255,6 +2245,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                                 source.prepared.captureId()));
                             });
         }
+    }
+
+    private void beginLiveReplacement(Session session, Source source) {
+        if (source.replacing == null) return;
+        // An earlier source may have released the monitor during retirement.
+        if (!exclusiveLiveOwner(session, source, source.replacing)) throw modelUnproven(source);
+        source.freshFull = source.replacing.tail.replaceOnPublication(source.freshFull);
+        source.replacementStarted = true;
     }
 
     // Waiting for one reader releases the monitor for every reader already retained by this start.
