@@ -336,30 +336,54 @@ class CdcStartAdmissionIT {
     void trackedNestRootBlocksOnNoneAndWarnsOnPartialWithoutBorrowingTheChildsFullEvidence(@TempDir Path directory)
             throws Exception {
         String recording = "tapstate.test.cdc-nest-admission." + UUID.randomUUID();
+        String noneRecording = recording + ".none";
+        String fullRecording = recording + ".full";
+        var recordings = List.of(recording, noneRecording, fullRecording);
+        var declarations = new java.util.concurrent.CountDownLatch(4);
+        var published = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        var readerWait = new java.util.concurrent.CountDownLatch(1);
         try (var storage = PreparedNativeStore.create()) {
             MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
                     Duration.ofSeconds(5)), storage.clusterId());
-            try (var server = InProcessServer.startPrepared(storage,
-                    List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR))) {
+            try (var server = InProcessServer.startPreparedBeforeSharedReader(storage,
+                    List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR), config -> {
+                        if (!CONNECTOR.equals(config.connectorId())
+                                || !(config.settings().get("recordingKey") instanceof String key)
+                                || !recordings.contains(key)) return;
+                        if (published.add(key + "/" + String.join(",", config.streams()))) declarations.countDown();
+                        // Let subscription close mark delivery closed before interrupting the parked worker.
+                        try {
+                            readerWait.await();
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            var stopping = new java.util.concurrent.CancellationException("fixture reader interrupted");
+                            stopping.initCause(interrupted);
+                            throw stopping;
+                        }
+                    })) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                 var resources = new LinkedHashMap<String, String>();
                 resources.put("target.tap.yml", target(storage));
-                resources.put("root_none.tap.yml", nestEndpoint("root_none", "parents", "NONE", recording));
+                resources.put("root_none.tap.yml", nestEndpoint("root_none", "parents", "NONE", noneRecording));
                 resources.put("root_partial.tap.yml", nestEndpoint("root_partial", "parents", "PARTIAL", recording));
-                resources.put("root_full.tap.yml", nestEndpoint("root_full", "parents", "FULL", recording));
+                resources.put("root_full.tap.yml", nestEndpoint("root_full", "parents", "FULL", fullRecording));
                 resources.put("child_full.tap.yml", nestEndpoint("child_full", "children", "FULL", recording));
                 control.apply(resources);
-                control.discoverSchema("root_none", CONNECTOR, nestConfig("parents", "NONE", recording));
+                control.discoverSchema("root_none", CONNECTOR, nestConfig("parents", "NONE", noneRecording));
                 control.discoverSchema("root_partial", CONNECTOR, nestConfig("parents", "PARTIAL", recording));
-                control.discoverSchema("root_full", CONNECTOR, nestConfig("parents", "FULL", recording));
+                control.discoverSchema("root_full", CONNECTOR, nestConfig("parents", "FULL", fullRecording));
                 control.discoverSchema("child_full", CONNECTOR, nestConfig("children", "FULL", recording));
                 resources.put("nest_none.tap.yml", nestPipeline("nest_none", "root_none"));
                 resources.put("nest_partial.tap.yml", nestPipeline("nest_partial", "root_partial"));
                 resources.put("nest_full.tap.yml", nestPipeline("nest_full", "root_full"));
                 control.apply(resources);
+                assertThat(declarations.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                        .as("published CDC declarations: %s", published).isTrue();
+                assertThat(published).containsExactlyInAnyOrder(noneRecording + "/parents", recording + "/parents",
+                        fullRecording + "/parents", recording + "/children");
                 var none = findings(control.startChecks("nest_none"));
                 assertThat(none).anySatisfy(row -> assertNestFinding(row, "root_none", "BLOCK",
                         StartCheckCode.CDC_BEFORE_IMAGE_REFUSED));
@@ -387,9 +411,12 @@ class CdcStartAdmissionIT {
                     assertThat(target.getDatabase(storage.masterDatabase()).listCollectionNames().into(new ArrayList<>())).isEmpty();
                 }
             }
+            assertThat(recordings).allSatisfy(key -> assertThat(System.getProperty(key + ".reader")).isNull());
         } finally {
-            for (String suffix : List.of(".probe", ".probe.parents", ".probe.children", ".reader", ".writes")) {
-                System.clearProperty(recording + suffix);
+            for (String key : recordings) {
+                for (String suffix : List.of(".probe", ".probe.parents", ".probe.children", ".reader", ".writes")) {
+                    System.clearProperty(key + suffix);
+                }
             }
         }
     }
@@ -1156,7 +1183,7 @@ class CdcStartAdmissionIT {
                 version: tapstate/v1
                 kind: pipeline
                 id: %s
-                source: [{ id: %s, srs: false }, { id: child_full, srs: false }]
+                source: [{ id: %s, srs: true }, { id: child_full, srs: true }]
                 settings: { read_mode: cdc_only }
                 transforms:
                   - id: assembled

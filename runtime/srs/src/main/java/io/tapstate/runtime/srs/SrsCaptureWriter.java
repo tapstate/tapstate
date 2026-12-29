@@ -324,6 +324,11 @@ public final class SrsCaptureWriter implements AutoCloseable {
     /** Optional observation wraps the physical source callback, never the durable writer or its ACK. */
     public Subscription start(CapturePort port, CaptureConfig config, CaptureStart start, CaptureHealth health,
             CaptureObservation observation) {
+        return start(port, config, start, health, observation, null);
+    }
+
+    Subscription start(CapturePort port, CaptureConfig config, CaptureStart start, CaptureHealth health,
+            CaptureObservation observation, Runnable beforeReader) {
         Objects.requireNonNull(observation, "observation");
         Objects.requireNonNull(port, "port"); Objects.requireNonNull(config, "config");
         Objects.requireNonNull(start, "start"); Objects.requireNonNull(health, "health");
@@ -340,7 +345,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
                     try { append(events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
                 }
-            }), listener -> port.cdc(config, start, listener, this::beforeRead));
+            }), listener -> port.cdc(config, start, listener, probe -> beforeRead(probe, beforeReader)));
             sourceHandles.add(source);
             try { requireActive(); }
             catch (RuntimeException | Error failure) {
@@ -354,14 +359,17 @@ public final class SrsCaptureWriter implements AutoCloseable {
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
 
-    private void beforeRead(Supplier<Map<String, Map<Op, CdcEventCapability>>> probe) {
+    private void beforeRead(Supplier<Map<String, Map<Op, CdcEventCapability>>> probe, Runnable beforeReader) {
         var result = probeCapabilities(probe);
+        boolean declared;
         synchronized (this) {
             requireActive();
             capabilities = result;
             capabilitiesReady = true;
             declareCapabilities();
+            declared = capabilitiesDeclared;
         }
+        if (declared && beforeReader != null) beforeReader.run();
     }
 
     private void declareCapabilities() {

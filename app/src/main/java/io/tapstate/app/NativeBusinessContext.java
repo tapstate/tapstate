@@ -1137,8 +1137,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             return new DataPlaneActuationConfiguration().validationCaptureObservations(member, cluster);
         }
         @Bean(destroyMethod = "close") NativeSrsCaptureRunUnit nativeSrsCaptureRunUnit(NativeBusinessContext owner, SrsStores sources,
-                HazelcastInstance member, ValidationCaptureObservations observations) {
-            return new NativeSrsCaptureRunUnit(owner.original.preparation().businessScope(), sources, member, observations);
+                HazelcastInstance member, ValidationCaptureObservations observations,
+                @org.springframework.beans.factory.annotation.Qualifier("sharedCdcBeforeReader")
+                @org.springframework.lang.Nullable java.util.function.Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
+            return new NativeSrsCaptureRunUnit(owner.original.preparation().businessScope(), sources, member,
+                    observations, beforeReader);
         }
         @Bean io.tapstate.control.core.ConnectorUsageQuery pipelineConnectorUsage(NativeBusinessContext owner) {
             return new PipelineConnectorUsage(owner.configuration.intents(), owner.configuration.drafts(), owner.original::requireBusiness);
