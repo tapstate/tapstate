@@ -7,6 +7,9 @@ inputs:
   seed:
     description: Optional isolated Maven repository under runner temp
     default: ''
+  central-paths:
+    description: Export verified public paths for online Central fallback
+    default: 'false'
   generation:
     description: Select current with fallback or only previous for rollback
     default: current
@@ -51,7 +54,7 @@ runs:
       shell: bash
       env:
         EXPECTED_DIGEST: ${{ steps.state.outputs.current-digest }}
-      run: python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" verify --root "$RUNNER_TEMP/shared-maven-cache" --digest "$EXPECTED_DIGEST"
+      run: python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" verify --root "$RUNNER_TEMP/shared-maven-cache" --digest "$EXPECTED_DIGEST" ${{ inputs.central-paths == 'true' && '--central-paths' || '' }}
     - name: Clear unavailable current generation
       if: steps.verify-current.outcome != 'success'
       shell: bash
@@ -71,7 +74,7 @@ runs:
       shell: bash
       env:
         EXPECTED_DIGEST: ${{ steps.state.outputs.previous-digest }}
-      run: python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" verify --root "$RUNNER_TEMP/shared-maven-cache" --digest "$EXPECTED_DIGEST"
+      run: python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" verify --root "$RUNNER_TEMP/shared-maven-cache" --digest "$EXPECTED_DIGEST" ${{ inputs.central-paths == 'true' && '--central-paths' || '' }}
     - name: Report verified Maven restore
       id: result
       shell: bash

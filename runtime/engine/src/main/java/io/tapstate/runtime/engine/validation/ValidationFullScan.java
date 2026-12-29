@@ -31,6 +31,15 @@ public final class ValidationFullScan {
             if((checker==null)==(pairedChecker==null))throw new IllegalArgumentException("exactly one validation checker is required");
         }
     }
+    /** Callbacks applied after the ordered readers have drained and closed. */
+    public record Completion(java.util.function.BiConsumer<String, ValidationPairException> publishFailure,
+            Runnable finishMapping, Consumer<ValidationAggregate> publishAggregate) {
+        public Completion {
+            Objects.requireNonNull(publishFailure);
+            Objects.requireNonNull(finishMapping);
+            Objects.requireNonNull(publishAggregate);
+        }
+    }
     private final ValidationRunIdentity identity;
     private final ValidationRunSpec spec;
     private final List<Mapping> mappings;
@@ -38,6 +47,7 @@ public final class ValidationFullScan {
     private final Consumer<ValidationRootCheck> publish;
     private final java.util.function.BiConsumer<String, ValidationPairException> publishFailure;
     private final Runnable finishMapping;
+    private final Consumer<ValidationAggregate> publishAggregate;
     private final AtomicBoolean attempted=new AtomicBoolean(),cancelled=new AtomicBoolean();
     // Publishes the current merge; its stateLock serializes close with consumption.
     @SuppressWarnings("java:S3077")
@@ -54,8 +64,15 @@ public final class ValidationFullScan {
     public ValidationFullScan(ValidationRunIdentity identity, ValidationRunSpec spec, List<Mapping> mappings,
             Runnable requireCurrent, Consumer<ValidationRootCheck> publish,
             java.util.function.BiConsumer<String, ValidationPairException> publishFailure, Runnable finishMapping) {
-        this.publishFailure = Objects.requireNonNull(publishFailure);
-        this.finishMapping = Objects.requireNonNull(finishMapping);
+        this(identity, spec, mappings, requireCurrent, publish,
+                new Completion(publishFailure, finishMapping, ignored -> {}));
+    }
+    public ValidationFullScan(ValidationRunIdentity identity, ValidationRunSpec spec, List<Mapping> mappings,
+            Runnable requireCurrent, Consumer<ValidationRootCheck> publish,
+            Completion completion) {
+        this.publishAggregate = completion.publishAggregate();
+        this.publishFailure = completion.publishFailure();
+        this.finishMapping = completion.finishMapping();
         this.identity=Objects.requireNonNull(identity);this.spec=Objects.requireNonNull(spec);
         this.mappings=List.copyOf(mappings);this.requireCurrent=Objects.requireNonNull(requireCurrent);this.publish=Objects.requireNonNull(publish);
         if(identity.mode()!=ValidationMode.FULL||spec.mode()!=ValidationMode.FULL||spec.method()==ValidationMethod.COUNT
@@ -76,66 +93,43 @@ public final class ValidationFullScan {
         for(int index=0;index<mappings.size();index++) {
             check();var mapping=mappings.get(index);var declared=spec.task().mappings().get(index);
             readingMapping=mapping.id();
-            ValidationPairException failed = null;
-            try {
-                scanMapping(mapping, declared);
-            } catch (ValidationPairException readFailure) {
-                failed = readFailure;
-            }
-            try {
-                finishMapping.run();
-            } catch (ValidationPairException lateFailure) {
-                if (failed == null) failed = lateFailure;
-            }
-            check();
-            if (failed != null) {
-                if (declared.operator() != null) throw failed.diagnosis();
-                publishFailure.accept(mapping.id(), failed);
-            }
+            runMapping(mapping, declared);
             completedMappings=index+1;readingMapping=null;
         }
         check();complete=true;
     }
-    private void scanMapping(Mapping mapping, ValidationTaskSpec.Mapping declared) {
+    private void runMapping(Mapping mapping, ValidationTaskSpec.Mapping declared) {
+        ValidationPairException failed = null;
+        var counter = mapping.pairedChecker() != null && ValidationAggregate.supports(spec, declared)
+                ? new ValidationAggregate.Counter() : null;
+        try {
+            scanMapping(mapping, declared, counter);
+        } catch (ValidationPairException readFailure) {
+            failed = readFailure;
+        }
+        try {
+            finishMapping.run();
+        } catch (ValidationPairException lateFailure) {
+            if (failed == null) failed = lateFailure;
+        }
+        check();
+        if (failed != null) {
+            if (declared.operator() != null) throw failed.diagnosis();
+            publishFailure.accept(mapping.id(), failed);
+        } else if (counter != null) {
+            publishAggregate.accept(counter.finish(mapping.id(), declared.outputId()));
+            check();
+        }
+    }
+    private void scanMapping(Mapping mapping, ValidationTaskSpec.Mapping declared, ValidationAggregate.Counter counter) {
         var merge=Objects.requireNonNull(mapping.open().apply(this::check),"ordered readers");
         try {
             active=merge;check();
             while(true) {
                 check();
-                Optional<ValidationOrderedMerge.Pair> next;
-                try { next = merge.next(); }
-                catch (TapstateException failure) {
-                    if (failure.code() == ValidationError.READ_PROTOCOL_VIOLATION)
-                        throw new ValidationPairException(ValidationTableFailure.Side.PAIR, failure);
-                    throw failure;
-                }
+                var next = next(merge);
                 if (next.isEmpty()) break;
-                ValidationRoot root;
-                try(var pair=next.orElseThrow()) {
-                    var source=pair.source();var target=pair.target();
-                    source.ifPresent(group->{
-                        if (group.key().declarationOnly()) {
-                            if(declared.operator()==null || declared.operator().comparisonKey().stream().noneMatch(
-                                    key->key.origin()==ValidationOperatorBinding.Origin.DECLARATION))throw invalid("declarationKey");
-                            return;
-                        }
-                        var actual=group.key().physical();
-                        if(declared.operator()!=null && declared.operator().branches().stream().anyMatch(branch ->
-                                matches(actual,branch.table()) && actual.keyFields().equals(branch.read().physicalKey().stream()
-                                        .map(ValidationKeyBinding.Component::path).toList())))return;
-                        physical(actual,declared.source());
-                    });
-                    target.ifPresent(group->physical(group.key().physical(),declared.target()));
-                    var key=source.isPresent()?source.orElseThrow().key().comparison():target.orElseThrow().key().comparison();
-                    root=new ValidationRoot(declared.mappingId(),declared.outputId(),key,List.of());
-                    if(mapping.pairedChecker()!=null){
-                        check();var observation=new ValidationObservation(identity,root,1);
-                        publish(observation,mapping.pairedChecker().read(observation,pair,this::check));
-                        continue;
-                    }
-                }
-                check();var observation=new ValidationObservation(identity,root,1);
-                publish(observation,mapping.checker().read(observation,this::check));
+                scanPair(mapping, declared, counter, next.orElseThrow());
             }
             check();
         }catch(ValidationPairException failed){throw failed;}
@@ -145,6 +139,51 @@ public final class ValidationFullScan {
             finally{active=null;}
             throwFailure();
         }
+    }
+    private Optional<ValidationOrderedMerge.Pair> next(ValidationOrderedMerge merge) {
+        try {
+            return merge.next();
+        } catch (TapstateException failed) {
+            if (failed.code() == ValidationError.READ_PROTOCOL_VIOLATION)
+                throw new ValidationPairException(ValidationTableFailure.Side.PAIR, failed);
+            throw failed;
+        }
+    }
+    private void scanPair(Mapping mapping, ValidationTaskSpec.Mapping declared,
+            ValidationAggregate.Counter counter, ValidationOrderedMerge.Pair next) {
+        ValidationRoot root;
+        try (var pair = next) {
+            var source = pair.source();
+            var target = pair.target();
+            source.ifPresent(group -> sourceIdentity(group.key(), declared));
+            target.ifPresent(group -> physical(group.key().physical(), declared.target()));
+            var key = source.isPresent() ? source.orElseThrow().key().comparison() : target.orElseThrow().key().comparison();
+            root = new ValidationRoot(declared.mappingId(), declared.outputId(), key, List.of());
+            if (mapping.pairedChecker() != null) {
+                check();
+                var observation = new ValidationObservation(identity, root, 1);
+                var result = mapping.pairedChecker().read(observation, pair, this::check);
+                publish(observation, result);
+                if (counter != null) counter.accept(result);
+                return;
+            }
+        }
+        check();
+        var observation = new ValidationObservation(identity, root, 1);
+        publish(observation, mapping.checker().read(observation, this::check));
+    }
+    private static void sourceIdentity(ValidationOrderedGroups.Key key, ValidationTaskSpec.Mapping declared) {
+        if (key.declarationOnly()) {
+            if (declared.operator() == null || declared.operator().comparisonKey().stream().noneMatch(
+                    component -> component.origin() == ValidationOperatorBinding.Origin.DECLARATION))
+                throw invalid("declarationKey");
+            return;
+        }
+        var actual = key.physical();
+        if (declared.operator() != null && declared.operator().branches().stream().anyMatch(branch ->
+                matches(actual, branch.table()) && actual.keyFields().equals(branch.read().physicalKey().stream()
+                        .map(ValidationKeyBinding.Component::path).toList()))) return;
+        physical(actual, declared.source());
     }
     private void publish(ValidationObservation observation,ValidationRootCheck result){
         Objects.requireNonNull(result,"complete root result");

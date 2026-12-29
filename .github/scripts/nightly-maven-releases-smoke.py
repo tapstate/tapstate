@@ -65,11 +65,40 @@ def simulated_response(mode, args):
 
 
 def failed_transfer(mode, args, **kwargs):
-    run_transfer(args, **kwargs)
+    if not args[-1].startswith('https://repo.maven.apache.org/maven2/'):
+        run_transfer(args, **kwargs)
     return simulated_response(mode, args)
 
 
 def run_cli_fixture(mode, source, target):
+    if mode == 'corrupt-executable':
+        # Supply only the prerequisite POM digest. The executable uses the real SHA-256 and pin.
+        requests = [(releases.URL + (paths / compiler_pom).as_posix(), '200'),
+                    (releases.URL + (paths / executable).as_posix(), '404'),
+                    (releases.CENTRAL + (paths / executable).as_posix(), 'corrupt')]
+
+        def verify_pom(body):
+            assert body == payloads[compiler_pom]
+
+        pom_digest = SimpleNamespace(update=verify_pom, hexdigest=lambda: releases.ORACLE_PROTOC_FILES[compiler_pom])
+
+        def transfer(args, **kwargs):
+            url, response = requests.pop(0)
+            assert args[-1] == url
+            return simulated_response(response, args)
+
+        with (
+            patch.object(platform, 'system', return_value='Linux'),
+            patch.object(platform, 'machine', return_value='x86_64'),
+            patch.object(subprocess, 'run', side_effect=transfer),
+            patch.object(hashlib, 'sha256', side_effect=[pom_digest, hashlib.sha256()]),
+            patch.object(sys, 'argv', [str(script), 'prepare-oracle-protoc', source, target]),
+        ):
+            try:
+                runpy.run_path(str(script), run_name='__main__')
+            finally:
+                assert not requests
+        return
     # Fail the first transfer so the CLI uses its real pins and exception handler.
     with (
         patch.object(platform, 'system', return_value='Linux'),
@@ -80,6 +109,47 @@ def run_cli_fixture(mode, source, target):
         runpy.run_path(str(script), run_name='__main__')
 
 
+if sys.argv[1:2] == ['--publication-fixture']:
+    from urllib.error import HTTPError
+    from io import BytesIO
+    from http.client import HTTPMessage, IncompleteRead
+
+    mode = Path(sys.argv[-1]).name.removeprefix('candidate-')
+    calls = []
+
+    class ShortBody(BytesIO):
+        def read(self, size):
+            raise IncompleteRead(b'fixture-secret')
+
+    def transfer(url, timeout):
+        calls.append(url)
+        if not mode.isdigit():
+            assert len(calls) == 1 and url.startswith(releases.URL)
+            body = ShortBody() if mode == 'short' else BytesIO(b'fixture-secret')
+            headers = HTTPMessage()
+            if mode == 'malformed':
+                headers['Content-Length'] = 'fixture-length'
+            if mode in ('conflict', 'ambiguous'):
+                body = BytesIO()
+                headers['Content-Length'] = '0'
+                if mode == 'conflict':
+                    headers['Content-Length'] = '7'
+                else:
+                    headers['Transfer-Encoding'] = 'chunked'
+            if mode == 'redirect':
+                headers['Location'] = 'https://example.invalid/fixture-secret'
+            code = {'redirect': 302, 'denied': 403}.get(mode, 404)
+            raise HTTPError(url, code, 'fixture-reason', headers, body)
+        code = 404 if url.startswith(releases.URL) else int(mode)
+        raise HTTPError(url, code, 'fixture-reason', {}, BytesIO(b'fixture-secret'))
+
+    with patch('urllib.request.build_opener') as opener:
+        opener.return_value.open.side_effect = transfer
+        sys.argv = [str(script), 'publish', *sys.argv[2:]]
+        runpy.run_path(str(script), run_name='__main__')
+    raise SystemExit(0)
+
+
 if sys.argv[1:2] == ['--cli-fixture']:
     run_cli_fixture(*sys.argv[2:])
     raise SystemExit(0)
@@ -87,13 +157,14 @@ if sys.argv[1:2] == ['--cli-fixture']:
 
 def check_cli_failures(source, root):
     diagnostics = {
-        '404': f'Central mirror transfer failed for {compiler_pom} (HTTP 404, curl exit 0)',
+        '404': f'Maven Central fallback transfer failed for {compiler_pom} (HTTP 404, curl exit 0) after Central mirror HTTP 404',
         **{status: f'Central mirror transfer failed for {compiler_pom} (HTTP {status}, curl exit 0)'
            for status in ('401', '403', '429', '503')},
         'tls': f'Central mirror transfer failed for {compiler_pom} (HTTP 000, curl exit 60)',
         'timeout': 'Central mirror transfer timed out',
         'curl-timeout': 'Central mirror transfer timed out',
         'corrupt': f'SHA-256 mismatch for {compiler_pom}',
+        'corrupt-executable': f'SHA-256 mismatch for {executable} from Maven Central fallback after Central mirror HTTP 404',
     }
     for mode, diagnostic in diagnostics.items():
         target = root / f'cli-{mode}'
@@ -132,6 +203,7 @@ def check_executable_fallback(source, root):
                 if args[-1] == mirror_executable:
                     return failed_transfer('404', args, **kwargs)
                 return run_transfer(args, **kwargs)
+            assert args[args.index('--retry') + 1] == '0'
             assert args[args.index('--proto') + 1] == '=https'
             assert '--location' not in args and '--insecure' not in args and '-k' not in args
             assert kwargs['timeout'] == 25
@@ -230,3 +302,88 @@ with tempfile.TemporaryDirectory() as temporary:
             assert not transfer.called and not (root / 'other-version').exists()
 
 print('Oracle compiler preparation: safe CLI failures, scoped fallback, verified reuse and input scoping passed')
+
+
+def check_grpc(root):
+    source = root / 'oracle.xml'
+    source.write_text(pom.replace('</properties>', '<grpc.version>1.43.0</grpc.version></properties>')
+                      .replace('</configuration>', '<pluginId>grpc-java</pluginId>'
+                               '<pluginArtifact>io.grpc:protoc-gen-grpc-java:${grpc.version}:exe:'
+                               '${os.detected.classifier}</pluginArtifact></configuration>'))
+    relative = Path('io/grpc/protoc-gen-grpc-java/1.43.0')
+    names = ['protoc-gen-grpc-java-1.43.0.pom', 'protoc-gen-grpc-java-1.43.0-linux-x86_64.exe']
+    data = {name: name.encode() for name in names}
+    digests = {name: hashlib.sha256(value).hexdigest() for name, value in data.items()}
+    upstream = 'https://repo.maven.apache.org/maven2/'
+    for mode in ('404', '200', 'corrupt', 'bad-fallback', '403', '429', '503', 'incomplete-404', 'tls', 'timeout'):
+        target = root / mode
+        calls = []
+
+        def transfer(args, **kwargs):
+            url = args[-1]
+            calls.append(url)
+            name = url.rsplit('/', 1)[1]
+            if name not in data:
+                return run_transfer(args, **kwargs)
+            if url.startswith(releases.URL) and mode not in ('200', 'corrupt'):
+                return simulated_response('404' if mode == 'bad-fallback' else mode, args)
+            Path(args[args.index('--output') + 1]).write_bytes(
+                b'wrong' if mode in ('corrupt', 'bad-fallback') and name == names[1] else data[name])
+            return SimpleNamespace(returncode=0, stdout='200', stderr='')
+
+        with (
+            patch.object(releases, 'ORACLE_GRPC_FILES', digests),
+            patch.object(releases.subprocess, 'run', side_effect=transfer),
+            redirect_stdout(io.StringIO()),
+        ):
+            try:
+                releases.prepare_oracle_protoc(source, target)
+            except releases.ProtocPreparationError as error:
+                assert mode not in ('404', '200') and 'io.grpc:protoc-gen-grpc-java' in str(error)
+                assert not list((target / relative).iterdir())
+            else:
+                assert mode in ('404', '200')
+                assert all((target / relative / name).is_file() for name in names), 'missing pinned gRPC inputs'
+                assert {path.name for path in releases.releases(target, 'central')} == {compiler_pom, names[0]}
+                count = len(calls)
+                releases.prepare_oracle_protoc(source, target)
+                assert len(calls) == count
+        assert [url for url in calls if url.startswith(upstream)] == (
+            [upstream + str(relative / name) for name in names] if mode in ('404', 'bad-fallback') else [])
+
+    source.write_text(source.read_text().replace('1.43.0', '1.44.0'))
+    with patch.object(releases.subprocess, 'run', side_effect=run_transfer) as curl:
+        releases.prepare_oracle_protoc(source, root / 'drift')
+        assert curl.call_count == 2 and not (root / 'drift' / relative).exists()
+
+
+with (
+    tempfile.TemporaryDirectory() as temporary,
+    patch.object(releases.platform, 'system', return_value='Linux'),
+    patch.object(releases.platform, 'machine', return_value='x86_64'),
+    patch.object(releases, 'ORACLE_PROTOC_FILES', pinned),
+):
+    check_grpc(Path(temporary))
+
+
+with tempfile.TemporaryDirectory() as temporary:
+    import json
+    root = Path(temporary)
+    item = 'io/grpc/protoc-gen-grpc-java/1.43.0/protoc-gen-grpc-java-1.43.0.pom'
+    receipt = root / 'receipt'
+    receipt.write_text(json.dumps({item: '0' * 64}))
+    for status in (404, 503, 'conflict', 'ambiguous', 'redirect', 'denied', 'short', 'malformed'):
+        target = root / f'candidate-{status}'
+        result = subprocess.run([sys.executable, '-B', __file__, '--publication-fixture', str(receipt), str(target)],
+                                capture_output=True, text=True)
+        assert result.returncode == 1 and not result.stdout
+        if isinstance(status, int):
+            assert result.stderr == f'Maven Central transfer failed for {item} (HTTP {status}) after mirror HTTP 404\n'
+        elif status in ('redirect', 'denied'):
+            code = 302 if status == 'redirect' else 403
+            assert result.stderr == f'Central mirror transfer failed for {item} (HTTP {code})\n'
+        else:
+            detail = {'short': 'IncompleteRead', 'malformed': 'invalid content length',
+                      'conflict': 'conflicting content lengths', 'ambiguous': 'ambiguous framing'}[status]
+            assert result.stderr == f'Central mirror response rejected for {item} (HTTP 404, {detail})\n'
+        assert not list(target.rglob('_remote.repositories'))
