@@ -2067,6 +2067,24 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void anUnrelatedExceptionPreservesBothOrdersInputs() {
+        var sink = new SyncElement("sink", "orders_dest", null,
+                new RenameSpec(Map.of("customers", "clients"), null, null, null), null);
+        var store = dottedSources(sink, false, List.of("orders"));
+        var task = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
+                null, null, new ServeBlock.Inline(null, FromClause.list(FromRef.literal("orders_src.orders"),
+                        FromRef.literal("other.orders")), List.of(sink), null, null), null, null);
+        store.artifacts().save(task);
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        dag.dagFor("p");
+        assertThat(bound.values()).extracting(TargetTable::name).containsExactly("orders", "orders");
+        var catalog = new StoreBackedPipelineOutputNames(store, false).resolve(task);
+        assertThat(catalog.unresolved()).isEmpty();
+        assertThat(catalog.outputs()).extracting(output -> output.table()).containsOnly("orders");
+    }
+
+    @Test
     void anEmptyReplacementDoesNotHideAHealthyDraftModel() {
         for (var tables : List.of(List.of("old_", "orders"), List.of("orders", "old_"))) {
             var store = discoveredCopy(tables, stripOld());

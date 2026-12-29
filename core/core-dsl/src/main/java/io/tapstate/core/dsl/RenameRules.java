@@ -174,8 +174,8 @@ public final class RenameRules {
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
-            // A dynamic selector was previously deferred. Its first plain writer
-            // still reserves the destination against a subsequent rename.
+            // Dynamic and reusable selections defer plain writer checks. Keep
+            // the first claim so a renamed writer still cannot overlap it.
             boolean repeat = !renamesTables(element) && !plain.add(element.source());
             var first = new LinkedHashMap<String, String>();
             for (var input : selected) {
@@ -186,8 +186,8 @@ public final class RenameRules {
                 if (previous != null && !physical.contains(previous) && physical.contains(key)) first.put(target, key);
                 if (previous != null && ((open || previous.equals(key) || !physical.contains(previous) || !physical.contains(key))
                                 && explicitSharedTable(element, target, previous, key)
-                                || !renamesTables(element) && previous.equals(key))) continue;
-                if (!repeat || !open) claim(target, input.table(), element, i, claimed);
+                                || previous.equals(key) && key.equals(target))) continue;
+                if (!repeat || (!open && pipeline.serve() instanceof ServeBlock.Inline)) claim(target, input.table(), element, i, claimed);
             }
         }
     }

@@ -91,6 +91,35 @@ class RenameRulesTest {
     }
 
     @Test
+    void aRetainedExceptionDoesNotSplitUnchangedSharedTables() {
+        var sink = new SyncElement("a", "tgt", null, new RenameSpec(Map.of("customers", "clients"), null, null, null), null);
+        var resources = batch(List.of("orders"), List.of(sink), List.of("tgt"));
+        resources.removeLast();
+        resources.add(new SourceResource("other", null, "mysql", Map.of("host", "other"), SourceMode.CDC,
+                List.of(TableRef.literal("orders")), null, null));
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src"), SourceRef.bare("other")), null, null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("src.orders"), FromRef.literal("other.orders")),
+                        List.of(sink), null, null), null, null));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void reusablePlainWritersReserveTheirSharedDestination() {
+        var a = new SyncElement("a", "tgt", null, null, null);
+        var b = new SyncElement("b", "tgt", null, null, null);
+        var c = new SyncElement("c", "tgt", null, new RenameSpec(Map.of("orders", "orders"), null, null, null), null);
+        for (var sinks : List.of(List.of(a, b), List.of(a, b, c), List.of(c, a, b))) {
+            var resources = batch(List.of("orders"), sinks, List.of("tgt"));
+            resources.removeLast();
+            resources.add(new io.tapstate.core.model.ServeResource("shared", null, sinks, null, null, null));
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                    new ServeBlock.Use(null, "shared", FromClause.list(FromRef.literal("src.orders"))), null, null));
+            if (sinks.contains(c)) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOf(DslException.class);
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
     void dynamicPlainSyncsKeepTheirClaimsAgainstRenamedWriters() {
         var a = new SyncElement("a", "tgt", null, null, null);
         var b = new SyncElement("b", "tgt", null, null, null);

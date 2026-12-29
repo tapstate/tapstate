@@ -36,8 +36,9 @@ class StoreBackedSinkPositionsTest {
 
     private static final String PIPELINE = "orders-pipe";
 
-    @Test
-    void aDottedCaptureCannotOverwriteAQualifiedSourcePosition() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"sync: [{source: dest}]", "use: shared"})
+    void aDottedCaptureCannotOverwriteAQualifiedSourcePosition(String writer) {
         var artifacts = new InMemoryArtifactStore();
         var store = new InMemoryStorePort(artifacts);
         for (String id : List.of("src", "other", "third")) {
@@ -50,8 +51,8 @@ class StoreBackedSinkPositionsTest {
                 kind: pipeline
                 id: orders-pipe
                 source: [src, other, third]
-                serve: {from: [src.orders, other.orders], sync: [{source: dest}]}
-                """));
+                serve: {from: [src.orders, other.orders], %s}
+                """.formatted(writer)));
         assertThat(new StoreBackedSinkPositions(store).apply(PIPELINE)).containsOnly(
                 entry("src.orders", "src-position"), entry("other.orders", "other-position"),
                 entry("third.src.orders", "third-position"));

@@ -1527,6 +1527,34 @@ class StoreBackedPipelineCaptureCoordinatorTest {
     }
 
     @Test
+    void snapshotProgressKeepsQualifiedAndDottedCapturesSeparate() {
+        InMemoryArtifactStore artifacts = new InMemoryArtifactStore();
+        artifacts.save(cdcSource("src_a", "orders", null));
+        artifacts.save(cdcSource("src_b", "orders", null));
+        artifacts.save(cdcSource("third", "src_a.orders", null));
+        artifacts.save(new PipelineResource("p", null, List.of(SourceRef.spec("src_a", true), SourceRef.spec("src_b", true), SourceRef.spec("third", true)), null, null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("src_a.orders"), FromRef.literal("src_b.orders")),
+                        List.of(new SyncElement("sync_1", "src_a", null, null, null)), null, null),
+                new Settings(null, null, null, null, ReadMode.SNAPSHOT_AND_CDC, "earliest"), null));
+        java.util.Map<String, Long> countsBySource = Map.of("src_a", 100L, "src_b", 200L, "third", 300L);
+        CaptureStarter starter = (spec, passthrough) -> new CaptureRun(Optional.empty(), false,
+                countsBySource.get(spec.sourceId()), Optional.empty(), Optional.empty(), new CaptureHealth());
+        StoreBackedPipelineCaptureCoordinator coordinator = new StoreBackedPipelineCaptureCoordinator(
+                artifactsOnly(artifacts), starter, new SrsCoordinator(new InMemorySrsMetaStore()),
+                new SnapshotBuffer());
+
+        coordinator.startCapture("p");
+
+        assertThat(coordinator.snapshotProgress("p").byTable()).containsOnly(
+                entry("src_a.orders", new TableSnapshot(100L, null, null)),
+                entry("src_b.orders", new TableSnapshot(200L, null, null)),
+                entry("third.src_a.orders", new TableSnapshot(300L, null, null)));
+        var at = java.time.Instant.now();
+        var plan = new io.tapstate.core.lifecycle.ExecutionPlan("p", 1L, 2L, 3L, List.of(), List.of(), at);
+        assertThat(coordinator.initialLoad("p", plan, at).tables()).containsOnlyKeys("src_a.orders", "src_b.orders", "third.src_a.orders");
+    }
+
+    @Test
     void snapshotProgressIsEmptyForAPipelineWhoseCaptureIsNotRunning() {
         StoreBackedPipelineCaptureCoordinator coordinator = new StoreBackedPipelineCaptureCoordinator(
                 artifactsOnly(new InMemoryArtifactStore()),

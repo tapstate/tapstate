@@ -2553,6 +2553,7 @@ final class StoreBackedDagSource implements DagSource {
         FromClause terminal = editTerminal;
         if (terminal == null && pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null)
             terminal = serve.from();
+        if (terminal == null && pipeline.serve() instanceof ServeBlock.Use use) terminal = use.from();
         if (terminal != null && pipeline.view() == null && stepIds(pipeline).isEmpty()
                 && vertices.values().stream().map(SourceVertex::stream).distinct().count() < vertices.size()) {
             var keys = sourceKeyByTable(vertices);

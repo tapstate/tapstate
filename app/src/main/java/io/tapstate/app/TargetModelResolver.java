@@ -385,7 +385,8 @@ final class TargetModelResolver {
                 // Retain the first claim so a later rename cannot silently overlap either writer.
                 if (previous == null || (!previous.renames() && !renames)) continue;
                 if (previous.index() == index
-                        && (union || RenameRules.explicitSharedTable(sink, model.name(), previous.source(), source))) continue;
+                        && (union || source.equals(previous.source()) && source.equals(model.name())
+                            || RenameRules.explicitSharedTable(sink, model.name(), previous.source(), source))) continue;
                 if (!conflicts.add(destination)) continue;
                 invalid.accept(new TapstateException(DslError.COMPOSITION,
                         Map.of("path", "serve.sync.rename",
