@@ -19,6 +19,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import static java.nio.file.StandardWatchEventKinds.ENTRY_CREATE;
+import static java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY;
+import static java.nio.file.StandardWatchEventKinds.OVERFLOW;
 
 @TapConnectorClass("e2e-file-spec.json")
 public final class TailUpdateCsvConnector extends CsvConnector {
@@ -28,6 +33,8 @@ public final class TailUpdateCsvConnector extends CsvConnector {
     static final String RELEASE_CLOSE = "release-close";
     static final String QUERY_PREFIX = "query-";
     static final String READY_PREFIX = "ready-";
+
+    private static final long RELEASE_RECHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
 
     private final String instance = UUID.randomUUID().toString();
     private volatile boolean streaming;
@@ -50,14 +57,7 @@ public final class TailUpdateCsvConnector extends CsvConnector {
         try {
             Path directory = directory(context);
             if (streaming && Files.deleteIfExists(directory.resolve(ARM_CLOSE))) {
-                Files.createFile(directory.resolve(CLOSING));
-                long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
-                while (!Files.exists(directory.resolve(RELEASE_CLOSE))) {
-                    if (System.nanoTime() - deadline >= 0) {
-                        throw new IllegalStateException("TailIT did not unblock connector stop");
-                    }
-                    Thread.sleep(10);
-                }
+                awaitCloseRelease(directory);
             }
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
@@ -70,43 +70,87 @@ public final class TailUpdateCsvConnector extends CsvConnector {
         }
     }
 
+    private static void awaitCloseRelease(Path directory) throws IOException, InterruptedException {
+        Path release = directory.resolve(RELEASE_CLOSE);
+        try (var changes = directory.getFileSystem().newWatchService()) {
+            directory.register(changes, ENTRY_CREATE);
+            // Tell the witness we are closing only after the release notification can be received.
+            Files.createFile(directory.resolve(CLOSING));
+            long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+            while (!Files.exists(release)) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    throw new IllegalStateException("TailIT did not unblock connector stop");
+                }
+                // Some providers batch notifications. Keep the original release condition responsive.
+                var changed = changes.poll(Math.min(remaining, RELEASE_RECHECK_NANOS), TimeUnit.NANOSECONDS);
+                if (changed != null) {
+                    changed.pollEvents();
+                    if (!changed.reset() && !Files.exists(release)) {
+                        throw new IOException("TailIT lost the directory watched for its release");
+                    }
+                }
+            }
+        }
+    }
+
     private void readUpdates(TapConnectionContext context, String table, StreamReadConsumer consumer)
             throws IOException {
         Path directory = directory(context);
         Path file = directory.resolve(table + ".csv");
-        Map<String, String> previous = read(file);
-        streaming = true;
-        consumer.streamReadStarted();
-        try {
-            Files.createFile(directory.resolve(READY_PREFIX + instance));
-            while (!stopped && !Thread.currentThread().isInterrupted()) {
-                Map<String, String> current = read(file);
-                if (!previous.keySet().equals(current.keySet())) {
-                    throw new IllegalStateException("TailIT updates must keep the original row identifiers");
-                }
-                List<TapEvent> changes = new ArrayList<>();
-                for (var row : current.entrySet()) {
-                    String id = row.getKey();
-                    String oldNote = previous.get(id);
-                    String newNote = row.getValue();
-                    if (!oldNote.equals(newNote)) {
-                        changes.add(TapUpdateRecordEvent.create()
-                                .table(table)
-                                .referenceTime(System.currentTimeMillis())
-                                .before(Map.of("id", id, "note", oldNote))
-                                .after(Map.of("id", id, "note", newNote)));
+        try (var changes = directory.getFileSystem().newWatchService()) {
+            // Register before taking the starting snapshot so a replacement cannot fall through a gap.
+            directory.register(changes, ENTRY_CREATE, ENTRY_MODIFY);
+            Map<String, String> previous = read(file);
+            streaming = true;
+            consumer.streamReadStarted();
+            try {
+                Files.createFile(directory.resolve(READY_PREFIX + instance));
+                while (!stopped && !Thread.currentThread().isInterrupted()) {
+                    // The bounded wait also checks for a stop when there are no file events.
+                    var changed = changes.poll(100, TimeUnit.MILLISECONDS);
+                    if (changed == null || stopped) {
+                        continue;
+                    }
+                    boolean replaced = changed.pollEvents().stream().anyMatch(event ->
+                            event.kind() == OVERFLOW || file.getFileName().equals(event.context()));
+                    if (!changed.reset()) {
+                        throw new IOException("TailIT lost the directory watched for table updates");
+                    }
+                    if (replaced) {
+                        Map<String, String> current = read(file);
+                        publishUpdates(table, previous, current, consumer);
+                        previous = current;
                     }
                 }
-                if (!changes.isEmpty()) {
-                    consumer.accept(changes, null);
-                }
-                previous = current;
-                Thread.sleep(100);
+            } catch (InterruptedException stoppedByHost) {
+                Thread.currentThread().interrupt();
+            } finally {
+                consumer.streamReadEnded();
             }
-        } catch (InterruptedException stoppedByHost) {
-            Thread.currentThread().interrupt();
-        } finally {
-            consumer.streamReadEnded();
+        }
+    }
+
+    private static void publishUpdates(String table, Map<String, String> previous, Map<String, String> current,
+            StreamReadConsumer consumer) {
+        if (!previous.keySet().equals(current.keySet())) {
+            throw new IllegalStateException("TailIT updates must keep the original row identifiers");
+        }
+        List<TapEvent> changes = new ArrayList<>();
+        for (var row : current.entrySet()) {
+            String id = row.getKey();
+            String oldNote = previous.get(id);
+            String newNote = row.getValue();
+            if (!oldNote.equals(newNote)) {
+                changes.add(TapUpdateRecordEvent.create()
+                        .table(table)
+                        .referenceTime(System.currentTimeMillis())
+                        .before(Map.of("id", id, "note", oldNote))
+                        .after(Map.of("id", id, "note", newNote)));
+            }
+        }
+        if (!changes.isEmpty()) {
+            consumer.accept(changes, null);
         }
     }
 
