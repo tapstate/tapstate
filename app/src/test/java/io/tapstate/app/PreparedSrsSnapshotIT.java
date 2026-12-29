@@ -176,6 +176,10 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.SELECTED_INPUT);
     }
 
+    @Test void anAbsentUpdateImageStopsTheLiveAndInterruptedDimension() throws Exception {
+        replicaJoin(JoinScenario.NO_UPDATE_IMAGE);
+    }
+
     @Test void retainedEventFailureReachesTheTerminalCheckpoint() throws Exception {
         replicaJoin(JoinScenario.RETAINED);
     }
@@ -522,7 +526,7 @@ class PreparedSrsSnapshotIT {
         EXCESS_COUNT, WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR,
         OLD_DIMENSION, SAMPLED_DIMENSION,
         EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK,
-        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
+        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, NO_UPDATE_IMAGE, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
         COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, UNAUTHORIZED_ROLLBACK, RECEIPT_ROLLBACK, TARGET_REFUSAL, TARGET_LOOKUP,
         ARRAY_INTEGER, ARRAY_DECIMAL, BOX_INTEGER, BOX_DECIMAL;
@@ -1956,6 +1960,59 @@ class PreparedSrsSnapshotIT {
                 load.close();
                 return;
             }
+            if (scenario == JoinScenario.NO_UPDATE_IMAGE) {
+                results.finishScan(scan);
+                var ring = SrsRingbuffer.ringName(f.chain(), "t2");
+                var prior = Map.<String, Object>of("id", 41L, "code", 7L);
+                // Inject an invalid final record. A present empty update and an absent delete image are legal.
+                f.stores.log().storeAll(ring, 0, List.of(
+                        new SrsLogRecord("empty", Op.UPDATE, 1L, prior, Map.of(), 0, f.capture, 1),
+                        new SrsLogRecord("delete", Op.DELETE, 2L, prior, null, 0, f.capture, 1),
+                        new SrsLogRecord("private-row", Op.UPDATE, 3L, prior, null, 0, f.capture, 1)));
+                var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
+                        row -> row.get("id").toString(), () -> {});
+                for (long sequence = 0; sequence < 2; sequence++) {
+                    var control = new io.tapstate.adapters.mongostore.MongoJoinResultStore.Event("t2", 1, sequence);
+                    assertThat(results.beginEvent(control, -1)).isTrue();
+                    var restored = changes.interrupted().orElseThrow();
+                    if (sequence == 0) assertThat(restored.after()).isEmpty();
+                    else assertThat(restored.after()).isNull();
+                    results.finishEvent(control);
+                }
+                var invalid = Envelope.update(3L, "t2", prior, null, null).withOrder(new SourceOrder(1, 2));
+                var live = catchThrowable(() -> changes.accept(invalid));
+                var started = results.openEvent();
+                var openEvent = new io.tapstate.adapters.mongostore.MongoJoinResultStore.Event("t2", 1, 2);
+                assertThat(results.beginEvent(openEvent, -1)).isTrue();
+                results.beginFact("41", io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(prior));
+                var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 7L));
+                var digest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(row));
+                results.stage(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                        "41", digest + ":" + digest, row, 1, false));
+                var effect = results.dispatch(results.staged().orElseThrow());
+                var checkpoint = results.checkpoint();
+                load.close();
+                var renewed = open.get().orElseThrow().results();
+                signer.initSign(issuer.getPrivate());
+                signer.update(renewed.prepare(destination.contract(), "allocation", expires));
+                renewed.submit(destination.contract(), signer.sign());
+                var takeover = submitted.get();
+                var event = Envelope.read(1L, "t1", prior, null).withOrder(SourceOrder.snapshotRow(1));
+                verifyTerminal(f, plan, takeover, sinks, privateState, event, scenario);
+                assertThat(live).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsOnly(Map.entry("id", run.scope().pipelineId()),
+                            Map.entry("field", "join-recovery-input"));
+                });
+                assertThat(takeover.prepared().results().checkpoint()).isEqualTo(checkpoint);
+                assertThat(started).isEmpty();
+                assertThat(takeover.prepared().results().openEvent()).contains(openEvent);
+                assertThat(takeover.prepared().results().pending().orElseThrow().operation()).isEqualTo(effect.operation());
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                assertThat(calls).isEmpty();
+                assertThat(totals).isEmpty();
+                return;
+            }
             if (scenario == JoinScenario.RETAINED || scenario == JoinScenario.ORDINARY
                     || scenario == JoinScenario.PARTITIONED) {
                 var old = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
@@ -2547,12 +2604,13 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsOnly(Map.entry("connector", "demo"),
                         Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
                 assertThat(terminal.toString()).doesNotContain("private-target-record", "private-password");
-            } else if (scenario.damaged() || scenario.damagedIntent()) {
+            } else if (scenario.damaged() || scenario.damagedIntent() || scenario == JoinScenario.NO_UPDATE_IMAGE) {
                 assertThat(terminal.toString()).doesNotContain("private-row", "private-count", "private-flag");
                 assertThat(terminal.getString("code")).isEqualTo("TS0480004");
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field",
-                                scenario == JoinScenario.OPEN_INVALID_INPUT ? "join-recovery-input" : "join-results"));
+                                scenario == JoinScenario.OPEN_INVALID_INPUT || scenario == JoinScenario.NO_UPDATE_IMAGE
+                                        ? "join-recovery-input" : "join-results"));
             } else if (scenario == JoinScenario.OVERSIZED) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_TOO_LARGE.code());
                 assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("id", pipeline));

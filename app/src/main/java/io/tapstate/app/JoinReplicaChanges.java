@@ -49,6 +49,7 @@ final class JoinReplicaChanges {
             var source = source(event.stream());
             var record = retained(source, event.sequence());
             if (record.epoch() != event.epoch()) throw unavailable();
+            requireUpdateImage(record.op(), record.after());
             // An interrupted event bypasses the normal input edges on takeover.
             prepared.inputs().forEach((alias, input) -> {
                 if (!input.stream().equals(event.stream())) return;
@@ -58,6 +59,12 @@ final class JoinReplicaChanges {
             return new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
                     null, Map.of(event.stream(), at)).withRowDelta(record.rowDelta());
         });
+    }
+
+    private void requireUpdateImage(Op op, Map<String, Object> after) {
+        if (op == Op.UPDATE && after == null)
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), null);
     }
 
     private void requireEventKeys(String alias, Map<String, Object> before, Map<String, Object> after, RowDelta delta) {
@@ -88,6 +95,7 @@ final class JoinReplicaChanges {
     void accept(Envelope change) {
         guard.run();
         var input = source(change.src());
+        requireUpdateImage(change.op(), change.after());
         var order = change.position().order();
         var event = new Event(change.src(), order.epoch(), order.seq());
         var store = prepared.results();

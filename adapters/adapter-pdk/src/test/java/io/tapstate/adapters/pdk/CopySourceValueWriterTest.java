@@ -488,9 +488,15 @@ class CopySourceValueWriterTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,true", "false,false"})
-    void codecsCanAddAndReplaceNumbersInTheirOwnContainers(boolean reuse, boolean nested, @TempDir Path directory)
+    @org.junit.jupiter.params.provider.CsvSource({"reuse,true", "reuse,false", "copy,true", "copy,false",
+            "decline,true", "decline,false", "null,true", "null,false",
+            "existing,true", "existing,false", "childDeclines,true", "childNull,true", "payload,true", "newArray,true"})
+    void codecsCanAddAndReplaceNumbersInTheirOwnContainers(String mode, boolean nested, @TempDir Path directory)
             throws Exception {
+        boolean reuse = !mode.equals("copy");
+        boolean decline = mode.equals("decline");
+        boolean payload = mode.equals("payload") || mode.equals("newArray");
+        boolean existing = payload || mode.equals("existing") || mode.startsWith("child");
         var bad = BigInteger.TEN.pow(34).add(BigInteger.ONE);
         var exact = BigInteger.TEN.pow(38);
         try (var writer = writer(directory)) {
@@ -498,26 +504,47 @@ class CopySourceValueWriterTest {
                 for (boolean map : List.of(true, false)) {
                     for (Number value : List.of(exact, bad, new BigDecimal(bad))) {
                         var calls = new ArrayList<Object>();
-                        Object added = nested ? new DriverNumber[] {new DriverNumber(value)} : new DriverNumber(value);
+                        var arrays = new java.util.concurrent.atomic.AtomicInteger();
+                        Object added = mode.equals("newArray") ? new Object[] {new DriverNumber(value)}
+                                : nested ? new DriverNumber[] {new DriverNumber(value)} : new DriverNumber(value);
                         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (child, field) -> {
                             var number = ((DriverNumber) child).value();
                             calls.add(number);
                             return TapNumberValue.ofNumber(number);
+                        }).registerToTapValue(Object[].class, (raw, field) -> {
+                            if (raw == added) {
+                                arrays.incrementAndGet();
+                                return new TapRawValue(raw);
+                            }
+                            calls.add("unrelated");
+                            return new TapRawValue(0L);
                         }).registerToTapValue(DriverMap.class, (raw, field) -> {
                             calls.add("container");
                             var items = (DriverMap) raw;
+                            if (payload) items.put("first", ((TapRawValue) items.get("first")).getValue());
                             items.put("replaced", new DriverNumber(2L));
                             items.put("added", added);
+                            if (mode.equals("null")) return null;
+                            if (decline) return new io.tapdata.entity.schema.value.TapStringValue(null);
                             return new TapMapValue(reuse ? items : new java.util.LinkedHashMap<>(items));
                         }).registerToTapValue(DriverList.class, (raw, field) -> {
                             calls.add("container");
                             var items = (DriverList) raw;
+                            if (payload) items.set(0, ((TapRawValue) items.getFirst()).getValue());
                             items.set(1, new DriverNumber(2L));
                             items.add(added);
+                            if (mode.equals("null")) return null;
+                            if (decline) return new io.tapdata.entity.schema.value.TapStringValue(null);
                             return new TapArrayValue(reuse ? items : new ArrayList<>(items));
                         });
                         var items = new DriverMap();
-                        items.put("first", new DriverNumber(1L));
+                        if (mode.startsWith("child")) source.registerToTapValue(DriverNumber[].class,
+                                (raw, field) -> {
+                                    arrays.incrementAndGet();
+                                    return mode.equals("childNull") ? null : new io.tapdata.entity.schema.value.TapStringValue(null);
+                                });
+                        Object first = existing ? new DriverNumber[] {new DriverNumber(1L)} : new DriverNumber(1L);
+                        items.put("first", first);
                         items.put("replaced", "previous");
                         var list = new DriverList();
                         list.addAll(items.values());
@@ -529,9 +556,10 @@ class CopySourceValueWriterTest {
                             writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
                             var target = ((TapInsertRecordEvent) writes.getLast()).getAfter();
                             Object number = nested ? new Object[] {new BigDecimal(exact)} : new BigDecimal(exact);
+                            Object delivered = existing ? new Object[] {1L} : 1L;
                             assertThat(target.get("v")).usingRecursiveComparison().isEqualTo(map
-                                    ? Map.of("first", 1L, "replaced", 2L, "added", number)
-                                    : List.of(1L, 2L, number));
+                                    ? Map.of("first", delivered, "replaced", 2L, "added", number)
+                                    : List.of(delivered, 2L, number));
                         } else {
                             assertThatThrownBy(read::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
                                 assertThat(failure.code()).isEqualTo(value instanceof BigInteger
@@ -540,7 +568,11 @@ class CopySourceValueWriterTest {
                             });
                         }
                         assertThat(calls).containsExactly(1L, "container", 2L, value);
-                        assertThat(map ? items.get("first") : list.getFirst()).isEqualTo(new DriverNumber(1L));
+                        assertThat(arrays).hasValue(mode.startsWith("child") ? 2 : mode.equals("newArray") ? 1 : 0);
+                        Object retained = map ? items.get("first") : list.getFirst();
+                        if (payload) assertThat(retained).isNotSameAs(first);
+                        else assertThat(retained).isSameAs(first);
+                        if (existing) assertThat((DriverNumber[]) first).containsExactly(new DriverNumber(1L));
                         assertThat(map ? items.get("added") : list.getLast()).isSameAs(added);
                     }
                 }

@@ -356,7 +356,7 @@ public final class MongoJoinResultStore {
         // own retained owner while the admission transaction still holds its progress.
         // Both writer modes retain an input for every open fact, including a zero-byte deletion.
         boolean writerBound = countedIdentity != null || checkReplacement != null;
-        if (state.containsKey("input") || writerBound && state.containsKey("fact"))
+        if (state.containsKey("input") || writerBound && (state.containsKey("fact") || state.containsKey("pending")))
             recoveryInput(state, state.get("fact"));
         if (state.containsKey("fact")) attempt(state);
         old.remove("application");
@@ -520,7 +520,7 @@ public final class MongoJoinResultStore {
             var previous = results.find(session, key).first();
             var row = new Binary(change.row());
             if (previous != null) {
-                long count = combinedCount(change, row, previous);
+                long count = combinedCount(change, row, checkedCandidate(previous, state));
                 results.updateOne(session, key, new Document("$set", new Document("count", count)));
                 return Stage.ACCEPTED;
             }
@@ -551,7 +551,7 @@ public final class MongoJoinResultStore {
     }
 
     private long combinedCount(Change change, Binary row, Document previous) {
-        boolean keyed = checkedContribution(previous).getBoolean("keyed");
+        boolean keyed = previous.getBoolean("keyed");
         if (change.keyed() && keyed) throw keyConflict();
         if (change.keyed() || keyed || !sameCountedRow(row, previous)) throw refused();
         return addCount(previous.getLong("count"), change.count());
@@ -586,7 +586,13 @@ public final class MongoJoinResultStore {
         if (!state.containsKey("fact")) throw refused();
         var row = results.find(session, new Document("run", run).append("fact", state.get("fact"))
                 .append("active", false)).first();
-        return row == null ? null : checkedContribution(row);
+        return row == null ? null : checkedCandidate(row, state);
+    }
+
+    private Document checkedCandidate(Document row, Document state) {
+        if (!(checkedContribution(row).get("revision") instanceof Long batch) || batch != state.getLong("prefix") + 1)
+            throw access.unreadable("join-results");
+        return row;
     }
 
     /** Discard only unissued candidates. Settled effects remain discoverable on the next scan. */
@@ -832,9 +838,8 @@ public final class MongoJoinResultStore {
     }
 
     private void checkStagedImage(Document state, Document head, Document candidate) {
-        checkedContribution(candidate);
-        if (!head.get("batch").equals(candidate.get("revision"))
-                || !head.get("keyed").equals(candidate.get("keyed")) || !head.get("count").equals(candidate.get("count"))
+        checkedCandidate(candidate, state);
+        if (!head.get("keyed").equals(candidate.get("keyed")) || !head.get("count").equals(candidate.get("count"))
                 || !head.get("row").equals(candidate.get("row"))) throw access.unreadable("join-results");
         if (!writer.equals(head.get("writer"))) {
             int size = encodedSize(candidate);

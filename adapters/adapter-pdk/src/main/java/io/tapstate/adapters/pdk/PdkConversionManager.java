@@ -35,9 +35,9 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     private Object to(Object value, String path, boolean nested, EntryFilter filter, PdkSourceRow originals) {
         // A parent codec can mutate a retained child. Visit its current contents without
         // invoking the child's codec again or replacing its original source provenance.
-        if (value instanceof TapValue<?, ?> tap && originals != null && originals.wasConverted(tap)) {
-            var result = (TapValue<?, ?>) children(tap, path, filter, false, originals, false);
-            if (result != tap) originals.converted(result, originals.original(tap, tap));
+        if (originals != null && originals.wasConverted(value)) {
+            var result = children(value, path, filter, false, originals, false);
+            if (result != value) originals.converted(result, originals.original(value, value));
             return result;
         }
         if (value instanceof Number) checkPrecision(value);
@@ -50,10 +50,14 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         boolean registered = custom || traversed != value && retainContainerClass(traversed);
         if (registered) checkPrecision(traversed);
         Object converted = filter.filter(path, traversed, nested);
-        // A declined conversion keeps the array, not the unconverted driver elements.
-        if (array && (converted == null || converted == value || converted instanceof TapValue<?, ?> tap
-                && PdkValueConversions.payloadValue(tap) == null))
-            return children(value, path, filter, false, originals, true);
+        // A declining codec can still have changed its input. Revisit its children,
+        // remembering the fallback so an enclosing codec cannot reclassify a host copy.
+        if ((array || registered) && (converted == null || converted == traversed
+                || converted instanceof TapValue<?, ?> tap && PdkValueConversions.payloadValue(tap) == null)) {
+            var fallback = children(traversed, path, filter, false, originals, true);
+            if (originals != null) originals.converted(fallback, value);
+            return fallback;
+        }
         // A driver codec can introduce children even when it returns the original container.
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && PdkValueConversions.containerFactory(box) != null
@@ -98,7 +102,11 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                         to(item, path, true, filter, originals);
                 case null, default -> raw.getValue();
             };
-            return converted == raw.getValue() ? raw : copyContainer(raw, factory.get(), converted);
+            if (converted == raw.getValue()) return raw;
+            // A parent may reuse the converted payload without its PDK wrapper.
+            if (originals != null && (converted instanceof Object[] || converted instanceof Map<?, ?>
+                    || converted instanceof Collection<?>)) originals.converted(converted, raw.getValue());
+            return copyContainer(raw, factory.get(), converted);
         }
         if (value instanceof Map<?, ?> map) {
             if (customContainer) {

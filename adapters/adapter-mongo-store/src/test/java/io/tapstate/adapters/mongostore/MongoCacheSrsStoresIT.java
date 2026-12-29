@@ -725,7 +725,7 @@ class MongoCacheSrsStoresIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"truncated", "array", "valid"})
+    @ValueSource(strings = {"truncated", "array", "missing-input", "valid"})
     void onlyValidOpenAttemptsCanConsumeAnAdmission(String edit) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
@@ -735,7 +735,13 @@ class MongoCacheSrsStoresIT {
             var store = joinAcquisition(f, pipeline, issuer, authority).get();
             store.startScan();
             store.beginFact("order", new byte[]{1});
+            boolean missing = edit.equals("missing-input");
+            if (missing) {
+                store.stage(new MongoJoinResultStore.Change("order", "red", new byte[]{2}, 1, true));
+                store.dispatch(store.staged().orElseThrow());
+            }
             var next = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", "physical", authority, ACTIVE);
+            next.checkKeyedReplacements((prior, current) -> { throw new AssertionError(); });
             long until = Instant.now().plusSeconds(120).getEpochSecond();
             byte[] signature;
             try {
@@ -759,7 +765,9 @@ class MongoCacheSrsStoresIT {
             var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
             var attempt = progress.find().first().getString("attempt");
             var damage = new Document("attempt", edit.equals("array") ? List.of(attempt) : attempt.substring(1));
-            assertThat(progress.updateOne(new Document(), new Document("$set", damage)).getModifiedCount()).isOne();
+            var update = missing ? new Document("$unset", new Document("fact", 1).append("input", 1))
+                    : new Document("$set", damage);
+            assertThat(progress.updateOne(new Document(), update).getModifiedCount()).isOne();
             var before = progress.find().first();
             var error = org.assertj.core.api.Assertions.catchThrowable(() -> next.admit(challenge, receipt, "contract", anchors));
             assertThat(owners.find().first().equals(owner)).as("original writer and application").isTrue();
@@ -767,8 +775,41 @@ class MongoCacheSrsStoresIT {
             assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
                 assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                 assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
-                        Map.entry("field", "join-results"));
+                        Map.entry("field", missing ? "join-recovery-input" : "join-results"));
             });
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"later", "narrow"})
+    void stagedRowsMustBelongToTheOpenBatch(String edit) throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var store = joinAcquisition(f, pipeline, issuer, authority).get();
+            store.startScan();
+            store.beginFact("order", new byte[]{1});
+            var change = new MongoJoinResultStore.Change("order", "red", new byte[]{2}, 1, false);
+            store.stage(change);
+            var results = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            var staged = new Document("active", false).append("fact", "order");
+            var damage = edit.equals("later") ? new Document("revision", 2L) : new Document("revision", 1);
+            assertThat(results.updateOne(staged, new Document("$set", damage)).getModifiedCount()).isOne();
+            var saved = results.find(staged).first();
+            var before = store.checkpoint();
+            var read = org.assertj.core.api.Assertions.catchThrowable(store::staged);
+            var append = org.assertj.core.api.Assertions.catchThrowable(() -> store.stage(change));
+            assertThat(java.util.Arrays.asList(read, append)).allSatisfy(error ->
+                    assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                                Map.entry("field", "join-results"));
+                    }));
+            assertThat(store.pending()).isEmpty();
+            assertThat(store.checkpoint()).isEqualTo(before);
+            assertThat(results.find(staged).first()).isEqualTo(saved);
         });
     }
 

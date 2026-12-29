@@ -1,6 +1,5 @@
 package io.tapstate.adapters.pdk;
 
-import io.tapdata.entity.schema.value.TapValue;
 import java.util.IdentityHashMap;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -14,23 +13,23 @@ import java.util.Map;
  */
 final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCloseable {
     private static final long serialVersionUID = 1L;
-    private transient Map<TapValue<?, ?>, Object> originals;
+    private transient Map<Object, Object> originals;
     private transient List<Runnable> restorations;
 
     PdkSourceRow(Map<String, Object> row) {
         super(row);
     }
 
-    void converted(TapValue<?, ?> value, Object original) {
+    void converted(Object value, Object original) {
         if (originals == null) originals = new IdentityHashMap<>();
         originals.put(value, original);
     }
 
-    boolean wasConverted(TapValue<?, ?> value) {
+    boolean wasConverted(Object value) {
         return originals != null && originals.containsKey(value);
     }
 
-    Object original(TapValue<?, ?> value, Object fallback) {
+    Object original(Object value, Object fallback) {
         return wasConverted(value) ? originals.get(value) : fallback;
     }
 
