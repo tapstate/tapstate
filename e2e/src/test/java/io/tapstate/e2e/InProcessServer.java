@@ -717,6 +717,22 @@ final class InProcessServer implements ServerHandle {
         forget.invoke(sampling, pipeline);
     }
 
+    /** Serialize a profiler window with this server's startup and hourly catalog scans. */
+    void betweenStorageInspections(Runnable observation) throws Exception {
+        var inspection = field(nativeBusiness(), "storageInspection");
+        var timer = (java.util.concurrent.ScheduledThreadPoolExecutor) field(inspection, "timer");
+        if (timer.getCorePoolSize() != 1) throw new AssertionError("storage inspections must be serial");
+        var window = timer.submit(observation);
+        try {
+            window.get(60, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.ExecutionException failure) {
+            if (failure.getCause() instanceof AssertionError assertion) throw assertion;
+            throw failure;
+        } finally {
+            window.cancel(false);
+        }
+    }
+
     /** Leave the first shared reservation to the Pipeline while other maintenance continues. */
     void deferSourceLogReconciliation() throws Exception {
         var context = (ConfigurableApplicationContext) field(nativeBusiness(), "context");

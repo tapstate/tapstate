@@ -300,7 +300,8 @@ class NativePipelineCatalogBudgetIT {
             var cache = client.getDatabase(storage.cacheDatabase());
             assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments()).isZero();
 
-            checkStoppedJoin(storage, control, cache, stored, saved);
+            // The independent catalog scan lists owner indexes. Keep every command in the request window.
+            server.betweenStorageInspections(() -> checkStoppedJoin(storage, control, cache, stored, saved));
             retireExpiredJoin(storage, control, cache, stored, request, receipt, signing);
         } finally {
             READINGS.clear();
@@ -308,7 +309,7 @@ class NativePipelineCatalogBudgetIT {
     }
 
     private static void checkStoppedJoin(PreparedNativeStore storage, ControlPlane control,
-            com.mongodb.client.MongoDatabase cache, org.bson.Document stored, org.bson.Document saved) throws Exception {
+            com.mongodb.client.MongoDatabase cache, org.bson.Document stored, org.bson.Document saved) {
         var owners = SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(cache);
         // A check runs on a virtual thread outside the HTTP thread's diagnostics.
         // Observe this fixture's isolated owner collection on the server as well.
