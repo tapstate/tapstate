@@ -1357,7 +1357,7 @@ final class ThreeLayerStorePort implements StorePort {
             var direct = retainedDirectRoute(original, canonical.sourceId());
             if (direct.isPresent()) {
                 var channel = direct.orElseThrow();
-                if (!hasRoster && (!original.equals(channel.context().scope())
+                if (binding == null && (!original.equals(channel.context().scope())
                         || !channel.sourceIdentity().equals(SourceCaptureIdentity.physical(
                                 source.connector(), canonical.config().settings()))
                         || !channel.context().channelId().equals(SourceCaptureIdentity.directChannel(

@@ -576,7 +576,7 @@ class SharedSrsObservationRoutingTest {
     }
     @ParameterizedTest
     @ValueSource(strings = {"unrelated", "binding-changed-during-read", "cache-ahead-of-config", "selection-changed", "unbound", "unbound-selection-changed",
-            "unbound-absent", "unbound-absent-alias", "unbound-absent-selection-changed", "unbound-absent-source-changed"})
+            "unbound-source-changed", "unbound-alias", "unbound-absent", "unbound-absent-alias", "unbound-absent-selection-changed", "unbound-absent-source-changed"})
     void theAuthoredSharedRouteReportsTheRetainedDirectAckUntilHandoff(String change) {
         var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 2);
         if (change.startsWith("unbound-absent")) {

@@ -110,12 +110,17 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             SourceResource source, SourceRef reference, String pipelineId) {
         if (original.mode() != CapturePreparation.Mode.SHARED_SRS || !original.canonicalChainId().equals(chain)) throw fenced();
         if (original.sourceIdentityHash().equals(identity)) return;
+        rejectNormalizedConflict(original, source, reference, pipelineId);
+        throw fenced();
+    }
+
+    private static void rejectNormalizedConflict(CapturePreparation original, SourceResource source,
+            SourceRef reference, String pipelineId) {
         // Only a normalized subscription now consults the Source's keyed reservation instead of its own.
         if (pipelineId != null && source.srs() != null && source.srs().key() != null
                 && PipelineSourceConfig.sharedReference(reference, source) != reference)
             throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
                     "capture", original.captureId(), "pipelines", pipelineId), null);
-        throw fenced();
     }
 
     @Override public CaptureSharedHistory inspectSharedHistory(CapturePreparation original, String sourceId, String sourceHash) {
@@ -379,8 +384,12 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
                 if(prior!=null) {
                     var previous=MongoCapturePreparationFacts.decode(prior);
                     if(previous.mode()!=mode || !previous.canonicalChainId().equals(chain)
-                            || !Objects.equals(MongoCapturePreparationFacts.artifactHash(prior), artifactHash)
-                            || !previous.sourceIdentityHash().equals(preparation.sourceIdentityHash()))throw MongoCapturePreparationFacts.unreadable();
+                            || !Objects.equals(MongoCapturePreparationFacts.artifactHash(prior), artifactHash))
+                        throw MongoCapturePreparationFacts.unreadable();
+                    if (!previous.sourceIdentityHash().equals(preparation.sourceIdentityHash())) {
+                        if (chain.equals(canonical)) rejectNormalizedConflict(previous, source, reference, pipeline.id());
+                        throw MongoCapturePreparationFacts.unreadable();
+                    }
                 }
                 if (prior == null && mapping.containsKey("stateRebuild") && readMode == ReadMode.CDC_ONLY
                         && (sharedArtifact == null || sharedArtifact.handoffIntentRevision() == null)) {
