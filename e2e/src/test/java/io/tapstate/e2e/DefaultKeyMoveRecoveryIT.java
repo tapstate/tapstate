@@ -455,10 +455,18 @@ class DefaultKeyMoveRecoveryIT {
                             assertThat(rootProgress(log, consumer)).isZero();
                             assertThat(log.largestSequence(consumer.getString("chain"), TABLE)).isEqualTo(1);
                         }
-                        assertThat(SystemCollections.CACHE_NEST_STATE.on(cache).find().into(new ArrayList<>()))
-                                .anySatisfy(state -> assertThat(new String(state.get("state", org.bson.types.Binary.class)
-                                        .getData(), java.nio.charset.StandardCharsets.US_ASCII))
-                                        .endsWith("/" + original.getObjectId("_id").toHexString()));
+                        String receiptPrefix = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+                                io.tapstate.core.common.NestDeleteReceiptKey.PREFIX
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_16BE));
+                        var receiptScope = new Document("_id.placement.scope.pipelineId", PIPELINE)
+                                .append("_id.key", new Document("$regex", "^" + receiptPrefix));
+                        var receipts = SystemCollections.CACHE_NEST_STATE.on(cache).find(receiptScope);
+                        assertThat(receipts.into(new ArrayList<>())).anySatisfy(receipt -> {
+                            assertThat(receipt).containsEntry("formatVersion", 2);
+                            assertThat(receipt.get("state")).isInstanceOfSatisfying(org.bson.types.Binary.class,
+                                    state -> assertThat(new String(state.getData(), java.nio.charset.StandardCharsets.US_ASCII))
+                                            .endsWith("/" + original.getObjectId("_id").toHexString()));
+                        });
                         boot = originalBoot(storage, cache);
                         first.kill();
                     } finally {
