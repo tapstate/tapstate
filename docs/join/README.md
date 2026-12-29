@@ -207,7 +207,12 @@ A target acknowledgement alone is insufficient.
 1. Use **STOP** without clearing and wait for **STOPPED**. Verify that all
    writers have exited and all previously issued writes have settled.
 2. Obtain and submit a signed retirement for each destination as described
-   below. Use **CLEAR** and wait for the new stopped generation before
+   below. If the failure occurred before startup admission, the original
+   startup request may still be outstanding. **STOP** does not cancel it.
+   If retirement returns `TS0480071`, check the original request. Wait until
+   its `expiresAt` (Unix seconds), then request retirement again with a new
+   deadline and sign the new statement. Never reuse the startup signature.
+   Use **CLEAR** and wait for the new stopped generation before
    rebuilding the shared replica. The saved failure, the original degraded
    replica and the absence of outstanding writes are checked again. Neither
    retirement nor clearing completes the event or changes the target rows.

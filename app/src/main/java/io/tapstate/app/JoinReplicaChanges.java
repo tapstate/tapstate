@@ -59,7 +59,7 @@ final class JoinReplicaChanges {
             // one side of this change, including a replacement of the old key.
             if (savedFact != null && prepared.inputs().get(factAlias).stream().equals(event.stream())
                     && prepared.inputs().values().stream().filter(i -> i.stream().equals(event.stream())).count() == 1
-                    && !identifies(savedFact, record.before()) && !identifies(savedFact, record.after())) {
+                    && !matchesInput(savedFact, event, record)) {
                 throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                         Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), null);
             }
@@ -69,10 +69,28 @@ final class JoinReplicaChanges {
         });
     }
 
-    private boolean identifies(String fact, Map<String, Object> image) {
+    private boolean matchesInput(String fact, Event event, SrsLogRecord record) {
+        boolean before = hasKey(record.before()) && fact.equals(identity.apply(record.before()));
+        boolean after = hasKey(record.after()) && fact.equals(identity.apply(record.after()));
+        if (!before && !after) return false;
+        var store = prepared.results();
+        var origin = store.recoveryOrigin(fact);
+        boolean withdrawal = store.recoveryInput(fact).length == 0;
+        // A sparse update with only one key keeps the existing identity.
+        if (record.op() == Op.UPDATE && (before && after || !hasKey(record.before()) || !hasKey(record.after())))
+            return !withdrawal && origin.isEmpty();
+        if (after) return !withdrawal && origin.filter(event::equals).isPresent();
+        if (withdrawal) return origin.isEmpty();
+        // Only a later insertion found during a rescan can keep the old side alive.
+        if (origin.isEmpty() || event.equals(origin.get())) return false;
+        var replacement = retained(source(event.stream()), origin.get().sequence());
+        return replacement.epoch() == origin.get().epoch() && replacement.op() == Op.INSERT
+                && hasKey(replacement.after()) && fact.equals(identity.apply(replacement.after()));
+    }
+
+    private boolean hasKey(Map<String, Object> image) {
         return image != null && factKeys.stream().allMatch(key ->
-                io.tapstate.core.event.ConvertedValue.unwrap(image.get(key)) != null)
-                && fact.equals(identity.apply(image));
+                io.tapstate.core.event.ConvertedValue.unwrap(image.get(key)) != null);
     }
 
     private void requireImage(Op op, Map<String, Object> before, Map<String, Object> after) {

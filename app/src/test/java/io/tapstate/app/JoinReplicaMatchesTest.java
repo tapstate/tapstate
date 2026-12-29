@@ -319,12 +319,16 @@ class JoinReplicaMatchesTest {
         var load = mock(JoinReplicaFullLoad.class);
         var changes = new JoinReplicaChanges(prepared, load, new MapJoinStores(), "o", List.of("id"),
                 row -> row.get("id").toString(), () -> {});
-        when(store.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 0)));
+        var trigger = new MongoJoinResultStore.Event("orders", 2, 0);
+        when(store.openEvent()).thenReturn(Optional.of(trigger));
         var old = Map.<String, Object>of("id", 41L);
         var next = Map.<String, Object>of("id", 42L);
         var bounds = new SrsLogBounds(0, -1);
         var move = new SrsLogRecord(null, Op.UPDATE, 9, old, next, 1, run.originalClaim(), 2);
         when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(bounds, Map.of(0L, move)));
+        when(store.recoveryInput("41")).thenReturn(new byte[0]);
+        when(store.recoveryInput("42")).thenReturn(new byte[]{1});
+        when(store.recoveryOrigin("42")).thenReturn(Optional.of(trigger));
         assertThat(changes.interrupted("41")).isPresent();
         assertThat(changes.interrupted("42")).isPresent();
         Assertions.assertThatThrownBy(() -> changes.interrupted("43"))
@@ -334,10 +338,17 @@ class JoinReplicaMatchesTest {
                 });
         var sparse = new SrsLogRecord(null, Op.UPDATE, 9, old, Map.of(), 1, run.originalClaim(), 2);
         var delete = new SrsLogRecord(null, Op.DELETE, 9, old, null, 1, run.originalClaim(), 2);
-        for (var record : List.of(sparse, delete)) {
+        var same = new SrsLogRecord(null, Op.UPDATE, 9, old, old, 1, run.originalClaim(), 2);
+        for (var record : List.of(sparse, same, delete)) {
+            when(store.recoveryInput("41")).thenReturn(record == delete ? new byte[0] : new byte[]{1});
             when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(bounds, Map.of(0L, record)));
             assertThat(changes.interrupted("41")).isPresent();
         }
+        var inserted = new SrsLogRecord(null, Op.INSERT, 10, null, old, 1, run.originalClaim(), 2);
+        when(log.readBatch(anyString(), eq(1L), eq(1))).thenReturn(new SrsLogBatch(new SrsLogBounds(1, -1), Map.of(1L, inserted)));
+        when(store.recoveryOrigin("41")).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 1)));
+        when(store.recoveryInput("41")).thenReturn(new byte[]{1});
+        assertThat(changes.interrupted("41")).isPresent();
         when(prepared.inputs()).thenReturn(Map.of("o", orders, "manager", orders));
         assertThat(changes.interrupted("43")).isPresent();
         verify(store, never()).finishEvent(any());

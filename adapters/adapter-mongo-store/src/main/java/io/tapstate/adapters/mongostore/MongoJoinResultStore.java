@@ -374,8 +374,20 @@ public final class MongoJoinResultStore {
         boolean writerBound = countedIdentity != null || checkReplacement != null;
         if (state.containsKey("input") || writerBound && (state.containsKey("fact") || state.containsKey("pending")))
             recoveryInput(state, state.get("fact"));
-        if (state.containsKey("fact")) attempt(state);
+        if (state.containsKey("fact")) {
+            attempt(state);
+            if (!Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
+                throw access.unreadable("join-recovery-input");
+        }
         if (state.containsKey("stage") && !stageMatches(state)) throw access.unreadable("join-recovery-input");
+        // With no pending effect, replay cannot check the preceding receipt before writing.
+        if (state.containsKey("input") && !state.containsKey("pending") && fragment(state) > 0) {
+            var key = new Document("run", run).append("batch", state.getLong("prefix") + 1)
+                    .append("fragment", state.get("fragment"));
+            var settled = replay.find(session, key).first();
+            if (settled == null || !confirmedFragment(access.database, state, settled))
+                throw access.unreadable("join-results");
+        }
         old.remove("application");
         old.put("writer", expected.writer());
         old.put("allocation", receipt.allocation());
@@ -546,6 +558,20 @@ public final class MongoJoinResultStore {
         if (!state.containsKey("pending") && fragment(state) > 0)
             requireBudget(state, 2, inputBytes + MIN_DOCUMENT_BYTES, "join-results");
         return image;
+    }
+
+    /** The insertion that produced the open input can differ from the last confirmed coverage. */
+    public Optional<Event> recoveryOrigin(String fact) {
+        return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
+            requireWriter(session);
+            var state = state(session);
+            recoveryInput(state, fact);
+            var input = state.get("input", Document.class);
+            if (!input.containsKey("origin")) return Optional.empty();
+            if (!(state.get("event") instanceof Document trigger) || !validOrigin(trigger, input, state.getLong("scan")))
+                throw access.unreadable("join-recovery-input");
+            return Optional.of(Event.read(input.get("origin", Document.class)));
+        });
     }
 
     public enum Stage { ACCEPTED, FULL }
@@ -1513,8 +1539,9 @@ public final class MongoJoinResultStore {
     }
 
     private static boolean confirmedFragment(MongoDatabase database, Document state, Document receipt) {
-        var operation = state.get("stage", Document.class).get("operation");
-        return operation instanceof String && operation.equals(receipt.get("_id"))
+        return state.get("stage") instanceof Document proof && proof.get("operation") instanceof String operation
+                && operation.equals(receipt.get("_id"))
+                && (!deletion(state) || Long.valueOf(0).equals(receipt.get("count")))
                 && Long.valueOf(state.getLong("prefix") + 1).equals(receipt.get("batch"))
                 && state.get("fragment").equals(receipt.get("fragment"))
                 && settledReceipt(receipt, state.getString("fact"), state.getString("contract").startsWith(KEYED_CONTRACT))
@@ -1575,7 +1602,9 @@ public final class MongoJoinResultStore {
                 || !(state.get("input") instanceof Document input) || !fact.equals(input.get("fact"))
                 || input.containsKey("origin") && (!complete || !validOrigin(state.get("event", Document.class), input, scan))
                 || !(input.get("image") instanceof Binary image)
-                || image.length() == 0 || !(input.get("size") instanceof Long size) || size > PAGE_BYTES
+                // An empty image can only retire with an issued, settled withdrawal.
+                || image.length() == 0 && (!complete || input.containsKey("origin") || state.getLong("fragment") == 0)
+                || !(input.get("size") instanceof Long size) || size > PAGE_BYTES
                 || !validBudget(state, 1, size)) return false;
         try {
             return UUID.fromString(attempt).toString().equals(attempt) && size == encodedSize(input, database);
