@@ -1344,16 +1344,26 @@ jobs:
         run: |
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
           if [[ "$IMAGE_ARCH" == amd64 ]]; then
-            uname -r
-            docker version
-            docker info --format 'Storage={{.Driver}} DriverStatus={{json .DriverStatus}}'
-            docker buildx version
-            docker buildx inspect
-            containerd --version || printf '%s\n' 'containerd version unavailable'
+            observe() {
+              local status=0
+              "$@" || status=$?
+              if (( status >= 128 )); then
+                return "$status"
+              fi
+              if (( status != 0 )); then
+                printf 'Image smoke diagnostic failed (exit %s): %s\n' "$status" "$*" >&2
+              fi
+            }
+            observe uname -r
+            observe docker version
+            observe docker info --format 'Storage={{.Driver}} DriverStatus={{json .DriverStatus}}'
+            observe docker buildx version
+            observe docker buildx inspect
+            observe containerd --version
             for store in / /var/lib/docker /var/lib/containerd; do
               if [[ -d "$store" ]]; then
-                df -h "$store"
-                df -i "$store"
+                observe df -h "$store"
+                observe df -i "$store"
               fi
             done
 
