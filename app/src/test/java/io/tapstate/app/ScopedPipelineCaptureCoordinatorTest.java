@@ -26,6 +26,983 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ScopedPipelineCaptureCoordinatorTest {
+    @Test void repeatedDisableHintsCoalesceWithoutPostponingTheFallbackScan() {
+        try (var f = new Fixture()) {
+            long first = TimeUnit.SECONDS.toNanos(1);
+            assertThat(f.coordinator.sourceScanDue(first)).isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.PERIODIC);
+            assertThat(f.coordinator.sourceScanDue(first + 1)).isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.NONE);
+            f.coordinator.sourceLogDisabled();
+            f.coordinator.sourceLogDisabled();
+            assertThat(f.coordinator.sourceScanDue(first + 2)).isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.REQUESTED);
+            assertThat(f.coordinator.sourceScanDue(first + 3)).isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.NONE);
+            assertThat(f.coordinator.sourceScanDue(first + TimeUnit.SECONDS.toNanos(10)))
+                    .isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.PERIODIC);
+        }
+    }
+
+    @Test void aFailedFastReadGetsOneMoreChanceBeforeThePeriodicScan() {
+        try (var f = new Fixture()) {
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenReturn(List.of()).thenThrow(new IllegalStateException("unavailable"))
+                    .thenReturn(List.of());
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            verify(artifacts, timeout(4000)).list();
+            f.coordinator.sourceLogDisabled();
+            verify(artifacts, timeout(4000).times(3)).list();
+        }
+    }
+
+    @Test void aNewHintDuringFailureKeepsItsOwnBoundedReadRetry() {
+        try (var f = new Fixture()) {
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenReturn(List.of()).thenAnswer(call -> {
+                f.coordinator.sourceLogDisabled();
+                throw new IllegalStateException("first read unavailable");
+            }).thenThrow(new IllegalStateException("still unavailable"));
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            verify(artifacts, timeout(4000)).list();
+            f.coordinator.sourceLogDisabled();
+            verify(artifacts, timeout(5000).times(4)).list();
+            verify(artifacts, after(1500).times(4)).list();
+        }
+    }
+
+    @Test void aFailedSourceListKeepsDemandUntilTheRequestedRetry() throws Exception {
+        verifyFailedSourceRead(false);
+    }
+
+    @Test void aFailedSourceRemovalLookupKeepsDemandUntilTheRequestedRetry() throws Exception {
+        verifyFailedSourceRead(true);
+    }
+
+    private static void verifyFailedSourceRead(boolean failLookup) throws Exception {
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(ScopedPipelineCaptureCoordinator.class);
+        var previous = logger.getLevel();
+        var events = new LinkedBlockingQueue<ch.qos.logback.classic.spi.ILoggingEvent>();
+        var appender = new ch.qos.logback.core.AppenderBase<ch.qos.logback.classic.spi.ILoggingEvent>() {
+            @Override protected void append(ch.qos.logback.classic.spi.ILoggingEvent event) {
+                if ("Could not read enabled SRS Sources".equals(event.getFormattedMessage())) events.add(event);
+            }
+        };
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var capture = held.preparation().captureId();
+            when(f.sources.srs(BUSINESS, () -> {}).chains().trimOnlyChains(null, 8))
+                    .thenReturn(new SrsChainStore.TrimOnlyPage(List.of(), null));
+            var artifacts = mock(ArtifactStore.class);
+            var failure = new IllegalStateException("Source configuration unavailable");
+            var allowRecovery = new CountDownLatch(1);
+            var scans = new AtomicInteger();
+            when(artifacts.list()).thenAnswer(call -> {
+                int scan = scans.incrementAndGet();
+                if (scan == 1) return List.of(f.source);
+                if (scan == 2 && !failLookup) throw failure;
+                if (scan == 3 && !allowRecovery.await(4, TimeUnit.SECONDS)) throw new AssertionError("Retry blocked");
+                return List.of();
+            });
+            when(artifacts.getAll(Set.of("input"))).thenAnswer(call -> {
+                if (failLookup && scans.get() == 2) throw failure;
+                return Map.of();
+            });
+            appender.start();
+            logger.addAppender(appender);
+            logger.setLevel(ch.qos.logback.classic.Level.DEBUG);
+            try {
+                f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+                verify(artifacts, timeout(4000)).list();
+                f.coordinator.sourceLogDisabled();
+                var event = events.poll(4, TimeUnit.SECONDS);
+                assertThat(event).isNotNull();
+                assertThat(event.getLevel()).isEqualTo(ch.qos.logback.classic.Level.DEBUG);
+                assertThat(((ch.qos.logback.classic.spi.ThrowableProxy) event.getThrowableProxy()).getThrowable())
+                        .isSameAs(failure);
+                assertThat(f.coordinator.isSourceLogAttached("input", capture)).isTrue();
+                verify(held.tail(), never()).close();
+            } finally {
+                allowRecovery.countDown();
+            }
+            awaitDemandRemoval(f, "input", capture);
+            verify(held.tail(), timeout(4000)).close();
+            assertThat(scans).hasValue(3);
+            verify(artifacts, times(failLookup ? 2 : 1)).getAll(Set.of("input"));
+            assertThat(events).isEmpty();
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+            logger.setLevel(previous);
+        }
+    }
+
+    @Test void aReenabledSourceSurvivesAStaleRemovalSnapshot() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenReturn(List.of(f.source)).thenAnswer(call -> {
+                // The list has been read, but the source was enabled again before detachment.
+                f.coordinator.sourceLogDisabled();
+                return List.of();
+            }).thenReturn(List.of(f.source));
+            when(artifacts.getAll(Set.of("input"))).thenReturn(Map.of("input", f.source));
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            verify(artifacts, timeout(4000)).list();
+            f.coordinator.sourceLogDisabled();
+            verify(artifacts, timeout(4000).times(3)).list();
+            verify(artifacts).getAll(Set.of("input"));
+            assertThat(f.coordinator.isSourceLogAttached("input", held.preparation().captureId())).isTrue();
+            verify(held.tail(), never()).close();
+        }
+    }
+
+    @Test void disablingAfterAScanRechecksOnlyTheDemandThatIsStillSaved() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            retainSourceLog(f, held, "other");
+            held.run().stopCapture("flow", false);
+            var other = new SourceResource("other", null, f.source.connector(), f.source.config(),
+                    SourceMode.CDC, f.source.tables(), f.source.srs(), null);
+            var saved = new AtomicReference<List<Resource>>(List.of(f.source, other));
+            var firstScan = new CountDownLatch(1);
+            var secondScan = new CountDownLatch(2);
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenAnswer(call -> {
+                var snapshot = saved.get();
+                firstScan.countDown();
+                secondScan.countDown();
+                return snapshot;
+            });
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            assertThat(firstScan.await(4, TimeUnit.SECONDS)).isTrue();
+            var disabled = new SourceResource("input", null, f.source.connector(), f.source.config(),
+                    SourceMode.CDC, f.source.tables(), new Srs("key", null, null, null, false), null);
+            saved.set(List.of(disabled, other));
+            // A late hint for a disable that has already been reversed cannot detach the live source.
+            saved.set(List.of(f.source, other));
+            f.coordinator.sourceLogDisabled();
+            assertThat(secondScan.await(4, TimeUnit.SECONDS)).isTrue();
+            assertThat(f.coordinator.isSourceLogAttached("input", held.preparation().captureId())).isTrue();
+            saved.set(List.of(disabled, other));
+            f.coordinator.sourceLogDisabled();
+            String capture = held.preparation().captureId();
+            awaitDemandRemoval(f, "input", capture);
+            assertThat(f.coordinator.isSourceLogAttached("other", capture)).isTrue();
+            verify(held.tail(), never()).close();
+            saved.set(List.of());
+            f.coordinator.sourceLogDisabled();
+            awaitDemandRemoval(f, "other", capture);
+            verify(held.tail(), timeout(4000)).close();
+        }
+    }
+
+    private static void awaitDemandRemoval(Fixture f, String source, String capture) {
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(4))
+                .until(() -> !f.coordinator.isSourceLogAttached(source, capture));
+    }
+
+    @Test void anExpiredCallbackDrainCancelsWithoutCheckpointOrRelease() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var readers = mock(PdkCapturePort.HostShutdown.class);
+            var drain = new CompletableFuture<Void>();
+            when(readers.drain()).thenReturn(drain);
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var held = ownedShared(f, true);
+            long expired = System.nanoTime();
+            assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(expired))
+                    .isInstanceOf(TapstateException.class);
+            verify(readers).stop(expired);
+            verify(held.tail(), never()).finishCheckpointing();
+            verify(f.ownership, never()).release(held.claim());
+            drain.complete(null);
+            f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+            verify(f.ownership).release(held.claim());
+        }
+    }
+
+    @Test void orderlyStopPreservesTheFirstCheckpointFailureAndStillRetiresTheOriginalReader() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var readers = mock(PdkCapturePort.HostShutdown.class);
+            when(readers.drain()).thenReturn(CompletableFuture.completedFuture(null));
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var held = ownedShared(f, true);
+            var refused = StorageRuntime.unavailable();
+            doAnswer(call -> {
+                f.tailGuard.get().run();
+                throw refused;
+            }).when(held.tail()).finishCheckpointing();
+            assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline())).isSameAs(refused);
+            var order = inOrder(readers, held.tail(), f.ownership);
+            order.verify(readers).drain();
+            order.verify(held.tail()).finishCheckpointing();
+            order.verify(readers).stop(anyLong());
+            order.verify(held.tail()).close();
+            order.verify(f.ownership).release(held.claim());
+        }
+    }
+
+    @Test void anUnconfirmedReaderCannotReleaseItsClaimAtOrderlyStop() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f, true);
+            var timeout = StorageRuntime.unavailable();
+            doThrow(timeout).doNothing().when(held.tail()).close();
+            assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline())).isSameAs(timeout);
+            verify(f.ownership, never()).release(held.claim());
+            f.coordinator.close();
+            verify(f.ownership).release(held.claim());
+            verify(held.tail()).finishCheckpointing();
+        }
+    }
+
+    private static final class StartupBarrier {
+        private final CountDownLatch parked = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final AtomicReference<Thread> worker = new AtomicReference<>();
+
+        void pause() {
+            worker.set(Thread.currentThread());
+            parked.countDown();
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("startup was not released");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
+        }
+
+        boolean drain(PdkCapturePort.HostShutdown host) throws Exception {
+            CompletableFuture<Void> drained;
+            boolean pending;
+            try {
+                assertThat(parked.await(5, TimeUnit.SECONDS)).isTrue();
+                drained = host.drain();
+                pending = !drained.isDone();
+            } finally {
+                release.countDown();
+            }
+            drained.get(3, TimeUnit.SECONDS);
+            worker.get().join(3000);
+            assertThat(worker.get().isAlive()).isFalse();
+            return pending;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"admitted", "late", "fenced"})
+    void hostDrainAccountsForThePrivateStartAnchor(String outcome, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+            throws Exception {
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var context = new DirectChannelContext(SCOPE, "channel", "input", "capture");
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, "capture"), OWNER, 4, 0, 1);
+        var cursor = new ConsumerOffset(context.consumerId(), Map.of(), null, List.of(), null, 0, Map.of(),
+                ConsumerProgressKind.DIRECT_SOURCE);
+        var opened = new DirectChannelProgress(context, Set.of("orders"), 1,
+                new DirectCaptureWindow(1, fence, PIPELINE, null, 0, 0, null, null), null, cursor, null);
+        var channels = mock(DirectChannelStore.class, RETURNS_SELF);
+        var barrier = new StartupBarrier();
+        boolean admitted = !outcome.equals("late");
+        var refusal = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        Runnable resolving = () -> {
+            if (!admitted) barrier.pause();
+        };
+        var anchors = new CopyOnWriteArrayList<String>();
+        when(channels.confirmAnchor(eq(context), eq(1L), anyString(), isNull(), eq(fence), eq(PIPELINE))).thenAnswer(call -> {
+            if (admitted) barrier.pause();
+            if (outcome.equals("fenced")) throw refusal;
+            anchors.add(call.getArgument(2));
+            return true;
+        });
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(), "resolving", resolving),
+                List.of("orders"), new PipelineNode("flow", "input"));
+        var host = new PdkCapturePort.HostShutdown();
+        var health = new CaptureHealth();
+        try (var port = new PdkCapturePort(id -> ref);
+                var writer = new DirectCaptureWriter(opened, fence, PIPELINE, channels, row -> fail("late row"), 8, () -> {})) {
+            host.bind(port);
+            try (var subscription = writer.start(port, config, CaptureStart.present(), health)) {
+                boolean pending = barrier.drain(host);
+                assertThat(pending).as("drain waits only for an admitted start").isEqualTo(admitted);
+                if (outcome.equals("fenced")) assertThat(health.failure().orElseThrow()).isSameAs(refusal);
+                else assertThat(health.failure()).isEmpty();
+                if (outcome.equals("admitted")) assertThat(anchors).singleElement().asString().isNotBlank();
+                else assertThat(anchors).isEmpty();
+                verify(channels, never()).recordBatch(any(), anyLong(), any(), any());
+                assertThat(directory.resolve("flush")).doesNotExist();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void hostDrainAccountsForSharedStartupWrites(boolean atCheckpoint, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+            throws Exception {
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString()), List.of("orders"));
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, "capture"), OWNER, 4, 0, 1);
+        var tables = Set.of("orders");
+        var opened = new SrsChainState("chain", "capture", null, 1, tables, tables, 0, null, null, 0, 0);
+        var chains = mock(SrsChainStore.class, RETURNS_SELF);
+        var models = mock(SrsModelStore.class, RETURNS_SELF);
+        var log = mock(SrsLogStore.class);
+        var stores = new SrsStores(chains, models, log, mock(SrsConsumerStore.class));
+        var ring = SrsRingbuffer.ringName("chain", "orders");
+        var member = sharedStartupMember("chain", fence, models, log);
+        var barrier = new StartupBarrier();
+        var writes = new CopyOnWriteArrayList<String>();
+        when(chains.checkpoint(eq("chain"), eq(0L), any(), eq(fence))).thenAnswer(call -> {
+            SrsCaptureCheckpoint checkpoint = call.getArgument(2);
+            assertThat(checkpoint.position().order()).isEqualTo(SourceOrder.snapshotRow(1));
+            if (atCheckpoint) barrier.pause();
+            writes.add("checkpoint");
+            return Optional.of(new SrsChainState("chain", "capture", null, 1, tables, tables, 1, checkpoint, Instant.EPOCH, 0, 0));
+        });
+        doAnswer(call -> {
+            if (!atCheckpoint) barrier.pause();
+            writes.add("capabilities");
+            return null;
+        }).when(log).declareCdcCapabilities(eq(ring), eq(1L), eq(fence), anyMap());
+        var host = new PdkCapturePort.HostShutdown();
+        var health = new CaptureHealth();
+        try (var writer = new SrsCaptureWriter(BUSINESS, opened, fence, stores, member, () -> {});
+                var port = new PdkCapturePort(id -> ref).withStreamPreparation(writer::prepare)) {
+            host.bind(port);
+            try (var subscription = writer.start(port, config, CaptureStart.present(), health)) {
+                boolean pending = barrier.drain(host);
+                assertThat(health.failure()).isEmpty();
+                org.assertj.core.api.SoftAssertions.assertSoftly(check -> {
+                    check.assertThat(pending).as("drain waits for the active write").isTrue();
+                    check.assertThat(writes).containsExactlyElementsOf(atCheckpoint
+                            ? List.of("checkpoint") : List.of("checkpoint", "capabilities"));
+                    check.assertThat(directory.resolve("first-returned")).doesNotExist();
+                    check.assertThat(directory.resolve("flush")).doesNotExist();
+                });
+            }
+        }
+    }
+
+    private static HazelcastInstance sharedStartupMember(String chain, WorkloadClaimFence fence,
+            SrsModelStore models, SrsLogStore log) {
+        var ring = SrsRingbuffer.ringName(chain, "orders");
+        var member = mock(HazelcastInstance.class);
+        var hz = new com.hazelcast.config.Config();
+        hz.addRingBufferConfig(new com.hazelcast.config.RingbufferConfig(ring)
+                .setInMemoryFormat(com.hazelcast.config.InMemoryFormat.OBJECT)
+                .setRingbufferStoreConfig(new com.hazelcast.config.RingbufferStoreConfig().setEnabled(true)
+                        .setFactoryImplementation(new SrsLogRingbufferStoreFactory(log))));
+        when(member.getConfig()).thenReturn(hz);
+        var key = new SrsModelKey(chain, "orders", BUSINESS.cacheIncarnation(), 1, 0);
+        when(models.publishObservedInitials(anyMap(), eq(fence), any())).thenAnswer(call -> {
+            Map<SrsModelKey, SrsModelStore.InitialObservation> observed = call.getArgument(0);
+            return Map.of(key, new SrsModel(key, ring, observed.get(key).table(), 0));
+        });
+        return member;
+    }
+
+    @Test void firstSharedOffsetInFlightRetainsItsCheckpointThroughDrain(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var resolving = new StartupBarrier();
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(),
+                "resolving", (Runnable) resolving::pause), List.of("orders"));
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, "capture"), OWNER, 4, 0, 1);
+        var tables = Set.of("orders");
+        var opened = new SrsChainState("chain", "capture", null, 1, tables, tables, 0, null, null, 0, 0);
+        var chains = mock(SrsChainStore.class, RETURNS_SELF);
+        var models = mock(SrsModelStore.class, RETURNS_SELF);
+        var log = mock(SrsLogStore.class);
+        var stores = new SrsStores(chains, models, log, mock(SrsConsumerStore.class));
+        var member = sharedStartupMember("chain", fence, models, log);
+        when(chains.checkpoint(eq("chain"), eq(0L), any(), eq(fence))).thenAnswer(call -> {
+            SrsCaptureCheckpoint checkpoint = call.getArgument(2);
+            assertThat(checkpoint.position().order()).isEqualTo(SourceOrder.snapshotRow(1));
+            assertThat(checkpoint.position().token()).isNotBlank();
+            return Optional.of(new SrsChainState("chain", "capture", null, 1, tables, tables, 1, checkpoint, Instant.EPOCH, 0, 0));
+        });
+        var host = new PdkCapturePort.HostShutdown();
+        var health = new CaptureHealth();
+        try (var writer = new SrsCaptureWriter(BUSINESS, opened, fence, stores, member, () -> {});
+                var port = new PdkCapturePort(id -> ref).withStreamPreparation(writer::prepare)) {
+            host.bindFirstSharedEpoch(port);
+            try (var subscription = writer.start(port, config, CaptureStart.present(), health)) {
+                assertThat(resolving.drain(host)).as("first shared offset in flight").isTrue();
+                assertThat(health.failure()).isEmpty();
+                verify(chains).checkpoint(eq("chain"), eq(0L), any(), eq(fence));
+                verify(log, never()).declareCdcCapabilities(anyString(), anyLong(), any(), anyMap());
+                assertThat(directory.resolve("first-returned")).doesNotExist();
+                assertThat(directory.resolve("flush")).doesNotExist();
+            }
+        }
+    }
+
+    @Test void cancelledFirstOffsetDoesNotHideTheOriginalPluginStopFailure(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var parked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var reader = new AtomicReference<Thread>();
+        var stops = new AtomicInteger();
+        var cause = new IllegalStateException("first stop refused");
+        Runnable stop = () -> {
+            if (stops.incrementAndGet() == 1) throw cause;
+            release.countDown();
+        };
+        var ref = io.tapstate.adapters.pdk.VerifiedStopFixture.withStopAction(type, stop);
+        Runnable resolve = () -> {
+            reader.set(Thread.currentThread());
+            parked.countDown();
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            while (release.getCount() > 0) {
+                try {
+                    if (!release.await(end - System.nanoTime(), TimeUnit.NANOSECONDS)) throw new AssertionError("missing retry");
+                } catch (InterruptedException ignored) {
+                    // Only the original plugin's successful stop unblocks this source.
+                }
+            }
+        };
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(),
+                "resolving", resolve, "stopping", stop), List.of("orders"));
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC); var port = new PdkCapturePort(id -> ref)) {
+            f.coordinator.withOrderlyCaptureShutdown(host);
+            var held = ownedShared(f, true);
+            host.bindFirstSharedEpoch(port);
+            var listener = mock(CaptureStartedListener.class);
+            var source = port.cdc(config, CaptureStart.present(), listener);
+            doAnswer(call -> { source.close(); return null; }).when(held.tail()).close();
+            doAnswer(call -> {
+                assertThat(reader.get().isAlive()).isFalse();
+                return null;
+            }).when(f.ownership).release(held.claim());
+            try {
+                assertThat(parked.await(3, TimeUnit.SECONDS)).isTrue();
+                assertDrainTimeout(() -> f.coordinator.closeForOrderlyStop(
+                        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350)));
+                verify(held.tail(), never()).finishCheckpointing();
+                assertThatThrownBy(f.coordinator::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    assertThat(failure.getCause()).isSameAs(cause);
+                });
+                verify(f.ownership, never()).release(held.claim());
+                assertThat(stops).hasValue(1);
+                f.coordinator.close();
+                verify(f.ownership).release(held.claim());
+                assertThat(stops).hasValue(2);
+                verifyNoInteractions(listener);
+                assertThat(directory.resolve("flush")).doesNotExist();
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void firstSharedAnchorCannotStartAfterDrainOrCommitAfterExpiry(boolean alreadyResolving,
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var gate = new StartupBarrier();
+        var resolutions = new AtomicInteger();
+        Runnable resolve = () -> {
+            resolutions.incrementAndGet();
+            if (alreadyResolving) gate.pause();
+        };
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(),
+                "resolving", resolve), List.of("orders"));
+        var listener = mock(CaptureStartedListener.class);
+        var observer = mock(CapturePort.CdcCapabilitiesObserver.class);
+        try (var port = new PdkCapturePort(id -> ref)) {
+            host.bindFirstSharedEpoch(port);
+            if (!alreadyResolving) host.drain().get(3, TimeUnit.SECONDS);
+            try (var source = port.cdc(config, CaptureStart.present(), listener, observer)) {
+                if (alreadyResolving) {
+                    CompletableFuture<Void> drain;
+                    try {
+                        assertThat(gate.parked.await(3, TimeUnit.SECONDS)).isTrue();
+                        host.setDrainDeadline(System.nanoTime());
+                        drain = host.drain();
+                    } finally {
+                        gate.release.countDown();
+                    }
+                    gate.worker.get().join(3000);
+                    assertThat(gate.worker.get().isAlive()).isFalse();
+                    assertThat(drain).isNotDone();
+                    host.stop(System.nanoTime());
+                    drain.get(3, TimeUnit.SECONDS);
+                    host.setCloseDeadline(null);
+                }
+            }
+            assertThat(resolutions).hasValue(alreadyResolving ? 1 : 0);
+            verifyNoInteractions(listener, observer);
+            assertThat(directory.resolve("flush")).doesNotExist();
+        }
+    }
+
+    @Test void ordinaryCloseWaitsForCancelledSharedStartupBeforeFinalCheckpoint(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            f.coordinator.withOrderlyCaptureShutdown(host);
+            var held = ownedShared(f, true);
+            var fence = WorkloadClaimFence.from(held.claim());
+            var chain = held.chain();
+            var capture = held.preparation().captureId();
+            var tables = Set.of("orders");
+            var opened = new SrsChainState(chain, capture, null, 1, tables, tables, 0, null, null, 0, 0);
+            var chains = mock(SrsChainStore.class, RETURNS_SELF);
+            when(chains.load(chain)).thenReturn(Optional.of(opened));
+            var models = mock(SrsModelStore.class, RETURNS_SELF);
+            var log = mock(SrsLogStore.class);
+            var stores = new SrsStores(chains, models, log, mock(SrsConsumerStore.class, RETURNS_SELF));
+            var member = sharedStartupMember(chain, fence, models, log);
+            var entered = new CountDownLatch(1);
+            var cancelled = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var reader = new AtomicReference<Thread>();
+            when(chains.checkpoint(eq(chain), eq(0L), any(), eq(fence))).thenAnswer(call -> {
+                reader.set(Thread.currentThread());
+                entered.countDown();
+                try {
+                    if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("missing cancellation");
+                } catch (InterruptedException stopping) {
+                    cancelled.countDown();
+                    if (!release.await(4, TimeUnit.SECONDS)) throw new AssertionError("startup not released");
+                }
+                return Optional.of(new SrsChainState(chain, capture, null, 1, tables, tables, 1,
+                        call.getArgument(2), Instant.EPOCH, 0, 0));
+            });
+            var type = io.tapstate.app.fixture.DirectDrainSource.class;
+            var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+            var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+            var config = new CaptureConfig("fixture", Map.of("directory", directory.toString()), List.of("orders"));
+            try (var runtime = new NativeSrsCaptureRunUnit(BUSINESS, stores, member);
+                    var callers = Executors.newSingleThreadExecutor()) {
+                var tail = runtime.startTail(BUSINESS, opened, fence, config, CaptureStart.present(), writer -> {
+                    var port = new PdkCapturePort(id -> ref).withStreamPreparation(writer::prepare);
+                    host.bind(port);
+                    return port;
+                }, () -> {}, false, true);
+                doAnswer(call -> { tail.finishCheckpointing(); return null; }).when(held.tail()).finishCheckpointing();
+                doAnswer(call -> { tail.close(); return null; }).when(held.tail()).close();
+                doAnswer(call -> {
+                    assertThat(reader.get().isAlive()).as("reader at claim release").isFalse();
+                    return null;
+                }).when(f.ownership).release(held.claim());
+                try {
+                    assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                    assertDrainTimeout(() -> f.coordinator.closeForOrderlyStop(
+                            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350)));
+                    assertThat(cancelled.await(2, TimeUnit.SECONDS)).isTrue();
+                    var retry = callers.submit(() -> assertDrainTimeout(() ->
+                            ShutdownAwait.within(Duration.ofMillis(350), f.coordinator::close)));
+                    try {
+                        retry.get(2, TimeUnit.SECONDS);
+                    } finally {
+                        verify(held.tail(), never()).finishCheckpointing();
+                        verify(f.ownership, never()).release(held.claim());
+                    }
+                } finally {
+                    release.countDown();
+                }
+                f.coordinator.close();
+                verify(held.tail()).finishCheckpointing();
+                verify(f.ownership).release(held.claim());
+                verify(chains).checkpoint(eq(chain), eq(0L), any(), eq(fence));
+                assertThat(directory.resolve("flush")).doesNotExist();
+            }
+        }
+    }
+
+    @Test void completedDrainStillBoundsTheOriginalReaderWait(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var resolving = new StartupBarrier();
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(),
+                "resolving", (Runnable) resolving::pause), List.of("orders"));
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC); var port = new PdkCapturePort(id -> ref);
+                var callers = Executors.newSingleThreadExecutor()) {
+            f.coordinator.withOrderlyCaptureShutdown(host);
+            var held = ownedShared(f, true);
+            host.bind(port);
+            var source = port.cdc(config, CaptureStart.present(), (events, position) -> fail("unexpected batch"));
+            doAnswer(call -> { source.close(); return null; }).when(held.tail()).close();
+            try {
+                assertThat(resolving.parked.await(3, TimeUnit.SECONDS)).isTrue();
+                assertReaderTimeout(() -> f.coordinator.closeForOrderlyStop(
+                        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350)));
+                verify(held.tail()).finishCheckpointing();
+                var retry = callers.submit(() -> assertReaderTimeout(() ->
+                        ShutdownAwait.within(Duration.ofMillis(350), f.coordinator::close)));
+                retry.get(2, TimeUnit.SECONDS);
+                verify(f.ownership, never()).release(held.claim());
+            } finally {
+                resolving.release.countDown();
+            }
+            f.coordinator.close();
+            assertThat(resolving.worker.get().isAlive()).isFalse();
+            verify(held.tail()).finishCheckpointing();
+            verify(f.ownership).release(held.claim());
+        }
+    }
+
+    private static void assertReaderTimeout(Runnable close) {
+        assertThatThrownBy(close::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+            assertThat(failure.getCause()).isInstanceOf(TimeoutException.class);
+        });
+    }
+
+    private static void assertDrainTimeout(Runnable close) {
+        assertThatThrownBy(close::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE);
+            assertThat(failure.getSuppressed()).singleElement().isInstanceOf(TimeoutException.class);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"complete", "timeout", "fenced"})
+    void orderlyShutdownDrainsThePrivateCdcWriterUnderItsOriginalFence(
+            String outcome, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        checkDirectDrain(outcome, directory);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ordinary", "renewed"})
+    void closeAfterDrainTimeoutWaitsForTheOriginalReader(
+            String outcome, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        checkDirectDrain(outcome, directory);
+    }
+
+    private void checkDirectDrain(String outcome, java.nio.file.Path directory) throws Exception {
+        boolean retry = outcome.equals("ordinary") || outcome.equals("renewed");
+        var cancelledReader = new CountDownLatch(1);
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        try (var port = new PdkCapturePort(id -> ref); var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var source = new SourceResource("input", null, "fixture", Map.of("directory", directory.toString()),
+                    SourceMode.CDC, f.source.tables(), new Srs("key", null, null, null, false), null);
+            var pipeline = new PipelineResource("flow", null, List.of(SourceRef.spec("input", false)), null, null, null,
+                    new Settings(null, null, null, null, ReadMode.CDC_ONLY, "latest"), null);
+            f.memory.artifacts().save(source);
+            f.memory.artifacts().save(pipeline);
+            var prepared = DirectChannelPreparation.of(SCOPE, source, pipeline, ReadMode.CDC_ONLY, "latest", Set.of("orders"));
+            var context = prepared.context();
+            var capture = new CapturePreparation(BUSINESS, CapturePreparation.Mode.DIRECT, context.channelId(),
+                    context.captureId(), prepared.sourceIdentity(), UUID.randomUUID().toString());
+            var claim = new WorkloadClaim(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, context.captureId()),
+                    OWNER, 4, 0, 1, Instant.now().plusSeconds(60));
+            var fence = WorkloadClaimFence.from(claim);
+            when(f.configuration.issueFirstCreate(any())).thenReturn(new CaptureCreationResult.AlreadyIssued(capture));
+            when(f.cache.load(capture)).thenReturn(new CaptureCacheState(capture, fence, Optional.empty()));
+            when(f.ownership.acquire(any())).thenReturn(new CaptureOwnership.Permit(true, claim));
+            f.portOverride.set(port);
+
+            var channels = mock(DirectChannelStore.class, RETURNS_SELF);
+            var guard = new AtomicReference<Runnable>();
+            when(f.sources.directChannels(eq(BUSINESS), any())).thenAnswer(call -> {
+                guard.set(call.getArgument(1));
+                return channels;
+            });
+            var cursor = new ConsumerOffset(context.consumerId(), Map.of(), null, List.of(), null, 0, Map.of(),
+                    ConsumerProgressKind.DIRECT_SOURCE);
+            var before = new DirectChannelProgress(context, prepared.tables(), 0, null, null, cursor, null);
+            var opened = new DirectChannelProgress(context, prepared.tables(), 1,
+                    new DirectCaptureWindow(1, fence, PIPELINE, null, 0, 0, null, null), null, cursor, null);
+            when(channels.load(context)).thenReturn(before, opened);
+            when(channels.beginCapture(context, 0, 0, fence, PIPELINE)).thenReturn(OptionalLong.of(1));
+            when(channels.confirmAnchor(eq(context), eq(1L), anyString(), isNull(), eq(fence), eq(PIPELINE))).thenReturn(true);
+            var entered = new CountDownLatch(1);
+            var proceed = new CountDownLatch(1);
+            var worker = new AtomicReference<Thread>();
+            var refusal = new AtomicReference<TapstateException>();
+            var committed = new AtomicInteger();
+            var revoked = new AtomicBoolean();
+            when(f.authorization.requireCapture(BUSINESS, fence)).thenAnswer(call -> revoked.get() ? null : fence);
+            when(channels.recordBatch(any(), eq(0L), eq(fence), eq(PIPELINE))).thenAnswer(call -> {
+                worker.set(Thread.currentThread());
+                entered.countDown();
+                try {
+                    if (!proceed.await(5, TimeUnit.SECONDS)) throw new AssertionError("direct writer stayed blocked");
+                    guard.get().run();
+                } catch (InterruptedException cancelled) {
+                    if (retry) {
+                        cancelledReader.countDown();
+                        if (!proceed.await(4, TimeUnit.SECONDS)) throw new AssertionError("reader never released");
+                    }
+                    throw new CancellationException();
+                } catch (TapstateException fenced) {
+                    refusal.set(fenced);
+                    throw fenced;
+                }
+                committed.incrementAndGet();
+                return true;
+            });
+
+            var readers = spy(new PdkCapturePort.HostShutdown());
+            var pendingAtDrain = new AtomicBoolean();
+            doAnswer(call -> {
+                var drained = (CompletableFuture<?>) call.callRealMethod();
+                if (!drained.isDone()) pendingAtDrain.set(true);
+                if (outcome.equals("fenced")) revoked.set(true);
+                if (!retry && !outcome.equals("timeout")) proceed.countDown();
+                return drained;
+            }).when(readers).drain();
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            try {
+                run.startCapture("flow", f.snapshot(), SourceModelSnapshot.capture("flow", List.of(source), f.memory.schemas()));
+                assertThat(run.captureBindings().direct().get("input").context()).isEqualTo(context);
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var bufferKey = run.captureBindings().bufferKey("input");
+                var delivered = new AtomicReference<List<Envelope>>();
+                doAnswer(call -> {
+                    if (!retry && !outcome.equals("timeout") && pendingAtDrain.get()) {
+                        // Let the connector try the next batch before physical cancellation can mask a missing drain.
+                        worker.get().join(3000);
+                        assertThat(worker.get().isAlive()).isFalse();
+                        delivered.set(f.buffer.drain(bufferKey, SrsRingbuffer.ringName(context.channelId(), "orders")));
+                    }
+                    return call.callRealMethod();
+                }).when(readers).stop(anyLong());
+                if (retry || outcome.equals("timeout")) {
+                    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350);
+                    assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(deadline))
+                            .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                assertThat(failure.code()).isEqualTo(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE);
+                                assertThat(failure.getSuppressed()).singleElement().isInstanceOf(TimeoutException.class);
+                            });
+                    verify(readers).stop(deadline);
+                    verify(f.ownership, never()).release(claim);
+                    if (retry) {
+                        assertThat(cancelledReader.await(2, TimeUnit.SECONDS)).isTrue();
+                        doAnswer(call -> {
+                            assertThat(worker.get().isAlive()).as("reader at claim release").isFalse();
+                            return null;
+                        }).when(f.ownership).release(claim);
+                        if (outcome.equals("ordinary")) {
+                            assertDrainTimeout(() -> ShutdownAwait.within(Duration.ofMillis(350), f.coordinator::close));
+                            verify(f.ownership, never()).release(claim);
+                        }
+                        var closing = new FutureTask<Void>(() -> {
+                            if (outcome.equals("ordinary")) f.coordinator.close();
+                            else f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+                            return null;
+                        });
+                        var caller = new Thread(closing, "retry-capture-close");
+                        caller.start();
+                        try {
+                            long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                            while (!closing.isDone() && caller.getState() != Thread.State.TIMED_WAITING
+                                    && System.nanoTime() < limit) {
+                                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
+                            }
+                            verify(f.ownership, never()).release(claim);
+                            if (closing.isDone()) closing.get();
+                            assertThat(caller.getState()).isEqualTo(Thread.State.TIMED_WAITING);
+                        } finally {
+                            proceed.countDown();
+                            caller.join(3000);
+                        }
+                        closing.get(1, TimeUnit.SECONDS);
+                        assertThat(worker.get().isAlive()).isFalse();
+                    } else {
+                        worker.get().join(3000);
+                        assertThat(worker.get().isAlive()).isFalse();
+                        f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+                    }
+                } else {
+                    f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+                }
+                assertThat(pendingAtDrain).as("the admitted private batch participates in host drain").isTrue();
+                verify(f.ownership).release(claim);
+                var batch = org.mockito.ArgumentCaptor.forClass(DirectBatch.class);
+                verify(channels).recordBatch(batch.capture(), anyLong(), eq(fence), eq(PIPELINE));
+                assertThat(batch.getValue().context()).isEqualTo(context);
+                assertThat(batch.getValue().ordinal()).isOne();
+                assertThat(directory.resolve("late-returned")).doesNotExist();
+                assertThat(directory.resolve("flush")).doesNotExist();
+                if (outcome.equals("complete")) {
+                    assertThat(committed).hasValue(1);
+                    assertThat(delivered.get()).singleElement().satisfies(row -> {
+                        assertThat(row.src()).isEqualTo("orders");
+                        assertThat(row.after()).containsEntry("id", 1L);
+                        assertThat(row.position().token()).isNotBlank().isEqualTo(batch.getValue().boundary().token());
+                        assertThat(batch.getValue().targets()).containsExactlyEntriesOf(Map.of("orders", row.position().order().seq()));
+                    });
+                    assertThat(directory.resolve("first-returned")).exists();
+                    assertThat(directory.resolve("late-cancelled")).exists();
+                } else {
+                    assertThat(committed).hasValue(0);
+                    assertThat(directory.resolve("first-returned")).doesNotExist();
+                    if (outcome.equals("fenced")) {
+                        assertThat(refusal.get().code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED);
+                        assertThat(delivered.get()).isEmpty();
+                    }
+                }
+            } finally {
+                proceed.countDown();
+            }
+        }
+    }
+
+    @Test void drainWaitExpiryPreservesTheTimeoutAndTheOriginalDeadline() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var readers = mock(PdkCapturePort.HostShutdown.class);
+            var drain = new CompletableFuture<Void>();
+            when(readers.drain()).thenReturn(drain);
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var held = ownedShared(f, true);
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350);
+            assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(deadline))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE);
+                        assertThat(failure.getSuppressed()).singleElement().isInstanceOf(TimeoutException.class);
+                    });
+            verify(readers).stop(deadline);
+            verify(held.tail(), never()).finishCheckpointing();
+            verify(f.ownership, never()).release(held.claim());
+            drain.complete(null);
+            f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+            verify(held.tail()).finishCheckpointing();
+            verify(f.ownership).release(held.claim());
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "false,true", "true,true"})
+    void parentClosePreservesBothFailuresAndRedactsBothDestinations(
+            boolean failCheckpoint, boolean registerSecrets, @org.junit.jupiter.api.io.TempDir java.nio.file.Path logs)
+            throws Exception {
+        // Boot replaces the process-wide logging configuration. Keep both real appenders in a private JVM.
+        var console = logs.resolve("console.log");
+        var mockito = java.nio.file.Path.of(org.mockito.Mockito.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var process = new ProcessBuilder(java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx256m", "-Duser.home=" + logs, "-Djava.io.tmpdir=" + logs, "-javaagent:" + mockito,
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                ShutdownLogging.class.getName(), Boolean.toString(failCheckpoint), Boolean.toString(registerSecrets))
+                .directory(logs.toFile()).redirectOutput(console.toFile()).redirectError(ProcessBuilder.Redirect.INHERIT)
+                .start();
+        try {
+            assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("shutdown fixture exited").isTrue();
+            assertThat(process.exitValue()).as("shutdown assertions succeeded").isZero();
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                assertThat(process.waitFor(5, TimeUnit.SECONDS)).as("shutdown fixture terminated").isTrue();
+            }
+        }
+        var output = java.nio.file.Files.readString(console);
+        assertThat(output.lines()).containsOnlyOnce("Shutdown verified " + failCheckpoint + " " + registerSecrets);
+        var code = io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE;
+        for (var text : List.of(output, java.nio.file.Files.readString(logs.resolve("tapstate-server.log")))) {
+            assertThat(text).contains("Shutdown stage failed [OP capture drain]",
+                    "Orderly business shutdown could not be confirmed [" + code.code() + "]",
+                    "Suppressed:", "IOException: primary", "IOException: secondary")
+                    .doesNotContain("testUser", "uriMarker");
+            if (registerSecrets) {
+                assertThat(text).contains("primary ********", "secondary ********")
+                        .doesNotContain("markerOne", "markerTwo");
+            } else {
+                assertThat(text).contains("primary markerOne", "secondary markerTwo");
+            }
+        }
+    }
+
+    @org.springframework.boot.test.context.TestConfiguration(proxyBeanMethods = false)
+    static class ShutdownLogging {
+        public static void main(String[] args) {
+            boolean failCheckpoint = Boolean.parseBoolean(args[0]);
+            boolean registerSecrets = Boolean.parseBoolean(args[1]);
+            verifyParentClose(failCheckpoint, registerSecrets);
+            System.out.println("Shutdown verified " + failCheckpoint + " " + registerSecrets);
+        }
+    }
+
+    private static void verifyParentClose(boolean failCheckpoint, boolean registerSecrets) {
+        var root = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
+        when(root.mode()).thenReturn(StorageBinding.Mode.OP);
+        try (var parent = new org.springframework.boot.builder.SpringApplicationBuilder(ShutdownLogging.class)
+                    .web(org.springframework.boot.WebApplicationType.NONE).registerShutdownHook(false)
+                    .run("--tapstate.log.dir=.");
+                var child = new org.springframework.context.support.GenericApplicationContext();
+                var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var owner = new NativeBusinessContext(root, null, parent);
+            child.getBeanFactory().registerSingleton("pipelineCaptureCoordinator", f.coordinator);
+            child.refresh();
+            org.springframework.test.util.ReflectionTestUtils.setField(owner, "context", child);
+            when(root.runtime().businessForLiveness()).thenReturn(Optional.of(owner));
+            var listener = new StorageRootConfiguration().alertNodeOrderlyStop(root, parent);
+            var readers = mock(PdkCapturePort.HostShutdown.class);
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var held = ownedShared(f, true);
+            var cause = new java.io.IOException("primary markerOne mongodb://testUser:uriMarker@db.example/db");
+            var stopCause = new java.io.IOException("secondary markerTwo");
+            var code = io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE;
+            var first = new TapstateException(code, Map.of(), cause);
+            var second = new TapstateException(code, Map.of(), stopCause);
+            if (failCheckpoint) {
+                when(readers.drain()).thenReturn(CompletableFuture.completedFuture(null));
+                doThrow(first).when(held.tail()).finishCheckpointing();
+            } else {
+                when(readers.drain()).thenReturn(CompletableFuture.failedFuture(first))
+                        .thenReturn(CompletableFuture.completedFuture(null));
+            }
+            doThrow(second).doNothing().when(readers).stop(anyLong());
+
+            var errors = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(ShutdownAwait.class);
+            var warnings = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(StorageRootConfiguration.class);
+            var events = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+            var redactor = RedactingLogConverter.redactor(errors.getLoggerContext());
+            events.start();
+            errors.addAppender(events);
+            warnings.addAppender(events);
+            try {
+                if (registerSecrets) redactor.replace("shutdown-test", List.of("markerOne", "markerTwo"));
+                listener.onApplicationEvent(new org.springframework.context.event.ContextClosedEvent(parent));
+            } finally {
+                redactor.remove("shutdown-test");
+                errors.detachAppender(events);
+                warnings.detachAppender(events);
+                events.stop();
+            }
+            assertThat(events.list).hasSize(2);
+            var error = events.list.get(0);
+            var warning = events.list.get(1);
+            assertThat(error.getLevel()).isEqualTo(ch.qos.logback.classic.Level.ERROR);
+            assertThat(error.getFormattedMessage()).isEqualTo("Shutdown stage failed [OP capture drain]");
+            var logged = ((ch.qos.logback.classic.spi.ThrowableProxy) error.getThrowableProxy()).getThrowable();
+            assertThat(logged).isSameAs(first);
+            assertThat(logged.getCause()).isSameAs(cause);
+            assertThat(logged.getSuppressed()).containsExactly(second);
+            assertThat(logged.getSuppressed()[0].getCause()).isSameAs(stopCause);
+            assertThat(warning.getLevel()).isEqualTo(ch.qos.logback.classic.Level.WARN);
+            assertThat(warning.getFormattedMessage())
+                    .isEqualTo("Orderly business shutdown could not be confirmed [" + code.code() + "]");
+            assertThat(warning.getThrowableProxy()).isNull();
+            verify(held.tail(), times(failCheckpoint ? 1 : 0)).finishCheckpointing();
+            verify(held.tail(), times(failCheckpoint ? 1 : 0)).close();
+            verify(f.ownership, times(failCheckpoint ? 1 : 0)).release(held.claim());
+            f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+            verify(held.tail()).finishCheckpointing();
+            verify(held.tail()).close();
+            verify(f.ownership).release(held.claim());
+        }
+    }
+
     private static final String BOUNDED_CHAIN = "mck-key";
     private static final String SHARED_CHAIN = SourceCaptureIdentity.pipelineShared("fixture", Map.of(), "key", Map.of());
 
@@ -2731,6 +3708,83 @@ class ScopedPipelineCaptureCoordinatorTest {
             assertThat(retire.getAsBoolean()).isTrue();
             assertThat(f.coordinator.hasScope(SCOPE)).isFalse();
             verify(f.ownership).release(held.claim());
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void hostCloseRetainsTheClaimUntilTheOriginalPluginStops(boolean timeout) throws Exception {
+        var refused = new IllegalStateException("private plugin detail");
+        var stops = new AtomicInteger();
+        var opened = new AtomicInteger();
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var rejected = new CompletableFuture<TapstateException>();
+        java.util.function.Supplier<Runnable> acquire = () -> {
+            opened.incrementAndGet();
+            return () -> { if (stops.incrementAndGet() == 1 && !timeout) throw refused; };
+        };
+        var ref = io.tapstate.adapters.pdk.VerifiedStopFixture.reference(acquire);
+        var config = new CaptureConfig("fixture", Map.of("acquire", acquire), List.of("t1"));
+        var stores = new SrsStores(mock(SrsChainStore.class, RETURNS_SELF),
+                mock(SrsModelStore.class, RETURNS_SELF), mock(SrsLogStore.class),
+                mock(SrsConsumerStore.class, RETURNS_SELF));
+        try (var port = new PdkCapturePort(id -> ref);
+                var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", stores)) {
+            var held = ownedShared(f, false, ignored -> {}, () -> {}, true);
+            var source = mock(CapturePort.class);
+            when(source.cdc(any(), any(), any(), any())).thenAnswer(call -> {
+                CaptureListener writer = call.getArgument(2);
+                return port.cdc(config, CaptureStart.present(), (events, position) -> {
+                    assertThat(events).hasSize(1);
+                    assertThat(position).isPresent();
+                    entered.countDown();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                    while (resume.getCount() != 0) {
+                        try {
+                            if (!resume.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                                throw new AssertionError("the admitted batch was never resumed");
+                            }
+                        } catch (InterruptedException ignored) {
+                            // Keep the admitted callback parked until the close outcome is observable.
+                        }
+                    }
+                    try {
+                        writer.onBatch(events, position);
+                        rejected.completeExceptionally(new AssertionError("late position accepted"));
+                    } catch (TapstateException failure) {
+                        rejected.complete(failure);
+                        throw failure;
+                    }
+                });
+            });
+            f.portOverride.set(source);
+            held.run().startCapture("flow", f.snapshot(), f.models());
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                long start = System.nanoTime();
+                assertThatThrownBy(f.coordinator::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    if (timeout) {
+                        assertThat(failure.getCause()).isInstanceOf(TimeoutException.class);
+                        assertThat(Duration.ofNanos(System.nanoTime() - start))
+                                .isBetween(Duration.ofSeconds(7), Duration.ofSeconds(9));
+                    } else {
+                        assertThat(failure.getCause()).isSameAs(refused);
+                    }
+                    assertThat(failure.getMessage()).contains("stop").doesNotContain(refused.getMessage());
+                });
+                verify(f.ownership, never()).release(held.claim());
+                assertThat(stops).hasValue(1);
+            } finally {
+                resume.countDown();
+            }
+            assertThat(rejected.get(5, TimeUnit.SECONDS).code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED);
+            f.coordinator.close();
+            verify(stores.chains(), never()).checkpoint(anyString(), anyLong(), any(), any());
+            verify(stores.chains(), never()).checkpointWithIndex(anyString(), anyLong(), any(), any());
+            verify(f.ownership).release(held.claim());
+            assertThat(opened).hasValue(1);
+            assertThat(stops).hasValue(timeout ? 1 : 2);
         }
     }
 

@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoCaptureCancellation;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.RetryPolicy;
 import io.tapstate.adapters.mongostore.MongoSourceDiagnostics;
@@ -70,6 +71,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private NativeSrsReplicaCoordinator replicas;
     private final AtomicReference<SavedSources> savedSources = new AtomicReference<>();
     private long nextSourceReconcile;
+    enum SourceScan { NONE, PERIODIC, REQUESTED, RETRY }
+    private final AtomicReference<SourceScan> sourceRecheck = new AtomicReference<>(SourceScan.NONE);
     private long nextStoppedPrune;
     private String stoppedPruneCursor;
     private volatile boolean pruningStopped;
@@ -103,6 +106,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             this(tables, retentionDays, sourceHash, null);
         }
         SourceLogDemand(Set<String> tables, Integer retentionDays) { this(tables, retentionDays, null); }
+    }
+
+    private PdkCapturePort.HostShutdown hostShutdownReaders;
+
+    ScopedPipelineCaptureCoordinator withOrderlyCaptureShutdown(PdkCapturePort.HostShutdown readers) {
+        hostShutdownReaders = Objects.requireNonNull(readers);
+        return this;
     }
 
     private boolean boundedPdkDeliveries;
@@ -160,6 +170,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private final AtomicReference<Predicate<String>> driving=new AtomicReference<>(id -> true);
     private final AtomicBoolean closed=new AtomicBoolean();
     private final Object hostShutdown = new Object();
+    // Guarded by hostShutdown. Cancellation does not prove an admitted writer released its lock.
+    private CompletableFuture<Void> pendingHostDrain;
     private boolean hostClosing;
     private final Map<SrsConsumerKey,Long> waiting=new HashMap<>();
     private final ScheduledExecutorService maintenance=Executors.newSingleThreadScheduledExecutor(task -> {
@@ -2004,6 +2016,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private CapturePort directPort(Session session, Source source, CapturePort port) {
         snapshotReplay(session, source, port);
         if (session.bounded || !(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk)) return port;
+        if (hostShutdownReaders != null) hostShutdownReaders.bind(pdk);
         var key = new DirectRetryKey(session.original.scope(), source.id);
         pdk.withStreamRecovery(failure -> {
             if (session.ended.get()) return;
@@ -2935,36 +2948,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var physical=new Physical(owner);owner.physical=physical;
         var captured = new AtomicReference<io.tapstate.core.common.FailureFact>();
         boolean lockedStartup = Thread.holdsLock(this);
-        java.util.function.Function<io.tapstate.runtime.srs.SrsCaptureWriter, CapturePort> open = writer -> {
-            CapturePort port=ports.open(opening,config,physical.guard,null,actual -> writer.prepare(actual,opening.preparedModelComparison(config,stores.notes(),connectors,physical.guard)));
-            if(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk){
-                pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies).withBoundedDeliveries(boundedPdkDeliveries)
-                        .withStreamRecovery(physical::interrupted, physical::recovered, owner.retry::inProgress);
-                if (lockedStartup) pdk.withDeferredPreflightClose(SrsBaselineModelMismatch.class::isInstance);
-                if (owner.identity != null) {
-                    physical.reports=operations.open(owner.identity,owner.prepared.captureId()+":stream",physical::requireReport,physical::requireReportLocal);
-                    pdk.withOperationObserver(physical.reports);
-                }
-            }
-            return port;
-        };
+        var open = tailOpener(physical, opening, config, captured, lockedStartup, first != null);
         try {
-            java.util.function.Supplier<NativeSrsCaptureRunUnit.Tail> startLog = () -> first != null
-                    ? runtime.startFirstTail(stores.scope(), first, owner.fence, config, open, physical.guard,
-                            opening.startupArtifact() != null)
-                    : opening.startupArtifact() == null
-                    ? runtime.startTail(stores.scope(), opened, owner.fence, config, start, open, physical.guard,
-                            owner.positionEditsRestricted)
-                    : runtime.startTail(stores.scope(), opened, owner.fence, config, start, open, physical.guard,
-                            owner.positionEditsRestricted, true);
+            java.util.function.Supplier<NativeSrsCaptureRunUnit.Tail> startLog =
+                    () -> startNativeTail(physical, opening, opened, config, start, open, first);
             if (logJobMember == null) physical.tail = startLog.get();
             else {
                 physical.deferFailedOpeningClose = lockedStartup;
                 physical.logJob = io.tapstate.runtime.srs.SrsLogJob.submit(logJobMember, opened.miningChainId(), startLog);
                 physical.tail = physical.logJob.opened();
             }
-            owner.sourceDemand.keySet().forEach(source -> sourceLogFailures.computeIfPresent(source,
-                    (id, held) -> owner.prepared.captureId().equals(held.capture()) ? null : held));
+            clearOpenedSourceFailures(owner);
         } catch(RuntimeException|Error failure) {
             var fact = captured.get();
             if (fact != null && fact.cause() == failure) openingFailure.accept(fact);
@@ -2979,6 +2973,48 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             captured.set(null);
             physical.deferFailedOpeningClose = false;
         }
+    }
+
+    private void clearOpenedSourceFailures(Owner owner) {
+        owner.sourceDemand.keySet().forEach(source -> sourceLogFailures.computeIfPresent(source,
+                (id, held) -> owner.prepared.captureId().equals(held.capture()) ? null : held));
+    }
+
+    private java.util.function.Function<io.tapstate.runtime.srs.SrsCaptureWriter, CapturePort> tailOpener(
+            Physical physical, ConfiguredCaptureRun opening, CaptureConfig config,
+            AtomicReference<FailureFact> captured, boolean lockedStartup, boolean firstSharedEpoch) {
+        var owner = physical.owner;
+        return writer -> {
+            CapturePort port=ports.open(opening,config,physical.guard,null,actual -> writer.prepare(actual,opening.preparedModelComparison(config,stores.notes(),connectors,physical.guard)));
+            if (port instanceof PdkCapturePort pdk) {
+                if (hostShutdownReaders != null) {
+                    if (firstSharedEpoch) hostShutdownReaders.bindFirstSharedEpoch(pdk);
+                    else hostShutdownReaders.bind(pdk);
+                }
+                pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies).withBoundedDeliveries(boundedPdkDeliveries)
+                        .withStreamRecovery(physical::interrupted, physical::recovered, owner.retry::inProgress);
+                if (lockedStartup) pdk.withDeferredPreflightClose(SrsBaselineModelMismatch.class::isInstance);
+                if (owner.identity != null) {
+                    physical.reports=operations.open(owner.identity,owner.prepared.captureId()+":stream",physical::requireReport,physical::requireReportLocal);
+                    pdk.withOperationObserver(physical.reports);
+                }
+            }
+            return port;
+        };
+    }
+
+    private NativeSrsCaptureRunUnit.Tail startNativeTail(Physical physical, ConfiguredCaptureRun opening,
+            SrsChainState opened, CaptureConfig config, CaptureStart start,
+            java.util.function.Function<io.tapstate.runtime.srs.SrsCaptureWriter, CapturePort> open,
+            NativeSrsCaptureRunUnit.FirstEpoch first) {
+        var owner = physical.owner;
+        if (first != null) return runtime.startFirstTail(stores.scope(), first, owner.fence, config, open,
+                physical.guard, opening.startupArtifact() != null);
+        if (opening.startupArtifact() == null)
+            return runtime.startTail(stores.scope(), opened, owner.fence, config, start, open, physical.guard,
+                    owner.positionEditsRestricted);
+        return runtime.startTail(stores.scope(), opened, owner.fence, config, start, open, physical.guard,
+                owner.positionEditsRestricted, true);
     }
 
     private void closePhysical(Owner owner, Physical physical) {
@@ -3061,16 +3097,50 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
+    // Coalesce notifications without doing storage or reader I/O on the request thread.
+    void sourceLogDisabled() {
+        sourceRecheck.set(SourceScan.REQUESTED);
+    }
+
+    SourceScan sourceScanDue(long now) {
+        var requested = sourceRecheck.getAndSet(SourceScan.NONE);
+        boolean due = nextSourceReconcile == 0 || now - nextSourceReconcile >= 0;
+        // A notification racing this read stays pending. Early reads never postpone the periodic scan.
+        if (due) nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
+        return due && requested == SourceScan.NONE ? SourceScan.PERIODIC : requested;
+    }
+
     private void reconcileSavedSources() {
         var configured = savedSources.get();
         long now = System.nanoTime();
-        if (configured == null || closed.get() || nextSourceReconcile != 0 && now - nextSourceReconcile < 0) return;
-        nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
+        if (configured == null || closed.get()) return;
+        var scan = sourceScanDue(now);
+        if (scan == SourceScan.NONE) return;
         try {
             active();
-            var enabled = configured.artifacts().list().stream().filter(SourceResource.class::isInstance)
-                    .map(SourceResource.class::cast).filter(ScopedPipelineCaptureCoordinator::ownsSharedLog).toList();
-            var enabledIds = enabled.stream().map(SourceResource::id).collect(java.util.stream.Collectors.toSet());
+            List<SourceResource> enabled;
+            Set<String> enabledIds = new HashSet<>();
+            try {
+                enabled = configured.artifacts().list().stream().filter(SourceResource.class::isInstance)
+                        .map(SourceResource.class::cast).filter(ScopedPipelineCaptureCoordinator::ownsSharedLog).toList();
+                enabled.forEach(source -> enabledIds.add(source.id()));
+                // Recheck only apparent removals, outside the monitor. A source can be re-enabled
+                // after the inventory snapshot but before the last demand is detached.
+                var missing = new HashSet<String>();
+                synchronized (this) {
+                    for (var owner : owners.values()) missing.addAll(owner.sourceDemand.keySet());
+                }
+                missing.removeAll(enabledIds);
+                if (!missing.isEmpty()) {
+                    configured.artifacts().getAll(missing).forEach((id, resource) -> {
+                        if (resource instanceof SourceResource source && ownsSharedLog(source)) enabledIds.add(id);
+                    });
+                }
+            } catch (RuntimeException unavailable) {
+                // Retry only a requested CONFIG read once. Never overwrite a newer notification.
+                if (scan == SourceScan.REQUESTED) sourceRecheck.compareAndSet(SourceScan.NONE, SourceScan.RETRY);
+                throw unavailable;
+            }
             sourceLogFailures.keySet().removeIf(id -> !enabledIds.contains(id));
             synchronized (this) {
                 for (var owner : owners.values()) {
@@ -3927,7 +3997,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
     private static CacheBusinessScope business(PipelineIntentScope scope) { return new CacheBusinessScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation()); }
     private static TapstateException refused() { return new TapstateException(IoError.PIPELINE_INTENT_FENCED,Map.of(),null); }
-    @Override public void close() {
+    @Override public void close() { closeHost(null); }
+
+    void closeForOrderlyStop(long deadline) { closeHost(deadline); }
+
+    private void closeHost(Long orderlyDeadline) {
         synchronized (hostShutdown) {
             List<CompletableFuture<Void>> active;
             synchronized (this) {
@@ -3936,14 +4010,31 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 ownerOperations.shutdown();
                 active = owners.values().stream().map(owner -> owner.operationAttempt).filter(Objects::nonNull).toList();
             }
-            long deadline = ShutdownAwait.deadline();
+            long deadline = orderlyDeadline == null ? ShutdownAwait.deadline() : orderlyDeadline;
+            var readers = orderlyDeadline == null ? null : hostShutdownReaders;
             ShutdownAwait.executor(ownerOperations, deadline);
             for (var attempt : active) ShutdownAwait.future(attempt, deadline);
-            closeRetained(deadline);
+            try {
+                if (readers != null) {
+                    var failure = cleanup(null, () -> {
+                        readers.setDrainDeadline(deadline);
+                        pendingHostDrain = readers.drain();
+                        ShutdownAwait.future(pendingHostDrain, deadline);
+                    });
+                    // A deadline requests cancellation but cannot establish physical exit or release a claim.
+                    if (failure != null) rethrow(cleanup(failure, () -> readers.stop(deadline)));
+                } else if (pendingHostDrain != null) {
+                    ShutdownAwait.future(pendingHostDrain, deadline);
+                }
+                pendingHostDrain = null;
+                closeRetained(deadline, readers);
+            } finally {
+                if (hostShutdownReaders != null) hostShutdownReaders.setCloseDeadline(null);
+            }
         }
     }
 
-    private void closeRetained(long deadline) {
+    private void closeRetained(long deadline, PdkCapturePort.HostShutdown readers) {
         List<Owner> capturedOwners;
         List<Session> capturedSessions;
         synchronized (this) {
@@ -3955,6 +4046,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             for (var owner : capturedOwners)
                 first = cleanup(first, () -> withShutdownOwner(owner, deadline, owner::finishCheckpointingForRetirement));
         }
+        // Start independent source stops together. Each tail still waits for its own physical exit.
+        if (readers != null) first = cleanup(first, () -> readers.stop(deadline));
+        else if (hostShutdownReaders != null) hostShutdownReaders.setCloseDeadline(deadline);
         closed.set(true);
         capturedOwners.forEach(owner -> owner.ended.set(true));
         for (var session : capturedSessions) first = cleanup(first, () -> stop(session, deadline));

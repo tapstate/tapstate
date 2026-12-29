@@ -5,7 +5,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 CONNECTOR_WORKFLOW_ROOT="$(cd "$here/../.." && pwd)"
 export CONNECTOR_WORKFLOW_ROOT
 python3 -B - <<'PY'
-import os,pathlib,re
+import os,pathlib,re,runpy
 root=pathlib.Path(os.environ['CONNECTOR_WORKFLOW_ROOT'])
 workflow=(root/'.github/workflows/real-connectors.yml').read_text()
 workflow=workflow.replace('${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} ', '')
@@ -85,8 +85,10 @@ assert workflow.index('branch=$(python3 -B "$resolver" bom/pom.xml)') < workflow
 
 import importlib.util
 import io
+import json
 import subprocess
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 from unittest.mock import patch
 from xml.etree import ElementTree
 
@@ -241,6 +243,262 @@ except AssertionError:
 else:
     raise AssertionError('Removing the lane grouping survived the test-entry guard check')
 
+def check_blocked_connector_verdict(text):
+    aggregate = text.split('\n  real-connectors:\n', 1)[1]
+    steps = re.split(r'^      - ', aggregate, flags=re.M)[1:]
+    plan, = (step for step in steps if '}}connector-shard-plan' in step)
+    identity, = (step for step in steps if '}}connector-input-identity' in step)
+    blocked = next((step for step in steps if step.startswith('name: Report blocked connector witnesses')), None)
+    assert blocked is not None, 'The collector downloads connector identity before it can report blocked witnesses'
+    plan_guard, = (step for step in steps if step.startswith('name: Require a published connector plan'))
+    assert steps.index(plan_guard) < steps.index(plan) < steps.index(blocked) < steps.index(identity)
+    for step, job in ((plan_guard, 'connector-plan'), (blocked, 'connector-jars')):
+        condition = re.split(r'\n        (?:env|shell):', step.split('if: >-', 1)[1], maxsplit=1)[0]
+        producer_failed = (
+            f"needs.{job}.result != 'success' || "
+            f"(inputs.artifact-lane != '' && needs.{job}.outputs.artifact-prefix == '')"
+        )
+        expected = ("!cancelled() && steps.connector-plan-download.outcome == 'success' && "
+                    f"({producer_failed})") if job == 'connector-jars' else producer_failed
+        assert ' '.join(condition.split()) == expected, 'Blocked report must survive a failed tool checkout'
+
+    assert 'PLAN_RESULT: ${{ needs.connector-plan.result }}' in plan_guard
+    assert 'JARS_RESULT: ${{ needs.connector-jars.result }}' in blocked
+    assert "MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}" in blocked
+    assert not any('continue-on-error:' in step for step in (plan_guard, plan, blocked, identity))
+    assert 'if:' not in identity and not any('always()' in step for step in steps[steps.index(identity):])
+    inventory = next(step for step in steps if 'id: connector-inventory' in step)
+    tools, = (step for step in steps if 'path: .nightly-artifact-tools' in step)
+    assert 'id: connector-plan-download' in plan
+    assert 'id: connector-tools' in tools
+    assert 'TOOLS_OUTCOME: ${{ steps.connector-tools.outcome }}' in blocked
+    assert 'ref: ${{ github.workflow_sha }}' in tools
+    assert '/.github/scripts/_ci-shards.py' in tools and '/.github/scripts/nightly-artifact-results.py' in tools
+    assert steps[1:7] == [plan_guard, plan, tools, blocked, identity, inventory]
+    assert "if: inputs.artifact-lane != ''" in inventory
+    assert "if: inputs.artifact-lane == '' || steps.connector-inventory.outputs.result-ids != ''" in steps[7]
+    assert "MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}" in blocked
+    for step, producer in ((plan, 'connector-plan'), (identity, 'connector-jars')):
+        assert 'name: ${{ needs.' + producer + '.outputs.artifact-prefix }}connector-' in step
+        assert step.startswith('uses: actions/download-artifact@v4\n') and 'if:' not in step
+    assert not any(re.search(r'\b(?:failure|cancelled)\(', step) for step in steps[2:] if step != blocked)
+    scripts = [dedent(step.split('run: |\n', 1)[1]) for step in (plan_guard, blocked)]
+    return scripts, [plan, blocked, identity, inventory, steps[7]]
+
+(plan_script, blocked_script), collection_steps = check_blocked_connector_verdict(workflow)
+
+# Simulate artifact availability and default success gating in workflow order.
+# The producer guards and inventory conditions above constrain this small fixture.
+def collect(prefix, available, cancelled=False, tools_outcome='success', job_cancelled=False):
+    calls = []
+    jar_prefix = '' if cancelled else prefix
+    for step in collection_steps:
+        if step.startswith('name: Report blocked connector witnesses'):
+            if job_cancelled:
+                return calls, 'job cancelled'
+            if cancelled:
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work,
+                                        env=dict(mismatch_env, TOOLS_OUTCOME=tools_outcome),
+                                        capture_output=True, text=True)
+                assert result.returncode == 1, result
+                wanted = '' if tools_outcome == 'success' else 'Connector shard plan validation tools unavailable.'
+                assert result.stderr.strip() == wanted, result
+                return calls, result.stdout.strip()
+            if tools_outcome != 'success':
+                return calls, 'tool checkout failed'
+        elif 'id: connector-inventory' in step:
+            if prefix:
+                return calls, 'inventory'
+        elif 'connector-results-*' in step:
+            return calls, 'unscoped results'
+        else:
+            template = re.search(r'^          name: (.+)$', step, re.M).group(1)
+            name = template.replace('${{ needs.connector-plan.outputs.artifact-prefix }}', prefix)
+            name = name.replace('${{ needs.connector-jars.outputs.artifact-prefix }}', jar_prefix)
+            calls.append(name)
+            if name not in available:
+                return calls, 'download failed'
+            if name.endswith('connector-shard-plan'):
+                plan.write_text(available[name])
+    raise AssertionError('Collector did not reach reconciliation')
+
+with TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    checkout = work/'checkout'
+    checkout.mkdir()
+    (checkout/'.nightly-artifact-tools').symlink_to(root, target_is_directory=True)
+    runner = work/'runner'
+    runner.mkdir()
+    work = runner
+    plan = work/'connector-shards.json'
+    summary = work/'summary.md'
+    selectors = [
+        {'module': 'e2e', 'class': 'sample.ConnectorIT'},
+        {'module': 'e2e', 'class': 'sample.PublishedExamplesIT', 'example': 'examples/one/case.e2e.yml'},
+    ]
+    for status in ('failure', 'success'):
+        result = subprocess.run(['bash', '-e', '-c', plan_script], cwd=work,
+                                env=dict(os.environ, PLAN_RESULT=status), capture_output=True, text=True)
+        assert result.returncode == 1, result
+        assert result.stdout.strip() == f'::error::Connector shard plan unavailable (connector-plan: {status}).'
+        assert not list(work.iterdir())
+    cohort = runpy.run_path(str(root/'.github/scripts/_ci-shards.py'))['cohort']
+
+    def modern(tests):
+        return dict(schema=1, cohort_hash=cohort(tests), expected=tests, shards=assignments(tests))
+
+    def assignments(tests):
+        return [dict(id='one', tests=tests[1:]), dict(id='two', tests=tests[:1])]
+
+    method = {'module': 'e2e', 'kind': 'it', 'class': 'sample.OtherIT', 'method': 'runCase'}
+    scoped = [dict(test, kind='it') for test in selectors]
+    for lane in ('basic', 'feature'):
+        plan_data = dict(source_sha=revision, nightly_lane=lane,
+                         connector_input_mode='upstream', **modern(scoped))
+        plan.write_text(json.dumps(plan_data))
+        env = dict(os.environ, RUNNER_TEMP=str(work), GITHUB_WORKSPACE=str(checkout), TOOLS_OUTCOME='success', GITHUB_STEP_SUMMARY=str(summary), SOURCE_SHA=revision,
+                   NIGHTLY_LANE=lane, CONNECTOR_INPUT_MODE='upstream')
+        for status, missing_prefix, message in (
+            ('failure', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: failure).'),
+            ('failure', 'false', 'Connector JAR producer did not succeed (connector-jars: failure).'),
+            ('success', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: success).'),
+            ('cancelled', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: cancelled).'),
+        ):
+            case_env = dict(env, JARS_RESULT=status, MISSING_IDENTITY_PREFIX=missing_prefix)
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work, env=case_env,
+                                    capture_output=True, text=True)
+            assert result.returncode == 1, result
+            assert result.stdout.strip() == '::error::' + message, result
+            assert summary.read_text().splitlines() == [
+                '## Blocked connector witnesses',
+                message,
+                '- Not covered: e2e/sample.ConnectorIT',
+                '- Not covered: e2e/sample.PublishedExamplesIT#examples/one/case.e2e.yml',
+            ]
+            assert set(work.iterdir()) == {plan, summary}, 'Blocked witnesses must not produce test reports'
+            summary.unlink()
+        mismatch_env = dict(env, JARS_RESULT='cancelled', MISSING_IDENTITY_PREFIX='true')
+        cancelled_message = 'Connector input identity unavailable: missing artifact prefix (connector-jars: cancelled).'
+        marker = 'PRIVATE_FIXTURE_VALUE'
+        def payload(**changes):
+            return json.dumps(dict(plan_data, private=marker, **changes))
+
+        complete = payload()
+        invalid = 'Invalid connector shard plan'
+        for data, error in (
+            (payload(source_sha='a' * 40), 'plan does not match'),
+            (payload(nightly_lane='wrong'), 'plan does not match'),
+            (payload(connector_input_mode='release'), 'plan does not match'),
+            (complete[:-1], 'parse error'),
+            (complete + '\n' + complete[:-1], 'parse error'),
+            (complete + '\n' + complete, invalid),
+            (payload(expected=[scoped[0], 17]), invalid),
+            (payload(expected=[scoped[0], dict(scoped[1], method=False)]), invalid),
+            (payload(expected=scoped + [method]), invalid),
+            (payload(schema=2), invalid),
+            (payload(cohort_hash='f' * 64), invalid),
+            (json.dumps({k: v for k, v in plan_data.items() if k != 'schema'}), invalid),
+            (json.dumps({k: v for k, v in plan_data.items() if k != 'cohort_hash'}), invalid),
+            (payload(shards=assignments(scoped + [method])), invalid),
+            (payload(shards=assignments(scoped + scoped[:1])), invalid),
+            (payload(shards=assignments([dict(scoped[0], method=None), scoped[1]])), invalid),
+            (payload(shards=assignments([dict(scoped[0], example=None), scoped[1]])), invalid),
+            (payload(expected=scoped * 2, shards=assignments(scoped * 2)), invalid),
+            (payload(shards=[dict(id='one', tests=[test]) for test in scoped]), invalid),
+            (payload(shards=[dict(id='one', tests=scoped), dict(id='two', tests=[])]), invalid),
+            (payload(shards=[dict(id='one', tests=scoped), dict(id='two')]), invalid),
+            (payload(shards=[]), invalid),
+            (payload(shards=None), invalid),
+            (json.dumps({k: v for k, v in plan_data.items() if k != 'shards'}), invalid),
+            *((payload(shards=assignments([scoped[0], dict(scoped[1], **change)])), invalid)
+              for change in ({'class': 'sample.OtherIT'}, dict(kind='test'), dict(module='other'),
+                             dict(example='other'), dict(method='other'))),
+        ):
+            plan.write_text(data)
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work, env=mismatch_env,
+                                    capture_output=True, text=True)
+            assert result.returncode != 0 and error in result.stderr, result
+            assert marker not in result.stdout + result.stderr + summary.read_text()
+            assert summary.read_text().splitlines() == ['## Blocked connector witnesses', cancelled_message]
+            assert result.stdout.strip() == '::error::' + cancelled_message
+            assert 'Not covered:' not in summary.read_text()
+            summary.unlink()
+
+        prefix = lane + '-1-'
+        scoped_plan = prefix + 'connector-shard-plan'
+        data = payload(**modern(scoped + [method]))
+        calls, annotation = collect(prefix, {scoped_plan: data}, cancelled=True)
+        assert calls == [scoped_plan] and annotation == '::error::' + cancelled_message
+        assert summary.read_text().splitlines() == [
+            '## Blocked connector witnesses', cancelled_message,
+            '- Not covered: e2e/sample.ConnectorIT',
+            '- Not covered: e2e/sample.PublishedExamplesIT#examples/one/case.e2e.yml',
+            '- Not covered: e2e/sample.OtherIT#runCase',
+        ]
+        assert set(work.iterdir()) == {plan, summary}
+        summary.unlink()
+        plan.unlink()
+
+        calls, annotation = collect(prefix, {scoped_plan: data}, cancelled=True, tools_outcome='failure')
+        assert calls == [scoped_plan] and annotation == '::error::' + cancelled_message
+        assert summary.read_text().splitlines() == ['## Blocked connector witnesses', cancelled_message]
+        assert set(work.iterdir()) == {plan, summary}, 'No selector or report may escape failed tool checkout'
+        summary.unlink()
+        plan.unlink()
+
+        assert collect(prefix, {}, cancelled=True, tools_outcome='failure') == ([scoped_plan], 'download failed')
+        assert not list(work.iterdir())
+        assert collect(prefix, {scoped_plan: data}, cancelled=True, job_cancelled=True) == ([scoped_plan], 'job cancelled')
+        assert set(work.iterdir()) == {plan}
+        plan.unlink()
+        print(lane, 'collector tool checkout: retained producer cause, suppressed selectors and XML')
+        print(lane, 'collector: mismatched and malformed plans rejected, cancelled producer stopped after plan')
+
+    for prefix, count, outcome in (('basic-1-', 0, 'download failed'), ('basic-1-', 1, 'download failed'),
+                                   ('basic-1-', 2, 'inventory'), ('', 2, 'unscoped results')):
+        names = [prefix + 'connector-shard-plan', prefix + 'connector-input-identity']
+        available = dict.fromkeys(names[:count], '{}')
+        trace = collect(prefix, available)
+        assert trace == (names[:count+1], outcome), trace
+        assert not summary.exists() and plan.exists() == (count > 0)
+        if plan.exists():
+            plan.unlink()
+        print('Collector download boundary:', *trace)
+
+    # Historical unscoped plans predate the input mode and lane fields.
+    legacy = dict(source_sha=revision, expected=selectors)
+    for fields, mode, accepted in (
+        ({}, 'upstream', True),
+        ({'nightly_lane': None, 'connector_input_mode': 'upstream'}, 'upstream', True),
+        (dict(expected=[dict(selectors[0], method=None, example=None), selectors[1]]), 'upstream', True),
+        ({'nightly_lane': False}, 'upstream', False),
+        ({'connector_input_mode': None}, 'upstream', False),
+        ({'connector_input_mode': False}, 'upstream', False),
+        ({'connector_input_mode': 'invalid'}, 'upstream', False),
+        ({}, 'release', False),
+        ({'connector_input_mode': 'upstream'}, 'release', False),
+        ({'connector_input_mode': 'release'}, 'release', True),
+        (modern(scoped), 'upstream', True),
+        (dict(modern(scoped), connector_input_mode='release'), 'release', True),
+    ):
+        plan.write_text(json.dumps(dict(legacy, **fields)))
+        case_env = dict(os.environ, RUNNER_TEMP=str(work), GITHUB_WORKSPACE=str(checkout), TOOLS_OUTCOME='success', GITHUB_STEP_SUMMARY=str(summary),
+                        SOURCE_SHA=revision, NIGHTLY_LANE='', CONNECTOR_INPUT_MODE=mode,
+                        JARS_RESULT='failure', MISSING_IDENTITY_PREFIX='false')
+        result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work, env=case_env,
+                                capture_output=True, text=True)
+        assert result.returncode != 0, result
+        lines = summary.read_text().splitlines()
+        assert result.stdout.strip() == '::error::Connector JAR producer did not succeed (connector-jars: failure).'
+        assert lines[:2] == ['## Blocked connector witnesses', result.stdout.strip().removeprefix('::error::')]
+        if accepted:
+            assert result.returncode == 1 and not result.stderr, result
+            assert lines[2:] == ['- Not covered: e2e/sample.ConnectorIT',
+                                 '- Not covered: e2e/sample.PublishedExamplesIT#examples/one/case.e2e.yml']
+        else:
+            assert 'plan does not match' in result.stderr and not lines[2:], result
+        summary.unlink()
+
 maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
 
 def check_shared_java_and_budget(maven, publisher, connectors, reactor, images, release):
@@ -325,6 +583,11 @@ def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "artifact-ids: ${{ inputs.maven-input-id }}" in reactor
     assert 'connector-maven-inputs.sh restore' in reactor and 'mvn -B -T 2 -o' in reactor
     assert 'MAVEN_ARGS="-o ' in reactor and 'cache: maven' not in reactor
+    push = publisher.split('\n  push:\n', 1)[1].split('\n  schedule:', 1)[0]
+    paths = re.findall(r"^      - '([^']+)'$", push.split('    paths:', 1)[1], re.M)
+    for source in (root / '.github/scripts/maven-central').iterdir():
+        if source.is_file():
+            assert any(source.relative_to(root).match(pattern) for pattern in paths), source.name
     assert "group: shared-maven-dependency-publisher" in publisher and "queue: max" in publisher
     assert "fail-on-cache-miss: true" in publisher and "maven-cache-state.py promote" in publisher
     assert publisher.index("id: readback") < publisher.index("maven-cache-state.py promote")
