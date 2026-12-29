@@ -1133,10 +1133,42 @@ class MongoCacheSrsStoresIT {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void anOpenEventCannotBecomeAScanBetweenFacts(boolean confirmed) throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var acquire = joinAcquisition(f, pipeline, issuer, authority);
+            var first = acquire.get();
+            first.finishScan(first.startScan().scan());
+            assertThat(first.beginEvent(new MongoJoinResultStore.Event("orders", 1, 11), 10)).isTrue();
+            if (confirmed) {
+                first.beginFact("order", new byte[]{1});
+                first.confirmPrivate("order", true);
+            }
+            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+            var filter = new Document("stage.phase", "betweenFacts").append("complete", true);
+            assertThat(progress.updateOne(filter, new Document("$set", new Document("complete", false)))
+                    .getModifiedCount()).isOne();
+            var retained = progress.find().first();
+            assertThatThrownBy(acquire::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                        Map.entry("field", "join-recovery-input"));
+            });
+            assertThat(first.pendingRequest()).isPresent();
+            assertThat(progress.find().first()).isEqualTo(retained);
+        });
+    }
+
+    @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"true,valid", "false,valid", "true,revision", "false,revision",
             "true,items", "false,items", "true,bytes", "false,bytes", "true,debit", "false,debit",
             "true,open", "false,open", "true,target", "false,target",
-            "true,fact", "false,fact", "true,keyed", "false,keyed"})
+            "true,fact", "false,fact", "true,keyed", "false,keyed",
+            "true,count", "false,count", "true,desired", "false,desired"})
     void aSecondWithdrawalRetainsThePriorReceipt(boolean keyed, String edit) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
@@ -1179,15 +1211,19 @@ class MongoCacheSrsStoresIT {
             var frozen = next.checkpoint();
             var owner = new Document("fact", "order").append("active", true);
             var rows = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
-            boolean changedReceipt = List.of("target", "fact", "keyed").contains(edit);
+            boolean changedReceipt = List.of("target", "fact", "keyed", "count", "desired").contains(edit);
             if (changedReceipt) {
                 Object value = switch (edit) {
                     case "fact" -> "other";
                     case "keyed" -> !keyed;
+                    case "count" -> 1L;
+                    case "desired" -> keyed ? 2L : -1L;
                     default -> false;
                 };
+                var fields = new Document(edit, value);
+                if (edit.equals("count")) fields.put("desired", 1L);
                 assertThat(receipts.updateOne(new Document("_id", removed.operation()),
-                        new Document("$set", new Document(edit, value))).getModifiedCount()).isOne();
+                        new Document("$set", fields)).getModifiedCount()).isOne();
             }
             var previous = receipts.find(new Document("_id", removed.operation())).first();
             var position = new Document("pending", pending.operation());

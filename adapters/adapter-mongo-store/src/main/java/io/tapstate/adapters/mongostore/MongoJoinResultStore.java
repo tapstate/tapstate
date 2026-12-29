@@ -374,11 +374,10 @@ public final class MongoJoinResultStore {
         boolean writerBound = countedIdentity != null || checkReplacement != null;
         if (state.containsKey("input") || writerBound && (state.containsKey("fact") || state.containsKey("pending")))
             recoveryInput(state, state.get("fact"));
-        if (state.containsKey("fact")) {
-            attempt(state);
-            if (!Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
-                throw access.unreadable("join-recovery-input");
-        }
+        if (state.containsKey("fact")) attempt(state);
+        if ((state.containsKey("fact") || state.containsKey("event"))
+                && !Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
+            throw access.unreadable("join-recovery-input");
         if (state.containsKey("stage") && !stageMatches(state)) throw access.unreadable("join-recovery-input");
         // With no pending effect, replay cannot check the preceding receipt before writing.
         if (state.containsKey("input") && !state.containsKey("pending") && fragment(state) > 0) {
@@ -901,7 +900,7 @@ public final class MongoJoinResultStore {
             var progress = state(session);
             var head = intent(session, progress, operation);
             if (!head.getBoolean("keyed")) throw refused();
-            checkReplayBudget(progress, head, 0, 0, priorDebit(session, head, false));
+            checkReplayBudget(progress, head, 0, 0, priorDebit(session, progress, head, false));
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
             Document previous = null;
             if (requiresStage(progress, head)) {
@@ -959,20 +958,28 @@ public final class MongoJoinResultStore {
         return size;
     }
 
-    private long priorDebit(ClientSession session, Document head, boolean remove) {
+    private long priorDebit(ClientSession session, Document state, Document head, boolean remove) {
         long previous = head.getLong("fragment") - 1;
         if (previous == 0) return 0;
         var key = new Document("run", run).append("batch", head.get("batch")).append("fragment", previous);
         var receipt = remove ? replay.findOneAndDelete(session, key) : replay.find(session, key).first();
-        if (!settledReceipt(receipt, head.getString("fact"), head.getBoolean("keyed")))
+        if (!settledReceipt(receipt, state, head.getBoolean("keyed")))
             throw access.unreadable("join-results");
         return reservation(receipt, "join-results");
     }
 
-    private static boolean settledReceipt(Document receipt, String fact, boolean keyed) {
+    private static boolean settledReceipt(Document receipt, Document state, boolean keyed) {
         return receipt != null && Integer.valueOf(1).equals(receipt.get("version"))
                 && Boolean.TRUE.equals(receipt.get("settled")) && Boolean.TRUE.equals(receipt.get("target"))
-                && fact.equals(receipt.get("fact")) && Boolean.valueOf(keyed).equals(receipt.get("keyed"));
+                && state.getString("fact").equals(receipt.get("fact")) && Boolean.valueOf(keyed).equals(receipt.get("keyed"))
+                && validCounts(receipt, state, keyed);
+    }
+
+    private static boolean validCounts(Document row, Document state, boolean keyed) {
+        // A withdrawal can leave a positive total from other facts, never a contribution of its own.
+        return row.get("count") instanceof Long count && count >= 0 && (count == 0 || !deletion(state))
+                && row.get("desired") instanceof Long desired && desired >= count
+                && (!keyed || desired <= 1 && desired.equals(count));
     }
 
     // Count only the records in hand. The input and pending effect remain reserved
@@ -1094,7 +1101,7 @@ public final class MongoJoinResultStore {
                         }
                     }
                 }
-                checkReplayBudget(state, head, temporary.size(), bytes, priorDebit(session, head, false));
+                checkReplayBudget(state, head, temporary.size(), bytes, priorDebit(session, state, head, false));
                 var batch = new PeerPage(state, live, temporary, bytes);
                 if (live.isEmpty()) clearPage(session, state, operation, batch);
                 return batch;
@@ -1324,7 +1331,7 @@ public final class MongoJoinResultStore {
             // Keep a single batch receipt until its outer prefix advances. All preceding fragments
             // have handed their complete retraction basis to the live contribution in this transaction.
             if (intent.getLong("fragment") > 1) {
-                long debit = priorDebit(session, intent, true);
+                long debit = priorDebit(session, state, intent, true);
                 checkReplayBudget(state, intent, 0, 0, debit);
                 release(state, 1, debit);
             }
@@ -1483,13 +1490,8 @@ public final class MongoJoinResultStore {
                 || !(row.get("batch") instanceof Long) || !(row.get("fragment") instanceof Long)
                 || !(row.get("row") instanceof Binary) || !(row.get("keyed") instanceof Boolean keyed)
                 || countedIdentity != null && keyed || checkReplacement != null && !keyed
-                || !(row.get("count") instanceof Long count) || count < 0
-                || !(row.get("desired") instanceof Long desired) || desired < count
-                || keyed && (desired > 1 || !desired.equals(count))) throw access.unreadable("join-results");
+                || !validCounts(row, state, keyed)) throw access.unreadable("join-results");
         requireUuid(row, "writer");
-        // A retained deletion can only withdraw this fact, even if other facts still contribute.
-        if (count > 0 && deletion(state))
-            throw access.unreadable("join-results");
         if (row.getBoolean("settled")
                 || row.getLong("batch") != state.getLong("prefix") + 1
                 || row.getLong("fragment") != fragment(state) + 1) throw refused();
@@ -1541,10 +1543,9 @@ public final class MongoJoinResultStore {
     private static boolean confirmedFragment(MongoDatabase database, Document state, Document receipt) {
         return state.get("stage") instanceof Document proof && proof.get("operation") instanceof String operation
                 && operation.equals(receipt.get("_id"))
-                && (!deletion(state) || Long.valueOf(0).equals(receipt.get("count")))
                 && Long.valueOf(state.getLong("prefix") + 1).equals(receipt.get("batch"))
                 && state.get("fragment").equals(receipt.get("fragment"))
-                && settledReceipt(receipt, state.getString("fact"), state.getString("contract").startsWith(KEYED_CONTRACT))
+                && settledReceipt(receipt, state, state.getString("contract").startsWith(KEYED_CONTRACT))
                 && receipt.get("size") instanceof Long size && size <= PAGE_BYTES && size == encodedSize(receipt, database)
                 && validBudget(state, 2, size + state.get("input", Document.class).getLong("size"));
     }
@@ -1602,8 +1603,9 @@ public final class MongoJoinResultStore {
                 || !(state.get("input") instanceof Document input) || !fact.equals(input.get("fact"))
                 || input.containsKey("origin") && (!complete || !validOrigin(state.get("event", Document.class), input, scan))
                 || !(input.get("image") instanceof Binary image)
-                // An empty image can only retire with an issued, settled withdrawal.
-                || image.length() == 0 && (!complete || input.containsKey("origin") || state.getLong("fragment") == 0)
+                // A withdrawal can start during a scan or an event. Each destination must independently
+                // prove it has not dispatched anything or present its last settled receipt.
+                || image.length() == 0 && input.containsKey("origin")
                 || !(input.get("size") instanceof Long size) || size > PAGE_BYTES
                 || !validBudget(state, 1, size)) return false;
         try {

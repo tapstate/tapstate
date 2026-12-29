@@ -327,7 +327,8 @@ class JoinReplicaMatchesTest {
         var move = new SrsLogRecord(null, Op.UPDATE, 9, old, next, 1, run.originalClaim(), 2);
         when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(bounds, Map.of(0L, move)));
         when(store.recoveryInput("41")).thenReturn(new byte[0]);
-        when(store.recoveryInput("42")).thenReturn(new byte[]{1});
+        when(store.recoveryInput("42")).thenReturn(JoinStateEncoding.encodeRow(next));
+        when(store.recoveryInput("43")).thenReturn(JoinStateEncoding.encodeRow(Map.of("id", 43L)));
         when(store.recoveryOrigin("42")).thenReturn(Optional.of(trigger));
         assertThat(changes.interrupted("41")).isPresent();
         assertThat(changes.interrupted("42")).isPresent();
@@ -340,18 +341,76 @@ class JoinReplicaMatchesTest {
         var delete = new SrsLogRecord(null, Op.DELETE, 9, old, null, 1, run.originalClaim(), 2);
         var same = new SrsLogRecord(null, Op.UPDATE, 9, old, old, 1, run.originalClaim(), 2);
         for (var record : List.of(sparse, same, delete)) {
-            when(store.recoveryInput("41")).thenReturn(record == delete ? new byte[0] : new byte[]{1});
+            when(store.recoveryInput("41")).thenReturn(record == delete ? new byte[0] : JoinStateEncoding.encodeRow(old));
             when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(bounds, Map.of(0L, record)));
             assertThat(changes.interrupted("41")).isPresent();
         }
         var inserted = new SrsLogRecord(null, Op.INSERT, 10, null, old, 1, run.originalClaim(), 2);
         when(log.readBatch(anyString(), eq(1L), eq(1))).thenReturn(new SrsLogBatch(new SrsLogBounds(1, -1), Map.of(1L, inserted)));
         when(store.recoveryOrigin("41")).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 1)));
-        when(store.recoveryInput("41")).thenReturn(new byte[]{1});
+        when(store.recoveryInput("41")).thenReturn(JoinStateEncoding.encodeRow(old));
         assertThat(changes.interrupted("41")).isPresent();
         when(prepared.inputs()).thenReturn(Map.of("o", orders, "manager", orders));
         assertThat(changes.interrupted("43")).isPresent();
         verify(store, never()).finishEvent(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aliasInsert", "aliasWithdrawal", "legacy", "changed", "unchanged", "reordered", "insert"})
+    void anInterruptedInsertionNeedsItsOriginalImage(String edit) {
+        var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        var store = mock(MongoJoinResultStore.class);
+        var prepared = shopPreparation(store, matches);
+        var run = shopRun();
+        var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
+        var orders = new JoinReplicaPreparation.Input(binding, "src", "", "", "orders", "orders");
+        boolean alias = edit.startsWith("alias");
+        when(prepared.inputs()).thenReturn(alias ? Map.of("o", orders, "c", orders) : Map.of("o", orders));
+        var log = replayLog(prepared);
+        var load = mock(JoinReplicaFullLoad.class);
+        var changes = new JoinReplicaChanges(prepared, load, new MapJoinStores(), "o", List.of("id"),
+                row -> row.get("id").toString(), () -> {});
+        var trigger = new MongoJoinResultStore.Event("orders", 2, 0);
+        when(store.openEvent()).thenReturn(Optional.of(trigger));
+        var row = new LinkedHashMap<String, Object>();
+        row.put("id", 41L);
+        row.put("code", "C7");
+        row.put("data", edit.equals("reordered") ? "text" : new byte[]{1, 2});
+        boolean withdrawal = edit.equals("aliasWithdrawal");
+        boolean inserted = edit.equals("insert");
+        var original = withdrawal || inserted ? new SrsLogRecord(null, Op.INSERT, 9, null, row, 1, run.originalClaim(), 2)
+                : new SrsLogRecord(null, Op.DELETE, 9, row, null, 1, run.originalClaim(), 2);
+        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(new SrsLogBounds(1, -1), Map.of(0L, original)));
+        when(store.recoveryInput("41")).thenReturn(withdrawal ? new byte[0] : JoinStateEncoding.encodeRow(row));
+        if (!withdrawal) when(store.recoveryOrigin("41")).thenReturn(Optional.of(
+                alias || inserted ? trigger : new MongoJoinResultStore.Event("orders", 2, 1)));
+        if (!alias && !inserted) {
+            Object code = switch (edit) {
+                case "legacy" -> new ConvertedValue(7d, null, "TapNumberValue", null, null);
+                case "changed" -> "C8";
+                default -> "C7";
+            };
+            var after = new LinkedHashMap<>(edit.equals("reordered") ? row.reversed() : row);
+            after.put("code", code);
+            if (!edit.equals("reordered")) after.put("data", new byte[]{1, 2});
+            var later = new SrsLogRecord(null, Op.INSERT, 10, null, after, 1, run.originalClaim(), 2);
+            when(log.readBatch(anyString(), eq(1L), eq(1))).thenReturn(new SrsLogBatch(new SrsLogBounds(1, -1), Map.of(1L, later)));
+        }
+        if (inserted || edit.equals("unchanged") || edit.equals("reordered")) assertThat(changes.interrupted("41")).isPresent();
+        else Assertions.assertThatThrownBy(() -> changes.interrupted("41")).isInstanceOfSatisfying(
+                TapstateException.class, failure -> {
+                    if (edit.equals("legacy")) {
+                        assertThat(failure.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED);
+                        assertThat(failure.args()).containsEntry("pipeline", "shop");
+                    } else {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-recovery-input"));
+                    }
+                });
+        verify(store, never()).finishEvent(any());
+        verify(load, never()).beginScan();
     }
 
     private static JoinReplicaPreparation shopPreparation(MongoJoinResultStore store, JoinReplicaMatches matches) {

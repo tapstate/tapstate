@@ -89,7 +89,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         var saved = store.checkpoint();
         if (saved.fact() != null) {
             var input = store.recoveryInput(saved.fact());
-            var image = input.length == 0 ? null : decode(input, "join-recovery-input");
+            var image = input.length == 0 ? null : decode(pipeline, input, "join-recovery-input");
             // The head may predate the private mirror. Validate source identity and
             // foreign keys before replaying even the first target's pending operation.
             matches.requireRecoveryFact(pipeline, factKeys, image);
@@ -270,14 +270,14 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private Map<String, Object> resultRow(byte[] bytes) {
-        var row = decode(bytes, "join-results");
+        var row = decode(pipeline, bytes, "join-results");
         if (matches.missingOutput(row) || keys.stream().anyMatch(key -> row.get(key) == null))
             throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                     Map.of("id", pipeline, "field", "join-results"), null);
         return row;
     }
 
-    private Map<String, Object> decode(byte[] bytes, String field) {
+    static Map<String, Object> decode(String pipeline, byte[] bytes, String field) {
         try {
             return JoinStateEncoding.decodeRow(bytes);
         } catch (TapstateException failure) {

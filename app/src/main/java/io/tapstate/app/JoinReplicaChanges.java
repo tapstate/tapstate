@@ -7,6 +7,7 @@ import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.RowDelta;
 import io.tapstate.core.event.SourceOrder;
+import io.tapstate.runtime.engine.join.JoinStateEncoding;
 import io.tapstate.runtime.engine.join.JoinStores;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SrsReplicaRows;
@@ -54,11 +55,7 @@ final class JoinReplicaChanges {
                 if (!input.stream().equals(event.stream())) return;
                 requireEventKeys(alias, record.before(), record.after(), record.rowDelta());
             });
-            // A stream also used as a dimension may refresh another fact.
-            // On a fact-only stream the interrupted operation must belong to
-            // one side of this change, including a replacement of the old key.
             if (savedFact != null && prepared.inputs().get(factAlias).stream().equals(event.stream())
-                    && prepared.inputs().values().stream().filter(i -> i.stream().equals(event.stream())).count() == 1
                     && !matchesInput(savedFact, event, record)) {
                 throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                         Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), null);
@@ -70,22 +67,37 @@ final class JoinReplicaChanges {
     }
 
     private boolean matchesInput(String fact, Event event, SrsLogRecord record) {
+        var store = prepared.results();
+        var origin = store.recoveryOrigin(fact);
+        var input = store.recoveryInput(fact);
+        boolean withdrawal = input.length == 0;
+        // A dimension alias may refresh another fact, but cannot insert or withdraw it.
+        if (!withdrawal && origin.isEmpty()
+                && prepared.inputs().values().stream().filter(i -> i.stream().equals(event.stream())).count() > 1)
+            return true;
         boolean before = hasKey(record.before()) && fact.equals(identity.apply(record.before()));
         boolean after = hasKey(record.after()) && fact.equals(identity.apply(record.after()));
         if (!before && !after) return false;
-        var store = prepared.results();
-        var origin = store.recoveryOrigin(fact);
-        boolean withdrawal = store.recoveryInput(fact).length == 0;
         // A sparse update with only one key keeps the existing identity.
         if (record.op() == Op.UPDATE && (before && after || !hasKey(record.before()) || !hasKey(record.after())))
             return !withdrawal && origin.isEmpty();
-        if (after) return !withdrawal && origin.filter(event::equals).isPresent();
+        if (after) return !withdrawal && origin.filter(event::equals).isPresent()
+                && (record.op() != Op.INSERT || sameInsertion(input, record.after()));
         if (withdrawal) return origin.isEmpty();
         // Only a later insertion found during a rescan can keep the old side alive.
         if (origin.isEmpty() || event.equals(origin.get())) return false;
         var replacement = retained(source(event.stream()), origin.get().sequence());
-        return replacement.epoch() == origin.get().epoch() && replacement.op() == Op.INSERT
-                && hasKey(replacement.after()) && fact.equals(identity.apply(replacement.after()));
+        if (replacement.epoch() != origin.get().epoch() || replacement.op() != Op.INSERT) return false;
+        requireRecoveryKeys(factAlias, replacement.after());
+        return hasKey(replacement.after()) && fact.equals(identity.apply(replacement.after()))
+                && sameInsertion(input, replacement.after());
+    }
+
+    private boolean sameInsertion(byte[] input, Map<String, Object> after) {
+        // INSERT saves the complete source row. The encoding compares binary leaves by value.
+        // A rescan may have matched an equal map with different field order.
+        return java.util.Arrays.equals(input, JoinStateEncoding.encodeRow(after))
+                || JoinReplicaFullLoad.decode(prepared.pipeline(), input, "join-recovery-input").equals(after);
     }
 
     private boolean hasKey(Map<String, Object> image) {
