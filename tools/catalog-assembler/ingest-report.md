@@ -1,9 +1,7 @@
 # Connector catalog ingest report
 
-Spec SHA: `7cac368`
-Capability SHA: `e3df029`
-
-> The capability face comes from an earlier upstream revision than the spec face: modes, sink and write semantics were derived at `e3df029`, while the structure below was read at `7cac368`. A full refresh brings them back together.
+Spec SHA: `fbab33e`
+Capability SHA: `fbab33e`
 Ingested connectors: 82
 
 ## Unclassified — no resolvable mode (need tapstate.modes)
