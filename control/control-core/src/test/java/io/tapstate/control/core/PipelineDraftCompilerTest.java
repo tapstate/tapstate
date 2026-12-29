@@ -1358,7 +1358,7 @@ class PipelineDraftCompilerTest {
                         "tableMappings", List.of(dotted, inactive), "matchFieldsByTable", fields),
                 Map.of("retainedLiteralTables", List.of("old_region.orders", "archive.orders"),
                         "retainedTableNames", List.of(dotted, inactive,
-                                Map.of("sourceTable", "old_orders", "targetTable", "live_orders"))));
+                                Map.of("ownerSourceId", "mysql", "sourceTable", "mysql.old_orders", "targetTable", "live_orders"))));
         for (String pattern : List.of("/^old_.*$/", "/^archive[.].*$/")) {
             var source = new PipelineDraft.Node("source", "source", "mysql", pattern,
                     Map.of("tables", List.of(Map.of("table", pattern, "tableKind", "regex"))), Map.of());
@@ -1372,6 +1372,9 @@ class PipelineDraftCompilerTest {
                 assertThat(sync.matchFieldsByTable()).containsExactlyInAnyOrderEntriesOf(Map.of(
                         "live_orders", List.of("order_id"), "special", List.of("external_id")));
                 assertThat(sync.rename().map()).containsExactlyEntriesOf(Map.of("old_region.orders", "special"));
+                var observed = PipelineDraftCompiler.resolveRetainedKeys(draft, published, null,
+                        id -> java.util.Optional.of(java.util.Set.of("old_items")));
+                assertThat(((ServeBlock.Inline) observed.serve()).sync().getFirst().matchFieldsByTable()).isNull();
             } else {
                 assertThat(sync.matchFieldsByTable()).containsExactlyEntriesOf(Map.of("removed", List.of("removed_id")));
                 assertThat(sync.rename().map()).containsExactlyEntriesOf(Map.of("archive.orders", "removed"));

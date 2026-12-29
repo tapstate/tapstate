@@ -724,6 +724,7 @@ final class StoreBackedDagSource implements DagSource {
     /** Check all affected destinations before recording schemas or binding the first writer. */
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
+        if (pipeline.view() != null || !stepIds(pipeline).isEmpty()) return;
         if (serve.sync().stream().noneMatch(TargetModelResolver::renamesTables)) return;
         // Even an affix alone can collide when two bindings publish the same physical name.
         var keys = sourceKeyByTable(vertices);
@@ -7036,6 +7037,9 @@ final class StoreBackedDagSource implements DagSource {
             var result = new LinkedHashMap<String, TargetTable>();
             for (String stream : streams) {
                 try {
+                    String table = names.get(stream).name();
+                    String key = TargetModelResolver.mappingKey(stream, table, sync.rename(), owners);
+                    if (!key.equals(table)) requireUnambiguousUnavailableSources(key);
                     result.put(stream, TargetModelResolver.renameForStream(stream, names.get(stream), sync.rename(), owners));
                 } catch (TapstateException invalid) {
                     record(invalid);

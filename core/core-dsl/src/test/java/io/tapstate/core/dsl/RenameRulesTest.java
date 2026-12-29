@@ -55,10 +55,6 @@ class RenameRulesTest {
 
     @Test
     void mixedSelectionsRetainKnownInputs() {
-        checkSelectedInputs(false);
-    }
-
-    private static void checkSelectedInputs(boolean filter) {
         for (boolean reusable : List.of(true, false)) {
             for (boolean conflict : List.of(false, true)) {
                 var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
@@ -68,20 +64,15 @@ class RenameRulesTest {
                 var refs = new ArrayList<FromRef>();
                 refs.add(FromRef.literal("src.old_orders"));
                 if (conflict) refs.add(FromRef.literal("src.orders"));
-                if (!filter) {
-                    resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
-                            List.of(TableRef.regex(".*")), null, null));
-                    refs.add(FromRef.regex("other.*"));
-                }
-                var inputs = new FromClause.Flow(refs);
-                var step = io.tapstate.core.model.Step.inline("keep", inputs,
-                        new io.tapstate.core.model.TransformBody.Filter("after.id > 0"), null);
-                var from = filter ? FromClause.list(FromRef.literal("keep")) : inputs;
+                resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                        List.of(TableRef.regex(".*")), null, null));
+                refs.add(FromRef.regex("other.*"));
+                var from = new FromClause.Flow(refs);
                 if (reusable) resources.add(new io.tapstate.core.model.ServeResource("shared", null, List.of(sink), null, null, null));
                 ServeBlock serve = reusable ? new ServeBlock.Use(null, "shared", from)
                         : new ServeBlock.Inline(null, from, List.of(sink), null, null);
                 resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")),
-                        filter ? List.of(step) : null, null, serve, null, null));
+                        null, null, serve, null, null));
                 if (conflict) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
                         error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
                 else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();

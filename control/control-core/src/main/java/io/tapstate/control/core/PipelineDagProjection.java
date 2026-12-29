@@ -76,7 +76,7 @@ final class PipelineDagProjection {
                 for (SyncElement sync : serve.sync()) {
                     String key = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
                     var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());
-                    if (names.isEmpty() && unavailable.isEmpty())
+                    if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
                     names.addAll(unavailable);
                 }

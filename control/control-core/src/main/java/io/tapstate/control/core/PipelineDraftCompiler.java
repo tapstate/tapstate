@@ -1779,6 +1779,8 @@ public final class PipelineDraftCompiler {
         if (!target.config().containsKey("rename")) {
             return new GraphTargetNames(legacyTargetRename(target, tableMappings, graph, steps), Set.of());
         }
+        if (!steps.isEmpty()) return new GraphTargetNames(
+                PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings), Set.of());
         Object retained = target.metadata().get("retainedTableNames");
         Object literals = target.metadata().get("retainedLiteralTables");
         Set<String> selectors = retained instanceof List<?> || literals instanceof List<?>
@@ -1802,6 +1804,41 @@ public final class PipelineDraftCompiler {
         return new GraphTargetNames(rename, detachedTargets(retained, active, rename, graph));
     }
 
+    /** Intersect dynamic copy keys with the same discovery snapshot used by validation. */
+    static PipelineResource resolveRetainedKeys(PipelineDraft draft, PipelineResource candidate,
+            PipelineResource previous, java.util.function.Function<String, java.util.Optional<Set<String>>> discovered) {
+        if (draft == null || draft.mode() != PipelineDraft.Mode.DAG || candidate.view() != null
+                || candidate.transforms() != null && !candidate.transforms().isEmpty()
+                || !(candidate.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null
+                || serve.sync().size() != 1) return candidate;
+        var target = draft.graph().nodes().stream().filter(node -> NODE_TYPE_TARGET.equals(node.type())).findFirst().orElse(null);
+        if (target == null || !target.config().containsKey("rename")
+                || !(target.metadata().get("retainedTableNames") instanceof List<?> retained) || retained.isEmpty()) return candidate;
+        var graph = graphInputs(draft, true, previous);
+        var active = new LinkedHashSet<String>();
+        boolean dynamic = false;
+        for (var node : graph.inputs().getOrDefault(target.id(), List.of())) {
+            var input = graphInputBinding(graph.nodes().get(node));
+            active.addAll(input.literalTables());
+            if (input.regexTables().isEmpty()) continue;
+            dynamic = true;
+            var scope = discovered.apply(input.source());
+            if (scope.isEmpty()) return candidate;
+            scope.get().stream().filter(input::selectsTable).forEach(active::add);
+        }
+        if (!dynamic) return candidate;
+        var sync = serve.sync().getFirst();
+        var detached = detachedTargets(retained, active, sync.rename(), graph);
+        var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), sync.rename(), target.config(), detached);
+        return withSelectedSync(candidate, serve, selected);
+    }
+
+    private static PipelineResource withSelectedSync(PipelineResource candidate, ServeBlock.Inline serve, SyncElement selected) {
+        var narrowed = new ServeBlock.Inline(serve.id(), serve.from(), List.of(selected), serve.query(), serve.push());
+        return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(), candidate.transforms(),
+                candidate.view(), narrowed, candidate.settings(), candidate.experimental());
+    }
+
     /** A retained physical name can still be selected by a pattern after its literal row is removed. */
     private static Set<String> selectedOutputs(Set<String> selectors, Set<String> mapped, Object retained) {
         Set<String> active = new LinkedHashSet<>();
@@ -1815,7 +1852,9 @@ public final class PipelineDraftCompiler {
             for (Object entry : entries) {
                 if (!(entry instanceof Map<?, ?> mapping)) continue;
                 String source = mapText(mapping, "sourceTable");
-                if (source != null) candidates.add(source);
+                String owner = mapText(mapping, "ownerSourceId");
+                if (source != null) candidates.add(owner != null && source.startsWith(owner + ".")
+                        ? source.substring(owner.length() + 1) : source);
             }
         }
         for (String table : candidates) {

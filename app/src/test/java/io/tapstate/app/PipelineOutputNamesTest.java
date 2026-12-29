@@ -1423,6 +1423,15 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void pendingDottedSiblingCannotDonateItsNameToAnUnqualifiedTable() {
+        var store = mixedSourceStore("[orders, '/src[.]orders/']");
+        pipeline(store, "serve: {from: src, sync: [{source: target, rename: {prefix: live_, map: {src.orders: archive}}}]}");
+        var result = catalog(store, Clock.fixed(LAG_AT, ZoneOffset.UTC)).catalog();
+        assertThat(result.unresolved()).isNotEmpty();
+        assertThat(result.items()).isEmpty();
+    }
+
+    @Test
     void catalogIsolatesConflictingDiscoveredLandings() {
         var store = mixedSourceStore("[old_orders, orders, customers]");
         pipeline(store, """
