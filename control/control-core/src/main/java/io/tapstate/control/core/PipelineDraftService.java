@@ -328,7 +328,7 @@ public final class PipelineDraftService {
                     PipelineDraftError.REVISION_CONFLICT, java.util.Map.of("id", pipelineId), null);
         }
         PipelineResource candidate = compile(pipelineId, draft, requireMatchingExistingPipeline(draft));
-        return validateAndPrepare(draft, candidate);
+        return validateAndPrepare(pipelineId, candidate);
     }
 
     public record ConfigurationCheck(Map<String, String> dependencyVersions, List<ConfigurationFinding> findings,
@@ -350,7 +350,7 @@ public final class PipelineDraftService {
             throw new TapstateException(PipelineDraftError.INVALID,
                     Map.of("id", pipelineId, REASON, "configuration check unavailable"), null);
         }
-        var checked = validation.checkDraftDefinition(definition, previous, draft);
+        var checked = validation.checkDraftDefinition(definition, previous);
         var findings = checked.findings().stream()
                 .map(diagnostic -> authoringFinding(draft, previous, diagnostic)).toList();
         return new ConfigurationCheck(checked.dependencyVersions(), findings, draft.settings());
@@ -421,7 +421,7 @@ public final class PipelineDraftService {
     private PipelineResource previewTransient(PipelineDraft transientDraft) {
         PipelineResource existing = requireMatchingExistingPipeline(transientDraft);
         var preview = compilePreview(transientDraft, existing);
-        var prepared = validateAndPrepare(transientDraft, preview.validationCopy());
+        var prepared = validateAndPrepare(transientDraft.pipelineId(), preview.validationCopy());
         return preview.partial() == null ? prepared : preview.partial();
     }
 
@@ -544,7 +544,7 @@ public final class PipelineDraftService {
                         Map.of("id", pipelineId, REASON, "target match-field verification unavailable"), null);
             }
             ApplyService.DraftPublicationPlan planned = validation == null ? null
-                    : validation.captureDraftPublication(updatedBy, candidate, draft);
+                    : validation.captureDraftPublication(updatedBy, candidate);
             return new PreparedPublication(candidate, planned);
         } catch (TapstateException refusal) {
             if (attempt != null) attempt.failed(refusal.code(), FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);
@@ -640,16 +640,16 @@ public final class PipelineDraftService {
         return existing.resource();
     }
 
-    private PipelineResource validateAndPrepare(PipelineDraft draft, PipelineResource candidate) {
+    private PipelineResource validateAndPrepare(String pipelineId, PipelineResource candidate) {
         if (validation == null) {
             return candidate;
         }
         try {
-            return validation.prepareDraft(candidate, draft);
+            return (PipelineResource) validation.prepareTyped(candidate);
         } catch (TapstateException error) {
             // A failed schema read says nothing about the validity of the submitted draft.
             if (error.code() instanceof IoError) throw error;
-            throw invalidDefinition(draft.pipelineId(), error);
+            throw invalidDefinition(pipelineId, error);
         }
     }
 

@@ -79,8 +79,7 @@ class PipelineDraftCompilerTest {
         var valid = dagDraft(new PipelineDraft.Graph(List.of(source, view, target), edges, viewport));
         assertThat(compiler.compileGraphModelBranch(valid, "t").outputs()).containsExactly(FromRef.literal("mysql.orders"));
         var renamed = new PipelineDraft.Node("t", "target", "mongo", "out_orders",
-                Map.of("rename", Map.of("prefix", "out_")), Map.of("retainedTableNames",
-                List.of(Map.of("sourceTable", "orders", "targetTable", "out_orders"))));
+                Map.of("rename", Map.of("prefix", "out_")), Map.of());
         var existing = dagDraft(new PipelineDraft.Graph(List.of(source, view, renamed), edges, viewport));
         assertThat(compiler.compileGraphModelBranch(existing, "t").rename().prefix()).isEqualTo("out_");
         assertThat(compiler.compile(existing).serve()).isNotNull();
@@ -1353,45 +1352,7 @@ class PipelineDraftCompilerTest {
         }
     }
 
-    @Test
-    void lookbehindSeesTheQualifiedNameDuringKeySelection() {
-        var source = new PipelineDraft.Node("s", "source", "src", "/(?<=[.])orders/", Map.of(), Map.of());
-        var fields = Map.of("live_orders", List.of("external_id"));
-        var target = new PipelineDraft.Node("t", "target", "mongo", "orders",
-                Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", fields),
-                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))));
-        var draft = dagDraft(new PipelineDraft.Graph(List.of(source, target), List.of(new PipelineDraft.Edge("a", "s", "t")),
-                new PipelineDraft.Viewport(0, 0, 1)));
-        var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null,
-                id -> java.util.Optional.of(java.util.Set.of("orders")));
-        assertThat(((ServeBlock.Inline) resolved.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(fields);
-    }
 
-    @Test
-    void scopedPatternsRetainPhysicalDottedNamesMatchedByTheWriter() {
-        var source = new PipelineDraft.Node("s", "source", "src", "/^orders$/", Map.of(), Map.of());
-        var row = Map.of("sourceTable", "src.orders", "targetTable", "archive");
-        var target = new PipelineDraft.Node("t", "target", "mongo", "orders",
-                Map.of("rename", Map.of(), "tableMappings", List.of(row), "matchFieldsByTable", Map.of("archive", List.of("id"))),
-                Map.of("retainedTableNames", List.of(row), "retainedLiteralTables", List.of("src.orders")));
-        var peer = new PipelineDraft.Node("p", "source", "peer", "items", Map.of(), Map.of());
-        var draft = dagDraft(new PipelineDraft.Graph(List.of(source, peer, target), List.of(
-                new PipelineDraft.Edge("a", "s", "t"), new PipelineDraft.Edge("b", "p", "t")),
-                new PipelineDraft.Viewport(0, 0, 1)));
-        for (String owner : List.of("src", "peer", "disconnected")) {
-            if (owner.equals("disconnected")) {
-                draft = dagDraft(new PipelineDraft.Graph(draft.graph().nodes(), List.of(draft.graph().edges().getFirst()),
-                        draft.graph().viewport()));
-            }
-            var compiled = compiler.compile(draft);
-            assertThat(compiler.compileGraphModelBranch(draft, "t").pipeline().sources()).isEqualTo(compiled.sources());
-            var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiled, null,
-                    id -> java.util.Optional.of(id.equals(owner.equals("disconnected") ? "peer" : owner) ? java.util.Set.of("orders", "src.orders") : java.util.Set.of("items")));
-            var sync = ((ServeBlock.Inline) resolved.serve()).sync().getFirst();
-            assertThat(sync.rename().literalTables()).containsExactly("src.orders");
-            assertThat(sync.matchFieldsByTable()).as(owner).containsEntry("archive", List.of("id"));
-        }
-    }
 
     @Test
     void aParallelViewRetainsMappingsInEitherNodeOrder() {
@@ -1417,8 +1378,7 @@ class PipelineDraftCompilerTest {
         var target = new PipelineDraft.Node("t", "target", "mongo", "live_orders",
                 Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("id")),
                         "tableMappings", List.of(Map.of("sourceTable", "mysql.orders", "targetTable", "archive"))),
-                Map.of("retainedLiteralTables", List.of("mysql.orders"), "retainedTableNames",
-                        List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))));
+                Map.of("retainedLiteralTables", List.of("mysql.orders")));
         var viewport = new PipelineDraft.Viewport(0, 0, 1);
         var filter = new PipelineDraft.Node("f", "filter", null, null, Map.of("expr", "id > 0"), Map.of());
         var filtered = dagDraft(new PipelineDraft.Graph(List.of(source, filter, target),
@@ -1428,125 +1388,30 @@ class PipelineDraftCompilerTest {
         assertThat(sync.rename().literalTables()).containsExactly("mysql.orders");
         var copy = dagDraft(new PipelineDraft.Graph(List.of(source, target),
                 List.of(new PipelineDraft.Edge("a", "s", "t")), viewport));
-        var resolved = PipelineDraftCompiler.resolveRetainedKeys(copy, compiler.compile(copy), null,
-                id -> java.util.Optional.of(java.util.Set.of("items")));
+        var resolved = compiler.compile(copy);
         assertThat(((ServeBlock.Inline) resolved.serve()).sync().getFirst().matchFieldsByTable())
                 .containsEntry("live_orders", List.of("id"));
     }
 
-    @Test
-    void discoveredKeyBelongsOnlyToItsOwnSource() {
-        var tables = Map.<String,Object>of("tables", List.of(Map.of("table", "/.*/", "tableKind", "regex")));
-        var mapping = Map.of("sourceTable", "mysql.orders", "targetTable", "archive");
-        var draft = dagDraft(new PipelineDraft.Graph(List.of(
-                new PipelineDraft.Node("a", "source", "mysql", "/.*/", tables, Map.of()),
-                new PipelineDraft.Node("b", "source", "other", "/.*/", tables, Map.of()),
-                new PipelineDraft.Node("t", "target", "mongo", "archive",
-                        Map.of("rename", Map.of("prefix", "live_"), "tableMappings", List.of(mapping),
-                                "matchFieldsByTable", Map.of("archive", List.of("id"))),
-                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "mysql.orders",
-                                "targetTable", "archive", "ownerSourceId", "mysql"))))),
-                List.of(new PipelineDraft.Edge("at", "a", "t"), new PipelineDraft.Edge("bt", "b", "t")),
-                new PipelineDraft.Viewport(0, 0, 1)));
-        var disconnected = dagDraft(new PipelineDraft.Graph(draft.graph().nodes(),
-                List.of(draft.graph().edges().getLast()), draft.graph().viewport()));
-        var onlyOther = PipelineDraftCompiler.resolveRetainedKeys(disconnected, compiler.compile(disconnected), null,
-                id -> java.util.Optional.of(java.util.Set.of("orders")));
-        assertThat(((ServeBlock.Inline) onlyOther.serve()).sync().getFirst().matchFieldsByTable()).isNull();
-        for (boolean present : List.of(false, true)) {
-            var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null,
-                    id -> java.util.Optional.of(java.util.Set.of(id.equals("mysql") == present ? "orders" : "items")));
-            var keys = ((ServeBlock.Inline) resolved.serve()).sync().getFirst().matchFieldsByTable();
-            if (present) assertThat(keys).containsEntry("archive", List.of("id"));
-            else assertThat(keys).isNull();
-        }
-    }
+
+
+
+
 
     @Test
-    void graphRulesKeepKeysAndDottedExceptionsForTablesCoveredByAPattern() {
-        var fields = Map.of("live_orders", List.of("order_id"), "special", List.of("external_id"),
-                "removed", List.of("removed_id"));
-        var dotted = Map.of("sourceTable", "old_region.orders", "targetTable", "special");
-        var inactive = Map.of("sourceTable", "archive.orders", "targetTable", "removed");
-        var target = new PipelineDraft.Node("target", "target", "mongo", "live_orders",
-                Map.of("rename", Map.of("replace", Map.of("from", "old_", "to", "live_")),
-                        "tableMappings", List.of(dotted, inactive), "matchFieldsByTable", fields),
-                Map.of("retainedLiteralTables", List.of("old_region.orders", "archive.orders"),
-                        "retainedTableNames", List.of(dotted, inactive,
-                                Map.of("ownerSourceId", "mysql", "sourceTable", "mysql.old_orders", "targetTable", "live_orders"))));
-        for (String pattern : List.of("/^old_.*$/", "/^archive[.].*$/")) {
-            var source = new PipelineDraft.Node("source", "source", "mysql", pattern,
-                    Map.of("tables", List.of(Map.of("table", pattern, "tableKind", "regex"))), Map.of());
-            var draft = dagDraft(new PipelineDraft.Graph(List.of(source, target),
-                    List.of(new PipelineDraft.Edge("to-target", "source", "target")),
-                    new PipelineDraft.Viewport(0, 0, 1)));
-            var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
-            var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
-            assertThat(sync.rename()).isEqualTo(compiler.compileGraphModelBranch(draft, "target").rename());
-            if (pattern.contains("old_")) {
-                assertThat(sync.matchFieldsByTable()).containsExactlyInAnyOrderEntriesOf(Map.of(
-                        "live_orders", List.of("order_id"), "special", List.of("external_id")));
-                assertThat(sync.rename().map()).containsExactlyEntriesOf(Map.of("old_region.orders", "special"));
-                var observed = PipelineDraftCompiler.resolveRetainedKeys(draft, published, null,
-                        id -> java.util.Optional.of(java.util.Set.of("old_items")));
-                assertThat(((ServeBlock.Inline) observed.serve()).sync().getFirst().matchFieldsByTable()).isNull();
-            } else {
-                assertThat(sync.matchFieldsByTable()).containsExactlyEntriesOf(Map.of("removed", List.of("removed_id")));
-                assertThat(sync.rename().map()).containsExactlyEntriesOf(Map.of("archive.orders", "removed"));
+    void tableMatchKeysRemainIndexedByExactDestinationThroughSelectionAndRename() {
+        var fields = Map.of("live_old_orders", List.of("order_id"), "archive", List.of("external_id"));
+        for (var rules : List.of(Map.of(), Map.of("prefix", "live_"), Map.of("case", "upper"))) {
+            var draft = renameDraft(Map.of("rename", rules, "matchFieldsByTable", fields));
+            var source = draft.graph().nodes().getFirst();
+            for (String table : List.of("old_orders", "old_items", "replacement")) {
+                var selected = new PipelineDraft.Node(source.id(), source.type(), source.sourceId(), table,
+                        Map.of("tables", List.of(Map.of("table", table))), source.metadata());
+                var changed = dagDraft(new PipelineDraft.Graph(List.of(selected, draft.graph().nodes().getLast()),
+                        draft.graph().edges(), draft.graph().viewport()));
+                var published = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(changed)));
+                assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFieldsByTable()).isEqualTo(fields);
             }
-            assertThat(target.config().get("matchFieldsByTable")).isEqualTo(fields);
-        }
-    }
-
-    @Test
-    void graphRulesOmitOnlyDetachedKeysAndLiteralExceptionsFromTheActiveSync() {
-        var fields = Map.of("live_old_orders", List.of("order_id"), "removed", List.of("archived_id"),
-                "unrecognized", List.of("unknown_id"));
-        Map<String, Object> config = Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", fields,
-                "tableMappings", List.of(Map.of("sourceTable", "mysql.old_orders", "targetTable", "removed"),
-                        Map.of("sourceTable", "old_items", "targetTable", "custom")));
-        var draft = renameDraft(config, Map.of(
-                "retainedLiteralTables", List.of("mysql.old_orders", "old_items"),
-                "retainedTableNames", List.of(
-                        Map.of("sourceTable", "mysql.old_orders", "targetTable", "removed"),
-                        Map.of("sourceTable", "old_orders", "targetTable", "live_old_orders"))));
-        var branch = compiler.compileGraphModelBranch(draft, "target");
-        var sync = ((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst();
-        assertThat(sync.rename()).isEqualTo(branch.rename());
-        assertThat(sync.rename().map()).containsExactlyEntriesOf(Map.of("old_items", "custom"));
-        assertThat(sync.matchFieldsByTable()).containsExactlyInAnyOrderEntriesOf(Map.of(
-                "live_old_orders", List.of("order_id"), "unrecognized", List.of("unknown_id")));
-        assertThat(draft.graph().nodes().getLast().config()).isEqualTo(config);
-        var restored = ((ServeBlock.Inline) compiler.compile(renameDraft(config)).serve()).sync().getFirst();
-        assertThat(restored.matchFieldsByTable()).isEqualTo(fields);
-        assertThat(restored.rename().map()).containsEntry("mysql.old_orders", "removed");
-    }
-
-    @Test
-    void qualifiedExceptionReclaimsItsRetainedPhysicalKey() {
-        var fields = Map.of("archive", List.of("id"));
-        var draft = renameDraft(Map.of("rename", Map.of(), "tableMappings", List.of(
-                Map.of("sourceTable", "mysql.old_orders", "targetTable", "archive")), "matchFieldsByTable", fields),
-                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "old_orders", "targetTable", "archive"))));
-        var stored = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
-        var sync = ((ServeBlock.Inline) stored.serve()).sync().getFirst();
-        assertThat(sync.matchFieldsByTable()).isEqualTo(fields);
-    }
-
-    @Test
-    void reselectingBothFormerOwnersDoesNotPublishAnUnusedPhysicalMatchKey() {
-        var fields = Map.of("old_orders", List.of("id"));
-        Map<String, Object> metadata = Map.of("retainedTableNames", List.of(
-                Map.of("sourceTable", "old_orders", "targetTable", "old_orders"),
-                Map.of("sourceTable", "old_items", "targetTable", "old_orders")));
-        for (var prefix : List.of("live_", "")) {
-            var draft = renameDraft(Map.of("rename", prefix.isEmpty() ? Map.of() : Map.of("prefix", prefix),
-                    "matchFieldsByTable", fields), metadata);
-            var stored = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
-            var sync = ((ServeBlock.Inline) stored.serve()).sync().getFirst();
-            if (prefix.isEmpty()) assertThat(sync.matchFieldsByTable()).isEqualTo(fields);
-            else assertThat(sync.matchFieldsByTable()).isNullOrEmpty();
-            assertThat(draft.graph().nodes().getLast().config().get("matchFieldsByTable")).isEqualTo(fields);
         }
     }
 

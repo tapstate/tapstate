@@ -1841,14 +1841,14 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
-    void aReturningQualifiedExceptionPublishesAndBindsItsMatchKey() {
+    void aQualifiedExceptionPublishesAndBindsItsDestinationMatchKey() {
         var source = new PipelineDraft.Node("source", "source", "orders_src", "orders",
                 Map.of("tables", List.of("orders")), Map.of("sourceSrs", true));
         var fields = Map.of("archive", List.of("order_no"));
         var target = new PipelineDraft.Node("warehouse", "target", "orders_dest", "archive",
                 Map.of("writeMode", "upsert", "rename", Map.of(), "matchFieldsByTable", fields,
                         "tableMappings", List.of(Map.of("sourceTable", "orders_src.orders", "targetTable", "archive"))),
-                Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "archive"))));
+                Map.of());
         var graph = new PipelineDraft.Graph(List.of(source, target),
                 List.of(new PipelineDraft.Edge("out", "source", "warehouse")), new PipelineDraft.Viewport(0, 0, 1));
         var instant = java.time.Instant.EPOCH;
