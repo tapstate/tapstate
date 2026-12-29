@@ -297,6 +297,8 @@ class SrsSourceShutdownRecoveryIT {
                     () -> fixture.documents.chain(chain).toJson());
             var older = fixture.marks(chain, a, 3).getFirst();
             var newer = fixture.marks(chain, a, 4).getFirst();
+            // The acknowledged warmup is still the head of the retained prefix.
+            ageEvent(fixture, fixture.marks(chain, a, 2).getFirst(), 8);
             ageEvent(fixture, older, 8);
             ageEvent(fixture, newer, 4);
             Await.until("the 8-day-old unread marker to expire", WAIT,
@@ -360,6 +362,7 @@ class SrsSourceShutdownRecoveryIT {
             long expired = SrsLogJobRecoveryIT.logSequence(legacy);
             assertThat(expired).isEqualTo(heldAck + 1);
             assertThat(legacy.getLong("ts")).isPositive();
+            ageEvent(fixture, fixture.marks(chain, A, 2).getFirst(), 8);
             assertThat(fixture.events.updateOne(new Document("_id", legacy.get("_id")),
                     new Document("$set", new Document("ts", 0L))).getModifiedCount()).isOne();
             String ring = SrsRingbuffer.ringName(chain, A);

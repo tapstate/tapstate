@@ -645,9 +645,12 @@ class SrsReplicaCatchUpRecoveryIT {
                                 SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), entry.getKey()) >= entry.getValue()),
                         () -> f.checkpoint(chain).toJson());
 
-                // Inject age only on this disposable cache row; regular maintenance commits the prefix trim.
+                // Age the acknowledged warmup and the unread marker in the same disposable ring.
                 var markerKey = new Document("_id", marker.get("_id"));
                 long expiredTime = java.time.Instant.now().minus(Duration.ofDays(8)).toEpochMilli();
+                var warmupKey = new Document("_id", f.marks(chain, A, 2).getFirst().get("_id"));
+                assertThat(f.events.updateOne(warmupKey, new Document("$set", new Document("ts", expiredTime)))
+                        .getModifiedCount()).isOne();
                 assertThat(f.events.updateOne(markerKey, new Document("$set", new Document("ts", expiredTime)))
                         .getModifiedCount()).isOne();
                 Await.until("the unread A event to be physically trimmed while the replica is held", WAIT,

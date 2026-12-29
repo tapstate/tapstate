@@ -43,10 +43,38 @@ class MongoCacheSrsStoresIT {
             var rows = new ArrayList<>(Collections.nCopies(1030, old));
             rows.set(1025, new SrsLogRecord("new", Op.INSERT, now.toEpochMilli(), null, Map.of("id", 2), 0, f.capture, 1));
             stores.log().storeAll(RING, 0, rows);
-            stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+            ((MongoSrsLogStore) stores.log()).trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture, () -> 0L);
             assertThat(stores.log().bounds(RING).trimmedThrough()).isEqualTo(1024);
             assertThat(stores.log().load(RING, 1025)).isPresent();
             assertThat(stores.log().load(RING, 1026)).isPresent();
+        });
+    }
+
+    @Test void expiryYieldsAtTheTimeAndPageLimitsAndProtectsTheDefaultWindow() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            stores.chains().openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            stores.models().publish(f.model(), f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var log = (MongoSrsLogStore) stores.log();
+            var now = Instant.now();
+            var event = new SrsLogRecord("event", Op.INSERT, now.minus(Duration.ofDays(2)).toEpochMilli(),
+                    null, Map.of("id", 1), 0, f.capture, 1);
+            log.storeAll(RING, 0, Collections.nCopies(2561, event));
+            log.trim(RING, 2560, f.capture);
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(-1);
+            var policy = stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+            var clock = new java.util.concurrent.atomic.AtomicLong();
+            log.trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture,
+                    () -> clock.getAndAdd(Duration.ofMillis(100).toNanos()));
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(511);
+            assertThat(log.load(RING, 512)).contains(event);
+            log.trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture, () -> 0L);
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(2559);
+            assertThat(log.load(RING, 2559)).isEmpty();
+            assertThat(log.load(RING, 2560)).contains(event);
         });
     }
 
@@ -111,7 +139,7 @@ class MongoCacheSrsStoresIT {
             var position = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "old"),
                     Map.of("orders", new SrsTableCheckpoint(model.key(), 525)));
             assertThat(chains.checkpoint(CHAIN, 0, position, f.capture)).isPresent();
-            log.trimExpired(CHAIN, RING, "orders", policy.revision(), Instant.now(), f.capture);
+            ((MongoSrsLogStore) log).trimExpired(CHAIN, RING, "orders", policy.revision(), Instant.now(), f.capture, () -> 0L);
             assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(525);
             var notices = log.dueGapNotices(4);
             assertThat(notices).singleElement().satisfies(n -> {
@@ -239,7 +267,7 @@ class MongoCacheSrsStoresIT {
                 changed.set(true);
             });
             try {
-                stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+                ((MongoSrsLogStore) stores.log()).trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture, () -> 0L);
             } finally {
                 MongoCommandObservation.COLLECTIONS.remove();
             }

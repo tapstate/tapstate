@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.LongSupplier;
 
 /**
  * The MongoDB durable change log: one document per change, keyed by the ring it was written to and the
@@ -81,6 +82,8 @@ public final class MongoSrsLogStore implements SrsLogStore {
     private static final String MAX_TRIMMED_EVENT_TIME = "maxTrimmedEventTime";
     private static final String TRIMMED_TIME_COMPLETE = "trimmedTimeComplete";
     private static final int TRIM_BATCH_SIZE = 512;
+    private static final int EXPIRY_PAGES = 4;
+    private static final long EXPIRY_TURN_NANOS = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(100);
     private static final int DAILY_RETENTION_DAYS = 30;
     private static final long DAILY_COVERAGE = Long.MIN_VALUE;
     private static final String BOUNDS_PREFIX = "srs-log-bounds:";
@@ -696,10 +699,17 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 var observed = splitBounds(session, ring);
                 long cut = Math.min(requested, observed.largestSequence());
                 if (cut <= observed.trimmedThrough()) return null;
-                if (models != null) cut = models.confirmedTrimCut(session, identity, cut);
+                if (identity == null) return retirePage(session, ring, observed, cut, null, null, null, "ack");
+                cut = models.confirmedTrimCut(session, identity, cut);
                 if (cut <= observed.trimmedThrough()) return null;
-                return retirePage(session, ring, observed, cut, null, identity == null ? null : identity.table(),
-                        () -> models.retentionRoot(session, identity, ring));
+                // Compatibility callers may still propose an ACK cut. The same fenced root
+                // supplies the window, including the default before first policy publication.
+                var root = models.retentionRoot(session, identity, ring);
+                var policy = MongoSrsChainStore.readRetentionPolicy(root).orElse(null);
+                Integer days = policy == null ? Integer.valueOf(7) : policy.daysByTable().get(identity.table());
+                if (days == null) return null;
+                long cutoff = clock.instant().minus(days, java.time.temporal.ChronoUnit.DAYS).toEpochMilli();
+                return retirePage(session, ring, observed, cut, cutoff, identity.table(), root, "ack");
             });
             if (page == null) return;
             if (capabilities != null) capabilities.trim(ring, page.through(), originalCaptureFence);
@@ -710,21 +720,33 @@ public final class MongoSrsLogStore implements SrsLogStore {
 
     @Override public boolean trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
             WorkloadClaimFence fence) {
+        return trimExpired(chain, ring, table, policyRevision, now, fence, System::nanoTime);
+    }
+
+    boolean trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
+            WorkloadClaimFence fence, LongSupplier ticker) {
         if (models == null || fence == null || fence.key().type() != WorkloadClaimType.CAPTURE) {
             throw MongoCacheWorkloadClaimStore.claimFenced();
         }
         // Freeze the first observed high-water mark. Each page rechecks the claim and retention revision.
         long limit = Long.MAX_VALUE;
         boolean trimmedAny = false;
-        while (true) {
+        long started = ticker.getAsLong();
+        int pages = 0;
+        do {
             long requested = limit;
             TrimPage page = transaction(fence, session ->
                     trimExpiredPage(session, chain, ring, table, policyRevision, now, fence, requested));
             if (page == null) return trimmedAny;
-            if (page.trimmed()) trimmedAny = true;
+            if (page.trimmed()) {
+                trimmedAny = true;
+                if (capabilities != null) capabilities.trim(ring, page.through(), fence);
+            }
             if (!page.more()) return trimmedAny;
             limit = page.limit();
-        }
+            // Never interrupt a transaction to meet the deadline. Yield before starting another page.
+        } while (++pages < EXPIRY_PAGES && ticker.getAsLong() - started < EXPIRY_TURN_NANOS);
+        return trimmedAny;
     }
 
     private TrimPage trimExpiredPage(ClientSession session, String chain, String ring, String table,
@@ -740,13 +762,13 @@ public final class MongoSrsLogStore implements SrsLogStore {
         long cut = Math.min(requested, observed.largestSequence());
         if (cut <= observed.trimmedThrough()) return null;
         long throughTime = now.minus(days, java.time.temporal.ChronoUnit.DAYS).toEpochMilli();
-        return retirePage(session, ring, observed, cut, throughTime, table, () -> root);
+        return retirePage(session, ring, observed, cut, throughTime, table, root, "expiry");
     }
 
     private record TrimPage(long through, long limit, boolean more, boolean trimmed) {}
 
     private TrimPage retirePage(ClientSession session, String ring, SrsLogBounds observed, long limit,
-            Long expiredAt, String table, java.util.function.Supplier<Document> root) {
+            Long expiredAt, String table, Document root, String reason) {
         long first = observed.trimmedThrough() + 1;
         var page = new Retirement(observed);
         var range = new Document("_id", new Document("$gte", key(ring, first)).append("$lte", key(ring, limit)));
@@ -757,7 +779,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 var row = rows.next();
                 long sequence = splitSequence(row);
                 var time = row.get("ts") instanceof Long value ? value : null;
-                if (sequence != page.through + 1 && !page.cross(session, ring, table, root, sequence, time, expiredAt)) break;
+                if (sequence != page.through + 1 && !page.cross(session, ring, table, root, sequence, time, reason)) break;
                 // Zero denotes a legacy unknown timestamp. Never pass a malformed or fresh event on expiry.
                 if (expiredAt != null && (time == null || time < 0 || time > 0 && time > expiredAt)) break;
                 page.retire(sequence, time);
@@ -797,17 +819,17 @@ public final class MongoSrsLogStore implements SrsLogStore {
             else maxTime = Math.max(maxTime, lastTime);
         }
 
-        boolean cross(ClientSession session, String ring, String table, java.util.function.Supplier<Document> root,
-                long next, Long time, Long expiredAt) {
+        boolean cross(ClientSession session, String ring, String table, Document root,
+                long next, Long time, String reason) {
             // Standalone split stores have no capture models or management policy. Their
             // caller already supplied an explicit confirmed cut, including a non-zero base.
-            if (models == null && expiredAt == null) {
+            if (models == null) {
                 complete = false;
                 return true;
             }
             if (gaps == null || table == null || through < 0) return false;
             if (chain == null) {
-                chain = root.get();
+                chain = root;
                 tableName = table;
                 var checkpoint = chain.get("checkpoint", Document.class);
                 if (checkpoint == null) return false;
@@ -822,7 +844,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
             }
             missing.add(new Document("_id", key(ring, through + 1)).append("last", next - 1)
                     .append("beforeTime", lastTime).append("afterTime", knownTime(time))
-                    .append("recordedAt", clock.millis()).append("reason", expiredAt == null ? "ack" : "expiry"));
+                    .append("recordedAt", clock.millis()).append("reason", reason));
             through = next - 1;
             complete = false;
             lastTime = null;
