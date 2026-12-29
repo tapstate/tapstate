@@ -89,18 +89,14 @@ class SharedSrsRecoveryInspectorTest {
     @Test void aReaderOnAnOlderCoordinateMustBeAbleToJoinTheActualSourceCapture() {
         var destination = PipelineSourceConfig.chain(SourceRef.bare(input.id()), input);
         var capture = SourceCaptureIdentity.sharedCapture(destination);
-        var existing = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, destination, capture,
-                previous.sourceIdentityHash(), UUID.randomUUID().toString());
-        var token = new RequiredNoteScope(new RequiredNoteOwner(1, "pdk.chain." + destination,
-                RequiredNoteOwner.Kind.CHAIN, destination, 0), 1);
-        when(captures.read(BUSINESS, capture)).thenReturn(Optional.of(existing));
-        when(notes.open(token.owner())).thenReturn(token);
         var active = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "fixture.Connector", "2.0", null,
                 null, "c".repeat(64), false);
         when(connectors.resolve(input.connector())).thenReturn(active);
-        when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capture(input.connector(), active.contentHash(), input.config()));
+        when(captures.inspectSharedOrigin(eq(BUSINESS), eq("input"), eq(CanonicalHash.of(input)), anyString(), anyString()))
+                .thenReturn(Optional.of(ConnectorNoteOrigin.capture(input.connector(), active.contentHash(), input.config())));
         var approved = inspector.inspect(selection);
-        when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capture(input.connector(), "b".repeat(64), input.config()));
+        when(captures.inspectSharedOrigin(eq(BUSINESS), eq("input"), eq(CanonicalHash.of(input)), anyString(), anyString()))
+                .thenReturn(Optional.of(ConnectorNoteOrigin.capture(input.connector(), "b".repeat(64), input.config())));
         assertThatThrownBy(() -> inspector.inspect(selection)).isInstanceOfSatisfying(TapstateException.class, error -> {
             assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
             assertThat(error.args()).containsEntry("capture", capture);
@@ -112,11 +108,11 @@ class SharedSrsRecoveryInspectorTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"selected", "direct", "unused", "snapshot", "unresolved", "wildcard", "partial", "wildcard-unused"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selected", "direct", "unused", "snapshot", "unresolved", "wildcard", "partial", "wildcard-unused", "wildcard-edited"})
     void onlySelectedSharedInputsMustBeAbleToResubscribeAfterPipelineClear(String mode) {
         var second = new SourceResource("second", null, input.connector(), Map.of("host", "second.invalid"),
                 input.mode(), switch (mode) {
-                    case "wildcard", "wildcard-unused" -> List.of(TableRef.regex(".*"));
+                    case "wildcard", "wildcard-unused", "wildcard-edited" -> List.of(TableRef.regex(".*"));
                     case "partial" -> List.of(TableRef.literal("quiet"), TableRef.regex("ord.*"));
                     default -> List.of(TableRef.literal(mode.equals("unused") ? "quiet" : "orders"));
                 }, null, null);
@@ -127,13 +123,16 @@ class SharedSrsRecoveryInspectorTest {
         store.artifacts().saveAll(List.of(second, reader));
         var schemas = mock(SchemaStore.class);
         when(cache.schemas(eq(BUSINESS), any())).thenReturn(schemas);
-        if (mode.equals("unresolved")) {
+        if (mode.equals("unresolved") || mode.equals("wildcard-edited")) {
             when(schemas.get("second")).thenReturn(Optional.of(new DiscoveredSourceModel("second", input.connector(), 1,
                     new SourceModel(List.of(new SourceTable("changed", List.of(new SourceField("id", "INT")), List.of("id"), List.of()))))));
         }
         if (mode.startsWith("wildcard") || mode.equals("partial")) {
             var scope = snapshot.pipelines().get("a").scope();
-            when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(PipelinePreparationInputs.of(scope, reader,
+            var prior = mode.equals("wildcard-edited") ? new PipelineResource("a", null, reader.sources(), null,
+                    new ViewBlock.Inline("view-a", FromRef.literal("second.changed"), "id", null,
+                            WriteMode.UPSERT, OnFullLoad.APPEND), null, null, null) : reader;
+            when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(PipelinePreparationInputs.of(scope, prior,
                     Map.of("input", input, "second", second), Map.of("input", Set.of("orders"), "second", mode.endsWith("unused") ? Set.of() : Set.of("orders"))));
         }
         if (Set.of("selected", "unresolved", "wildcard", "partial").contains(mode)) {
@@ -146,6 +145,40 @@ class SharedSrsRecoveryInspectorTest {
             clearInvocations(cache, connectors);
             inspector.requireConfiguration(manifest);
             verifyNoInteractions(cache, connectors);
+        }
+        verifyNoInteractionsExceptRead();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"prior", "distinct", "same"})
+    void returningInputsMustAgreeWithOneReservationAcrossIncarnations(String mode) {
+        var key = new Srs("other-key", null, null, null, true);
+        var second = new SourceResource("second", null, "mongo", Map.of("host", "two.invalid", "preImage", true),
+                input.mode(), input.tables(), key, null);
+        var third = new SourceResource("third", null, "mongo", mode.equals("distinct")
+                ? Map.of("host", "three.invalid", "preImage", true) : second.config(), input.mode(), input.tables(), key, null);
+        var reader = new PipelineResource("a", null, List.of(pipeline("a").sources().getFirst(),
+                new SourceRef.Spec("second", true, Map.of("preImage", true)), SourceRef.spec("third", true)),
+                null, pipeline("a").view(), null, null, null);
+        store.artifacts().saveAll(List.of(second, third, reader));
+        when(cache.schemas(eq(BUSINESS), any())).thenReturn(mock(SchemaStore.class));
+        var artifact = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "fixture.Connector", "1.0", null,
+                "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", "a".repeat(64), false);
+        when(connectors.resolve("mongo")).thenReturn(artifact);
+        String capture = SourceCaptureIdentity.sharedCapture(PipelineSourceConfig.chain(reader, second));
+        if (mode.equals("prior")) {
+            when(captures.inspectSharedOrigin(BUSINESS, "second", CanonicalHash.of(second), "a", CanonicalHash.of(reader)))
+                    .thenThrow(new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT,
+                            Map.of("source", "second", "capture", capture, "pipelines", "a"), null));
+        }
+        if (mode.equals("same")) {
+            var approved = inspector.inspect(selection);
+            inspector.requireConfiguration(approved, true);
+        } else {
+            assertThatThrownBy(() -> inspector.inspect(selection)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                assertThat(failure.args()).containsEntry("capture", capture);
+            });
         }
         verifyNoInteractionsExceptRead();
     }

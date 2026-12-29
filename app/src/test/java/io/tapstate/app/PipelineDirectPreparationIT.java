@@ -114,7 +114,7 @@ class PipelineDirectPreparationIT {
         nativeSharedRecoveryCase(mode);
     }
     @ParameterizedTest @ValueSource(strings={"omitted-plan","omitted-run","legacy-plan","second-plan","second-run","second-missing-plan","second-missing-run",
-            "second-missing-regex-plan","second-missing-regex-run"})
+            "second-missing-regex-plan","second-missing-regex-run","prior-plan","prior-run"})
     void sharedRecoveryChecksTheSubscriptionAfterClearingState(String mode) {
         nativeSharedRecoveryCase(mode);
     }
@@ -204,6 +204,21 @@ class PipelineDirectPreparationIT {
                         f.configuration.artifacts().save(reader);
                     }
                     if (mode.equals("incompatible") || mode.endsWith("-plan") || mode.endsWith("-run")) {
+                        SourceResource priorSource = null;
+                        if (mode.startsWith("prior-")) {
+                            var other = source("second", "other", null);
+                            var settings = new LinkedHashMap<>(other.config());
+                            settings.put("preImage", true);
+                            priorSource = new SourceResource("second", null, other.connector(), settings, other.mode(), other.tables(),
+                                    new Srs("other-key", null, null, null, true), null);
+                            f.configuration.artifacts().saveAll(List.of(priorSource, new PipelineResource("flow", null,
+                                    List.of(f.pipeline().sourceReference("input"), new SourceRef.Spec("second", true, Map.of("preImage", true))),
+                                    null, null, null, f.pipeline().settings(), null)));
+                            var hash = catalog.resolve("mongodb").contentHash();
+                            var declared = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "not.loaded", "2.0.8", null,
+                                    "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", hash, false);
+                            when(catalog.resolve("mongodb")).thenReturn(declared);
+                        }
                         StorageRecoveryCommands.Plan confirmedPlan = null;
                         if (mode.endsWith("-run")) {
                             var initial = recovery.inspect(selection);
@@ -228,6 +243,24 @@ class PipelineDirectPreparationIT {
                                     "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", hash, false);
                             when(catalog.resolve("mongodb")).thenReturn(declared);
                             when(catalog.resolve("mongodb", hash)).thenReturn(declared);
+                        }
+                        if (priorSource != null) {
+                            var destination = PipelineSourceConfig.chain(f.pipeline(), priorSource);
+                            var capture = io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(destination);
+                            var controls = f.configDatabase.getCollection("capture_preparations");
+                            var original = new Document(Objects.requireNonNull(controls.find(new Document("mode", "SHARED_SRS")).first()));
+                            var encoder = Base64.getUrlEncoder().withoutPadding();
+                            var utf = java.nio.charset.StandardCharsets.UTF_16BE;
+                            original.get("_id", Document.class).put("cacheIncarnation", "previous");
+                            original.get("_id", Document.class).put("capture", encoder.encodeToString(capture.getBytes(utf)));
+                            original.put("captureId", capture);
+                            original.put("chain", encoder.encodeToString(destination.getBytes(utf)));
+                            original.put("preparationId", UUID.randomUUID().toString());
+                            controls.insertOne(original);
+                            var second = priorSource;
+                            assertCode(() -> configuration.capturePreparations().inspectSharedOrigin(f.business(), second.id(),
+                                    io.tapstate.core.model.canonical.CanonicalHash.of(second), "flow",
+                                    io.tapstate.core.model.canonical.CanonicalHash.of(f.pipeline())), IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
                         }
                         // A normal cursor read would require the model bodies removed by this fixture.
                         var retained = List.of("srs_consumers", "srs_consumer_offsets", "srs_events", "srs_chains");
