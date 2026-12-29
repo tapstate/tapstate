@@ -333,6 +333,7 @@ jobs:
     outputs:
       key: ${{ steps.candidate.outputs.key }}
       digest: ${{ steps.candidate.outputs.digest }}
+      verified-attempt: ${{ steps.verify-candidate.outputs.attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -405,12 +406,14 @@ jobs:
           key: ${{ steps.candidate.outputs.key }}
           fail-on-cache-miss: true
       - name: Require exact readback and complete integrity
+        id: verify-candidate
         env:
           HIT: ${{ steps.readback.outputs.cache-hit }}
           DIGEST: ${{ steps.candidate.outputs.digest }}
         run: |
           test "$HIT" = true
           test "$(python3 .github/scripts/shared-maven-repository.py verify "$RUNNER_TEMP/shared-maven-cache")" = "$DIGEST"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   publish:
     needs: [source, assemble]
@@ -438,6 +441,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_HEAD: ${{ needs.source.outputs.head }}
+          INDEPENDENT_PREWARM: ${{ needs.source.outputs.independent-prewarm }}
+          VERIFIED_ATTEMPT: ${{ needs.assemble.outputs.verified-attempt }}
           KEY: ${{ needs.assemble.outputs.key }}
           DIGEST: ${{ needs.assemble.outputs.digest }}
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
@@ -446,6 +451,10 @@ jobs:
           PREVIOUS_DIGEST: ${{ steps.previous.outputs.digest }}
           PREVIOUS_HIT: ${{ steps.previous.outputs.cache-hit }}
         run: |
+          if [[ "$INDEPENDENT_PREWARM" == true && "$VERIFIED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo '::error::Prewarm publication requires an assembled Maven cache verified in this run attempt.'
+            exit 1
+          fi
           if [[ "$MODE" == rollback ]]; then
             test "$PREVIOUS_HIT" = true
             python3 .github/scripts/maven-cache-state.py rollback --head "$EXPECTED_HEAD" --verified-key "$PREVIOUS_KEY" --verified-digest "$PREVIOUS_DIGEST"
