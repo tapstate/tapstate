@@ -1344,6 +1344,40 @@ jobs:
         run: |
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
           if [[ "$IMAGE_ARCH" == amd64 ]]; then
+            builder_owned=0
+            cancel_status=0
+            record_cancellation() {
+              if (( cancel_status == 0 )); then
+                cancel_status=$1
+              fi
+            }
+            check_cancellation() {
+              if (( cancel_status != 0 )); then
+                exit "$cancel_status"
+              fi
+            }
+            cleanup_builder() {
+              local step_status=$?
+              local cleanup_status=0
+              # Capture cancellation before cleanup so a later signal cannot mask a primary failure.
+              if (( cancel_status != 0 )); then
+                step_status=$cancel_status
+              fi
+              if (( builder_owned )); then
+                docker buildx rm "$builder" || cleanup_status=$?
+                if (( cleanup_status != 0 )); then
+                  printf 'Image smoke builder cleanup failed (exit %s): %s\n' "$cleanup_status" "$builder" >&2
+                fi
+              fi
+              if (( step_status != 0 )); then
+                exit "$step_status"
+              fi
+              check_cancellation
+              exit "$cleanup_status"
+            }
+            trap cleanup_builder EXIT
+            trap 'record_cancellation 130' INT
+            trap 'record_cancellation 143' TERM
             observe() {
               python3 - "$@" <<'PYTHON'
           import subprocess
@@ -1358,10 +1392,11 @@ jobs:
 
           if status < 0:
               print(f"Image smoke diagnostic interrupted (signal {-status}): {command!r}", file=sys.stderr)
-              sys.exit(128 - status)
+              sys.exit(0)
           if status:
               print(f"Image smoke diagnostic failed (exit {status}): {command!r}", file=sys.stderr)
           PYTHON
+              check_cancellation
             }
             observe uname -r
             observe docker version
@@ -1379,23 +1414,20 @@ jobs:
             # The preceding expected failed solve retains the default builder.
             # Build the runtime image with a separate BuildKit state directory.
             builder="image-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$"
+            create_status=0
+            check_cancellation
             docker buildx create --name "$builder" --driver docker-container \
-              --driver-opt image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
-            cleanup_builder() {
-              local step_status=$?
-              local cleanup_status=0
-              docker buildx rm "$builder" || cleanup_status=$?
-              if [[ "$cleanup_status" != 0 ]]; then
-                printf 'Image smoke builder cleanup failed (exit %s): %s\n' "$cleanup_status" "$builder" >&2
-              fi
-              if [[ "$step_status" != 0 ]]; then
-                exit "$step_status"
-              fi
-              exit "$cleanup_status"
-            }
-            trap cleanup_builder EXIT
+              --driver-opt image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c || create_status=$?
+            if (( create_status == 0 )); then
+              builder_owned=1
+            fi
+            check_cancellation
+            if (( create_status != 0 )); then
+              exit "$create_status"
+            fi
             docker buildx inspect "$builder" --bootstrap
             export TAPSTATE_IMAGE_SMOKE_BUILDER="$builder"
+            check_cancellation
           fi
           bash deploy/docker/image-smoke.sh --build
 
