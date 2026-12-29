@@ -97,18 +97,29 @@ public final class SyntheticSinkJars {
                 java.util.Map.of("mongodb-spec.json", "{\"properties\":{\"id\":\"" + connectorId + "\"}}"), java.util.Map.of());
     }
 
+    public enum JoinFault { NONE, MISSING_RECEIPT, EVICT_KEY_MODEL }
+
     /** Read and write actual target images through the transactional Join callback. */
     public static PdkJoinWriter joinWriter(Path directory, List<String> keys, List<Map<String, Object>> rows,
             List<String> calls, boolean lookupFails, boolean nativeKey, boolean ordered, boolean widenFloat,
             boolean widenDocuments, List<String> fields,
-            List<Map<String, Object>> withdrawals) {
+            List<Map<String, Object>> withdrawals, JoinFault fault) {
         var spec = """
                 {"properties":{"id":"demo","name":"demo"},"configOptions":{"connection":{"properties":{
                 "credential":{"type":"string","x-component":"Password"}}}}}
                 """;
         var ref = new ConnectorRef(List.of(Synthetic.countingSink(directory)), "synthetic.CountingSink", "2.0.8", null, spec);
         var connector = PdkConnector.open("demo", ref, Map.of("credential", "private-password"));
-        if (nativeKey) connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapNumberValue.class,
+        var tableModel = new io.tapdata.entity.schema.TapTable("physical");
+        if (fault == JoinFault.EVICT_KEY_MODEL) {
+            var initial = new io.tapdata.entity.schema.TapField("code", "varchar");
+            tableModel.add(initial);
+            connector.codecs().registerFromTapValueV2(io.tapdata.entity.schema.value.TapNumberValue.class, (number, field) -> {
+                if (field != initial) return "exact:" + number.numberValue();
+                connector.runtimeModels.invalidate();
+                return number.numberValue();
+            });
+        } else if (nativeKey) connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapNumberValue.class,
                 number -> "exact:" + number.numberValue());
         if (nativeKey) connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapMapValue.class,
                 document -> document.getValue().keySet().toString());
@@ -146,9 +157,9 @@ public final class SyntheticSinkJars {
                             rows.add(new java.util.LinkedHashMap<>(insert.getAfter()));
                         else throw new AssertionError("unexpected Join operation");
                     }
-                    consumer.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(1L, 0L, 0L));
+                    if (fault != JoinFault.MISSING_RECEIPT) consumer.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(1L, 0L, 0L));
                 });
-        return new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("physical"),
+        return new PdkJoinWriter(connector, tableModel,
                 fields, keys, connector::close);
     }
 

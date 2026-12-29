@@ -113,6 +113,9 @@ public final class PdkJoinWriter implements AutoCloseable {
                 fence.run();
                 active = descriptor.get();
                 var encoded = targetRow(projection);
+                // Admission may have used a model that has since been evicted.
+                if (previous != null && !unchangedKey(previous, projection))
+                    requireSamePredicate(targetRow(previous), encoded);
                 var current = new Group();
                 long siblings = variants(encoded, peers, current, false);
                 read(projection, encoded, peers, false, current);
@@ -181,16 +184,11 @@ public final class PdkJoinWriter implements AutoCloseable {
     // A custom reverse codec can map equivalent logical keys to different native identifiers.
     // Only compare their converted forms here. No target lookup or write is permitted.
     public synchronized void requireSameKey(Map<String, Object> prior, Map<String, Object> next) {
-        if (keys.stream().allMatch(key -> sameDelivery(prior.get(key), next.get(key)))) return;
+        if (unchangedKey(prior, next)) return;
         try {
             connector.underLoader(() -> {
                 active = descriptor.get();
-                var previous = targetRow(prior);
-                var replacement = targetRow(next);
-                for (var key : keys) {
-                    if (previous.get(key) == null || !sameKeyPredicate(previous.get(key), replacement.get(key)))
-                        throw refused("target key equivalence conflict");
-                }
+                requireSamePredicate(targetRow(prior), targetRow(next));
                 return null;
             });
         } catch (Throwable failure) {
@@ -200,14 +198,27 @@ public final class PdkJoinWriter implements AutoCloseable {
         }
     }
 
+    private boolean unchangedKey(Map<String, Object> prior, Map<String, Object> next) {
+        return keys.stream().allMatch(key -> sameDelivery(prior.get(key), next.get(key)));
+    }
+
+    private void requireSamePredicate(Map<String, Object> previous, Map<String, Object> replacement) {
+        for (var key : keys) {
+            if (previous.get(key) == null || !sameKeyPredicate(previous.get(key), replacement.get(key)))
+                throw refused("target key equivalence conflict");
+        }
+    }
+
     private TapstateException report(Throwable failure) {
         stopped = true;
         var reported = failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(connector.connectorId(), failure);
         if (failureObserver != null && reported.code() instanceof ConnectorError) {
             // A connector exception can quote a complete record in its message or cause chain.
-            var visible = reported.code() == ConnectorError.WRITE_FAILED
-                    ? reported.withoutCause(Map.of("connector", connector.connectorId(), "detail", "Join target operation failed"))
-                    : reported;
+            var visible = reported;
+            if (reported.code() == ConnectorError.WRITE_FAILED)
+                visible = reported.withoutCause(Map.of("connector", connector.connectorId(), "detail", "Join target operation failed"));
+            else if (reported.getSuppressed().length != 0)
+                visible = reported.withoutCause(reported.args());
             var fact = connector.failureFact(visible);
             failureObserver.accept(new FailureFact(reported, fact.diagnostic(), fact.publicFailure()));
         }

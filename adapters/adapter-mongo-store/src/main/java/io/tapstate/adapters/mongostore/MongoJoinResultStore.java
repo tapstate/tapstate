@@ -527,7 +527,7 @@ public final class MongoJoinResultStore {
             // replacement count. Older attempts are the previous image, never an increment.
             var live = new Document("run", run).append("fact", change.fact()).append("value", change.identity());
             var settled = results.find(session, new Document("_id", live).append("attempt", state.get("attempt"))).first();
-            long count = settled == null ? change.count() : combinedCount(change, row, settled);
+            long count = settled == null ? change.count() : combinedCount(change, row, checkedOwner(settled, state));
             var next = key.append("run", run).append("version", 1).append("fact", change.fact())
                     .append("value", change.identity()).append("active", false).append("keyed", change.keyed())
                     .append("row", row).append("count", count).append("revision", state.getLong("prefix") + 1);
@@ -803,11 +803,12 @@ public final class MongoJoinResultStore {
                 previous = results.find(session, new Document("_id", id)).first();
             }
             // A target receipt confirms the new delivery, not the previous owner's identity.
-            if (previous != null && !checkedOwner(previous, progress).getBoolean("keyed"))
+            // A second occurrence of this key in the same attempt would have failed staging.
+            if (previous != null && (!checkedOwner(previous, progress).getBoolean("keyed") || sameAttempt(previous, progress)))
                 throw access.unreadable("join-results");
             if (head.getLong("count") == 0L) {
                 // A withdrawal cannot change the native predicate of the frozen contribution.
-                if (previous == null || sameAttempt(previous, progress) || !head.get("row").equals(previous.get("row")))
+                if (previous == null || !head.get("row").equals(previous.get("row")))
                     throw access.unreadable("join-results");
                 return Optional.empty();
             }
@@ -928,7 +929,7 @@ public final class MongoJoinResultStore {
                 var fields = new Document("size", 1).append("active", 1).append("value", 1)
                         .append("fact", 1).append("keyed", 1).append("version", 1)
                         .append("peerCount", 1).append("peerTotal", 1).append("revision", 1)
-                        .append("run", 1).append("peerOf", 1)
+                        .append("run", 1).append("peerOf", 1).append("attempt", 1)
                         .append("count", 1).append("row", 1);
                 var live = new java.util.ArrayList<Object>();
                 var temporary = new java.util.ArrayList<Object>();
@@ -1178,7 +1179,7 @@ public final class MongoJoinResultStore {
         var filter = new Document("$or", java.util.List.of(owner.append("active", true), settled))
                 .append("attempt", new Document("$ne", state.get("attempt")));
         var row = results.find(session, filter).first();
-        return row == null ? null : checkedContribution(row);
+        return row == null ? null : checkedOwner(row, state);
     }
 
     public Checkpoint confirmPrivate(String fact, boolean present) {
@@ -1382,7 +1383,9 @@ public final class MongoJoinResultStore {
     }
 
     private Document state(ClientSession session) {
-        return checked(progress.find(session, new Document("_id", run)).first());
+        var state = checked(progress.find(session, new Document("_id", run)).first());
+        if (state.containsKey("fact")) attempt(state);
+        return state;
     }
 
     private long fragment(Document state) {
@@ -1396,16 +1399,22 @@ public final class MongoJoinResultStore {
                 && input.get("image") instanceof Binary image && image.length() == 0;
     }
 
-    // A withdrawal can only have been selected from a previous attempt, even within the same batch.
-    private static boolean sameAttempt(Document row, Document state) {
-        return state.get("attempt") != null && state.get("attempt").equals(row.get("attempt"));
+    private String attempt(Document record) {
+        if (!(record.get("attempt") instanceof String value) || value.isBlank())
+            throw access.unreadable("join-results");
+        return value;
+    }
+
+    private boolean sameAttempt(Document row, Document state) {
+        return attempt(state).equals(attempt(row));
     }
 
     private Document checkedOwner(Document row, Document state) {
         // Only earlier fragments of a replacement can have created a live owner in this batch.
         long batch = state.getLong("prefix") + 1;
+        boolean current = sameAttempt(row, state);
         if (!(checkedContribution(row).get("revision") instanceof Long revision)
-                || revision < 1 || revision > batch
+                || revision < 1 || revision > batch || current && revision != batch
                 || revision == batch && (fragment(state) == 0 || deletion(state) || !state.get("fact").equals(row.get("fact"))))
             throw access.unreadable("join-results");
         return row;

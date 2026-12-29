@@ -437,6 +437,78 @@ class PdkSinkPortTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void joinReplacementRechecksTheActiveModelAfterEviction(boolean atDispatchFence, @TempDir Path dir) throws Exception {
+        var field = new io.tapdata.entity.schema.TapField("id", "varchar");
+        var table = new io.tapdata.entity.schema.TapTable("orders").add(field);
+        var original = Map.<String, Object>of("id", "25", "value", "old");
+        java.util.function.Function<Number, Map<String, Object>> image = number -> TapEventCodec.decodeChange(
+                TapInsertRecordEvent.create().table("orders").after(Map.of("id",
+                        new io.tapdata.entity.schema.value.TapRawValue(number), "value", "new")),
+                new TapCodecsRegistry(), Map.of()).after();
+        var prior = image.apply(25L);
+        var next = image.apply(25);
+        try (var target = new JoinTransactionTarget(describedCountingSink(dir), List.of(original))) {
+            var connector = target.connector;
+            var observed = new AtomicReference<io.tapdata.entity.schema.TapField>();
+            connector.codecs().registerFromTapValueV2(io.tapdata.entity.schema.value.TapRawValue.class, (value, column) -> {
+                observed.set(column);
+                return column != field && value.getValue() instanceof Integer ? "int:25" : "25";
+            });
+            connector.functions().supportQueryByAdvanceFilter((ctx, filter, model, consumer) -> {
+                target.calls.add("lookup");
+                var result = new io.tapdata.pdk.apis.entity.FilterResults();
+                result.setResults(target.rows.stream().filter(row -> row.get("id").equals(filter.getMatch().get("id"))).toList());
+                consumer.accept(result);
+            });
+            try (var writer = new PdkJoinWriter(connector, table, List.of("id", "value"), List.of("id"), () -> {})) {
+                writer.requireSameKey(prior, next);
+                assertThat(observed.get()).isSameAs(field);
+                if (!atDispatchFence) connector.runtimeModels.invalidate();
+                var failure = org.assertj.core.api.Assertions.catchThrowable(
+                        () -> writer.reconcile(next, 1, new RetainedJoinPeers(), () -> {
+                            if (atDispatchFence) connector.runtimeModels.invalidate();
+                        }, prior));
+                assertThat(observed.get()).isNotNull().isNotSameAs(field);
+                assertThat(target.calls).as("rows %s", target.rows).isEmpty();
+                assertThat(target.rows).containsExactly(original);
+                assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                    assertThat(error.args()).containsOnly(Map.entry("connector", "demo"), Map.entry("table", "orders"),
+                            Map.entry("detail", "target key equivalence conflict"));
+                });
+            }
+        }
+    }
+
+    @Test
+    void failedJoinRollbackStaysPrivateInTheSavedDiagnostic(@TempDir Path dir) throws Exception {
+        try (var target = new JoinTransactionTarget(describedCountingSink(dir), List.of())) {
+            target.missingReceipt = true;
+            var rollback = new IllegalStateException("private-rollback-record");
+            target.connector.functions().supportTransactionRollbackFunction(ctx -> {
+                target.calls.add("rollback");
+                throw rollback;
+            });
+            var observed = new AtomicReference<io.tapstate.core.common.FailureFact>();
+            try (var writer = target.writer(List.of("id"))) {
+                writer.onFailure(observed::set);
+                assertThatThrownBy(() -> writer.reconcile(Map.of("id", 25L, "value", "new"), 1,
+                        new RetainedJoinPeers(), () -> {})).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getSuppressed()).containsExactly(rollback);
+                    assertThat(observed.get().cause()).isSameAs(failure);
+                    assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                });
+                assertThat(target.calls).containsExactly("lookup", "begin", "insert", "rollback");
+                assertThat(observed.get().publicFailure().params()).containsOnly(Map.entry("connector", "demo"),
+                        Map.entry("table", "orders"), Map.entry("detail", "missing target write receipt"));
+                assertThat(observed.get().diagnostic()).isNotEmpty();
+                assertThat(observed.get().diagnostic().toString()).doesNotContain("private-rollback-record");
+            }
+        }
+    }
+
     @Test
     void aJoinRollsBackWhenItsReceiptOrFinalFenceIsLost(@TempDir Path dir) throws Exception {
         var original = Map.<String, Object>of("id", 7, "value", "old");
