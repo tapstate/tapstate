@@ -489,14 +489,14 @@ public final class RenameRules {
                 var step = steps.get(name);
                 if (view != null) pending.add(view);
                 else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
-                    selected.add(aggregateOutput(name, name, step, bindings, declared, steps, selectors));
+                    selected.add(aggregateOutput(name, name, step, bindings, established, steps, selectors));
                 } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest) {
                     String assembly = nest.root().embed() == null || nest.root().embed().isEmpty() ? null : step.id();
                     for (var root : publishedInputs(inline)) {
                         FromRef published = nestRootTable(root, steps);
                         if (published instanceof FromRef.Literal literal && steps.containsKey(literal.ref())) {
                             selected.add(aggregateOutput(literal.ref(), assembly == null ? literal.ref() : assembly,
-                                    steps.get(literal.ref()), bindings, declared, steps, selectors));
+                                    steps.get(literal.ref()), bindings, established, steps, selectors));
                         } else if (published instanceof FromRef.Literal literal) {
                             var physical = new LinkedHashSet<Upstream>();
                             selectLiteral(literal.ref(), bindings, established, physical, selectors);

@@ -2787,7 +2787,15 @@ final class StoreBackedDagSource implements DagSource {
             if (root == null) {
                 continue;
             }
-            assembled.put(step.id(), nestTarget(root, nest, bySourceTable));
+            // A second Nest lands on the producing step name but inherits its root columns.
+            var producer = assembled.get(root.name());
+            if (producer != null && stepOf(pipeline, root.name()) instanceof Step.Inline prior
+                    && prior.body() instanceof TransformBody.Nest) {
+                var input = new TargetTable(root.name(), producer.fields(), producer.indexes(), producer.unwindIdentity());
+                assembled.put(step.id(), nestTarget(root, nest, Map.of(root.name(), input)));
+            } else {
+                assembled.put(step.id(), nestTarget(root, nest, bySourceTable));
+            }
         }
         // An aggregate step publishes a table of its own, named by the step and keyed by its group names.
         // One whose input cannot be described yet still contributes the name, for the reason a nest does.
@@ -5838,7 +5846,8 @@ final class StoreBackedDagSource implements DagSource {
         if (separator > 0 && separator + 1 < name.length()) {
             String table = name.substring(separator + 1);
             var candidate = sourceTables.get(table);
-            if (candidate != null && name.substring(0, separator).equals(candidate.sourceId())) return candidate.stream();
+            if (candidate != null && table.equals(candidate.table())
+                    && name.substring(0, separator).equals(candidate.sourceId())) return candidate.stream();
         }
         return name;
     }
@@ -7081,8 +7090,26 @@ final class StoreBackedDagSource implements DagSource {
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
                 // Discovery may qualify a join's fact name when another source selects that table.
                 for (SourceVertex vertex : vertices.values()) {
-                    if (roots.contains(vertex.stream())) requireUnambiguousUnavailableSources(vertex.table());
+                    if (!roots.contains(vertex.stream())) continue;
+                    try {
+                        requireUnambiguousUnavailableSources(vertex.table());
+                    } catch (TapstateException unavailable) {
+                        reserveJoinDestinations(vertex);
+                        throw unavailable;
+                    }
                 }
+            }
+        }
+
+        private void reserveJoinDestinations(SourceVertex fact) {
+            if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
+            String table = fact.table();
+            String qualified = fact.sourceId() + "." + table;
+            for (SyncElement sync : serve.sync()) {
+                var pending = withheldDestinations.computeIfAbsent(sync.source(), ignored -> new HashSet<>());
+                var rule = sync.rename();
+                pending.add(io.tapstate.core.model.TableRename.destination(table, fact.sourceId(), rule, declaredDotted));
+                pending.add(io.tapstate.core.model.TableRename.destination(qualified, fact.sourceId(), rule, declaredDotted, true));
             }
         }
 

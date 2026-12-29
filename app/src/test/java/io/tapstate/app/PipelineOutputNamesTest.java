@@ -2316,39 +2316,44 @@ class PipelineOutputNamesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"src.orders", "unrelated"})
-    void anUnresolvedAliasAlsoWithholdsLagForItsPossibleSibling(String discovered) {
+    @org.junit.jupiter.params.provider.CsvSource({"src.orders,false", "unrelated,false", "orders,true", "unrelated,true"})
+    void anUnresolvedAliasAlsoWithholdsLagForItsPossibleSibling(String discovered, boolean join) {
         var store = mixedSourceStore("[orders, items]");
         var parser = new DslParser();
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: unknown\nconnector: mongodb\ntables: ['/src[.]orders|unrelated/']\n"));
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: unknown\nconnector: mongodb\ntables: ['/%s|unrelated/']\n".formatted(join ? "orders" : "src[.]orders")));
         store.artifacts().save(parser.parse("""
                 version: tapstate/v1
                 kind: pipeline
                 id: p
                 source: [src, unknown]
                 view: {id: managed, from: unknown, primary_key: id}
+                %s
                 serve:
-                  from: [src.orders, src.items]
-                  sync: [{id: sink, source: target, rename: {prefix: live_, map: {src.orders: archive, items: live_orders}}}]
-                """));
+                  from: [%s, src.items]
+                  sync: [{id: sink, source: target, rename: {%s}}]
+                """.formatted(join ? "transforms: [{id: assembled, type: join, from: {o: src.orders, i: src.items}, "
+                        + "engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN i ON o.id = i.id'}]" : "",
+                        join ? "assembled" : "src.orders", join ? "replace: {from: old_, to: ''}, map: {items: orders}"
+                                : "prefix: live_, map: {src.orders: archive, items: live_orders}")));
+        String destination = join ? "orders" : "live_orders";
         store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
                 new io.tapstate.spi.store.SourceModel(List.of("orders", "items").stream().map(name ->
                         new io.tapstate.spi.store.SourceTable(name, List.of(new io.tapstate.spi.store.SourceField("id", "INT")),
                                 List.of("id"), List.of())).toList())));
         lag(store, Map.of("src.items", 2L, "orders", 7L));
         var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        assertThat(query.catalog().items()).filteredOn(row -> row.location().collection().equals("live_orders"))
+        assertThat(query.catalog().items()).filteredOn(row -> row.location().collection().equals(destination))
                 .singleElement().satisfies(row -> assertThat(row.status().reason()).isEqualTo("measurement-unavailable"));
         store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
                 new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable(discovered,
                         List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
         var recovered = query.catalog();
-        if ("unrelated".equals(discovered)) {
+        if (join != "unrelated".equals(discovered)) {
             assertThat(recovered.unresolved()).isEmpty();
-            assertThat(recovered.items()).filteredOn(row -> row.location().collection().equals("live_orders"))
+            assertThat(recovered.items()).filteredOn(row -> row.location().collection().equals(destination))
                     .singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(3));
         } else {
-            assertThat(recovered.items()).extracting(row -> row.location().collection()).doesNotContain("live_orders");
+            assertThat(recovered.items()).extracting(row -> row.location().collection()).doesNotContain(destination);
             assertThat(recovered.unresolved()).anySatisfy(problem ->
                     assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
         }

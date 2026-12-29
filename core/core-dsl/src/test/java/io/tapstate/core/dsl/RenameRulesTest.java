@@ -983,11 +983,13 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void multiStreamAggregateCannotUseAQualifiedException(boolean mapped) {
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"direct", "mapped", "dynamic"})
+    void multiStreamAggregateCannotUseAQualifiedException(String route) {
+        boolean mapped = route.equals("mapped");
+        boolean dynamic = route.equals("dynamic");
         var parser = new DslParser();
         var resources = List.of(
-                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, %s]\n".formatted(dynamic ? "/items/" : "items")),
                 parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
                 parser.parse("""
                         version: tapstate/v1
@@ -996,15 +998,16 @@ class RenameRulesTest {
                         source: src
                         transforms:
                           %s- {id: merged, type: union, from: [%s, src.items]}
-                          - {id: old_, type: aggregate, from: merged, key: [id], fields: {total: {count: true}}}
+                          - {id: old_, type: aggregate, from: %s, key: [id], fields: {total: {count: true}}}
                         serve:
-                          from: old_
+                          from: %s
                           sync:
                             - source: dst
                               on_full_load: clear
                               rename: {map: {src.old_: archive}, replace: {from: old_, to: ''}}
                         """.formatted(mapped ? "- {id: priced, type: map, from: src.orders, fields: {tag: checked}}\n  " : "",
-                                mapped ? "priced" : "src.orders")));
+                                mapped ? "priced" : "src.orders", dynamic ? "src" : "merged",
+                                dynamic ? "[old_, src.items]" : "old_")));
         assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
                 failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
     }

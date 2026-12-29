@@ -3218,6 +3218,74 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void nestedRootRetainsQualifiedKey() {
+        var store = discoveredCopy(List.of("orders", "items"), stripOld());
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "orders_src", "orders", Map.of("tables", List.of("orders", "items")), Map.of()),
+                new PipelineDraft.Node("first", "nest", null, null, Map.of("from", Map.of("r", "orders_src.orders", "c", "orders_src.items"),
+                        "root", Map.of("from", "r", "key", List.of("id"), "embed", List.of(Map.of("from", "c",
+                                "on", Map.of("id", "id"), "as", "array", "path", "children")))), Map.of("stepId", "first")),
+                new PipelineDraft.Node("second", "nest", null, null, Map.of("from", Map.of("outer", "first"),
+                        "root", Map.of("from", "outer", "key", List.of("id"), "embed", List.of())), Map.of("stepId", "second")),
+                new PipelineDraft.Node("t", "target", "orders_dest", "archive", Map.of("rename", Map.of("prefix", "live_"), "tableMappings",
+                        List.of(Map.of("sourceTable", "orders_src.first", "targetTable", "archive")),
+                        "matchFieldsByTable", Map.of("archive", List.of("id"))), Map.of("retainedTableNames",
+                        List.of(Map.of("sourceTable", "orders_src.first", "targetTable", "archive"))))),
+                List.of(new PipelineDraft.Edge("a", "s", "first"), new PipelineDraft.Edge("b", "first", "second"),
+                        new PipelineDraft.Edge("c", "second", "t")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("flow", 1, 1, PipelineDraft.Mode.DAG, "Flow", null, graph, null, null, null, null,
+                java.time.Instant.EPOCH, java.time.Instant.EPOCH, "author");
+        for (var pipeline : previewAndPublish(store, draft)) {
+            var sync = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst();
+            assertThat(sync.matchFieldsByTable()).containsEntry("archive", List.of("id"));
+        }
+        var bound = new LinkedHashMap<String, TargetTable>();
+        new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("flow");
+        assertThat(bound.values()).singleElement().satisfies(target -> {
+            assertThat(target.name()).isEqualTo("archive");
+            assertThat(target.writeKey()).containsExactly("id");
+        });
+    }
+
+    @Test
+    void qualifiedAssemblyUsesPhysicalName() {
+        var store = discoveredCopy(List.of("orders"), stripOld());
+        for (String source : List.of("src", "peer")) {
+            var resource = new SourceResource(source, null, "mysql", Map.of("host", source), SourceMode.CDC,
+                    List.of(TableRef.regex(".*")), null, null);
+            store.artifacts().save(resource);
+            var tables = List.of("orders", "src.orders").stream().map(name -> {
+                String key = name.equals("orders") ? "id" : "literal_id";
+                return new SourceTable(name, List.of(new SourceField(key, "INT")), List.of(key), List.of());
+            }).toList();
+            store.schemas().save(new DiscoveredSourceModel(source, "mysql", 1L, new SourceModel(tables)));
+            var chain = SourceCaptureResolution.of(resource, SourceDiscovery.model(store, resource)).chainId().value();
+            if (store.meta().read(chain).isEmpty()) store.meta().create(chain, null);
+            store.meta().openEpoch(chain);
+        }
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, peer]
+                transforms:
+                  - {id: shaped, type: nest, from: {r: src.src.orders}, root: {from: r, key: [literal_id], embed: []}}
+                serve:
+                  from: [src.orders, shaped, peer]
+                  sync: [{id: sink, source: orders_dest, rename: {replace: {from: src., to: literal_}, map: {peer.orders: peer_orders, peer.src.orders: peer_literal}}}]
+                """);
+        store.artifacts().save(pipeline);
+        var bound = new LinkedHashMap<String, TargetTable>();
+        new StoreBackedDagSource(store, capturingMapBinder(bound)).dagFor("p");
+        assertThat(bound.values()).extracting(TargetTable::name)
+                .containsExactlyInAnyOrder("orders", "literal_orders", "peer_orders", "peer_literal");
+        assertThat(bound.values()).anySatisfy(target -> {
+            assertThat(target.name()).isEqualTo("literal_orders");
+            assertThat(target.writeKey()).containsExactly("literal_id");
+        });
+    }
+
+    @Test
     void assembledFactsRespectUnselectedDottedSiblings() {
         var store = discoveredCopy(List.of("orders", "orders_src.orders", "customers"), stripOld());
         store.artifacts().save(new SourceResource("orders_src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,

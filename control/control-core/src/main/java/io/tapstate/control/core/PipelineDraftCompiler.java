@@ -2622,7 +2622,8 @@ public final class PipelineDraftCompiler {
             current = producer.orElseThrow();
         }
         var upstream = new LinkedHashSet<PublishedTable>();
-        collectTransformInputTables(nodeId, nodes, inputs, bindings, steps, new HashSet<>(), upstream, candidates, capturedScope);
+        // A producing assembly owns the stream through its root or fact, not every embedded child.
+        collectOutputTables(current, nodes, inputs, bindings, steps, new HashSet<>(visited), upstream, candidates, capturedScope);
         tables.add(new PublishedTable(upstream.size() == 1 ? upstream.getFirst().binding() : null, root.id()));
     }
 
