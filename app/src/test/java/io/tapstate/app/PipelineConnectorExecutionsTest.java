@@ -53,6 +53,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -1324,6 +1325,69 @@ class PipelineConnectorExecutionsTest {
         verify(f.bindings, never()).prepare(any(), any());
         verify(f.bindings, never()).seed(any(), any());
         verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,false", "false,false", "true,true", "false,true"})
+    void firstDirectTransitionAfterFullRecoveryKeepsTheAttachedArtifact(boolean explicit, boolean partial) {
+        var f = new Fixture(Duration.ofSeconds(30), true);
+        var settings = Map.<String, Object>of("preImage", true);
+        var source = new SourceResource(SOURCE.id(), null, CONNECTOR, settings, SourceMode.CDC,
+                List.of(TableRef.literal("orders")), new Srs("orders", null, null, null, true), null);
+        var directRef = new SourceRef.Spec(source.id(), false, explicit ? settings : Map.of());
+        var pipeline = new PipelineResource("flow", null, List.of(directRef), null, null, null, null, null);
+        var resolution = SourceCaptureResolution.forSelectedTables(pipeline, directRef, source, List.of("orders")).orElseThrow();
+        var direct = StoreBackedDagSource.captureConnectorNode(pipeline, directRef, source, resolution, false);
+        var normalized = direct.sharedCoordinates().subscription();
+        var attached = shared(normalized, normalized.canonicalSharedChain(), NEW_HASH);
+        var privateReader = privateBinding(direct, NEW_HASH);
+        var business = PipelineConnectorExecutions.business(SCOPE);
+        var preparation = new CapturePreparation(business, CapturePreparation.Mode.SHARED_SRS, attached.chainId(),
+                attached.captureId(), SourceCaptureIdentity.physical(CONNECTOR, settings), UUID.randomUUID().toString());
+        when(f.capture.read(business, attached.captureId())).thenReturn(Optional.of(preparation));
+        var artifact = preImageRef();
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, artifact, settings, Map.of());
+        var pin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, artifact, settings, explicit ? Map.of() : settings);
+        when(f.notes.origin(attached.notes())).thenReturn(origin);
+        when(f.notes.originIfPresent(attached.notes())).thenReturn(Optional.of(origin));
+        when(f.notes.origin(privateReader.notes())).thenReturn(pin);
+        when(f.notes.originIfPresent(privateReader.notes())).thenReturn(Optional.of(pin));
+        when(f.notes.prepareOrigin(privateReader.notes(), pin)).thenReturn(pin);
+        when(f.connectors.resolveRetained(eq(f.notes), any(), any())).thenReturn(artifact);
+        when(f.connectors.resolve(CONNECTOR, NEW_HASH)).thenReturn(artifact);
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(ref(OLD_HASH));
+        var member = f.member(attached.chainId());
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
+        var request = new Handoff(2, Phase.REQUESTED, List.of(), List.of());
+        var initial = partial ? List.of(privateBinding(TARGET, OLD_HASH)) : List.<Binding>of();
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(partial ? 1 : 0, initial, request)));
+        var effective = new java.util.concurrent.atomic.AtomicReference<>(initial);
+        when(f.bindings.seed(eq(START), any())).thenAnswer(call -> {
+            effective.set(call.getArgument(1));
+            return state(1, effective.get(), request);
+        });
+        when(f.bindings.prepare(eq(START), any())).thenAnswer(call -> state(1, effective.get(),
+                new Handoff(2, Phase.PREPARED, call.getArgument(1), List.of())));
+        f.executions.prepare(START, List.of(direct), CLAIM, ACTIVE);
+        if (partial) verify(f.bindings, never()).seed(any(), any());
+        else verify(f.bindings).seed(START, List.of(attached));
+        verify(f.bindings).prepare(START, List.of(privateReader));
+        verify(f.notes).prepareOrigin(privateReader.notes(), pin);
+        assertThat(f.executions.directOpening(SCOPE, privateReader, resolution, ACTIVE).config().nodeConfig())
+                .isEqualTo(explicit ? Map.of() : settings);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, effective.get(),
+                new Handoff(2, Phase.PREPARED, List.of(privateReader), List.of()))));
+        f.executions.prepare(START, List.of(direct), CLAIM, ACTIVE);
+        verify(f.notes, times(2)).prepareOrigin(privateReader.notes(), pin);
+        var changed = ConnectorNoteOrigin.capturePipeline(CONNECTOR, artifact, settings, Map.of("preImage", false));
+        when(f.notes.originIfPresent(privateReader.notes())).thenReturn(Optional.of(changed));
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(direct), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        verify(f.capture, never()).issueFirstCreate(any());
+        verify(f.consumers, atLeastOnce()).forPipeline(SCOPE);
+        verify(f.consumers, atLeastOnce()).findMembership(member.context().key());
+        verify(f.consumers, atLeastOnce()).find(member.context().key());
+        org.mockito.Mockito.verifyNoMoreInteractions(f.consumers);
     }
 
     @org.junit.jupiter.params.ParameterizedTest

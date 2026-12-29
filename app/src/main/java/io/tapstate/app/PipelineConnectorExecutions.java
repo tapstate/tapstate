@@ -636,8 +636,10 @@ final class PipelineConnectorExecutions {
             Map<String, AttachedCapture> attached) {
         var previous = new ArrayList<Binding>();
         for (var node : nodes) {
-            var retained = node.canonicalSharedChain() == null ? privateBinding(intent.scope(), node, fixed)
-                    : attached.containsKey(node.id()) ? attached.get(node.id()).binding() : null;
+            // Full recovery may pin private notes while the committed route is still shared.
+            var member = node.purpose() == PipelineNode.Purpose.CAPTURE ? attached.get(node.id()) : null;
+            var retained = member != null ? member.binding()
+                    : node.canonicalSharedChain() == null ? privateBinding(intent.scope(), node, fixed) : null;
             if (retained != null) previous.add(retained);
         }
         return previous.isEmpty() ? state : bindings.seed(intent, previous);
