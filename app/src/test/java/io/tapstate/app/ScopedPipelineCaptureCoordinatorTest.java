@@ -3829,6 +3829,64 @@ class ScopedPipelineCaptureCoordinatorTest {
         return full;
     }
 
+    @ParameterizedTest @ValueSource(strings = {"ordinary", "shared", "sibling", "unchanged"})
+    void aSampledReaderKeepsTheLiveLogWithoutAnExclusiveChangedFull(String scenario) {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            prepareLiveChange(f, held, "input");
+            var stores = f.sources.srs(BUSINESS, () -> {});
+            var live = stores.chains().load(held.chain()).orElseThrow();
+            var context = new SrsConsumerContext(new SrsConsumerKey(held.chain(), "flow", "input"), SCOPE.stateGeneration());
+            var cursor = stores.consumers().progress(context).orElseThrow().cursor();
+            when(stores.consumers().startReadingAfter(eq(context), eq(1L), eq(0L), anyMap(), eq(PIPELINE))).thenAnswer(call -> {
+                var started = new SrsConsumerProgress(context, 1, 1, cursor, null, null, call.getArgument(3));
+                when(stores.consumers().progress(context)).thenReturn(Optional.of(started));
+                return true;
+            });
+            when(held.tail().usesSampledModels()).thenReturn(true);
+            if ("ordinary".equals(scenario)) {
+                when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenReturn(Optional.empty());
+            } else if ("shared".equals(scenario)) {
+                var shared = new SrsChainState(held.chain(), live.captureId(), live.retention(), live.epoch(),
+                        live.requestedTables(), live.servingTables(), 0, null, null, 2, 2);
+                when(stores.chains().load(held.chain())).thenReturn(Optional.of(shared));
+            } else if ("sibling".equals(scenario)) {
+                retainSourceLog(f, held, "other");
+            } else {
+                when(held.tail().differsFrom(anyMap())).thenReturn(false);
+            }
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            restart.startCapture("flow", f.snapshot(), f.models());
+            assertThat(restart.captureBindings().logged().get("input").snapshotEpoch()).isEqualTo(live.epoch());
+            verify(stores.consumers(), never()).inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), any());
+            verify(held.tail(), never()).replaceOnPublication(any());
+            verify(held.tail(), never()).close();
+        }
+    }
+
+    @Test void aFailedClearLookupCannotStartASampledReaderOnTheOldModel() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            prepareLiveChange(f, held, "input");
+            when(held.tail().usesSampledModels()).thenReturn(true);
+            var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "clear lookup"), null);
+            when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenThrow(unavailable);
+            var consumers = f.sources.srs(BUSINESS, () -> {}).consumers();
+            clearInvocations(consumers);
+
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isSameAs(unavailable);
+            verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
+            verify(consumers, never()).inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), any());
+            verify(held.tail(), never()).replaceOnPublication(any());
+            verify(held.tail(), never()).close();
+        }
+    }
+
     @Test void aCommittedReplacementReportsTheActualFailureClosingTheOldTail() {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var held = ownedShared(f);

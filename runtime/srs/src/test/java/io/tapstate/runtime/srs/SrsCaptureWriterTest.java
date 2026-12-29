@@ -1010,6 +1010,29 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @Test void aLiveDocumentStreamCanPublishChangedFieldsAtAnExplicitFullCut() {
+        var f = new Fixture();
+        var writer = f.writer();
+        f.beforeSourceStart = () -> writer.prepare(f.actual, SourceModelComparison.SAMPLED_DOCUMENT);
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), false), f.config(),
+                CaptureStart.present(), new CaptureHealth())) {
+            var next = new HashMap<>(f.actual);
+            assertThat(writer.differsFrom(next)).isFalse();
+            next.put("orders", new SourceTable("orders", List.of(new SourceField("id", "long")), List.of("id"), List.of()));
+            assertThat(writer.differsFrom(next)).as("a different sample type alone keeps the live model").isFalse();
+            next.put("orders", new SourceTable("orders", List.of(
+                    new SourceField("id", "int"), new SourceField("note", "string")), List.of("id"), List.of()));
+            assertThat(writer.differsFrom(next)).as("the cleared reader discovered a new column").isTrue();
+            var refused = new TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN, Map.of("chain", f.chain), null);
+            assertThatThrownBy(() -> writer.replace(failedPublication(writer, refused, true), 3, "new-cut", next, Instant.EPOCH))
+                    .isSameAs(refused);
+            // The connector samples again at the cut and may see only the original fields.
+            assertThatThrownBy(() -> writer.replace(failedPublication(writer, refused, true), 3, "later-cut", f.actual, Instant.EPOCH))
+                    .as("the store still receives the new cut when the sparse field is absent").isSameAs(refused);
+            assertThat(writer.superseded()).isFalse();
+        }
+    }
+
     @Test void sampledRecoveryKeepsOriginalBodiesAndPublishesActualNewEpochObservations() {
         var f = new Fixture(); var refs = new TreeMap<String, SrsTableCheckpoint>();
         for (String name : f.actual.keySet()) {

@@ -313,6 +313,8 @@ class ThreeLayerSharedCaptureIT {
             var snapshot=newOffset.get("snapshot",Document.class);assertThat(snapshot).isNotNull();
             var modelKey=snapshot.getList("models",Document.class).stream().filter(value -> "orders".equals(value.getString("table")))
                     .findFirst().orElseThrow().get("model",Document.class);
+            assertThat(oldModels).as("the new full must publish its own sample after rediscovery")
+                    .extracting(old -> old.get("_id")).doesNotContain(modelKey);
             var model=cache.getCollection("srs_models").find(new Document("_id",modelKey)).first();assertThat(model).isNotNull();
             assertThat(model.get("schema",Document.class).getList("fields",Document.class)).extracting(field -> field.getString("name")).contains("id","seq","note");
             assertThat(modelKey.get("captureContext",Document.class).getLong("epoch")).isEqualTo(snapshot.getLong("snapshotEpoch"));
