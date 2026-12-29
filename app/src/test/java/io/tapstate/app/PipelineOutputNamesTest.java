@@ -1001,8 +1001,9 @@ class PipelineOutputNamesTest {
 
     @ParameterizedTest
     @CsvSource({"src.orders, 'f, other.customers', other.customers",
-            "other.customers, 'src.orders, f', customers", "'[src.orders, other.customers]', f, customers"})
-    void pendingDirectInputStaysBesideAFilterUntilDiscovery(String inputs, String terminals, String pending) {
+            "other.customers, 'src.orders, f', customers", "'[src.orders, other.customers]', f, customers",
+            "other.customers, 'src.orders, managed', managed"})
+    void pendingInputStaysVisibleAlongsideResolvedTables(String inputs, String terminals, String pending) {
         var store = sources();
         var parser = new DslParser();
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\nmode: cdc\ntables: ['/cust.*/']"));
@@ -1011,9 +1012,10 @@ class PipelineOutputNamesTest {
                 kind: pipeline
                 id: p
                 source: [src, other]
-                transforms: [{id: f, type: filter, from: %s, expr: 'true'}]
+                %s
                 serve: {from: [%s], sync: [{source: target}]}
-                """.formatted(inputs, terminals)));
+                """.formatted(pending.equals("managed") ? "view: {id: managed, from: other.customers, primary_key: id}"
+                        : "transforms: [{id: f, type: filter, from: " + inputs + ", expr: 'true'}]", terminals)));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
         for (boolean discovered : List.of(false, true)) {

@@ -6853,7 +6853,6 @@ final class StoreBackedDagSource implements DagSource {
         private final Map<String, Set<FromRef>> pendingByStep = new HashMap<>();
 
         private void recordPending(FromRef ref, Set<String> matched, Set<FromRef> pending) {
-            if (inlineViewNamed(pipeline, ref) != null) return;
             if (matched.isEmpty()) pending.add(ref);
             else if (ref instanceof FromRef.Literal literal)
                 pending.addAll(pendingByStep.getOrDefault(literal.ref(), Set.of()));
