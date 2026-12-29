@@ -177,12 +177,18 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                 case null, default -> payload;
             };
             // A parent may reuse the converted payload without its PDK wrapper.
-            if (originals != null && (converted instanceof Object[] || converted instanceof Map<?, ?>
-                    || converted instanceof Collection<?>)) originals.container(payload, converted);
-            if (converted == raw.getValue()) return raw;
+            boolean container = converted instanceof Object[] || converted instanceof Map<?, ?>
+                    || converted instanceof Collection<?>;
+            if (originals != null && container) originals.container(payload, converted);
+            // A codec may repoint its returned box on the next call. Preserve the
+            // current payload reference while continuing to track edits within it.
+            if (converted == raw.getValue() && (sourceBox || originals == null || originals.wasConverted(raw)
+                    || !container && !(converted instanceof TapValue<?, ?>))) return raw;
             // A sibling can still replace the source payload after its children were copied.
             if (sourceBox && originals != null) originals.rememberPayload(raw);
             var copy = copyContainer(raw, factory.get(), converted);
+            if (!sourceBox && originals != null && !originals.wasConverted(raw))
+                originals.returnedContainer(raw, copy);
             if (originals != null && payload instanceof TapValue<?, ?>)
                 originals.rememberReplacedBox(copy, null, payload, converted);
             return copy;

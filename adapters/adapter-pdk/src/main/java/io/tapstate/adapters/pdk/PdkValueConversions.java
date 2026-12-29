@@ -104,7 +104,8 @@ final class PdkValueConversions {
         }
         if (value instanceof Object[] array) {
             return PdkContainerValues.array(array, (key, index, child) ->
-                    carry(child, original instanceof Object[] source && index < source.length ? source[index] : child,
+                    carry(child, context.originals().slot(array, index, child,
+                                    original instanceof Object[] source && index < source.length ? source[index] : child),
                             null, schemaPath + ".#" + index, context));
         }
         if (value instanceof BigDecimal decimal) return RowDecimals.requireExact(decimal);

@@ -22,6 +22,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     private transient Map<TapValue<?, ?>, Object> fallbacks;
     private transient Map<Object, Object> registeredContainers;
     private transient Map<Object, Map<Object, Replacement>> replacedBoxes;
+    private transient Map<TapValue<?, ?>, TapValue<?, ?>> latestResults;
+    private transient Map<TapValue<?, ?>, TapValue<?, ?>> resultSources;
     private transient Map<Object, Object> refreshedBoxes;
     private transient List<Runnable> restorations;
     private transient BiFunction<Object, String, Object> refresh;
@@ -41,6 +43,18 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     void rememberPayload(TapValue<?, ?> box) {
         if (payloads == null) payloads = new IdentityHashMap<>();
         payloads.put(box, box.getValue());
+    }
+
+    // A later edit belongs to the last occurrence of a reused codec box.
+    void returnedContainer(TapValue<?, ?> source, TapValue<?, ?> result) {
+        if (latestResults == null) {
+            latestResults = new IdentityHashMap<>();
+            resultSources = new IdentityHashMap<>();
+        }
+        var previous = latestResults.put(source, result);
+        if (previous != null) resultSources.remove(previous);
+        resultSources.put(result, source);
+        rememberPayload(source);
     }
 
     void fallback(TapValue<?, ?> box) {
@@ -67,11 +81,24 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     void container(Object payload, Object result) {
         if (copies == null) copies = new IdentityHashMap<>();
         // Even an initially empty source can gain members in a sibling codec.
+        var source = new Copy(payload, result);
         if (payload != result) {
             converted(result, original(payload, payload));
-            copies.put(result, new Copy(result, result));
+            var target = new Copy(result, result);
+            copies.put(result, target);
+            // A codec can create this container, leaving no input column to supply
+            // the original boxes when the copied children are read back.
+            if ((fallbacks != null || payloads != null) && source.values().size() == target.values().size()
+                    && source.keys().equals(target.keys())) {
+                for (int i = 0; i < source.values().size(); i++) {
+                    var previous = source.values().get(i);
+                    var next = target.values().get(i);
+                    if (previous != next)
+                        rememberReplacedBox(result, source.keys().isEmpty() ? i : source.keys().get(i), previous, next);
+                }
+            }
         }
-        copies.put(payload, new Copy(payload, result));
+        copies.put(payload, source);
     }
 
     private record Copy(List<?> keys, List<?> values, Object result) {
@@ -143,6 +170,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
             return refreshBox(box, path);
         }
         if (replacedPayload(value)) return refreshBox(value, path);
+        if (resultSources != null && replacedPayload(resultSources.get(value)))
+            return refreshBox(resultSources.get(value), path);
         if (replacedPayload(original)) return refreshBox(original, path);
         if (!(value instanceof Map<?, ?> || value instanceof Collection<?> || value instanceof Object[])) return value;
         var previous = current(value);
@@ -249,6 +278,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         fallbacks = null;
         registeredContainers = null;
         replacedBoxes = null;
+        latestResults = null;
+        resultSources = null;
         refreshedBoxes = null;
         refresh = null;
         restorations = null;

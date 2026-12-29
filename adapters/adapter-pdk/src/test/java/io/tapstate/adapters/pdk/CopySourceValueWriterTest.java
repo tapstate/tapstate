@@ -821,9 +821,12 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
-    void aCodecIntroducedFallbackIsRecheckedBeforeHandoff(boolean snapshot, boolean exact, @TempDir Path directory)
-            throws Exception {
+    @CsvSource({"true,true,box", "true,false,box", "false,true,box", "false,false,box",
+            "true,true,list", "true,false,list", "false,true,list", "false,false,list",
+            "true,true,map", "true,false,map", "false,true,map", "false,false,map",
+            "true,true,array", "true,false,array", "false,true,array", "false,false,array"})
+    void aCodecIntroducedFallbackIsRecheckedBeforeHandoff(boolean snapshot, boolean exact, String shape,
+            @TempDir Path directory) throws Exception {
         var number = exact ? BigInteger.TEN.pow(38) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
         var box = new TapRawValue();
         box.setOriginValue(List.of(new DriverNumber(1L)));
@@ -831,18 +834,52 @@ class CopySourceValueWriterTest {
         row.put("data", new DriverGroup(1L));
         row.put("later", new DriverGroup(2L));
         var source = numberCodecs().registerToTapValue(DriverGroup.class, (raw, field) -> {
-            if (raw == row.get("data")) return new TapRawValue(box);
+            if (raw == row.get("data")) return new TapRawValue(switch (shape) {
+                case "list" -> List.of(box);
+                case "map" -> Map.of("n", box);
+                case "array" -> new Object[] {box};
+                default -> box;
+            });
             box.setOriginValue(List.of(new DriverNumber(number)));
             return new TapRawValue("other");
         });
         try (var writer = writer(directory)) {
             if (exact) {
                 write(writer, decode(snapshot, order(row), source));
-                assertThat(lastInsert()).containsEntry("data", List.of(new BigDecimal(number)));
+                var numbers = List.of(new BigDecimal(number));
+                Object expected = switch (shape) {
+                    case "list" -> List.of(numbers);
+                    case "map" -> Map.of("n", numbers);
+                    case "array" -> new Object[] {numbers};
+                    default -> numbers;
+                };
+                assertThat(lastInsert().get("data")).isEqualTo(expected);
             } else {
                 assertRejectedNumber(number, () -> decode(snapshot, order(row), source));
                 assertThat(writes).isEmpty();
             }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void reusedContainerResultKeepsEachPayload(boolean snapshot, boolean reverse, @TempDir Path directory)
+            throws Exception {
+        var first = BigInteger.TEN.pow(38);
+        var second = BigInteger.TEN.pow(37);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("a", new DriverGroup(first));
+        row.put("b", new DriverGroup(second));
+        var box = new TapRawValue();
+        var source = numberCodecs().registerToTapValue(DriverGroup.class, (value, field) -> {
+            box.setValue(List.of(((DriverGroup) value).number()));
+            return box;
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(reverse ? new LinkedHashMap<>(row.reversed()) : row), source));
+            assertThat(lastInsert()).containsEntry("a", List.of(new BigDecimal(first)))
+                    .containsEntry("b", List.of(new BigDecimal(second)));
+            assertThat(box.getValue()).isEqualTo(List.of(reverse ? first : second));
         }
     }
 
