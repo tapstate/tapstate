@@ -66,7 +66,7 @@ final class PipelineDagProjection {
                     : ((ServeBlock.Use) pipeline.serve()).from();
             var syncs = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.sync()
                     : shared == null ? null : shared.sync();
-            var declared = tablesForTerminal(from, stepsById);
+            List<String> declared = syncs == null || syncs.isEmpty() ? List.of() : tablesForTerminal(from, stepsById);
             // Use declaration order and names for identity even when discovery finishes out of order.
             var identities = new LinkedHashMap<Sink, String>();
             if (syncs != null) for (var sync : syncs) {

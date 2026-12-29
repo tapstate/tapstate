@@ -6885,10 +6885,8 @@ final class StoreBackedDagSource implements DagSource {
 
         private void collectAvailable(FromRef ref, Set<String> streams, Set<String> visiting, Set<FromRef> pending) {
             ViewBlock.Inline view = inlineViewNamed(pipeline, ref);
-            if (view != null) {
-                collect(view.from(), streams, visiting);
-                return;
-            }
+            // Keep pending step inputs, but report the view itself if no stream resolves.
+            if (view != null) ref = view.from();
             requireAvailableReference(ref);
             if (selectorFailures.containsKey(ref)) throw selectorFailures.get(ref);
             for (String key : upstreams(ref, keys, sources, vertices, steps)) {

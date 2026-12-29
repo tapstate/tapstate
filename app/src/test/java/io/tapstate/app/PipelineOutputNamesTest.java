@@ -1003,6 +1003,7 @@ class PipelineOutputNamesTest {
     @CsvSource({"src.orders, 'f, other.customers', other.customers",
             "other.customers, 'src.orders, f', customers", "'[src.orders, other.customers]', f, customers",
             "'[src.orders, other.customers]', /^f$/, customers",
+            "'[src.orders, other.customers]', managed, customers",
             "src.orders, 'other.customers, src.orders', other.customers",
             "other.customers, 'src.orders, managed', managed"})
     void pendingInputStaysVisibleAlongsideResolvedTables(String inputs, String terminals, String pending) {
@@ -1017,7 +1018,8 @@ class PipelineOutputNamesTest {
                 %s
                 serve: {from: [%s], sync: [{source: target}]}
                 """.formatted(pending.equals("managed") ? "view: {id: managed, from: other.customers, primary_key: id}"
-                        : "transforms: [{id: f, type: filter, from: " + inputs + ", expr: 'true'}]", terminals)));
+                        : "transforms: [{id: f, type: filter, from: " + inputs + ", expr: 'true'}]"
+                                + (terminals.equals("managed") ? "\nview: {id: managed, from: f, primary_key: id}" : ""), terminals)));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
         var initial = service.get("p").dag();
