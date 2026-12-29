@@ -13,8 +13,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -199,54 +202,94 @@ class SharedPostgresSlotRetentionIT {
 
     private static PostgresSlots.Slot awaitSourceReader(ControlPlane control, Map<String, Object> source,
             String name, String capture) {
-        return awaitSourceSlot(control, source, name, capture, true, BOUND,
-                "the enabled Source to keep the original slot active without pipeline readers");
+        return awaitSourceSlot(control, source, name, capture, true, OptionalLong.empty(),
+                "the enabled Source to keep the original slot active without pipeline readers").slots().getFirst();
     }
 
     private static PostgresSlots.Slot stopSourceReader(ControlPlane control, Map<String, Object> source,
             String name, String capture) {
         long started = System.nanoTime();
+        long deadline = started + BOUND.toNanos();
         setSourceLog(control, source, false);
-        Duration remaining = BOUND.minusNanos(System.nanoTime() - started);
-        assertThat(remaining.isPositive()).as("remaining time after closing the Source").isTrue();
-        var slot = awaitSourceSlot(control, source, name, capture, false, remaining,
+        var reading = awaitSourceSlot(control, source, name, capture, false, OptionalLong.of(deadline),
                 "the original shared slot to remain without an active reader");
-        Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
-        assertThat(elapsed).as("Source close and original slot release").isLessThanOrEqualTo(BOUND);
+        var slot = reading.slots().getFirst();
+        Duration elapsed = Duration.ofNanos(reading.observedAtNanos() - started);
+        assertThat(elapsed)
+                .as("Source close and original slot release observation: capture=%s, slot=%s", capture, slot)
+                .isLessThanOrEqualTo(BOUND);
         System.out.printf("postgres slot witness database=%s capture=%s phase=source-close-duration elapsed=%s%n",
                 source.get("database"), capture, elapsed);
         return slot;
     }
 
-    private static PostgresSlots.Slot awaitSourceSlot(ControlPlane control, Map<String, Object> source,
-            String name, String capture, boolean active, Duration bound, String description) {
+    private static SlotReading awaitSourceSlot(ControlPlane control, Map<String, Object> source,
+            String name, String capture, boolean active, OptionalLong deadline, String description) {
         String state = active ? "RUNNING" : "STOPPED";
         var lastSource = new AtomicReference<SourceLogObservation>();
-        var lastSlots = new AtomicReference<List<PostgresSlots.Slot>>();
-        Await.until(description + " (capture=" + capture + ", logsEnabled=" + active
-                        + ", logState=" + state + ", slot=" + name + ", active=" + active + ")", bound,
-                () -> {
-                    var details = control.srsDetails(SOURCE_ID, "");
-                    var observation = new SourceLogObservation(details.get("capture"), details.get("logsEnabled"),
-                            details.get("logState"));
-                    lastSource.set(observation);
-                    if (!observation.matches(capture, active, state)) {
-                        return false;
-                    }
-                    List<PostgresSlots.Slot> slots = PostgresSlots.of(source);
-                    lastSlots.set(slots);
-                    return originalSlotHasActivity(slots, name, active);
-                },
-                () -> {
-                    var observation = lastSource.get();
-                    var slots = lastSlots.get();
-                    if (observation.matches(capture, active, state)) {
-                        return observation + ", slots=" + slots;
-                    }
-                    return observation + ", slots not read in this poll"
-                            + (slots == null ? " or any earlier poll" : ", last sampled slots=" + slots);
-                });
-        return lastSlots.get().getFirst();
+        var lastSlots = new AtomicReference<SlotReading>();
+        String expected = description + " (capture=" + capture + ", logsEnabled=" + active
+                + ", logState=" + state + ", slot=" + name + ", active=" + active + ")";
+        BooleanSupplier read = () -> {
+            if (deadlinePassed(deadline)) {
+                return false;
+            }
+            var details = control.srsDetails(SOURCE_ID, "");
+            var observation = new SourceLogObservation(details.get("capture"), details.get("logsEnabled"),
+                    details.get("logState"));
+            lastSource.set(observation);
+            if (!observation.matches(capture, active, state) || deadlinePassed(deadline)) {
+                return false;
+            }
+            List<PostgresSlots.Slot> slots = PostgresSlots.of(source);
+            lastSlots.set(new SlotReading(observation, slots, System.nanoTime()));
+            return originalSlotHasActivity(slots, name, active);
+        };
+        Supplier<String> diagnostic = () -> {
+            var observation = lastSource.get();
+            var reading = lastSlots.get();
+            if (observation == null) {
+                return "Source and slots not read before the deadline";
+            }
+            if (reading != null && reading.source() == observation) {
+                return observation + ", slots=" + reading.slots();
+            }
+            return observation + ", slots not read in this poll"
+                    + (reading == null ? " or any earlier poll" : ", last sampled slots=" + reading.slots());
+        };
+        if (deadline.isPresent()) {
+            awaitSourceClose(expected, deadline.getAsLong(), read, diagnostic);
+        } else {
+            Await.until(expected, BOUND, read, diagnostic);
+        }
+        return lastSlots.get();
+    }
+
+    private static boolean deadlinePassed(OptionalLong deadline) {
+        return deadline.isPresent() && System.nanoTime() - deadline.getAsLong() > 0;
+    }
+
+    private static void awaitSourceClose(String expected, long deadline, BooleanSupplier read,
+            Supplier<String> diagnostic) {
+        while (true) {
+            if (read.getAsBoolean()) {
+                return;
+            }
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                throw new AssertionError("timed out at the Source close deadline (bound " + BOUND
+                        + ") waiting for " + expected + "; last read " + diagnostic.get());
+            }
+            try {
+                Await.pauseBeforeNextPoll(Duration.ofNanos(Math.min(remaining, Duration.ofMillis(250).toNanos())));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("interrupted while waiting for " + expected, interrupted);
+            }
+        }
+    }
+
+    private record SlotReading(SourceLogObservation source, List<PostgresSlots.Slot> slots, long observedAtNanos) {
     }
 
     private record SourceLogObservation(Object capture, Object logsEnabled, Object logState) {
