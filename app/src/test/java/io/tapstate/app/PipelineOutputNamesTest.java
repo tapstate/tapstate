@@ -1671,6 +1671,28 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void hiddenCaptureCannotOwnTheSelectedSnapshot() {
+        var store = mixedSourceStore("[orders, src.orders, src.src.orders]");
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: peer\nconnector: mongodb\ntables: [orders]"));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, peer]
+                serve: {from: [src.orders, peer.orders, src.src.src.orders], sync: [{source: target, rename: {map: {peer.orders: sibling}}}]}
+                """));
+        lag(store, Map.of("src.src.orders", 3L, "src.src.src.orders", 900L),
+                Map.of("src.src.orders", new TableSnapshot(5, 5L, 100, true),
+                        "src.src.src.orders", new TableSnapshot(2, null, null, false)));
+        assertThat(catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list())
+                .filteredOn(row -> row.location().collection().equals("src.src.orders")).singleElement().satisfies(row -> {
+                    assertThat(row.status().reason()).isEqualTo("observed");
+                    assertThat(row.status().eventAgeSeconds()).isEqualTo(4L);
+                });
+    }
+
+    @Test
     void qualifiedStreamMeasurementsSurviveRepeatedDottedNames() {
         var store = sources();
         for (String id : List.of("src", "peer")) store.artifacts().save(new DslParser().parse(

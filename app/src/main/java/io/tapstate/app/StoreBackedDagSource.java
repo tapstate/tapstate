@@ -6668,9 +6668,11 @@ final class StoreBackedDagSource implements DagSource {
                 if (sync) outputs.addAll(syncOutputNames(pipeline, partial, resources != null, inputs, outputStreams, unmatchedSelectors));
                 if (resources != null) {
                     qualifiedTables = qualifiedTables(pipeline, partial);
-                    // Even an invalid landing reserves its physical input measurement.
+                    // Reserve literal and disambiguated capture labels so another table cannot
+                    // claim them as a source-qualified alias for its lag or snapshot.
                     for (var vertex : partial.vertices.values())
-                        if (vertex.stream().equals(vertex.table())) physicalTables.add(vertex.table());
+                        if (!vertex.stream().equals(vertex.sourceId() + "." + vertex.table()))
+                            physicalTables.add(vertex.stream());
                     nestMeasurements = nestMeasurements(pipeline, partial, inputs, outputs, outputStreams);
                 }
             } catch (TapstateException unavailable) {
