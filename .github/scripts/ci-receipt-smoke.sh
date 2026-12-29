@@ -5,6 +5,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 python3 - "$here" <<'PY'
 import argparse
 import copy
+import contextlib
+import runpy
+from unittest.mock import patch
 import hashlib
 import os
 import struct
@@ -166,11 +169,11 @@ with tempfile.TemporaryDirectory(prefix='ci-receipt-', dir='/var/tmp') as tmp:
     origin=dict(schema=1,execution='local',source_sha='a'*40,run_id=None,run_attempt=None,shard_id='fixture',cohort_hash='b'*64,invocation_id='c'*32,status='success',case_observer={'build_inputs_sha256':m.digest(before)},runtime_class_capture=dict(enabled=True,jacoco_version='0.8.13',raw_scope='worker-private-input-sibling'),reset=observation('reset-test-evidence',1,2,'2026-10-11T18:00:00+00:00','2026-10-11T18:00:01+00:00'),verify=observation('selected-verify',3,4,'2026-10-11T18:00:02+00:00','2026-10-11T18:00:03+00:00'))
     marker=dumps/'capture-origin.json'; marker.write_text(json.dumps(origin))
     args=argparse.Namespace(runtime_class_dir=str(dumps),phase='post-test-before-pack',output=str(capture_inputs/'post-test-inputs.json'),root=str(checkout),repo_local=str(repository))
-    def bytecode(name,literal='private-runtime-sentinel'):
+    def bytecode(name,literal='private-runtime-sentinel',*,this=2,parent=4):
         def utf(text):
             data=text.encode(); return b'\x01'+struct.pack('>H',len(data))+data
         pool=utf(name)+b'\x07\x00\x01'+utf('java/lang/Object')+b'\x07\x00\x03'+utf(literal)+b'\x08\x00\x05'
-        return b'\xca\xfe\xba\xbe\x00\x00\x00\x41\x00\x07'+pool+struct.pack('>7H',1,2,4,0,0,0,0)
+        return b'\xca\xfe\xba\xbe\x00\x00\x00\x41\x00\x07'+pool+struct.pack('>7H',1,this,parent,0,0,0,0)
     def put_dump(data):
         name=m.class_structure(data)['name']; path=dumps/(name+'.'+m.crc64(data)+'.class');path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data);return path
     saved_worker=os.environ.get('RUNNER_TEMP');os.environ['RUNNER_TEMP']=str(worker)
@@ -181,6 +184,18 @@ with tempfile.TemporaryDirectory(prefix='ci-receipt-', dir='/var/tmp') as tmp:
         package_dump.unlink()
         check(m.class_structure(bytecode('module-info'))['name']=='module-info', 'compiler module metadata is recognized')
         rejected(lambda:m.class_structure(bytecode('io/tapstate/fixture/unsafe-name')), 'arbitrary hyphenated names remain unsafe')
+        obj=m.class_structure(bytecode('java/lang/Object',parent=0))
+        check(obj['name']=='java/lang/Object' and obj['super_class'] is None,'Object has no superclass')
+        malformed=bytecode('io/tapstate/PrivateFixture',this=0)
+        invalid=dumps/('io/tapstate/PrivateFixture.'+m.crc64(malformed)+'.class')
+        invalid.write_bytes(malformed)
+        try:
+            m.runtime_class_metadata(args,value)
+        except ValueError as error:
+            check(str(error)=='invalid runtime this_class index','reject zero this_class without exposing the dump')
+        else:
+            raise AssertionError('zero this_class accepted')
+        invalid.unlink()
         first=put_dump(bytecode('io/tapstate/GeneratedFixture'))
         capture,rows=m.runtime_class_metadata(args,value)
         check(len(rows)==1 and rows[0]['name']=='io/tapstate/GeneratedFixture' and 'private-runtime-sentinel' not in json.dumps(rows),'runtime structure emits only Class constants')
@@ -258,6 +273,101 @@ with tempfile.TemporaryDirectory(prefix='ci-receipt-', dir='/var/tmp') as tmp:
               'actual input recorder must retain the original runner context separately')
     finally:
         m.git,m.command,m.subprocess.run,m.time.monotonic_ns,m.runtime_class_metadata=originals
+
+    # Exercise the actual inputs command and its stderr handler with local tool facts.
+
+    module = timing_root/'fixture'
+    module.mkdir()
+    (timing_root/'target').rename(module/'target')
+    (timing_root/'pom.xml').write_text('<project><properties><plugin.jacoco.version>0.8.13</plugin.jacoco.version></properties><modules><module>fixture</module></modules></project>')
+    (module/'pom.xml').write_text('<project/>')
+
+    def local_tool(command, **kwargs):
+        stdout = git_boundary(None, *command[3:]) if command[0] == 'git' else 'fixture Maven'
+        return SimpleNamespace(returncode=0, stderr='fixture JDK21', stdout=stdout)
+
+    def run_capture():
+        command = [m.__file__, 'inputs', '--root', str(timing_root), '--repo-local', str(repository),
+                   '--phase', args.phase, '--runtime-class-dir', str(dumps), '--output', args.output]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', command), patch.object(subprocess, 'run', local_tool), \
+                patch.dict(os.environ, {'RUNNER_TEMP': str(worker)}, clear=True), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                runpy.run_path(m.__file__, run_name='__main__')
+            except SystemExit as exit_status:
+                return exit_status.code, stdout.getvalue(), stderr.getvalue()
+            raise AssertionError('receipt command did not exit')
+
+    first.with_name('GeneratedFixture.'+'0'*16+'.class').rename(first)
+    output = Path(args.output)
+    bad_index = dumps / ('io/tapstate/PrivateFixture.' + m.crc64(malformed) + '.class')
+    bad_index.write_bytes(malformed)
+    check(run_capture() == (1, '', 'ci-receipt: invalid runtime this_class index\n')
+          and not output.exists(), 'reject zero this_class without a traceback or receipt')
+    bad_index.unlink()
+
+    def check_identity(path, name, parent, count):
+        status, _, stderr = run_capture()
+        check(status == 0 and not stderr, 'valid class capture must succeed quietly on stderr')
+        receipt = json.loads(output.read_text())
+        check(receipt['runtime_class_capture']['dump_class_count'] == count
+              and any(row['name'] == name and row['super_class'] == parent
+                      and row['class_id'] == m.crc64(path.read_bytes()) and row['sha256'] == m.digest(path)
+                      for row in receipt['runtime_generated_classes']), 'receipt must retain the exact class identity')
+        output.unlink()
+
+    check_identity(first, 'io/tapstate/GeneratedFixture', 'java/lang/Object', 2)
+    # Object is counted but only application classes have identity rows.
+    object_dump = put_dump(bytecode('java/lang/Object', parent=0))
+    parentless = put_dump(bytecode('io/tapstate/ParentlessFixture', parent=0))
+    check_identity(parentless, 'io/tapstate/ParentlessFixture', None, 4)
+    parentless.unlink()
+    object_dump.unlink()
+
+    private = first.with_name('private-file\n::warning::hidden.class')
+    private.symlink_to(first)
+    check(run_capture() == (1, '', 'ci-receipt: symlink evidence in runtime capture\n')
+          and not Path(args.output).exists(), 'reject capture symlinks without disclosing the name')
+    private.unlink()
+    for owner, method, target, operation in [
+            (os, 'scandir', private.parent, 'enumerate'),
+            (Path, 'lstat', dumps, 'metadata'),
+            (Path, 'lstat', marker, 'metadata'),
+            (Path, 'read_text', marker, 'read'),
+            (Path, 'open', marker, 'read'),
+            (Path, 'lstat', private, 'metadata'),
+            (Path, 'stat', private, 'metadata'),
+            (Path, 'read_bytes', private, 'read')]:
+        if target == private:
+            private.write_bytes(first.read_bytes())
+        original = getattr(owner, method)
+        for number, category in [(2, 'missing'), (13, 'permission-denied'), (5, 'io-error')]:
+            def unavailable(path, *positional, **options):
+                if path == target and options.get('follow_symlinks', True) and (
+                        method != 'open' or positional == ('rb',)):
+                    raise OSError(number, 'private-runtime-sentinel', str(private))
+                return original(path, *positional, **options)
+            with patch.object(owner, method, unavailable):
+                status, stdout, stderr = run_capture()
+            check(status == 1 and not stdout and not Path(args.output).exists(),
+                  'failed capture must not issue a receipt: ' + operation + ' ' + category)
+            check(stderr == f'ci-receipt: runtime capture {operation} failed: {category}\n',
+                  'only the capture operation and safe category may reach stderr: ' + operation + ' ' + category)
+        if target == private:
+            private.unlink()
+    failure = PermissionError('private-runtime-sentinel')
+    with patch.dict(os.environ, {'RUNNER_TEMP': str(worker)}), patch.object(Path, 'read_bytes', side_effect=failure):
+        try:
+            m.runtime_class_metadata(args, value)
+        except OSError as error:
+            check(error.__cause__ is failure, 'preserve the original capture failure internally')
+        else:
+            raise AssertionError('read failure ignored')
+    status, stdout, stderr = run_capture()
+    check(status == 0 and not stderr and json.loads(Path(args.output).read_text())['runtime_class_capture']['dump_class_count'] == 2,
+          'valid captures still issue the post-test receipt')
+
     # Equal source labels and totals do not excuse different current build bytes.
     input_plan = dict(source_sha='a'*40, cohort_hash='b'*64,
                       shards=[dict(id='e2e-1'), dict(id='engine'), dict(id='rest')])

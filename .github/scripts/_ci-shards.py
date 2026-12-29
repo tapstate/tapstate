@@ -420,12 +420,33 @@ def make_plan(args, root):
     print('planned ' + str(len(tests)) + ' source-selected units across ' + str(len(groups)) + ' shards')
 
 
+def verify_plan_schema(plan):
+    require(plan['schema'] == 1, 'unsupported shard schema')
+
+
+def verify_plan_cohort(plan):
+    require(plan['cohort_hash'] == cohort(plan['expected']), 'invalid cohort hash')
+
+
+def write_blocked_summary():
+    # The workflow checks identity, selectors and assignments before passing this plan.
+    try:
+        value = json.load(sys.stdin)
+        plan = value['plan']
+        if not value['legacy']:
+            verify_plan_schema(plan)
+            verify_plan_cohort(plan)
+    except (ValueError, TypeError, KeyError):
+        raise ValueError('Invalid connector shard plan') from None
+    print(value['summary'])
+
+
 def load_plan(args, root):
     plan = read(args.plan)
-    require(plan['schema'] == 1, 'unsupported shard schema')
+    verify_plan_schema(plan)
     require(plan['source_sha'] == sha(root), 'plan source SHA differs from checkout')
     tests = plan['expected']
-    require(plan['cohort_hash'] == cohort(tests), 'invalid cohort hash')
+    verify_plan_cohort(plan)
     require(len({key(t) for t in tests}) == len(tests), 'duplicate expected class')
     discovered = discover(root)
     original_discovered = discovered
@@ -1271,6 +1292,7 @@ def verify(args, root, plan):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('blocked-summary')
     for name in ['plan', 'matrix', 'run', 'pack', 'verify']:
         command = commands.add_parser(name)
         command.add_argument('--root', default='.')
@@ -1299,6 +1321,9 @@ def main():
             command.add_argument('--artifacts', required=True)
             command.add_argument('--restore', required=True)
     args = parser.parse_args()
+    if args.command == 'blocked-summary':
+        write_blocked_summary()
+        return
     root = Path(args.root).resolve()
     if args.command == 'plan':
         with phase_timing('discover-plan', 'plan'):
