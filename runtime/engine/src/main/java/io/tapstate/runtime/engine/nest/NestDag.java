@@ -256,7 +256,8 @@ public final class NestDag {
         Vertex vertex = width.sized(dag.newVertex(lookup.name(), width.metaSupplier(lookup.name(),
                 new NestLookupSupplier(lookup, binding.stores(),
                         binding.settings().referrersAllowedIn(lookup.mapName()),
-                        frontier == null ? null : frontier.axes(), chains, replicas),
+                        frontier == null ? null : frontier.axes(), chains, replicas,
+                        preparation != null && lookup.referrerPathId().isEmpty()),
                 frontier == null ? null : frontier.axes(), chains)));
         width.buffer(vertex, new io.tapstate.runtime.engine.VertexBufferBound(
                 Math.addExact(binding.settings().referrersAllowedIn(lookup.mapName()), 3), 1, true));
@@ -577,13 +578,16 @@ public final class NestDag {
         private final ChainAxes axes;
         private final Map<Integer, List<String>> chainsByOrdinal;
         private final NestBinding.ReplicaLookups replicas;
+        private final boolean preparedRoot;
         private transient NestBinding.ReplicaLookup replica;
         private transient NestBinding.NestStores bound;
 
         private NestLookupSupplier(NestLookup lookup, NestBinding.NestStores stores, long referrersAllowed,
-                ChainAxes axes, Map<Integer, List<String>> chainsByOrdinal, NestBinding.ReplicaLookups replicas) {
+                ChainAxes axes, Map<Integer, List<String>> chainsByOrdinal, NestBinding.ReplicaLookups replicas,
+                boolean preparedRoot) {
             this.lookup = lookup;
             this.replicas = replicas;
+            this.preparedRoot = preparedRoot;
             this.stores = stores;
             this.referrersAllowed = referrersAllowed;
             this.axes = axes;
@@ -604,7 +608,7 @@ public final class NestDag {
                 // one would combine what different partitions have seen into a single promise.
                 processors.add(new LookupProcessor(lookup, bound.forLookup(lookup),
                         bound.forReferences(lookup), referrersAllowed, axes == null ? null
-                                : new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING), replica));
+                                : new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING), replica, preparedRoot));
             }
             return processors;
         }

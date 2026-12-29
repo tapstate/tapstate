@@ -157,9 +157,15 @@ class ANestFirstFilingPublishesEachDocumentOnceIT {
                     return current >= ROWS && System.nanoTime() - unchangedSince[0] >= Duration.ofSeconds(8).toNanos();
                 }, () -> "reference accesses " + settled[0]);
         long accesses = settled[0];
-        // Registrations still cost one access each. Customer wake reads must fold across rows; the
-        // old row-at-a-time path costs another ROWS accesses while producing identical target data.
-        assertThat(accesses).as("reference accesses after the customer-first snapshot")
+        double extraPerOrder = (accesses - ROWS) / (double) ROWS;
+        System.out.printf(Locale.ROOT, "NEST customer-first reference cost pipeline=%s namespace=%s rows=%d "
+                        + "settled-accesses=%d extra-accesses-per-order=%.3f%n",
+                pipelineId, namespace, ROWS, accesses, extraPerOrder);
+        // Each order needs one reverse registration. Duplicate prepared registrations and row-at-a-time
+        // wake reads both add another ROWS accesses; the total alone cannot identify the operation.
+        assertThat(accesses).as("reference accesses after the customer-first snapshot, namespace=%s, "
+                        + "extra accesses per order=%.3f, inspect registration and wake reads to attribute excess",
+                namespace, extraPerOrder)
                 .isGreaterThanOrEqualTo(ROWS).isLessThanOrEqualTo(ROWS + ROWS / 2);
     }
 

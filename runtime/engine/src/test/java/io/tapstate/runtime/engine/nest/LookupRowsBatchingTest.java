@@ -29,6 +29,58 @@ class LookupRowsBatchingTest {
             tables()).lookups().getFirst();
 
     @Test
+    void preparedRootReadsDoNotRepeatRegistrationOrReadStateBeforeThePreparedDelivery() throws Exception {
+        var rows = new CountingStore<Map<String, Object>>();
+        var refs = new CountingStore<Set<Object>>();
+        var out = new TestOutbox(16);
+        var processor = new LookupProcessor(LOOKUP, rows, refs, 100L, null, null, true);
+        processor.init(out, new TestProcessorContext());
+        var inbox = snapshotOrders(3);
+
+        processor.process(LookupProcessor.REGISTRATIONS, inbox);
+
+        assertThat(inbox).isEmpty();
+        assertThat(rows.readBatches).isEmpty();
+        assertThat(refs.growthBatches).isEmpty();
+        assertThat(refs.count()).isZero();
+        assertThat(out.queue(0)).isEmpty();
+    }
+
+    @Test
+    void preparedRootReadCopiesKeepFollowingCdcRegistrationsAndDepartures() throws Exception {
+        var rows = new CountingStore<Map<String, Object>>();
+        var refs = new CountingStore<Set<Object>>();
+        var out = new TestOutbox(16);
+        rows.save(List.of(7), row("customer_id", 7, "name", "Ada"));
+        var processor = new LookupProcessor(LOOKUP, rows, refs, 100L, null, null, true);
+        processor.init(out, new TestProcessorContext());
+        var read = Envelope.read(1, "order", row("order_id", 1L, "cust_ref", 7), null).withOrder(at(1));
+        var inserted = order(2, 7);
+        var inbox = new TestInbox(List.of(read, inserted, read));
+
+        processor.process(LookupProcessor.REGISTRATIONS, inbox);
+
+        assertThat(inbox).isEmpty();
+        var member = List.of((Object) 2L);
+        var bucket = NestLookup.bucketKey(List.of(7), NestLookup.bucketOf(member));
+        assertThat(refs.load(bucket)).containsExactly(member);
+        assertThat(refs.count()).isEqualTo(1);
+        assertThat(rows.readBatches).containsExactly(List.of(List.of(7)));
+        assertThat(out.queue(0)).filteredOn(NestTouch.class::isInstance).hasSize(1);
+        var moved = Envelope.update(3, "order", inserted.after(), row("order_id", 2L, "cust_ref", 8), null)
+                .withOrder(at(3));
+        processor.process(LookupProcessor.DEPARTED_REGISTRATIONS, new TestInbox(List.of(moved)));
+        processor.process(LookupProcessor.REGISTRATIONS, new TestInbox(List.of(read, moved, read)));
+        assertThat(refs.load(bucket)).isNull();
+        var nextBucket = NestLookup.bucketKey(List.of(8), NestLookup.bucketOf(member));
+        assertThat(refs.load(nextBucket)).containsExactly(member);
+        assertThat(refs.count()).isEqualTo(1);
+        processor.process(LookupProcessor.REGISTRATIONS, new TestInbox(List.of(
+                Envelope.delete(4, "order", moved.after(), null).withOrder(at(4)))));
+        assertThat(refs.count()).isZero();
+    }
+
+    @Test
     void aLateLookupRowReplacesAnEmptyDiscoveryAndWakesTheReferrer() throws Exception {
         var rows = new CountingStore<Map<String, Object>>();
         var refs = new CountingStore<Set<Object>>();

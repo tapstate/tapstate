@@ -78,6 +78,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
 
     private final NestLookup lookup;
     private final NestBinding.ReplicaLookup replica;
+    private final boolean preparedRoot;
     private final NestStore<Map<String, Object>> store;
     private final NestStore<Set<Object>> references;
     private final long referrersAllowed;
@@ -98,7 +99,14 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     LookupProcessor(NestLookup lookup, NestStore<Map<String, Object>> store,
             NestStore<Set<Object>> references, long referrersAllowed, LevelBounds bounds,
             NestBinding.ReplicaLookup replica) {
+        this(lookup, store, references, referrersAllowed, bounds, replica, false);
+    }
+
+    LookupProcessor(NestLookup lookup, NestStore<Map<String, Object>> store,
+            NestStore<Set<Object>> references, long referrersAllowed, LevelBounds bounds,
+            NestBinding.ReplicaLookup replica, boolean preparedRoot) {
         this.replica = replica;
+        this.preparedRoot = preparedRoot;
         this.lookup = Objects.requireNonNull(lookup, "lookup");
         this.store = Objects.requireNonNull(store, "store");
         this.references = Objects.requireNonNull(references, "references");
@@ -164,6 +172,12 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         Set<Object> filed = ordinal == REGISTRATIONS
                 ? filedReferencesIn(inbox) : new LinkedHashSet<>();
         for (Object item; (item = inbox.peek()) != null; ) {
+            // The prepared root cannot leave its discovery stage before this lookup acknowledges
+            // the same reverse reference. Its ordinary READ copy carries no separate obligation.
+            if (ordinal == REGISTRATIONS && preparedRead(item)) {
+                inbox.remove();
+                continue;
+            }
             if (ordinal == REGISTRATIONS && registerSnapshotBatch(inbox, filed)) {
                 if (!flush()) return;
                 continue;
@@ -179,6 +193,10 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         }
         sayWhatOwesNothing();
         flush();
+    }
+
+    private boolean preparedRead(Object item) {
+        return preparedRoot && item instanceof Envelope event && event.op() == io.tapstate.core.event.Op.READ;
     }
 
     private void registerPrepared(Inbox inbox) {
@@ -392,7 +410,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         Collection<Object> named = new LinkedHashSet<>();
         Set<List<Object>> arrivals = new LinkedHashSet<>();
         for (Object item : inbox) {
-            if (!(item instanceof SettledPositions)) {
+            if (!(item instanceof SettledPositions) && !preparedRead(item)) {
                 Envelope event = (Envelope) item;
                 List<Object> key = referenceKey(event, NestKeys.rowOf(event));
                 if (matchesNothing(key)) continue;
