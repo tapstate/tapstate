@@ -83,7 +83,6 @@ class PreparedSrsSnapshotIT {
             var effective = ScopedPipelineCaptureCoordinator.scopedRetentionDays(
                     Map.of("source", primary, "other", other), snapshot, null).orElseThrow();
             assertThat(effective).containsEntry("t1", 7).containsEntry("t2", days);
-            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, effective, false, f.capture).orElseThrow();
             var now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
             var first = now.minus(Duration.ofDays(days == 7 ? 1 : 9));
             var records = List.of(
@@ -98,6 +97,10 @@ class PreparedSrsSnapshotIT {
                         new WriterProgress(ack.order(), ack), run.originalClaim())).isTrue();
                 assertThat(consumers.progress(run.context()).orElseThrow().ringDoneThrough()).containsEntry("t2", 1L);
             }
+            assertThat(stores.chains().retentionPolicy(f.chain())).isEmpty();
+            stores.log().trim(ring, 1, f.capture);
+            assertThat(stores.log().bounds(ring).trimmedThrough()).isEqualTo(-1);
+            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, effective, false, f.capture).orElseThrow();
             var member = org.mockito.Mockito.mock(com.hazelcast.core.HazelcastInstance.class);
             try (var unit = new NativeSrsCaptureRunUnit(cache, stores, member)) {
                 for (int i = 0; i < 3; i++) unit.retain(cache, f.chain(), f.capture, () -> {});
@@ -118,6 +121,31 @@ class PreparedSrsSnapshotIT {
                 assertThat(log.bounds(ring).trimmedThrough()).isZero();
                 assertThat(log.load(ring, 0)).isEmpty();
                 assertThat(log.load(ring, 1)).contains(records.getLast());
+            }
+        });
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void onlyCompletedExpiryTurnsEnterTheIdleInterval(boolean stale) throws Exception {
+        withFixture(f -> {
+            var cache = f.run.cacheScope();
+            var stores = retentionStores(f, Set.of("t1", "t2"));
+            var ring = SrsRingbuffer.ringName(f.chain(), "t2");
+            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, Map.of("t2", 1), false, f.capture).orElseThrow();
+            var planned = stores.consumers().retentionSnapshot(f.chain()).orElseThrow();
+            var now = Instant.now();
+            var old = new SrsLogRecord("old", Op.INSERT, now.minus(Duration.ofDays(2)).toEpochMilli(),
+                    null, Map.of("id", 1), 0, f.capture, 1);
+            var fresh = new SrsLogRecord("fresh", Op.INSERT, now.toEpochMilli(), null, Map.of("id", 2), 0, f.capture, 1);
+            stores.log().storeAll(ring, 0, List.of(old, fresh, old));
+            if (stale) stores.chains().setRetentionPolicy(f.chain(), policy.revision(),
+                    Map.of("t2", 3), false, f.capture).orElseThrow();
+            try (var unit = new NativeSrsCaptureRunUnit(cache, stores, org.mockito.Mockito.mock(com.hazelcast.core.HazelcastInstance.class))) {
+                unit.retain(cache, f.chain(), f.capture, () -> {}, planned);
+                assertThat(stores.log().bounds(ring).trimmedThrough()).isEqualTo(stale ? -1L : 0L);
+                assertThat(stores.log().readBatch(ring, 1, 2).records()).containsExactly(entry(1L, fresh), entry(2L, old));
+                if (stale) assertThat(unit.expiryDelayNanos(cache, f.chain(), policy)).isZero();
+                else assertThat(unit.expiryDelayNanos(cache, f.chain(), policy)).isPositive();
             }
         });
     }
@@ -756,10 +784,10 @@ class PreparedSrsSnapshotIT {
                     new WriterProgress(ack.order(), ack), peer.originalClaim())).isTrue();
             var peerPosition = consumers.progress(peer.context()).orElseThrow();
             assertThat(peerPosition.ringDoneThrough()).containsEntry(table, 1L);
+            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, Map.of("t1", 1, table, 1), false, f.capture).orElseThrow();
             log.trim(ring, 1, f.capture);
             assertThat(log.bounds(ring).trimmedThrough()).isEqualTo(-1);
             ScopedPipelineCaptureCoordinator.requireLoadWindow(log, ring, -1);
-            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, Map.of("t1", 1, table, 1), false, f.capture).orElseThrow();
             log.trimExpired(f.chain(), ring, table, policy.revision(), now, f.capture);
             try (var cold = MongoCacheDomain.connect(f.endpoint, Duration.ofSeconds(5), "cold-nest-window")) {
                 var reopened = cold.runtimeSrs(cache, () -> {});

@@ -326,21 +326,24 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             active.run();
             String table = state.nextTable(fence);
             if (table == null) break;
-            boolean trimmed;
+            SrsLogExpiry.Result result;
             try {
-                trimmed = stores.log().trimExpired(chain, SrsRingbuffer.ringName(chain, table), table,
-                        policy.revision(), now, fence);
+                String ring = SrsRingbuffer.ringName(chain, table);
+                var log = stores.log();
+                // The compatibility result reports progress only, never proof of completion.
+                result = log instanceof SrsLogExpiry expiry
+                        ? expiry.trimExpiredTurn(chain, ring, table, policy.revision(), now, fence)
+                        : new SrsLogExpiry.Result(log.trimExpired(chain, ring, table, policy.revision(), now, fence), true);
             } catch (RuntimeException failure) {
                 // An earlier page may already have committed.
                 state.clearReclaimSettlement(fence);
                 throw failure;
             }
-            if (trimmed) {
+            if (result.trimmed()) {
                 state.clearReclaimSettlement(fence);
                 trimmedAny = true;
-            } else {
-                state.caughtUp(fence, table);
             }
+            if (!result.pending()) state.caughtUp(fence, table);
             if (ticker.getAsLong() - started >= TimeUnit.MILLISECONDS.toNanos(200)) break;
         }
         active.run();

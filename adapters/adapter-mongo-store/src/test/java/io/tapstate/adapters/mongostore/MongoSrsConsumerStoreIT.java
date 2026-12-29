@@ -3408,6 +3408,7 @@ class MongoSrsConsumerStoreIT {
     private void verifySequenceCeiling(boolean matchingEpoch) {
         withBusiness(f -> {
             var log = preparedTrimLog(f);
+            publishTrimPolicy(f);
             long ceiling = SourceOrder.MAX_FRONTIER_SEQUENCE;
             log.storeAll(ring("orders"), ceiling, List.of(new SrsLogRecord(null, Op.INSERT, 1, null,
                     Map.of("id", 6), 0, f.captureFence(), 1)));
@@ -3482,6 +3483,7 @@ class MongoSrsConsumerStoreIT {
             boolean empty = "empty".equals(evidence);
             if (empty) publishSnapshotModels(f, tables);
             var log = empty ? null : preparedTrimLog(f);
+            if (log != null) publishTrimPolicy(f);
             var key = new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 1, 0);
             long ceiling = SourceOrder.MAX_FRONTIER_SEQUENCE;
             boolean physicalCeiling = "physical-ceiling".equals(evidence);
@@ -3893,6 +3895,7 @@ class MongoSrsConsumerStoreIT {
         withBusiness(f -> {
             publishSnapshotModels(f,Set.of("orders"));var log=new MongoSrsLogStore(f.client(),SystemCollections.SRS_EVENTS.on(f.database()),
                     SystemCollections.SRS_LOG_BOUNDS.on(f.database()),SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()),models(f));
+            publishTrimPolicy(f);
             var events=new java.util.ArrayList<io.tapstate.spi.store.SrsLogRecord>();
             for(int i=0;i<5;i++)events.add(new io.tapstate.spi.store.SrsLogRecord("t"+i,io.tapstate.core.event.Op.INSERT,1,null,Map.of("id",i),0,f.captureFence(),1));
             log.storeAll(ring("orders"),0,events);
@@ -3925,6 +3928,7 @@ class MongoSrsConsumerStoreIT {
         withBusiness(f -> {
             var original=preparedTrimLog(f);f.consumers().attach(A,0,Set.of("orders"),f.fenceA()).orElseThrow();
             f.consumers().startReadingAfter(A,1,0,"orders",4,f.fenceA());
+            publishTrimPolicy(f);
             var paused=new CountDownLatch(1);var proceed=new CountDownLatch(1);var once=new java.util.concurrent.atomic.AtomicBoolean();
             var pending=java.util.concurrent.ConcurrentHashMap.<Integer>newKeySet();
             var listener=new com.mongodb.event.CommandListener() {
@@ -3958,6 +3962,7 @@ class MongoSrsConsumerStoreIT {
     @Test void trimCannotInterpretAMissingCursorAsAnUnreferencedLog() {
         withBusiness(f -> {
             var log=preparedTrimLog(f);f.consumers().attach(A,0,Set.of("orders"),f.fenceA()).orElseThrow();
+            publishTrimPolicy(f);
             f.consumers().startReadingAfter(A,1,0,"orders",4,f.fenceA());
             SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.database()).deleteOne(id(A));
             var bounds=SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().first();var claim=SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).find(new Document("_id",MongoWorkloadClaimStore.id(f.captureFence().key()))).first();
@@ -3967,6 +3972,11 @@ class MongoSrsConsumerStoreIT {
             assertThat(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).find(new Document("_id",MongoWorkloadClaimStore.id(f.captureFence().key()))).first()).isEqualTo(claim);
         });
     }
+    private static void publishTrimPolicy(Fixture f) {
+        f.chains().requestTables(CHAIN, Set.of("orders"), f.captureFence());
+        f.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 7), false, f.captureFence()).orElseThrow();
+    }
+
     private static MongoSrsLogStore preparedTrimLog(Fixture f) {
         publishSnapshotModels(f,Set.of("orders"));var log=new MongoSrsLogStore(f.client(),SystemCollections.SRS_EVENTS.on(f.database()),
                 SystemCollections.SRS_LOG_BOUNDS.on(f.database()),SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()),models(f));

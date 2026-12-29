@@ -74,6 +74,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     enum SourceScan { NONE, PERIODIC, REQUESTED, RETRY }
     private final AtomicReference<SourceScan> sourceRecheck = new AtomicReference<>(SourceScan.NONE);
     private long nextStoppedPrune;
+    private long stoppedScanRetry;
     private String stoppedPruneCursor;
     private volatile boolean pruningStopped;
     // A node-backed claim can be returned to the same session twice. Reserve it through release.
@@ -3222,14 +3223,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private synchronized void scheduleStoppedPrune() {
-        if (pruningStopped || savedSources.get() == null || hostClosing || closed.get()
-                || stoppedPruneCursor == null && nextStoppedPrune != 0 && System.nanoTime() - nextStoppedPrune < 0) return;
+        if (pruningStopped || savedSources.get() == null || hostClosing || closed.get()) return;
+        long now = System.nanoTime();
+        if (stoppedScanRetry != 0 && now - stoppedScanRetry < 0) return;
+        if (stoppedPruneCursor == null && nextStoppedPrune != 0 && now - nextStoppedPrune < 0) return;
         pruningStopped = true;
         ownerOperations.execute(() -> {
             try {
                 active();
                 nextStoppedPrune = pruneStoppedLogs();
+                stoppedScanRetry = 0;
             } catch (RuntimeException unavailable) {
+                // Keep both the failed page cursor and the earliest wakeup from preceding pages.
+                stoppedScanRetry = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                 LOG.debug("Could not maintain stopped SRS logs", unavailable);
             } finally {
                 pruningStopped = false;

@@ -2650,6 +2650,33 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aFailedStoppedInventoryBacksOffAndRetriesTheSamePage(boolean continuation) throws Exception {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+            String cursor = continuation ? "next" : null;
+            if (continuation) {
+                when(chains.trimOnlyChains(null, 8)).thenReturn(new SrsChainStore.TrimOnlyPage(List.of(), cursor));
+            }
+            var attempts = new LinkedBlockingQueue<Long>();
+            when(chains.trimOnlyChains(cursor, 8)).thenAnswer(call -> {
+                attempts.add(System.nanoTime());
+                throw new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            }).thenAnswer(call -> {
+                attempts.add(System.nanoTime());
+                return new SrsChainStore.TrimOnlyPage(List.of(), null);
+            });
+            f.coordinator.withSavedSources(mock(ArtifactStore.class), f.memory.schemas());
+            var failed = attempts.poll(5, TimeUnit.SECONDS);
+            assertThat(failed).isNotNull();
+            var retried = attempts.poll(9, TimeUnit.SECONDS);
+            assertThat(retried).isNotNull();
+            assertThat(retried - failed).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+            verify(f.runtime, timeout(3000)).completeStoppedScan();
+            if (continuation) verify(chains).trimOnlyChains(null, 8);
+        }
+    }
+
     @Test void stoppedInventoryEndsOnlyAfterTheLastPage() {
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var chains = f.sources.srs(BUSINESS, () -> {}).chains();
@@ -2659,6 +2686,19 @@ class ScopedPipelineCaptureCoordinatorTest {
             verify(f.runtime, never()).completeStoppedScan();
             f.coordinator.pruneStoppedLogs();
             verify(f.runtime).completeStoppedScan();
+        }
+    }
+
+    @Test void theDefaultLogCannotProveAStoppedRingIsCaughtUp() {
+        var log = mock(SrsLogStore.class, CALLS_REAL_METHODS);
+        var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
+        when(stores.chains().guardedBy(any())).thenReturn(stores.chains());
+        when(stores.models().guardedBy(any())).thenReturn(stores.models());
+        when(stores.consumers().guardedBy(any())).thenReturn(stores.consumers());
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_ONLY, Duration.ofSeconds(10), "fixture", stores)) {
+            var policy = new SrsRetentionPolicy(1, Map.of("orders", 7), true);
+            f.runtime.retainStopped(BUSINESS, BOUNDED_CHAIN, policy, WorkloadClaimFence.from(f.capture), () -> {});
+            assertThat(f.runtime.expiryDelayNanos(BUSINESS, BOUNDED_CHAIN, policy)).isZero();
         }
     }
 

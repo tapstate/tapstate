@@ -293,8 +293,10 @@ class NativeSrsRetentionTest {
 
             f.nanos += Duration.ofMinutes(1).toNanos();
             f.expiryTrimmed = true;
+            f.expiryComplete = true;
             f.retain(unit);
             assertThat(f.reclaims).isEqualTo(2);
+            assertThat(unit.expiryDelayNanos(SCOPE, CHAIN, f.policy)).isPositive();
 
             // Fourth pass with no further expiry progress returns to settled skip.
             f.expiryTrimmed = false;
@@ -380,6 +382,7 @@ class NativeSrsRetentionTest {
         boolean failNextReclaim;
         SrsRetentionPolicy policy;
         boolean expiryTrimmed;
+        boolean expiryComplete;
         long reclaimResult;
         String expectedChain = CHAIN;
         WorkloadClaimFence expectedCapture = CAPTURE;
@@ -447,12 +450,12 @@ class NativeSrsRetentionTest {
                 }
                 default -> throw new AssertionError(name);
             });
-            var log = proxy(SrsLogStore.class, (name, args) -> switch (name) {
+            var log = proxy(SrsLogExpiry.class, (name, args) -> switch (name) {
                 case "trim" -> {
                     assertThat(args).hasSize(3); assertThat(args[2]).isEqualTo(expectedCapture);
                     trims.put((String) args[0], (Long) args[1]); yield null;
                 }
-                case "trimExpired" -> {
+                case "trimExpiredTurn" -> {
                     String table = (String) args[2];
                     assertThat(args[0]).isEqualTo(expectedChain);
                     assertThat(args[1]).isEqualTo(SrsRingbuffer.ringName(expectedChain, table));
@@ -460,7 +463,7 @@ class NativeSrsRetentionTest {
                     assertThat(args[5]).isEqualTo(expectedCapture);
                     scans.add(table);
                     afterExpiry.run();
-                    yield expiryTrimmed;
+                    yield new SrsLogExpiry.Result(expiryTrimmed, expiryTrimmed && !expiryComplete);
                 }
                 default -> throw new AssertionError(name);
             });
