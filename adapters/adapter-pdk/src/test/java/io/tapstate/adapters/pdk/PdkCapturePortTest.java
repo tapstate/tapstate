@@ -135,6 +135,7 @@ class PdkCapturePortTest {
         other.drain();
         var refused = org.junit.jupiter.api.Assertions.assertThrows(CancellationException.class,
                 () -> delivery.accept(() -> {}));
+        assertThat(delivery.refusedByHost(refused)).isTrue();
         var wrapped = new RuntimeException("the reader stopped", refused);
         assertThat(delivery.refusedByHost(wrapped)).isTrue();
         assertThat(other.refusedByHost(wrapped)).isFalse();
@@ -144,6 +145,7 @@ class PdkCapturePortTest {
         assertThat(delivery.refusedByHost(new IllegalStateException("source failure", refused))).isFalse();
         assertThat(delivery.refusedByHost(new OutOfMemoryError().initCause(refused))).isFalse();
         refused.addSuppressed(new IllegalStateException("resource close failed"));
+        assertThat(delivery.refusedByHost(refused)).isFalse();
         assertThat(delivery.refusedByHost(new RuntimeException(refused))).isFalse();
     }
 
