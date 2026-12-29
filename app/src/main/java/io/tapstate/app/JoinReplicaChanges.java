@@ -59,18 +59,19 @@ final class JoinReplicaChanges {
                 if (!input.stream().equals(event.stream())) return;
                 requireEventKeys(alias, record.before(), record.after(), record.rowDelta());
             });
+            var at = new ChainPosition(new SourceOrder(record.epoch(), event.sequence()), record.srcToken());
+            var change = new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
+                    null, Map.of(event.stream(), at)).withRowDelta(record.rowDelta());
             if (savedFact != null && prepared.inputs().get(factAlias).stream().equals(event.stream())
-                    && !matchesInput(savedFact, event, record)) {
+                    && !matchesInput(savedFact, event, change)) {
                 throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                         Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), null);
             }
-            var at = new ChainPosition(new SourceOrder(record.epoch(), event.sequence()), record.srcToken());
-            return new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
-                    null, Map.of(event.stream(), at)).withRowDelta(record.rowDelta());
+            return change;
         });
     }
 
-    private boolean matchesInput(String fact, Event event, SrsLogRecord record) {
+    private boolean matchesInput(String fact, Event event, Envelope record) {
         var store = prepared.results();
         var origin = store.recoveryOrigin(fact);
         var input = store.recoveryInput(fact);
@@ -82,13 +83,11 @@ final class JoinReplicaChanges {
         boolean before = hasKey(record.before()) && fact.equals(identity.apply(record.before()));
         boolean after = hasKey(record.after()) && fact.equals(identity.apply(record.after()));
         if (!before && !after) return false;
-        // Only a complete source image can be compared directly with the staged fact.
-        boolean complete = record.op() == Op.INSERT || record.rowDelta() != null && record.rowDelta().completeImages();
         // A sparse update with only one key keeps the existing identity.
         if (record.op() == Op.UPDATE && (before && after || !hasKey(record.before()) || !hasKey(record.after())))
-            return !withdrawal && origin.isEmpty() && (!complete || sameImage(input, record.after()));
+            return !withdrawal && origin.isEmpty() && matchesPostimage(input, record);
         if (after) return !withdrawal && origin.filter(event::equals).isPresent()
-                && (!complete || sameImage(input, record.after()));
+                && matchesPostimage(input, record);
         if (withdrawal) return origin.isEmpty();
         // Only a later insertion found during a rescan can keep the old side alive.
         if (origin.isEmpty() || event.equals(origin.get())) return false;
@@ -97,6 +96,22 @@ final class JoinReplicaChanges {
         requireRecoveryKeys(factAlias, replacement.after());
         return hasKey(replacement.after()) && fact.equals(identity.apply(replacement.after()))
                 && sameImage(input, replacement.after());
+    }
+
+    private boolean matchesPostimage(byte[] input, Envelope change) {
+        var delta = change.rowDelta();
+        if (change.op() == Op.INSERT || delta != null && delta.completeImages())
+            return sameImage(input, change.after());
+        if (delta == null) return true;
+        // The staged postimage must already contain every attested change.
+        // Reapply only those paths, leaving omitted fields untouched.
+        var saved = JoinReplicaFullLoad.decode(prepared.pipeline(), input, "join-recovery-input");
+        try {
+            return sameStoredValue(saved, SrsReplicaRows.applyVerifiedDelta(saved, change, delta));
+        } catch (SrsReplicaRows.Failure invalid) {
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), invalid);
+        }
     }
 
     private boolean sameImage(byte[] input, Map<String, Object> after) {
@@ -309,7 +324,8 @@ final class JoinReplicaChanges {
                 if (row == null) throw unavailable();
                 requireImage(row.op(), row.before(), row.after());
                 if (row.op() == Op.INSERT) requireRecoveryKeys(factAlias, row.after());
-                boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after())) && current.equals(row.after());
+                boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after()))
+                        && sameStoredValue(current, row.after());
                 // Each model has one contiguous effective range. Prove both ends of every
                 // run with identical coordinates, including the exact replacement if found.
                 if (cursor == first) verifyModel(input, ring, cursor, row);

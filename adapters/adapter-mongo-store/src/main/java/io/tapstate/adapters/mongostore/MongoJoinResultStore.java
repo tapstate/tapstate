@@ -378,7 +378,7 @@ public final class MongoJoinResultStore {
         if ((state.containsKey("fact") || state.containsKey("event"))
                 && !Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
             throw access.unreadable("join-recovery-input");
-        if (!validPositions(state) || (state.containsKey("fact") || state.containsKey("event")
+        if (!validPositions(state, writerBound) || (state.containsKey("fact") || state.containsKey("event")
                 || state.containsKey("stage")) && !stageMatches(state))
             throw access.unreadable("join-recovery-input");
         // With no pending effect, replay cannot check the preceding receipt before writing.
@@ -965,7 +965,8 @@ public final class MongoJoinResultStore {
         if (previous == 0) return 0;
         var key = new Document("run", run).append("batch", head.get("batch")).append("fragment", previous);
         var receipt = remove ? replay.findOneAndDelete(session, key) : replay.find(session, key).first();
-        if (!settledReceipt(receipt, state, head.getBoolean("keyed")))
+        if (!settledReceipt(receipt, state, head.getBoolean("keyed"))
+                || !matchesContribution(session, access.database, state, receipt))
             throw access.unreadable("join-results");
         return reservation(receipt, "join-results");
     }
@@ -1302,6 +1303,8 @@ public final class MongoJoinResultStore {
         update((session, state) -> {
             var intent = intent(session, state, operation);
             if (!intent.getBoolean("target")) throw refused();
+            // The current fragment can replace the same key as its predecessor.
+            long debit = priorDebit(session, state, intent, true);
             var id = new Document("run", run).append("fact", intent.get("fact")).append("value", intent.get("value"));
             var key = new Document("_id", id);
             if (intent.getLong("count") == 0L) results.deleteOne(session, key);
@@ -1335,7 +1338,6 @@ public final class MongoJoinResultStore {
             // Keep a single batch receipt until its outer prefix advances. All preceding fragments
             // have handed their complete retraction basis to the live contribution in this transaction.
             if (intent.getLong("fragment") > 1) {
-                long debit = priorDebit(session, state, intent, true);
                 checkReplayBudget(state, intent, 0, 0, debit);
                 release(state, 1, debit);
             }
@@ -1519,7 +1521,7 @@ public final class MongoJoinResultStore {
         var state = CACHE_JOIN_PROGRESS.on(database).find(session, new Document("_id", owner.get("run"))).first();
         if (state == null) return !owner.containsKey("writer") && owner.getLong("revision") == 0;
         if (!Integer.valueOf(1).equals(state.get("version")) || state.containsKey("pending")
-                || !validPositions(state)) return false;
+                || !validPositions(state, true)) return false;
         if (!(state.get("prefix") instanceof Long prefix) || prefix < 0 || prefix == Long.MAX_VALUE
                 || !(state.get("fragment") instanceof Long fragment) || fragment < 0 || fragment == Long.MAX_VALUE)
             return false;
@@ -1569,7 +1571,8 @@ public final class MongoJoinResultStore {
                 && id.get("run").equals(live.get("run")) && receipt.get("fact").equals(live.get("fact"))
                 && receipt.get("value").equals(live.get("value")) && receipt.get("row").equals(live.get("row"))
                 && receipt.get("count").equals(live.get("count")) && receipt.get("keyed").equals(live.get("keyed"))
-                && receipt.get("batch").equals(live.get("revision"));
+                && receipt.get("batch").equals(live.get("revision"))
+                && validUuid(live.get("attempt")) && state.get("scan") instanceof Long scan && scan.equals(live.get("scan"));
     }
 
     // Record the triggering event separately from the optional insertion origin.
@@ -1606,20 +1609,45 @@ public final class MongoJoinResultStore {
         return expected.equals(proof);
     }
 
-    // The snapshot floor can supply the starting position. A stored settlement for
-    // the same stream must still precede the event awaiting private confirmation.
-    private static boolean validPositions(Document state) {
+    // The snapshot floor supplies the first position. After settlement, each
+    // stream has one predecessor immediately before its open event.
+    private static boolean validPositions(Document state, boolean verifyFloor) {
         if (!(state.getOrDefault("settledThrough", java.util.List.of()) instanceof java.util.List<?> positions))
             return false;
         if (state.containsKey("event") && !validPosition(state.get("event"))) return false;
+        if (!positions.isEmpty() && !Boolean.TRUE.equals(state.get("complete"))) return false;
         var event = state.get("event", Document.class);
+        var seen = new java.util.HashSet<String>();
         for (var position : positions) {
             if (!validPosition(position)) return false;
             var row = (Document) position;
+            if (!seen.add(row.getString("stream"))) return false;
             if (event != null && event.get("stream").equals(row.get("stream"))
-                    && row.getLong("sequence") >= event.getLong("sequence")) return false;
+                    && row.getLong("sequence") != event.getLong("sequence") - 1) return false;
         }
-        return true;
+        return !verifyFloor || event == null || seen.contains(event.getString("stream"))
+                || firstAfterSnapshot(state, event);
+    }
+
+    // Prepared replica writers pin the initial floor by table. Check it once on
+    // recovery, not on every active write. A table may be qualified by source.
+    private static boolean firstAfterSnapshot(Document state, Document event) {
+        if (!(state.get("anchors") instanceof java.util.List<?> anchors)) return false;
+        var stream = event.getString("stream");
+        boolean matched = false;
+        try {
+            for (var entry : anchors) {
+                if (!(entry instanceof Document anchor) || !(anchor.get("position") instanceof String position)
+                        || !(JsonReader.parseUnique(position) instanceof java.util.List<?> pin) || pin.size() != 13)
+                    return false;
+                if (!stream.equals(pin.get(4)) && !stream.equals(pin.get(0) + "." + pin.get(4))) continue;
+                if (!(pin.get(10) instanceof Long floor) || floor != event.getLong("sequence") - 1) return false;
+                matched = true;
+            }
+            return matched;
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
     }
 
     private static boolean validPosition(Object value) {
@@ -1772,7 +1800,7 @@ public final class MongoJoinResultStore {
 
     private Document state(ClientSession session) {
         var state = checked(progress.find(session, new Document("_id", run)).first());
-        if (!validPositions(state)) throw access.unreadable("join-recovery-input");
+        if (!validPositions(state, false)) throw access.unreadable("join-recovery-input");
         if (state.containsKey("fact")) attempt(state);
         return state;
     }
