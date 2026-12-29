@@ -52,6 +52,14 @@
       <version>${revision}</version>
       <scope>test</scope>
     </dependency>
+    <!-- Reuse the isolated connector fixture for physical stop failures. -->
+    <dependency>
+      <groupId>io.tapstate</groupId>
+      <artifactId>adapter-pdk</artifactId>
+      <version>${revision}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
     <!-- Shared test scaffolding: the Docker gate these suites are held to. A test-jar in test
          scope - nothing from it reaches the shipped artifact. -->
     <dependency>

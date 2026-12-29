@@ -1098,9 +1098,10 @@ class ControlPlaneConfiguration {
             ApplyService applyService,
             ArtifactQueryService artifactQueryService,
             ArtifactMutationService artifactMutationService,
-            SourceRepresentation representation) {
+            SourceRepresentation representation, StorePort storePort) {
         return new SourceProjectionService(
-                applyService, artifactQueryService, artifactMutationService, representation);
+                applyService, artifactQueryService, artifactMutationService, representation,
+                storePort instanceof ThreeLayerStorePort nativeStore ? nativeStore::sourceLogDisabled : () -> {});
     }
 
     @Bean

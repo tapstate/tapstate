@@ -3130,6 +3130,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ObservedCdcStopIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: An observed CDC subscription retains failed plugin cleanup after the observer retires and retries the same source."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.OfflineSourceConnectorSupportIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. withdrawnConnectorsCannotScaffoldAnOfflineSource, standardConnectorCanStillScaffoldAnOfflineSource"
