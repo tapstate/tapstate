@@ -378,7 +378,8 @@ final class NativeSrsManagement implements SrsManagementViews {
                 var binding = roster.filter(current -> current.scope().equals(original))
                         .flatMap(current -> current.find(node.binding(), PipelineNode.Purpose.CAPTURE)).orElse(null);
                 Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
-                var member = LegacySharedCapture.published(original, node.binding(), consumers.get());
+                var history = consumers.get().forPipeline(original);
+                var member = LegacySharedCapture.published(original, node.binding(), history);
                 String base = PipelineSourceConfig.authoredChain(node, source);
                 if (base.equals(preparation.canonicalChainId())) {
                     if (node.nodeConfig().isEmpty()
@@ -389,9 +390,13 @@ final class NativeSrsManagement implements SrsManagementViews {
                         if (!LegacySharedCapture.provesBase(binding, base) || !source.connector().equals(binding.connectorId())
                                 || !successor.context().key().miningChainId().equals(binding.chainId())
                                 || !successor.tables().contains(id.table())) continue;
-                        // First joins use the artifact alone. A handoff also includes the reader and intent revision.
-                        if (binding.chainId().equals(SourceCaptureIdentity.versionedSharedChain(base, binding.sha256(), null)))
-                            continue;
+                        // An upgrade from an independent first join has the same base. Require the exact predecessor.
+                        var key = new SrsConsumerKey(preparation.chainId(), pipeline.id(), node.binding());
+                        var prior = new SrsConsumerContext(key, original.stateGeneration());
+                        // A first-revision detach can fence an input that never attached.
+                        if (binding.chainId().equals(SourceCaptureIdentity.versionedSharedChain(base, binding.sha256(), null))
+                                || history.stream().noneMatch(row -> row.context().equals(prior)
+                                        && row.detached() && row.revision() > 1)) continue;
                     }
                 } else if (onAnotherLog(member, preparation)) continue;
                 else if (preparation.canonicalChainId().equals(PipelineSourceConfig.directCoordinate(node, source))) {

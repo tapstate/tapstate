@@ -281,6 +281,11 @@ the predecessor's version.
    replica using its recorded pair. If the old replica already returns 404
    and its ID or version was never recorded, stop the upgrade. The public API
    cannot recover that pair. Stopping the reader does not restore access.
+   A successor can establish ownership of the original replica only if
+   the same Pipeline generation and input retain evidence of membership
+   on the original log. Starting on a separate versioned log and later
+   upgrading it does not establish that ownership.
+
    **Retire replicas before another connector handoff.** For an earlier
    handoff from A to B, keep the readers stopped and the B binding intact.
    Use a release that supports historical replica disable. Older releases

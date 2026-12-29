@@ -45,14 +45,22 @@ final class LegacySharedCapture {
     }
 
     static List<SrsConsumerMembership> active(PipelineIntentScope scope, SrsConsumerStore consumers) {
-        return consumers.forPipeline(scope).stream()
+        return active(scope, consumers.forPipeline(scope));
+    }
+
+    private static List<SrsConsumerMembership> active(PipelineIntentScope scope, List<SrsConsumerMembership> history) {
+        return history.stream()
                 .filter(member -> !member.detached() && member.context().stateGeneration() == scope.stateGeneration()
                         && scope.pipelineId().equals(member.context().key().pipelineId()))
                 .toList();
     }
 
     static Optional<SrsConsumerMembership> published(PipelineIntentScope scope, String node, SrsConsumerStore consumers) {
-        var members = active(scope, consumers).stream()
+        return published(scope, node, consumers.forPipeline(scope));
+    }
+
+    static Optional<SrsConsumerMembership> published(PipelineIntentScope scope, String node, List<SrsConsumerMembership> history) {
+        var members = active(scope, history).stream()
                 .filter(member -> node.equals(member.context().key().sourceId())).toList();
         if (members.size() > 1) throw PipelineConnectorExecutions.rebuildRequired(scope);
         return members.stream().findFirst();
