@@ -152,6 +152,99 @@ else:
     (local / 'sql-core-1.0-SNAPSHOT.jar').write_bytes(b'local build')
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest, '--repo-local', repo, '--jars', jars)
     call('verify', '--manifest', manifest, '--jars', jars)
+
+    # Execute the real workflow step against the seven sealed fixture jars.
+    from shutil import copytree
+    from textwrap import dedent
+
+    workspace = helper.parents[2]
+    workflow = (workspace / '.github/workflows/maven-dependency-cache.yml').read_text()
+    status_job = workflow.split('\n  prewarm-cache-status:', 1)[1].split('\n  assemble:', 1)[0]
+    verify_step = status_job.split('      - name: Verify the exact prewarm cache contents\n', 1)[1]
+    verify = dedent(verify_step.split('        run: |\n', 1)[1])
+    runner = root / 'readback'
+    restored = runner / 'connectors'
+    copytree(jars, restored)
+    stamp = restored / 'connector-cache-manifest.json'
+    good = json.loads(stamp.read_text())
+    untrusted = 'UNTRUSTED_CACHE_INPUT'
+    failures = []
+
+    def readback(case, message, *, key=first, hit='true', status=1, checkout=workspace):
+        result = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', verify],
+                                cwd=checkout, env=dict(env, RUNNER_TEMP=str(runner), KEY=key, HIT=hit),
+                                capture_output=True, text=True, timeout=10)
+        output = result.stdout + result.stderr
+        ok = (result.returncode == status and message in output
+              and all(banned not in output for banned in (untrusted, 'Traceback', str(runner)))
+              and (status == 0 or 'jar hashes verified' not in output))
+        print(f'prewarm readback {case}: exit {result.returncode} {"PASS" if ok else "FAIL"}')
+        if not ok:
+            failures.append(f'{case}: expected exit {status} and {message!r}, got {output.strip()!r}')
+
+    def write_stamp(data):
+        stamp.write_text(json.dumps(data), encoding='utf-8')
+
+    readback('exact-seven', 'connector cache provenance and jar hashes verified', status=0)
+    readback('not-exact', 'Prewarm connector cache did not restore an exact hit.', hit='false')
+    readback('different-producer-key', '::error::Restored prewarm connector contents do not match the verified producer key.',
+             key='real-connectors-v2-' + 'f' * 64)
+    stamp.unlink()
+    readback('missing-record', 'restored connector cache record is missing')
+    stamp.mkdir()
+    readback('record-read-error', 'could not read restored connector cache record')
+    stamp.rmdir()
+    for case, contents in (
+        ('empty-json', b''), ('non-json', untrusted.encode()), ('invalid-utf8', b'\xff'),
+        ('too-deep', b'[' * 2000 + b']' * 2000),
+    ):
+        stamp.write_bytes(contents)
+        readback(case, 'restored connector cache record is not valid JSON')
+    for case, value in (('null-record', None), ('list-record', []), ('string-record', untrusted)):
+        write_stamp(value)
+        readback(case, 'restored connector cache record must be an object')
+    write_stamp({key: value for key, value in good.items() if key != 'provenance'})
+    readback('missing-provenance', 'restored connector cache record is missing provenance')
+    for case, value in (('null-provenance', None), ('list-provenance', []), ('string-provenance', untrusted)):
+        write_stamp(dict(good, provenance=value))
+        readback(case, 'restored connector cache provenance must be an object')
+    for case, value, message in (
+        ('empty-provenance', {}, 'incomplete connector cache manifest'),
+        ('unsupported-schema', dict(evidence, schema=1), 'incomplete connector cache manifest'),
+        ('bad-snapshots', dict(evidence, snapshots=untrusted), 'incomplete connector cache manifest'),
+        ('bad-roots', dict(evidence, roots=untrusted), 'incomplete connector cache manifest'),
+        ('bad-inputs', dict(evidence, inputs=untrusted), 'incomplete connector cache manifest'),
+        ('empty-source', dict(evidence, source_sha={}), 'incomplete connector cache manifest'),
+        ('bad-source', dict(evidence, source_sha=[untrusted]), 'connector cache manifest needs OSS and enterprise revisions'),
+        ('bad-source-value', dict(evidence, source_sha={'oss': [], 'enterprise': 'a' * 40}), 'connector cache manifest needs OSS and enterprise revisions'),
+        ('bad-modules', dict(evidence, modules=untrusted), 'invalid connector module entry'),
+    ):
+        write_stamp(dict(good, provenance=value))
+        readback(case, message)
+    for field in ('key', 'jars'):
+        write_stamp(dict(good, **{field: untrusted}))
+        readback('invalid-stamped-' + field, 'cached connector jars do not match the requested provenance and file hashes')
+    write_stamp(good)
+    jar = restored / 'mysql-connector-v1.jar'
+    jar.write_bytes(b'changed')
+    readback('corrupt-jar', 'cached connector jars do not match the requested provenance and file hashes')
+    jar.unlink()
+    readback('missing-jar', 'expected exactly one shaded mysql connector jar')
+    jar.mkdir()
+    (jar / 'fixture').touch()
+    readback('jar-read-error', 'could not read restored connector JARs')
+    (jar / 'fixture').unlink()
+    jar.rmdir()
+    jar.write_bytes(b'connector')
+
+    failed_checkout = root / 'failed-verifier'
+    failed_script = failed_checkout / '.github/scripts/connector-cache.sh'
+    failed_script.parent.mkdir(parents=True)
+    failed_script.write_text('#!/bin/bash\necho "fixture verifier failed" >&2\nexit 47\n')
+    failed_script.chmod(0o700)
+    readback('verification-command-error', 'fixture verifier failed', status=47, checkout=failed_checkout)
+    assert not failures, '\n'.join(failures)
+    assert not (runner / 'connector-inputs.json').exists(), 'readback wrote a derived manifest'
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', default_probe, '--repo-local', repo, '--jars', jars, ok=False)
     for name in ('mongodb-atlas', 'aws-rds-mysql'):
         (jars / f'{name}-connector-v1.jar').unlink()
