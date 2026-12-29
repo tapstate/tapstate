@@ -980,10 +980,12 @@ final class PipelineConnectorExecutions {
             boolean inherited = authored.nodeConfig() != null && !authored.nodeConfig().isEmpty()
                     && ConnectorNoteOrigin.inheritsNodeSettings(node.connectorId(), ref, node.settings(), authored.nodeConfig());
             if (returning == null && node != authored && !inherited) throw settingsConflict(scope, authored);
-            if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), authored.nodeConfig())
-                    && !(old.chainId() != null && inherited && ConnectorNoteOrigin.matches(
-                            origin, node.connectorId(), old.sha256(), node.settings(), Map.of())))
-                throw rebuildRequired(scope);
+            if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), authored.nodeConfig())) {
+                boolean equivalent = old.chainId() == null
+                        ? matchesInheritedDirectOrigin(authored, ref, origin)
+                        : inherited && ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), Map.of());
+                if (!equivalent) throw rebuildRequired(scope);
+            }
             if (returning != null) {
                 if (!old.sha256().equals(returning.origin().artifactHash()))
                     throw settingsConflict(scope, authored, returning.captureId());
@@ -1004,6 +1006,16 @@ final class PipelineConnectorExecutions {
         var hash = ref.contentHash();
         if (old != null && old.connectorId().equals(node.connectorId()) && old.sha256().equals(hash)) return old;
         return selectArtifactBinding(scope, revision, node, old, hash, fixed, guard);
+    }
+
+    private static boolean matchesInheritedDirectOrigin(Node requested, ConnectorRef artifact, RequiredNoteOrigin origin) {
+        if (requested.nodeConfig() == null || !(requested.settings().get("preImage") instanceof Boolean value)) return false;
+        var explicit = Map.<String, Object>of("preImage", value);
+        if (!requested.nodeConfig().isEmpty() && !requested.nodeConfig().equals(explicit)) return false;
+        // The retained direct note must prove the opposite spelling and the exact effective connector settings.
+        return ConnectorNoteOrigin.inheritsNodeSettings(requested.connectorId(), artifact, requested.settings(), explicit)
+                && origin.equals(ConnectorNoteOrigin.capturePipeline(requested.connectorId(), artifact, requested.settings(),
+                        requested.nodeConfig().isEmpty() ? explicit : Map.of()));
     }
 
     private ConnectorRef newSubscription(PipelineIntentScope scope, Node authored, RequiredNoteStore fixed, Runnable guard) {

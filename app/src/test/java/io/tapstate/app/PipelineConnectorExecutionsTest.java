@@ -1144,7 +1144,8 @@ class PipelineConnectorExecutionsTest {
     @org.junit.jupiter.params.provider.CsvSource({"mcn-requested,true", "mc-legacy,true", "mck-legacy,true", "mcn-requested,false",
             "upgraded,true", "upgraded,false", "edited-key,true", "unproved,true", "recalculated,true",
             "unbound-edited-key,true", "unbound-unproved,true", "unbound-upgraded,true",
-            "partial-upgraded,false", "missing-upgraded,true", "abort-upgraded,true", "stop-upgraded,true", "default,true", "unbound-default,true"})
+            "partial-upgraded,false", "missing-upgraded,true", "abort-upgraded,true", "stop-upgraded,true", "default,true", "unbound-default,true",
+            "implicit,true", "implicit,false"})
     void returningFromDirectKeepsTheRetainedReaderOnItsOwnChain(String chain, boolean sameVersion) {
         boolean abort = chain.startsWith("abort-");
         boolean stop = chain.startsWith("stop-");
@@ -1163,7 +1164,9 @@ class PipelineConnectorExecutionsTest {
         boolean edited = chain.equals("edited-key");
         boolean unproved = chain.equals("unproved");
         boolean inherited = chain.equals("default");
-        var previous = inherited ? node.subscription() : node;
+        boolean implicit = chain.equals("implicit");
+        if (implicit) chain = CHAIN;
+        var previous = inherited || implicit ? node.subscription() : node;
         boolean versioned = inherited || edited || unproved || chain.equals("upgraded");
         if (versioned || chain.equals("recalculated"))
             chain = SourceCaptureIdentity.versionedSharedChain(edited ? "mcn-original" : previous.canonicalSharedChain(), NEW_HASH,
@@ -1173,7 +1176,8 @@ class PipelineConnectorExecutionsTest {
         var prepared = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, chain,
                 retained.captureId(), SourceCaptureIdentity.physical(CONNECTOR, node.settings()), UUID.randomUUID().toString());
         var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), previous.nodeConfig());
-        var directOrigin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, artifact, node.settings(), node.nodeConfig());
+        var directOrigin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, artifact, node.settings(),
+                implicit ? Map.of() : node.nodeConfig());
         when(f.notes.origin(direct.notes())).thenReturn(directOrigin);
         when(f.notes.origin(retained.notes())).thenReturn(chain.equals(node.legacySharedChain()) ? origin(node, NEW_HASH) : origin);
         when(f.connectors.resolveRetained(eq(f.notes), any(), any())).thenReturn(preImageRef());
@@ -1319,6 +1323,79 @@ class PipelineConnectorExecutionsTest {
         verify(f.connectors, never()).resolve(CONNECTOR);
         verify(f.bindings, never()).prepare(any(), any());
         verify(f.bindings, never()).seed(any(), any());
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "true,true,true", "true,true,false", "true,false,true", "true,false,false",
+            "false,true,true", "false,true,false", "false,false,true", "false,false,false"})
+    void switchingRoutesPreservesTheInheritedPreImage(boolean value, boolean explicitDirect, boolean returning) {
+        var f = new Fixture();
+        var settings = Map.<String, Object>of("preImage", value);
+        var source = new SourceResource(SOURCE.id(), null, CONNECTOR, settings, SourceMode.CDC,
+                List.of(TableRef.literal("orders")), new Srs("orders", null, null, null, true), null);
+        var reference = new SourceRef.Spec(source.id(), true, explicitDirect ? Map.of() : settings);
+        var pipeline = new PipelineResource("flow", null, List.of(reference), null, null, null, null, null);
+        var resolution = SourceCaptureResolution.forSelectedTables(pipeline, reference, source, List.of("orders")).orElseThrow();
+        var shared = StoreBackedDagSource.captureConnectorNode(pipeline, reference, source, resolution, false);
+        var directRef = new SourceRef.Spec(source.id(), false, explicitDirect ? settings : Map.of());
+        var direct = StoreBackedDagSource.captureConnectorNode(pipeline, directRef, source, resolution, false);
+        var original = shared(shared.subscription(), shared.subscriptionChain(), NEW_HASH);
+        var privateReader = privateBinding(direct, NEW_HASH);
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        var preparation = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, original.chainId(),
+                original.captureId(), SourceCaptureIdentity.physical(CONNECTOR, settings), UUID.randomUUID().toString());
+        when(f.capture.read(scope, original.captureId())).thenReturn(Optional.of(preparation));
+        var artifact = preImageRef();
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, artifact, settings, Map.of());
+        when(f.notes.origin(original.notes())).thenReturn(origin);
+        when(f.notes.originIfPresent(original.notes())).thenReturn(Optional.of(origin));
+        when(f.connectors.resolveRetained(eq(f.notes), any(), any())).thenReturn(artifact);
+        when(f.connectors.resolve(CONNECTOR, NEW_HASH)).thenReturn(artifact);
+        var directOrigin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, artifact, settings, direct.nodeConfig());
+        when(f.notes.prepareOrigin(privateReader.notes(), directOrigin)).thenReturn(directOrigin);
+        var request = new Handoff(2, Phase.REQUESTED, List.of(), List.of());
+        prepareEmptySelection(f);
+        if (returning) {
+            var member = f.member(original.chainId());
+            when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(original), request)));
+            f.executions.prepare(START, List.of(direct), CLAIM, ACTIVE);
+            verify(f.bindings).prepare(START, List.of(privateReader));
+            verify(f.notes).prepareOrigin(privateReader.notes(), directOrigin);
+        }
+        when(f.notes.origin(privateReader.notes())).thenReturn(directOrigin);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(privateReader), request)));
+        f.directSources = Set.of(direct.id());
+        f.executions.prepare(START, List.of(shared), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(START, List.of(original));
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"undeclared", "changed", "extra", "old-effective"})
+    void returningFromDirectDoesNotAssumeMatchingDefaults(String change) {
+        var f = new Fixture();
+        var node = preImageSource(Map.of());
+        var direct = privateBinding(node, NEW_HASH);
+        var artifact = change.equals("undeclared") ? ref(NEW_HASH) : preImageRef();
+        var options = switch (change) {
+            case "changed" -> Map.<String, Object>of("preImage", false);
+            case "extra" -> Map.<String, Object>of("preImage", true, "other", true);
+            default -> Map.<String, Object>of("preImage", true);
+        };
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR,
+                change.equals("old-effective") ? ref(NEW_HASH) : artifact, node.settings(), options);
+        when(f.notes.origin(direct.notes())).thenReturn(origin);
+        when(f.connectors.resolveRetained(f.notes, direct.notes(), origin)).thenReturn(artifact);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(direct),
+                new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+        verify(f.bindings, never()).prepare(any(), any());
         verify(f.consumers, never()).detach(any(), anyLong(), any());
     }
 
