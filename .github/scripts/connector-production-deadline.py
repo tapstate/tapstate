@@ -46,9 +46,6 @@ def main():
             deadline_ns = int(args.budget)
         except ValueError:
             parser.error('prepare and build require a monotonic deadline in nanoseconds')
-        if time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= deadline_ns:
-            print(f'Connector producer deadline reached before {args.phase}.', file=sys.stderr)
-            return 124
     elif args.budget != 'job':
         parser.error('key and seal require the job budget')
 
@@ -64,8 +61,10 @@ def main():
 
     process = None
     launch_error = None
+    launch_expired = deadline_ns is not None and time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= deadline_ns
     try:
-        process = subprocess.Popen(args.command, start_new_session=True)
+        if received is None and not launch_expired:
+            process = subprocess.Popen(args.command, start_new_session=True)
     except OSError as error:
         launch_error = error
 
@@ -94,6 +93,9 @@ def main():
             stop_group(process)
         print(f'Connector producer interrupted during {args.phase}.', file=sys.stderr)
         return 128 + signo
+    if launch_expired:
+        print(f'Connector producer deadline reached before {args.phase}.', file=sys.stderr)
+        return 124
     if launch_error is not None:
         reason = launch_error.strerror or 'operating system error'
         print(f'Connector producer could not start during {args.phase}: {reason}.', file=sys.stderr)
