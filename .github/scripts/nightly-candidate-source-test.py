@@ -5,14 +5,14 @@ import subprocess
 from pathlib import Path
 import unittest
 
-from nightly_candidate_source import BASELINES, candidate_source
+from nightly_candidate_source import BASELINES, candidate_release_version, candidate_source
 
 
 class HistoricalRuntimeCandidateTests(unittest.TestCase):
     def setUp(self):
         self.source = BASELINES["0.9"]
         self.event = {"repository": {"default_branch": "main"}, "inputs": {
-            "candidate-op-runtime-sha": self.source, "candidate-op-web-sha": "b" * 40,
+            "candidate-op-runtime-sha": self.source, "candidate-op-web-sha": "eb2e1bfc8fb8881f90973f2c6947c8961581fcb3",
         }}
         self.environment = {"GITHUB_REPOSITORY": "tapstate/tapstate", "GITHUB_EVENT_NAME": "workflow_dispatch",
                             "GITHUB_REF": "refs/heads/ws/verification", "GITHUB_SHA": "a" * 40}
@@ -25,6 +25,18 @@ class HistoricalRuntimeCandidateTests(unittest.TestCase):
         self.assertEqual(candidate_source(self.event, self.environment, ancestor), self.source)
         self.assertEqual(calls, [(self.source, "a" * 40)])
         self.assertIsNone(candidate_source({"inputs": {}}, self.environment))
+
+    def test_published_candidates_use_release_identity_even_when_the_tag_pom_lags(self):
+        published = {
+            "0.9": ("0.9.0", "eb2e1bfc8fb8881f90973f2c6947c8961581fcb3"),
+            "0.10": ("0.10.2", "92793c2068350b9c6e53ad5f014a640dd24c7ae5"),
+        }
+        for family, (version, web) in published.items():
+            with self.subTest(family=family):
+                self.assertEqual(candidate_release_version(BASELINES[family], web), version)
+                with self.assertRaisesRegex(ValueError, "Web"):
+                    candidate_release_version(BASELINES[family], "b" * 40)
+        self.assertEqual(candidate_release_version("c" * 40, "b" * 40), "")
 
     def test_formal_default_branch_forks_and_mixed_modes_are_refused(self):
         for update in ({"GITHUB_REF": "refs/heads/main"}, {"GITHUB_EVENT_NAME": "push"},
@@ -45,6 +57,8 @@ class HistoricalRuntimeCandidateTests(unittest.TestCase):
         for name in ("nightly-feature-test.yml", "nightly-test.yml"):
             text = (root / ".github/workflows" / name).read_text()
             self.assertIn("candidate-op-runtime-sha:", text)
+            self.assertIn("candidate-version: ${{ steps.pin.outputs.candidate-version }}", text)
+            self.assertIn("CANDIDATE_VERSION: ${{ needs.source.outputs.candidate-version }}", text)
             maven = text.split("  maven-inputs:\n", 1)[1].split("\n  reactor-regression:", 1)[0]
             self.assertIn("inputs.candidate-op-runtime-sha != ''", maven)
             self.assertIn("image-only: ${{ inputs.candidate-op-runtime-sha != '' }}", maven)

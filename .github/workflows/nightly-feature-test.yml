@@ -67,6 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
+      candidate-version: ${{ steps.pin.outputs.candidate-version }}
       eligible: ${{ steps.pin.outputs.eligible }}
     steps:
       - uses: actions/checkout@v4
@@ -141,6 +142,7 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
           CANDIDATE_OP_WEB_SHA: ${{ inputs.candidate-op-web-sha }}
           CANDIDATE_OP_VERIFIER_SHA: ${{ inputs.candidate-op-verifier-sha }}
+          CANDIDATE_VERSION: ${{ needs.source.outputs.candidate-version }}
         run: |
           set -euo pipefail
           web_sha="$CANDIDATE_OP_WEB_SHA"
@@ -154,7 +156,10 @@ jobs:
           fi
           if [[ -z "$web_sha" ]]; then web_sha="$verifier_sha"; fi
           [[ "$web_sha" =~ ^[0-9a-f]{40}$ && "$verifier_sha" =~ ^[0-9a-f]{40}$ ]]
-          version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
+          version="$CANDIDATE_VERSION"
+          if [ -z "$version" ]; then
+            version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
+          fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           {
             echo "web-sha=$web_sha"

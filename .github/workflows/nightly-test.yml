@@ -58,6 +58,7 @@ jobs:
       checks: read
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
+      candidate-version: ${{ steps.pin.outputs.candidate-version }}
     steps:
       - uses: actions/checkout@v4
         if: inputs.source-sha || inputs.candidate-op-runtime-sha
@@ -146,6 +147,7 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
           CANDIDATE_OP_WEB_SHA: ${{ inputs.candidate-op-web-sha }}
           CANDIDATE_OP_VERIFIER_SHA: ${{ inputs.candidate-op-verifier-sha }}
+          CANDIDATE_VERSION: ${{ needs.source.outputs.candidate-version }}
           MAINTENANCE_WEB_SHA: ${{ inputs.maintenance-web-sha }}
           MAINTENANCE_VERSION: ${{ inputs.maintenance-version }}
         run: |
@@ -161,7 +163,7 @@ jobs:
           fi
           if [[ -z "$web_sha" ]]; then web_sha="$verifier_sha"; fi
           [[ "$web_sha" =~ ^[0-9a-f]{40}$ && "$verifier_sha" =~ ^[0-9a-f]{40}$ ]]
-          version="$MAINTENANCE_VERSION"
+          version="${MAINTENANCE_VERSION:-$CANDIDATE_VERSION}"
           if [ -z "$version" ]; then
             version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
           fi

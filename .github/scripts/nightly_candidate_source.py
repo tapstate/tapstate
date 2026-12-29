@@ -13,6 +13,24 @@ BASELINES = {
 }
 
 
+# Release workflows stamp the published version after selecting the source SHA.
+# The historical POM is therefore not authoritative for these exact releases.
+PUBLISHED_RELEASES = {
+    "0.9": ("0.9.0", "eb2e1bfc8fb8881f90973f2c6947c8961581fcb3"),
+    "0.10": ("0.10.2", "92793c2068350b9c6e53ad5f014a640dd24c7ae5"),
+}
+
+
+def candidate_release_version(source, web):
+    for family, baseline in BASELINES.items():
+        if source == baseline:
+            version, published_web = PUBLISHED_RELEASES[family]
+            if web != published_web:
+                raise ValueError("The published Runtime candidate requires its exact released Web source")
+            return version
+    return ""
+
+
 def git_ancestor(base, head):
     result = subprocess.run(["git", "merge-base", "--is-ancestor", base, head], capture_output=True, text=True)
     return result.returncode == 0
@@ -41,6 +59,7 @@ def candidate_source(event, environment, ancestor=git_ancestor, api=github):
             or inputs.get("connector-inputs", "upstream") != "upstream"
             or environment.get("NIGHTLY_BATCH_SOURCE")):
         raise ValueError("Historical Runtime candidate verification cannot request formal or unrelated Nightly modes")
+    candidate_release_version(source, inputs["candidate-op-web-sha"])
     head = environment["GITHUB_SHA"]
     if ancestor(source, head):
         return source
@@ -64,13 +83,16 @@ def main():
     source = candidate_source(event, os.environ)
     if source is None:
         raise ValueError("Supply an explicit candidate-op-runtime-sha")
+    version = candidate_release_version(source, event["inputs"]["candidate-op-web-sha"])
     record = {"profile": "partial", "diagnosticOnly": True, "formalAcceptance": False,
               "tested_sha": source, "head_sha": os.environ["GITHUB_SHA"],
               "candidate_web_sha": event["inputs"]["candidate-op-web-sha"],
+              "candidate_version": version,
               "run_id": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
     (Path(os.environ["RUNNER_TEMP"]) / "nightly-source.json").write_text(json.dumps(record, indent=2) + "\n")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write("sha=" + source + "\n")
+        output.write("candidate-version=" + version + "\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         summary.write("Diagnostic Runtime candidate identity\n```json\n" + json.dumps(record, indent=2) + "\n```\n")
 

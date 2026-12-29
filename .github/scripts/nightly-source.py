@@ -6,7 +6,7 @@ import re
 import subprocess
 import nightly_chain as chain
 from nightly_batch_control import validate_automation_inputs
-from nightly_candidate_source import candidate_source
+from nightly_candidate_source import candidate_release_version, candidate_source
 
 
 def test_inputs(event, environment):
@@ -50,6 +50,7 @@ def source_record(event, environment, result):
         record['diagnostic_only'] = True
         record['formal_acceptance'] = False
         record['candidate_web_sha'] = inputs['candidate-op-web-sha']
+        record['candidate_version'] = result.get('candidate-version', '')
         if inputs.get('candidate-op-verifier-sha'):
             record['verifier_sha'] = inputs['candidate-op-verifier-sha']
     if parent:
@@ -96,6 +97,8 @@ def main():
         if not candidate:
             subprocess.run(['git', 'merge-base', '--is-ancestor', source, 'HEAD'], check=True)
         result = {'eligible': 'true', 'sha': source}
+        if candidate:
+            result['candidate-version'] = candidate_release_version(candidate, inputs['candidate-op-web-sha'])
     if result['eligible'] == 'true':
         record = source_record(event, os.environ, result)
         destination = Path(os.environ['RUNNER_TEMP']) / 'nightly-source.json'
