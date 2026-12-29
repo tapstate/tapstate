@@ -68,6 +68,41 @@ def compare_ancestor(repository, base, head):
     return status in {"identical", "ahead"}
 
 
+def validate_origin(origin, receipt):
+    require(isinstance(origin, dict) and set(origin) == {
+        "repository", "workflow", "run", "attempt", "artifact", "zipSha256", "receipt", "head",
+        "sourceArtifact", "evidenceArtifact"}, "Incomplete original artifact provenance")
+    require(origin["repository"] == "tapstate/tapstate"
+            and origin["workflow"] in {"nightly-feature-test.yml", "nightly-test.yml"}
+            and re.fullmatch(r"[1-9]\d*", origin["run"])
+            and type(origin["attempt"]) is int and origin["attempt"] > 0
+            and re.fullmatch(r"[1-9]\d*", origin["artifact"])
+            and re.fullmatch(r"[a-f0-9]{64}", origin["zipSha256"])
+            and re.fullmatch(r"[a-f0-9]{40}", origin["head"]), "Invalid original producer identity")
+    old = origin["receipt"]
+    require(isinstance(old, dict) and set(old) == {"repo", "workflow", "run", "attempt", "artifact", "archive",
+            "platforms", "runtime", "web", "version", "webFiles"} and old.get("repo") == origin["repository"]
+            and all(old.get(key) == origin[key] for key in ("workflow", "run", "attempt", "artifact")),
+            "Original receipt identity mismatch")
+    require(all(re.fullmatch(r"[a-f0-9]{40}", old.get(key, "")) for key in ("runtime", "web"))
+            and all(re.fullmatch(r"[a-f0-9]{64}", old.get(key, "")) for key in ("archive", "webFiles"))
+            and re.fullmatch(r"\d+\.\d+\.\d+", old.get("version", ""))
+            and isinstance(old.get("platforms"), dict) and set(old["platforms"]) == {"amd64", "arm64"}
+            and all(re.fullmatch(r"sha256:[a-f0-9]{64}", value) for value in old["platforms"].values()),
+            "Original receipt lacks exact candidate and dual-platform identities")
+    require(all(receipt.get(key) == old.get(key) for key in (
+        "artifact", "archive", "platforms", "runtime", "web", "version", "webFiles")),
+        "Reverified artifact differs from the original receipt")
+    for field, name in (("sourceArtifact", "nightly-source-" + str(origin["attempt"])),
+                        ("evidenceArtifact", "packaged-web-browser-verify-only-nightly-" + str(origin["attempt"]))):
+        item = origin[field]
+        require(isinstance(item, dict) and set(item) == {"id", "name", "zipSha256"}
+                and re.fullmatch(r"[1-9]\d*", item["id"]) and item["name"] == name
+                and re.fullmatch(r"[a-f0-9]{64}", item["zipSha256"]), "Invalid original evidence artifact")
+    require(len({origin["artifact"], origin["sourceArtifact"]["id"], origin["evidenceArtifact"]["id"]}) == 3,
+            "Original image and source evidence must be distinct artifacts")
+
+
 def select_contract(runtime_root, policy, mode, env, compare=compare_ancestor):
     require(policy.get("schemaVersion") == 1 and isinstance(policy.get("contracts"), dict),
             "Invalid browser compatibility policy")
@@ -98,7 +133,7 @@ def select_contract(runtime_root, policy, mode, env, compare=compare_ancestor):
             require(isinstance(item, dict) and item.get("contract") == contract
                     and item.get("passed") is True and item.get("cleanup") == "complete",
                     "Browser compatibility evidence is incomplete")
-            require(item.get("kind") == "candidate-verify-only"
+            require(item.get("kind") in {"candidate-verify-only", "candidate-archive-reverify"}
                     and item.get("repository") == "tapstate/tapstate"
                     and item.get("workflow") in {"nightly-feature-test.yml", "nightly-test.yml"}
                     and item.get("executedSuite") == "nightly" and item.get("caseCount") == 3
@@ -113,6 +148,14 @@ def select_contract(runtime_root, policy, mode, env, compare=compare_ancestor):
             require(re.fullmatch(r"[a-f0-9]{64}", item.get("archive", "")), "Invalid compatibility evidence archive")
             require(item.get("evidence") == "https://github.com/tapstate/tapstate/actions/runs/" + item["run"],
                     "Browser compatibility evidence needs its exact candidate run reference")
+            if item["kind"] == "candidate-archive-reverify":
+                require(item.get("workflow") == "nightly-feature-test.yml", "Unexpected reverification workflow")
+                origin = item.get("origin")
+                require(isinstance(origin, dict), "Reverification activation lacks its original artifact")
+                validate_origin(origin, dict(origin["receipt"], **{key: item[key] for key in ("artifact", "archive", "runtime", "web")}))
+                require(origin["run"] != item["run"], "Reverification must name a distinct original run")
+            else:
+                require("origin" not in item, "Original artifact evidence must retain its reverification kind")
     return {"contract": contract, "mode": mode, "activated": record.get("activated") is True,
             "suite": suite, "runtime": env.get("SOURCE_SHA"), "web": env.get("WEB_SHA"),
             "verifier": env.get("VERIFIER_SHA"), "run": env.get("GITHUB_RUN_ID"),
@@ -192,6 +235,20 @@ def verify_report(directory, receipt, suite, env):
     }
     require(all(value is not None and receipt.get(key) == value for key, value in expected.items()),
             "Browser receipt does not match this producer's current inputs and run attempt")
+    if "origin" in receipt:
+        require(suite == "nightly" and env.get("VERIFICATION_MODE") == "verify-only"
+                and env.get("DIAGNOSTIC_CANDIDATE") == "true" and workflow == "nightly-feature-test.yml"
+                and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                and env.get("GITHUB_REF", "").startswith("refs/heads/ws/"),
+                "Original artifacts cannot satisfy a formal or default-branch gate")
+        validate_origin(receipt["origin"], receipt)
+        require(receipt["origin"]["run"] != receipt["run"]
+                and all(str(receipt["origin"].get(key)) == env.get(name) for key, name in (
+                    ("run", "ORIGIN_RUN"), ("attempt", "ORIGIN_ATTEMPT"),
+                    ("artifact", "ORIGIN_ARTIFACT"), ("zipSha256", "ORIGIN_ZIP_SHA256"))),
+                "Original artifact differs from the current reverification request")
+    else:
+        require(not env.get("ORIGIN_RUN"), "Reverification report omitted its original artifact")
     reports = list(directory.glob("*/report.json"))
     require(len(reports) == 1, "Expected exactly one packaged browser report")
     report = read_json(reports[0].read_bytes())
@@ -359,6 +416,8 @@ def main():
                 "sourceChecksPassed": True,
                 "evidence": "https://github.com/tapstate/tapstate/actions/runs/" + receipt["run"],
             }
+            if "origin" in receipt:
+                result["activationEvidence"].update(kind="candidate-archive-reverify", origin=receipt["origin"])
         args.output.write_text(json.dumps(result, indent=2) + "\n")
         print("Verified complete " + args.suite + " browser evidence for " + receipt["runtime"])
 
