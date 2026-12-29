@@ -831,6 +831,24 @@ class PipelineOutputNamesTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void pendingSelectorsRemainWiredBesideDottedOutputsOrAfterDiscovery(boolean dotted) {
+        var store = mixedSourceStore(dotted ? "[src.orders, '/^orders$/']" : "[orders]");
+        pipeline(store, dotted
+                ? "serve: {from: [src.src.orders, src.orders], sync: [{source: target, rename: {literalTables: [src.orders], map: {src.orders: special}}}]}"
+                : "serve: {from: '/^items$/', sync: [{source: target}]}");
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
+                if (dotted) assertThat(node.tableRefs()).containsExactly("special", "src.orders");
+                else assertThat(node.label()).isEqualTo("/^items$/");
+            });
+            assertThat(view.dag().edges()).isNotEmpty();
+        }
+    }
+
     @Test
     void aPendingBindingIsNotTheKnownTablesOwner() {
         var store = sources();

@@ -42,6 +42,17 @@ class ValidationDirectMappingsTest {
         assertThat(compiled.getFirst().source().config()).containsEntry("password","source-secret");
     }
     @Test
+    void directValidationUsesTheWritersMappingBeforeReplacement() {
+        java.util.Map.of("map: {input.orders: archive}", "archive",
+                "map: {input.orders: archive, orders: physical}", "physical",
+                "map: {input.orders: archive}, literalTables: [input.orders]", "invoices").forEach((rule, destination) -> {
+            var saved = saved("serve: {from: input.orders, sync: [{id: out, source: target, rename: {"
+                    + rule + ", replace: {from: orders, to: invoices}}}]}", List.of("orders"), List.of(destination), false);
+            assertThat(ValidationDirectMappings.declare(saved)).hasSize(1);
+        });
+    }
+
+    @Test
     void nativeValidationResolvesQualifiedAliasesOfTheSamePhysicalSource() {
         var saved = saved("serve: { from: [root_input.orders, child_input.items], sync: [{ id: out, source: target }] }",
                 List.of("orders", "items"), List.of("orders", "items"), false, false,

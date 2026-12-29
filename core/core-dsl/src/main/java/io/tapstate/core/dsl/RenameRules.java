@@ -187,7 +187,7 @@ public final class RenameRules {
                 if (previous != null && ((open || previous.equals(key) || !physical.contains(previous) || !physical.contains(key))
                                 && explicitSharedTable(element, target, previous, key)
                                 || !renamesTables(element) && previous.equals(key))) continue;
-                if (!repeat || declared.contains(input)) claim(target, input.table(), element, i, claimed);
+                if (!repeat || !open) claim(target, input.table(), element, i, claimed);
             }
         }
     }

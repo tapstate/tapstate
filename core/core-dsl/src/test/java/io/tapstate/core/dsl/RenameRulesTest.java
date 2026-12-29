@@ -94,14 +94,14 @@ class RenameRulesTest {
     void dynamicPlainSyncsKeepTheirClaimsAgainstRenamedWriters() {
         var a = new SyncElement("a", "tgt", null, null, null);
         var b = new SyncElement("b", "tgt", null, null, null);
-        for (String output : List.of("orders", "archive")) {
+        for (boolean mixed : List.of(true, false)) for (String output : List.of("orders", "archive")) {
             var c = new SyncElement("c", "tgt", null, new RenameSpec(Map.of("orders", output), null, null, null), null);
             for (var sinks : List.of(List.of(a, b), List.of(a, b, c), List.of(c, a, b))) {
                 var resources = batch(List.of(), sinks, List.of("tgt"));
                 resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
-                        List.of(TableRef.regex(".*")), null, null));
+                        mixed ? List.of(TableRef.literal("orders"), TableRef.regex("items.*")) : List.of(TableRef.regex(".*")), null, null));
                 resources.set(2, new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
-                        new ServeBlock.Inline(null, FromRef.literal("src.orders"), sinks, null, null), null, null));
+                        new ServeBlock.Inline(null, FromRef.literal(mixed ? "src" : "src.orders"), sinks, null, null), null, null));
                 if (sinks.contains(c) && output.equals("orders"))
                     assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOf(DslException.class);
                 else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();

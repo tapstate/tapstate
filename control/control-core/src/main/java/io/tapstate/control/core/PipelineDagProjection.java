@@ -90,12 +90,17 @@ final class PipelineDagProjection {
                         String table = ref.substring(ref.indexOf('.') + 1);
                         boolean unique = !(from instanceof FromClause.Flow flow) || flow.refs().stream()
                                 .filter(r -> tableForTerminal(r).equals(table)).limit(2).count() == 1;
+                        String binding = ref.contains(".") ? ref.substring(0, ref.indexOf('.')) : null;
+                        String mapped = TableRename.mappingKey(table, binding, sync.rename());
                         if (resolved != null && resolved.outputs().stream().anyMatch(output -> output.element().equals(key)
+                                && output.table().equals(TableRename.apply(mapped, sync.rename()))
                                 && ((key + ":" + ref).equals(output.identity())
                                 || unique && (key + ":" + table).equals(output.identity())))) continue;
                         names.add(ref);
                     }
-                    if (names.isEmpty() && missing.stream().anyMatch(java.util.Objects::nonNull)) names.addAll(declared);
+                    if (names.isEmpty() && (missing.stream().anyMatch(Objects::nonNull)
+                            || resolved != null && resolved.unresolved().stream().anyMatch(issue -> issue.params().containsKey("regex"))))
+                        names.addAll(declared);
                 }
             }
             destinations.forEach((sink, names) -> {

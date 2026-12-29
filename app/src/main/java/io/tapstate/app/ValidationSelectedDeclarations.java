@@ -81,7 +81,7 @@ final class ValidationSelectedDeclarations {
             boolean view=inspection.output().kind()==ValidationDeclarations.OutputKind.VIEW;
             var target=StoredArtifacts.requireSource(artifacts,view?original.managedSource():inspection.sync().source());
             String destination=view?ViewTargetResolver.resolve(inspection.view(),target.id()).collection()
-                    :syncTable(inspection, choice.table());
+                    :syncTable(inspection, choice.sourceId(), choice.table());
             var mapping=new ValidationTaskSpec.Mapping(choice.mappingId(),view?ValidationTaskSpec.OutputKind.VIEW:ValidationTaskSpec.OutputKind.SYNC,
                     choice.outputId(),table(source.id(),source,choice.table()),table(choice.outputId(),target,destination),null);
             if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {
@@ -103,10 +103,25 @@ final class ValidationSelectedDeclarations {
         }
         return new ValidationSelectedDeclarations(original,artifacts,mappings,byMapping,operators);
     }
-    static String syncTable(ValidationDeclarations.Inspection output, String physicalTable) {
+    static String syncTable(ValidationDeclarations.Inspection output, String source, String physicalTable) {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
+        if (output.steps().isEmpty()) {
+            for (var route : output.routes())
+                if (source.equals(route.source()) && (route.table() == null || route.table().equals(physicalTable)))
+                    return directTable(route, physicalTable, output.sync());
+        }
         return TableRename.apply(published, output.sync().rename());
+    }
+
+    static String directTable(ValidationDeclarations.Route route, String table, SyncElement sync) {
+        String binding = route.source();
+        if (route.selector() instanceof FromRef.Literal literal) {
+            String ref = literal.ref();
+            if (route.table() == null) binding = ref;
+            else if (ref.endsWith("." + table)) binding = ref.substring(0, ref.length() - table.length() - 1);
+        }
+        return TableRename.apply(TableRename.mappingKey(table, binding, sync.rename()), sync.rename());
     }
 
     private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {

@@ -1354,6 +1354,23 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void aParallelViewRetainsMappingsInEitherNodeOrder() {
+        var s = new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of(), Map.of());
+        var f = new PipelineDraft.Node("f", "filter", null, null, Map.of("expr", "id > 0"), Map.of());
+        var v = new PipelineDraft.Node("v", "view", null, null, Map.of(), Map.of("viewId", "published"));
+        var t = new PipelineDraft.Node("t", "target", "mongo", "orders", Map.of("rename", Map.of(),
+                "tableMappings", List.of(Map.of("sourceTable", "mysql.items", "targetTable", "archive"))),
+                Map.of("retainedLiteralTables", List.of("mysql.items")));
+        for (var nodes : List.of(List.of(s, f, v, t), List.of(s, t, f, v))) {
+            var draft = dagDraft(new PipelineDraft.Graph(nodes, List.of(new PipelineDraft.Edge("a", "s", "f"),
+                    new PipelineDraft.Edge("b", "f", "v"), new PipelineDraft.Edge("c", "s", "t")), new PipelineDraft.Viewport(0, 0, 1)));
+            var sync = ((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst();
+            assertThat(sync.rename()).isEqualTo(compiler.compileGraphModelBranch(draft, "t").rename());
+            assertThat(sync.rename().literalTables()).containsExactly("mysql.items");
+        }
+    }
+
+    @Test
     void explicitTablesKeepKeysDuringPartialDiscoveryAndMarkersAcrossFilters() {
         var source = new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of("tables", List.of(
                 Map.of("table", "orders"), Map.of("table", "mysql.orders"), Map.of("table", "/items.*/", "tableKind", "regex"))), Map.of());
