@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -22,6 +23,7 @@ def load(name, file):
 
 
 reuse = load("reuse", "reverify-web-archive.py")
+feature = load("feature", "nightly-source.py")
 base = load("fixture", "web-artifact-verification-test.py")
 
 
@@ -108,6 +110,69 @@ class ReverificationTests(unittest.TestCase):
             mutate(inventory)
             with self.assertRaises(ValueError):
                 reuse.original(self.run, inventory, self.inputs)
+
+    def test_web_only_feature_source_is_bound_to_the_original_receipt(self):
+        inputs = {"candidate-op-web-sha": self.old["web"], "candidate-op-verifier-sha": "b" * 40}
+        event = dict(self.event, inputs=inputs)
+        env = dict(self.env, NIGHTLY_LANE="feature", GITHUB_RUN_ID="1234", GITHUB_RUN_ATTEMPT="1",
+                   GITHUB_SHA=self.run["head_sha"], GITHUB_WORKFLOW_SHA=self.run["head_sha"])
+        result = {"sha": self.old["runtime"], "eligible": "true"}
+        source = feature.source_record(event, env, result)
+        reuse.validate_evidence(self.run, self.artifacts[0], {"nightly-source.json": source}, self.evidence)
+        for key in inputs:
+            malformed = dict(event, inputs=dict(inputs, **{key: "invalid"}))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                feature.source_record(malformed, env, result)
+        self.assertEqual(source["verifier_sha"], inputs["candidate-op-verifier-sha"])
+        source["verifier_sha"] = "f" * 40
+        with self.assertRaisesRegex(ValueError, "verifier identity"):
+            reuse.validate_evidence(self.run, self.artifacts[0], {"nightly-source.json": source}, self.evidence)
+
+    def test_legacy_feature_record_without_candidate_identity_cannot_be_replayed(self):
+        record = self.source["nightly-source.json"]
+        for field in ("diagnostic_only", "formal_acceptance", "candidate_web_sha"):
+            del record[field]
+        with self.assertRaisesRegex(ValueError, "Unsupported.*candidate-op-runtime-sha"):
+            reuse.validate_evidence(self.run, self.artifacts[0], self.source, self.evidence)
+
+    def test_nightly_candidate_source_upload_satisfies_attempt_inventory(self):
+        workflow = (ROOT / ".github/workflows/nightly-test.yml").read_text()
+        job = workflow.split("  source:\n", 1)[1].split("  maven-inputs:", 1)[0]
+        run = dict(self.run, path=".github/workflows/nightly-test.yml")
+        items = deepcopy(self.inventory)
+        items["artifacts"].pop(1)
+        items["total_count"] -= 1
+        with self.assertRaisesRegex(ValueError, "Expected one exact original nightly-source-1"):
+            reuse.original(run, items, self.inputs)
+        for step in job.split("\n      - ")[1:]:
+            if "uses: actions/upload-artifact@" in step and "path: ${{ runner.temp }}/nightly-source.json" in step:
+                self.assertIn("if-no-files-found: error", step)
+                name = step.split("          name: ", 1)[1].splitlines()[0]
+                items["artifacts"].append(dict(self.artifacts[1], name=name.replace("${{ github.run_attempt }}", "1")))
+                items["total_count"] += 1
+        self.assertEqual(reuse.original(run, items, self.inputs)[1]["id"], 4322)
+
+    def test_nightly_candidate_helper_emits_replayable_source_with_and_without_override(self):
+        run = dict(self.run, path=".github/workflows/nightly-test.yml")
+        self.old["workflow"] = "nightly-test.yml"
+        for runtime in ("", self.old["runtime"]):
+            with self.subTest(runtime=runtime):
+                event = dict(self.event, inputs={"candidate-op-runtime-sha": runtime,
+                    "candidate-op-web-sha": self.old["web"], "candidate-op-verifier-sha": "b" * 40})
+                event_path = self.root / "event.json"
+                event_path.write_text(json.dumps(event))
+                env = dict(self.env, GITHUB_SHA=self.run["head_sha"], GITHUB_RUN_ID="1234",
+                           GITHUB_RUN_ATTEMPT="1", GITHUB_EVENT_PATH=str(event_path),
+                           GITHUB_OUTPUT=str(self.root / "output"), GITHUB_STEP_SUMMARY=str(self.root / "summary"),
+                           RUNNER_TEMP=str(self.root))
+                helper = load("candidate", "nightly_candidate_source.py")
+                with patch.dict(os.environ, env), patch.object(helper, "candidate_source", return_value=runtime or None):
+                    helper.main()
+                path = self.root / "nightly-source.json"
+                source = json.loads(path.read_text())
+                path.unlink()
+                reuse.validate_evidence(run, self.artifacts[0], {path.name: source}, self.evidence)
+                self.assertEqual(source["verifier_sha"], "b" * 40)
 
     def test_original_source_receipt_and_admission_cannot_be_substituted(self):
         reuse.validate_evidence(self.run, self.artifacts[0], self.source, self.evidence)

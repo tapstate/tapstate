@@ -87,15 +87,25 @@ def candidate_source(event, environment, ancestor=git_ancestor, api=github):
     raise ValueError("Runtime candidate is outside the current branch and supported protected maintenance ancestry")
 
 
+def candidate_web_identity(inputs):
+    web = inputs.get("candidate-op-web-sha", "")
+    verifier = inputs.get("candidate-op-verifier-sha", "")
+    if not re.fullmatch(r"[a-f0-9]{40}", web):
+        raise ValueError("A diagnostic candidate requires an exact candidate-op-web-sha")
+    if verifier and not re.fullmatch(r"[a-f0-9]{40}", verifier):
+        raise ValueError("A diagnostic candidate requires an exact candidate-op-verifier-sha when supplied")
+    return {"candidate_web_sha": web, **({"verifier_sha": verifier} if verifier else {})}
+
+
 def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     source = candidate_source(event, os.environ)
-    if source is None:
-        raise ValueError("Supply an explicit candidate-op-runtime-sha")
-    version = candidate_release_version(source, event["inputs"]["candidate-op-web-sha"])
+    identity = candidate_web_identity(event["inputs"])
+    version = candidate_release_version(source, identity["candidate_web_sha"]) if source else ""
+    source = source or os.environ["GITHUB_SHA"]
     record = {"profile": "partial", "diagnosticOnly": True, "formalAcceptance": False,
               "tested_sha": source, "head_sha": os.environ["GITHUB_SHA"],
-              "candidate_web_sha": event["inputs"]["candidate-op-web-sha"],
+              **identity,
               "candidate_version": version,
               "run_id": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
     (Path(os.environ["RUNNER_TEMP"]) / "nightly-source.json").write_text(json.dumps(record, indent=2) + "\n")

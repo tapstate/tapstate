@@ -648,17 +648,27 @@ inactive contract, emits `suite: verify-only` and `formalAcceptance: false`, and
 is excluded from full Nightly acceptance. A retained diagnostic archive can be
 reverified on the internal Feature workflow with `reverify-run-id`,
 `reverify-attempt`, `reverify-artifact-id` and a new exact
-`candidate-op-verifier-sha`. The workflow validates the original producer and
-source checks before downloading the original archive once. It verifies the ZIP
+`candidate-op-verifier-sha`. Dispatch both runs manually on internal `ws/`
+branches. The original producer can be Nightly Test or Nightly Feature Test.
+Use Nightly Feature Test for reverification. Do not select the default branch.
+Both producers now retain
+`nightly-source-<attempt>` for candidates with or without a Runtime override.
+Older Feature runs required `candidate-op-runtime-sha` alongside
+`candidate-op-web-sha` to record the diagnostic identity. Archives without
+that identity or the source artifact cannot be replayed. Build a new diagnostic
+candidate instead. The workflow validates the original producer and source
+checks before downloading the original archive once. It verifies the ZIP
 and OCI digests, runs all three scenarios against those bytes, and retains the
 new run receipt with its separate original artifact identity. It cannot produce
 formal acceptance or upload the archive again. Production Release always selects
 formal mode and the frozen verifier. Database and gateway images use pinned
 digests and local cache; cold inbound downloads are reported separately.
 
-Only sanitized reports, source-check inventory and receipts are retained as
-`packaged-web-browser-<mode>-<suite>-<attempt>` for 30 days. Private Web source and
-raw browser state are excluded. Run focused cases with
+Find sanitized reports, source-check inventory and receipts in
+`packaged-web-browser-<mode>-<suite>-<attempt>` for the original run and
+`packaged-web-archive-reverify-<attempt>` for archive reverification.
+Both retain evidence for 30 days and exclude private Web source and raw
+browser state. Run focused cases with
 `python3 -B .github/scripts/web-artifact-verification-test.py` and
 `python3 -B .github/scripts/web-source-verification-test.py`.
 

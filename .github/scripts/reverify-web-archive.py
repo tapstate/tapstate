@@ -119,6 +119,10 @@ def validate_evidence(run, image, source, evidence):
     admission = evidence["web-browser-contract.json"]
     require(set(source) == {"nightly-source.json"}, "Unexpected diagnostic source archive")
     source = source["nightly-source.json"]
+    if run["path"] == WORKFLOW and not {"candidate_web_sha", "diagnostic_only", "formal_acceptance"}.intersection(source):
+        raise verification.VerificationError(
+            "Unsupported Feature source without diagnostic identity. Older producers required "
+            "candidate-op-runtime-sha alongside candidate-op-web-sha. Build a new diagnostic candidate.")
     require(source.get("profile") == "partial" and source.get("tested_sha") == receipt.get("runtime")
             and source.get("head_sha") == run["head_sha"]
             and str(source.get("run_id")) == str(run["id"])

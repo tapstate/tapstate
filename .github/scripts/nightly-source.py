@@ -6,7 +6,7 @@ import re
 import subprocess
 import nightly_chain as chain
 from nightly_batch_control import validate_automation_inputs
-from nightly_candidate_source import candidate_release_version, candidate_source
+from nightly_candidate_source import candidate_release_version, candidate_source, candidate_web_identity
 
 
 def test_inputs(event, environment):
@@ -46,13 +46,12 @@ def source_record(event, environment, result):
             'eligible': result['eligible'] == 'true', 'tested_sha': result['sha'],
             'head_sha': environment['GITHUB_SHA'], 'definition_sha': environment['GITHUB_WORKFLOW_SHA'],
             'parent_run': parent['id'] if parent else None}
-    if inputs.get('candidate-op-runtime-sha'):
+    if inputs.get('candidate-op-web-sha'):
         record['diagnostic_only'] = True
         record['formal_acceptance'] = False
-        record['candidate_web_sha'] = inputs['candidate-op-web-sha']
-        record['candidate_version'] = result.get('candidate-version', '')
-        if inputs.get('candidate-op-verifier-sha'):
-            record['verifier_sha'] = inputs['candidate-op-verifier-sha']
+        record.update(candidate_web_identity(inputs))
+        if inputs.get('candidate-op-runtime-sha'):
+            record['candidate_version'] = result.get('candidate-version', '')
     if parent:
         slot = chain.dispatched_slot(parent, event['repository'])
     else:

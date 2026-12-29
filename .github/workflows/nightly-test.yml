@@ -61,15 +61,16 @@ jobs:
       candidate-version: ${{ steps.pin.outputs.candidate-version }}
     steps:
       - uses: actions/checkout@v4
-        if: inputs.source-sha || inputs.candidate-op-runtime-sha
+        if: inputs.source-sha || inputs.candidate-op-runtime-sha || inputs.candidate-op-web-sha
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ (inputs.source-sha || inputs.candidate-op-runtime-sha) && '0' || '1' }}
           persist-credentials: false
       - name: Resolve the tested commit
         id: pin
         env:
           PINNED_SHA: ${{ inputs.source-sha }}
           CANDIDATE_RUNTIME_SHA: ${{ inputs.candidate-op-runtime-sha }}
+          CANDIDATE_WEB_SHA: ${{ inputs.candidate-op-web-sha }}
           MAINTENANCE_TAG: ${{ inputs.maintenance-tag }}
           WEB_SHA: ${{ inputs.maintenance-web-sha }}
           VERSION: ${{ inputs.maintenance-version }}
@@ -98,7 +99,19 @@ jobs:
               exit 1
             fi
           fi
-          echo "sha=${PINNED_SHA:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$CANDIDATE_WEB_SHA" ]]; then
+            python3 -B .github/scripts/nightly_candidate_source.py
+          else
+            echo "sha=${PINNED_SHA:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Retain this attempt's diagnostic candidate source
+        if: inputs.candidate-op-web-sha
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nightly-source.json
+          if-no-files-found: error
+          retention-days: 30
 
   maven-inputs:
     if: ${{ !inputs.candidate-op-web-sha || inputs.candidate-op-runtime-sha != '' }}
