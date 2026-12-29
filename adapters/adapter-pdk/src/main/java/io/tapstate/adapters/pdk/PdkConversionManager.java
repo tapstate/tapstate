@@ -83,7 +83,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         // A driver codec can introduce children even when it returns the original container.
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && PdkValueConversions.containerFactory(box) != null
-                && (array || registered || box.getValue() != traversed)) {
+                && (array || registered || traversed instanceof Number || box.getValue() != traversed)) {
             if (originals != null && registered && box.getValue() == traversed)
                 originals.converted(traversed, value);
             converted = children(box, path, filter, false, originals, false);
@@ -146,7 +146,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         PdkContainerValues.Child child = (key, index, item) ->
                 to(item, PdkContainerValues.childPath(path, key, index), true, filter, originals);
         if (value instanceof Object[] array) {
-            return PdkContainerValues.array(array, child);
+            return PdkContainerValues.array(originals == null ? array : (Object[]) originals.revisit(array), child);
         }
         if (value instanceof TapValue<?, ?> raw) {
             var factory = PdkValueConversions.containerFactory(raw);
@@ -177,6 +177,8 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             if (originals != null && (converted instanceof Object[] || converted instanceof Map<?, ?>
                     || converted instanceof Collection<?>)) originals.container(payload, converted);
             if (converted == raw.getValue()) return raw;
+            // A sibling can still replace the source payload after its children were copied.
+            if (sourceBox && originals != null) originals.rememberPayload(raw);
             return copyContainer(raw, factory.get(), converted);
         }
         if (value instanceof Map<?, ?> map) {

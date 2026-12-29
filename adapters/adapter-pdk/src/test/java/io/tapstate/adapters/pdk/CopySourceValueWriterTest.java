@@ -456,6 +456,52 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aReusedRawBoxCanReturnTheInputItself(boolean snapshot, @TempDir Path directory) throws Exception {
+        var box = new TapRawValue();
+        var calls = new ArrayList<Object>();
+        var source = new TapCodecsRegistry().registerToTapValue(Long.class, (raw, field) -> {
+            calls.add(raw);
+            box.setValue(raw);
+            return box;
+        });
+        var row = new LinkedHashMap<String, Object>();
+        row.put("a", 1L);
+        row.put("b", 2L);
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(calls).containsExactly(1L, 2L);
+            assertThat(lastInsert()).containsOnly(Map.entry("a", 1L), Map.entry("b", 2L));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void decliningArrayReusesMembersReachedThroughABox(boolean boxedFirst, @TempDir Path directory) throws Exception {
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                var calls = new ArrayList<Object>();
+                var shared = new DriverNumber[]{new DriverNumber(1L)};
+                var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) -> {
+                    calls.add(raw);
+                    return TapNumberValue.ofNumber(((DriverNumber) raw).value());
+                }).registerToTapValue(DriverNumber[].class, (raw, field) -> {
+                    assertThat(raw).isSameAs(shared);
+                    calls.add("array");
+                    return new TapStringValue(null);
+                });
+                var row = new LinkedHashMap<String, Object>();
+                if (boxedFirst) row.put("boxed", new TapRawValue(shared));
+                row.put("bare", shared);
+                if (!boxedFirst) row.put("boxed", new TapRawValue(shared));
+                write(writer, decode(snapshot, order(row), source));
+                for (var field : row.keySet()) assertThat((Object[]) lastInsert().get(field)).containsExactly(1L);
+                assertThat(calls).containsExactlyInAnyOrder(shared[0], "array");
+            }
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"true,true,false", "true,false,false", "false,true,false", "false,false,false",
             "true,true,true", "true,false,true", "false,true,true", "false,false,true"})
     void reusedRawNumberKeepsEachResult(boolean snapshot, boolean invalid, boolean nested, @TempDir Path directory)
@@ -525,7 +571,10 @@ class CopySourceValueWriterTest {
     @ParameterizedTest
     @CsvSource({"array,true", "array,false", "map,true", "map,false", "list,true", "list,false",
             "origin,true", "origin,false", "copy,true", "copy,false",
-            "fallback,true", "fallback,false", "append,true", "append,false"})
+            "fallback,true", "fallback,false", "append,true", "append,false",
+            "wrapper,true", "wrapper,false", "arrayOrigin,true", "arrayOrigin,false",
+            "listBox,true", "listBox,false", "mapBox,true", "mapBox,false", "arrayBox,true", "arrayBox,false",
+            "listOrigin,true", "listOrigin,false", "mapOrigin,true", "mapOrigin,false"})
     void changedSourcesReachTheCallbackWithoutReturningTheEditedValue(String kind, boolean exact,
             @TempDir Path directory) throws Exception {
         var number = exact ? BigInteger.TEN.pow(38) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
@@ -548,10 +597,19 @@ class CopySourceValueWriterTest {
                     case "list" -> fields.put("data", list);
                     case "origin" -> fields.put("data", new DriverGroup(1L));
                     case "copy" -> parent.put("child", boxed);
-                    case "fallback" -> {
+                    case "wrapper" -> fields.put("data", boxed);
+                    case "listBox" -> fields.put("data", List.of(boxed));
+                    case "mapBox" -> fields.put("data", Map.of("n", boxed));
+                    case "arrayBox" -> fields.put("data", new Object[]{boxed});
+                    case "fallback", "arrayOrigin", "listOrigin", "mapOrigin" -> {
                         empty.setValue(null);
                         empty.setOriginValue(List.of(first));
-                        fields.put("data", empty);
+                        fields.put("data", switch (kind) {
+                            case "arrayOrigin" -> new Object[]{empty};
+                            case "listOrigin" -> List.of(empty);
+                            case "mapOrigin" -> Map.of("n", empty);
+                            default -> empty;
+                        });
                     }
                     case "append" -> {
                         var holder = new DriverMap();
@@ -578,7 +636,9 @@ class CopySourceValueWriterTest {
                             }
                             calls.add("parent");
                             switch (kind) {
-                                case "fallback" -> empty.setOriginValue(List.of(replacement));
+                                case "wrapper", "listBox", "mapBox", "arrayBox" -> boxed.setValue(List.of(replacement));
+                                case "fallback", "arrayOrigin", "listOrigin", "mapOrigin" ->
+                                        empty.setOriginValue(List.of(replacement));
                                 case "append" -> retained.getFirst().add(replacement);
                                 case "array" -> array[0] = replacement;
                                 case "map" -> map.put("n", replacement);
@@ -608,6 +668,9 @@ class CopySourceValueWriterTest {
                         Object expected = switch (kind) {
                             case "append" -> List.of(1L, decimal);
                             case "array" -> new Object[]{decimal};
+                            case "arrayBox", "arrayOrigin" -> new Object[]{List.of(decimal)};
+                            case "listBox", "listOrigin" -> List.of(List.of(decimal));
+                            case "mapBox", "mapOrigin" -> Map.of("n", List.of(decimal));
                             case "map" -> Map.of("n", decimal);
                             default -> List.of(decimal);
                         };
@@ -616,7 +679,8 @@ class CopySourceValueWriterTest {
                     }
                 }
                 var expectedCalls = switch (kind) {
-                    case "copy", "fallback", "append" -> List.of(1L, "parent", number);
+                    case "copy", "fallback", "wrapper", "arrayOrigin", "append", "listBox", "mapBox",
+                            "arrayBox", "listOrigin", "mapOrigin" -> List.of(1L, "parent", number);
                     case "array" -> List.of("array", 1L, "parent", number);
                     default -> List.of("parent", number);
                 };

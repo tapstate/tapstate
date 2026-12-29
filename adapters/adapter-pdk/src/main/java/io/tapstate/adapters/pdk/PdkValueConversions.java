@@ -103,8 +103,9 @@ final class PdkValueConversions {
             return carryList(collection, original, schemaPath, context);
         }
         if (value instanceof Object[] array) {
-            return PdkContainerValues.array(array, (key, index, child) -> carry(child, child, null,
-                    schemaPath + ".#" + index, context));
+            return PdkContainerValues.array(array, (key, index, child) ->
+                    carry(child, original instanceof Object[] source && index < source.length ? source[index] : child,
+                            null, schemaPath + ".#" + index, context));
         }
         if (value instanceof BigDecimal decimal) return RowDecimals.requireExact(decimal);
         if (value instanceof Number number) return SourceNumbers.carry(number);

@@ -31,9 +31,13 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         if (originals == null) originals = new IdentityHashMap<>();
         originals.put(value, original);
         if (value instanceof TapValue<?, ?> tap && PdkValueConversions.containerFactory(tap) != null) {
-            if (payloads == null) payloads = new IdentityHashMap<>();
-            payloads.put(tap, tap.getValue());
+            rememberPayload(tap);
         }
+    }
+
+    void rememberPayload(TapValue<?, ?> box) {
+        if (payloads == null) payloads = new IdentityHashMap<>();
+        payloads.put(box, box.getValue());
     }
 
     void fallback(TapValue<?, ?> box) {
@@ -126,6 +130,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
             return refreshBox(box, path);
         }
         if (replacedPayload(value)) return refreshBox(value, path);
+        if (replacedPayload(original)) return refreshBox(original, path);
         if (!(value instanceof Map<?, ?> || value instanceof Collection<?> || value instanceof Object[])) return value;
         var previous = current(value);
         var latest = revisit(value);
