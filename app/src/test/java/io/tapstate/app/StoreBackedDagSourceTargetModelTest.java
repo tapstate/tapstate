@@ -2067,6 +2067,20 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void aQualifiedIdentityCannotBridgePlainAndExplicitWriters() {
+        var rule = new RenameSpec(Map.of("orders_src.orders", "orders", "items", "orders"), null, null, null);
+        var sink = new SyncElement("sink", "orders_dest", null, rule, null);
+        var refs = List.<FromRef>of(FromRef.literal("orders_src.orders"), FromRef.literal("other.orders"), FromRef.literal("orders_src.items"));
+        for (var order : List.of(refs, refs.reversed(), List.of(refs.get(1), refs.get(0), refs.get(2)))) {
+            var task = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
+                    null, null, new ServeBlock.Inline(null, new FromClause.Flow(order), List.of(sink), null, null), null, null);
+            var store = dottedSources(sink, false, List.of("orders", "items"));
+            store.artifacts().save(task);
+            assertRefusedBeforeBinding(store, DslError.COMPOSITION);
+        }
+    }
+
+    @Test
     void aQualifiedKeyCannotHideAReplacementCollision() {
         String dotted = "orders_src.orders";
         var sink = new SyncElement("sink", "orders_dest", null,

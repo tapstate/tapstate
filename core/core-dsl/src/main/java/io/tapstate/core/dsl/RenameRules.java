@@ -129,12 +129,22 @@ public final class RenameRules {
         return selected;
     }
 
-    // Older published syncs can explicitly route several tables to a single keyed or keyless writer.
-    // Never extend that exception to a newly introduced replacement rule or a generated destination.
-    public static boolean explicitSharedTable(SyncElement sync, String table, String first, String next) {
-        var rule = sync.rename();
-        return rule != null && rule.replace() == null && rule.map() != null
-                && table.equals(rule.map().get(first)) && table.equals(rule.map().get(next));
+    /** A whole group must be unchanged or explicitly shared. One identity entry cannot bridge the two. */
+    public static final class DestinationClaims {
+        private boolean unchanged = true;
+        private boolean explicit = true;
+        private String physicalKey;
+
+        public boolean add(SyncElement sync, String target, String table, String key, boolean closedPhysicalKey) {
+            unchanged &= target.equals(table);
+            var rule = sync.rename();
+            explicit &= rule != null && rule.replace() == null && rule.map() != null && target.equals(rule.map().get(key));
+            if (closedPhysicalKey) {
+                if (physicalKey == null) physicalKey = key;
+                explicit &= physicalKey.equals(key);
+            }
+            return unchanged || explicit;
+        }
     }
 
     public static boolean renamesTables(SyncElement sync) {
@@ -177,20 +187,13 @@ public final class RenameRules {
             // Dynamic and reusable selections defer plain writer checks. Keep
             // the first claim so a renamed writer still cannot overlap it.
             boolean repeat = !renamesTables(element) && !plain.add(element.source());
-            record Claim(String key, String table) {}
-            var first = new LinkedHashMap<String, Claim>();
+            var groups = new LinkedHashMap<String, DestinationClaims>();
             for (var input : selected) {
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename());
                 String target = TableRename.apply(key, element.rename());
-                var current = new Claim(key, input.table());
-                var previous = first.putIfAbsent(target, current);
-                if (previous != null) {
-                    if (target.equals(previous.table()) && target.equals(input.table())) continue;
-                    // Compare against the first physical owner even when a qualified alias came first.
-                    if (!physical.contains(previous.key()) && physical.contains(key)) first.put(target, current);
-                    if ((open || previous.key().equals(key) || !physical.contains(previous.key()) || !physical.contains(key))
-                            && explicitSharedTable(element, target, previous.key(), key)) continue;
-                }
+                boolean duplicate = groups.containsKey(target);
+                var group = groups.computeIfAbsent(target, ignored -> new DestinationClaims());
+                if (group.add(element, target, input.table(), key, !open && physical.contains(key)) && duplicate) continue;
                 if (!repeat || (!open && pipeline.serve() instanceof ServeBlock.Inline)) claim(target, input.table(), element, i, claimed);
             }
         }

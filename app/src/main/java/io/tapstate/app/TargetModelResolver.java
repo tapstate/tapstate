@@ -369,7 +369,7 @@ final class TargetModelResolver {
             java.util.function.BiFunction<SyncElement, String, TargetTable> resolved,
             java.util.function.Consumer<TapstateException> invalid) {
         var conflicts = new LinkedHashSet<Destination>();
-        record Claim(int index, String key, String table, boolean renames) {}
+        record Claim(int index, boolean renames, RenameRules.DestinationClaims group) {}
         boolean union = RenameRules.servesUnion(pipeline);
         var claimed = new LinkedHashMap<Destination, Claim>();
         for (int index = 0; index < sinks.size(); index++) {
@@ -381,13 +381,16 @@ final class TargetModelResolver {
                 var destination = new Destination(sink.source(), model.name());
                 var table = inputs.get(stream).name();
                 var key = mappingKey(stream, table, sink.rename(), owners);
-                var previous = claimed.putIfAbsent(destination, new Claim(index, key, table, renames));
-                // Stored syncs without renames keep their existing writer and target-key checks.
-                // Retain the first claim so a later rename cannot silently overlap either writer.
-                if (previous == null || (!previous.renames() && !renames)) continue;
-                if (previous.index() == index
-                        && (union || table.equals(previous.table()) && table.equals(model.name())
-                            || RenameRules.explicitSharedTable(sink, model.name(), previous.key(), key))) continue;
+                var previous = claimed.get(destination);
+                if (previous == null) {
+                    var group = new RenameRules.DestinationClaims();
+                    group.add(sink, model.name(), table, key, false);
+                    claimed.put(destination, new Claim(index, renames, group));
+                    continue;
+                }
+                // Plain syncs retain the existing writer and target-key checks.
+                if (!previous.renames() && !renames) continue;
+                if (previous.index() == index && (union || previous.group().add(sink, model.name(), table, key, false))) continue;
                 if (!conflicts.add(destination)) continue;
                 invalid.accept(new TapstateException(DslError.COMPOSITION,
                         Map.of("path", "serve.sync.rename",

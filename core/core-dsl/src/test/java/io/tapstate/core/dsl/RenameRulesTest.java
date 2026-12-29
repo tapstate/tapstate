@@ -91,6 +91,24 @@ class RenameRulesTest {
     }
 
     @Test
+    void aQualifiedIdentityCannotBridgePlainAndExplicitWriters() {
+        var rule = new RenameSpec(Map.of("src.orders", "orders", "items", "orders"), null, null, null);
+        var sink = new SyncElement("sink", "tgt", null, rule, null);
+        var refs = List.<FromRef>of(FromRef.literal("src.orders"), FromRef.literal("other.orders"), FromRef.literal("src.items"));
+        for (var order : List.of(refs, refs.reversed(), List.of(refs.get(1), refs.get(0), refs.get(2)))) {
+            var task = new PipelineResource("p", null, List.of(SourceRef.bare("src"), SourceRef.bare("other")),
+                    null, null, new ServeBlock.Inline(null, new FromClause.Flow(order), List.of(sink), null, null), null, null);
+            var resources = batch(List.of("orders", "items"), List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new SourceResource("other", null, "mysql", Map.of("host", "other"), SourceMode.CDC,
+                    List.of(TableRef.literal("orders")), null, null));
+            resources.add(task);
+            assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
+    @Test
     void aQualifiedKeyCannotHideAReplacementCollision() {
         var rule = new RenameSpec(Map.of("src.orders", "src.orders"), null, null, null, new RenameSpec.Replacement("old_", ""));
         var sinks = List.of(new SyncElement("s", "tgt", null, rule, null));
