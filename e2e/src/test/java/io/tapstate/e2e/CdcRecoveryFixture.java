@@ -34,6 +34,7 @@ import org.slf4j.MDC;
 
 /** An offset-aware source journal, packaged as a normal PDK connector for recovery witnesses. */
 public final class CdcRecoveryFixture {
+    static final String REJECT_LOG_OWNER = "reject-log-owner";
     static final String REJECT_SOURCE_INIT = "reject-source-init";
     static final String SOURCE_INIT_FAILURE = "Fixture source initialization was refused";
     static final String REJECT_SOURCE_OFFSET = "reject-source-offset";
@@ -195,7 +196,12 @@ public final class CdcRecoveryFixture {
 
         @Override
         public void init(TapConnectionContext context) {
-            if (Files.exists(directory(context).resolve(REJECT_SOURCE_INIT))) {
+            Path source = directory(context);
+            String owner = MDC.get(PipelineAttribution.MDC_KEY);
+            if (owner != null && lines(source.resolve(REJECT_LOG_OWNER)).contains(owner) && streams(source).isEmpty()) {
+                throw new IllegalStateException("The fixture reserves shared startup for a Pipeline");
+            }
+            if (Files.exists(source.resolve(REJECT_SOURCE_INIT))) {
                 throw new IllegalStateException(SOURCE_INIT_FAILURE);
             }
             super.init(context);

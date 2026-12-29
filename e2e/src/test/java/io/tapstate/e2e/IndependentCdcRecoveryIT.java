@@ -21,6 +21,7 @@ import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.CaptureError;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.testsupport.DockerGate;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -226,15 +227,16 @@ class IndependentCdcRecoveryIT {
         }
     }
 
-    private static ControlPlane prepareSharedStarts(ServerHandle server, Fixture fixture) {
+    private static ControlPlane prepareSharedStarts(ServerHandle server, Fixture fixture) throws IOException {
         return prepareSharedStarts(server, fixture, null);
     }
 
-    private static ControlPlane prepareSharedStarts(ServerHandle server, Fixture fixture, Path peerTarget) {
+    private static ControlPlane prepareSharedStarts(ServerHandle server, Fixture fixture, Path peerTarget) throws IOException {
         var control = loggedIn(server, fixture);
         control.registerConnector(E2eConnectorJar.CONNECTOR_ID, fixture.connector());
+        // Match the pipelines' selection so a later Source scan cannot open an expansion epoch.
         var resources = new LinkedHashMap<>(Map.of(
-                ROOT_SOURCE + ".tap.yml", source(ROOT_SOURCE, fixture.source()),
+                ROOT_SOURCE + ".tap.yml", source(ROOT_SOURCE, fixture.source(), List.of(ROOT)),
                 "support_target.tap.yml", target("support_target", fixture.rootTarget(), null),
                 "mail_target.tap.yml", target("mail_target", fixture.mailTarget(), null),
                 ROOT_PIPELINE + ".tap.yml", pipeline(ROOT_PIPELINE, ROOT_SOURCE, "support_target", ROOT, "snapshot_and_cdc", true),
@@ -244,6 +246,8 @@ class IndependentCdcRecoveryIT {
             resources.put(RETAINING_PIPELINE + ".tap.yml", pipeline(RETAINING_PIPELINE, ROOT_SOURCE, "peer_target",
                     ROOT, "snapshot_and_cdc", true));
         }
+        // Only a Pipeline may open this fixture's first epoch, even if Source reconciliation runs first.
+        Files.writeString(fixture.source().resolve(CdcRecoveryFixture.REJECT_LOG_OWNER), sourceLogOwner(fixture));
         control.apply(resources);
         discoverSharedSource(control, fixture);
         return control;
@@ -1057,11 +1061,15 @@ class IndependentCdcRecoveryIT {
                     () -> java.util.Optional.ofNullable(fixture.srs().directChannel(pipeline, source)));
             owners.add(directOwner(channel));
         });
-        String chain = SourceCaptureIdentity.pipelineShared(E2eConnectorJar.CONNECTOR_ID,
-                Map.of("uri", fixture.source().toString()), null, Map.of());
-        var streams = new DirectStreams(fixture.source(), "srs-" + SourceCaptureIdentity.sharedCapture(chain), owners);
+        var streams = new DirectStreams(fixture.source(), sourceLogOwner(fixture), owners);
         Await.until("the Direct readers for " + owners, TIMEOUT, streams::ready, () -> streamText(fixture));
         return streams;
+    }
+
+    private static String sourceLogOwner(Fixture fixture) {
+        String chain = SourceCaptureIdentity.pipelineShared(E2eConnectorJar.CONNECTOR_ID,
+                Map.of("uri", fixture.source().toString()), null, Map.of());
+        return "srs-" + SourceCaptureIdentity.sharedCapture(chain);
     }
 
     record DirectStreams(Path source, String sourceLog, List<String> owners) {
