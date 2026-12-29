@@ -67,6 +67,21 @@ class ValidationDirectMappingsTest {
                     m.mappingId(), m.outputId(), m.source().sourceId(), m.source().table())).toList();
             assertThatThrownBy(() -> ValidationSelectedDeclarations.preflight(declarations, choices))
                     .isInstanceOf(TapstateException.class).hasMessageContaining("targetTableScope");
+            var requestChoices = spec.mappings().stream().map(m -> new io.tapstate.runtime.probe.ValidationEvaluation.Choice(
+                    m.mappingId(), m.outputId(), m.source().sourceId(), m.source().table())).toList();
+            var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+            var inspected = new IllegalStateException("inspected");
+            org.mockito.Mockito.doAnswer(call -> {
+                var scope = ValidationSelectedDeclarations.preflight(declarations, call.getArgument(1));
+                assertThat(scope.mappings()).extracting(m -> m.mapping().target().table()).containsExactly("orders", "archive");
+                throw inspected;
+            }).when(reader).inspect(org.mockito.Mockito.any(), org.mockito.Mockito.anyList(), org.mockito.Mockito.any(),
+                    org.mockito.Mockito.anyMap(), org.mockito.Mockito.any(), org.mockito.Mockito.anyBoolean());
+            for (boolean refresh : List.of(false, true)) {
+                var request = new io.tapstate.runtime.probe.ValidationEvaluation.Request(declarations.selection(), requestChoices,
+                        ValidationMethod.COUNT, Map.of(), spec, java.time.Instant.now().plusSeconds(5), refresh, ValidationMethod.COUNT);
+                assertThatThrownBy(() -> new NativeValidationEvaluation(reader).evaluate(request)).isSameAs(inspected);
+            }
             var checked = ValidationSelectedDeclarations.preflight(declarations,
                     spec.mappings().stream().map(ValidationSelectedDeclarations.Choice::saved).toList());
             assertThat(checked.mappings()).extracting(m -> m.mapping().target().table()).containsExactly("orders", "archive");

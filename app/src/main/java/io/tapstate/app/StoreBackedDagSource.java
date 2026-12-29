@@ -2522,6 +2522,25 @@ final class StoreBackedDagSource implements DagSource {
                 ? new SourceVertex(vertex.pipelineId(), vertex.sourceId(), vertex.artifactId(), vertex.table(), vertex.resolution(),
                         vertex.sourceId() + "." + vertex.table())
                 : vertex);
+        // A qualified selector can also be a physical dotted name at another source.
+        // Resolve duplicate labels by vertex key before indexing models by stream.
+        if (pipeline.view() == null && stepIds(pipeline).isEmpty()
+                && pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null
+                && serve.sync().stream().anyMatch(io.tapstate.core.dsl.RenameRules::renamesTables)
+                && vertices.values().stream().map(SourceVertex::stream).distinct().count() < vertices.size()) {
+            var keys = sourceKeyByTable(vertices);
+            var sources = sourceKeysById(vertices);
+            var selected = new HashSet<String>();
+            for (var ref : refsOf(serve.from())) {
+                try {
+                    selected.addAll(upstreams(ref, keys, sources, vertices, Set.of()));
+                } catch (TapstateException failure) {
+                    if (failures == null) throw failure;
+                    // The partial resolver reports unavailable selectors separately.
+                }
+            }
+            vertices.keySet().retainAll(selected);
+        }
         return vertices;
     }
 

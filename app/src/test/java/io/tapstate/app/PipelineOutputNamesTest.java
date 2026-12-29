@@ -753,6 +753,23 @@ class PipelineOutputNamesTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void targetRemainsWiredWhileTablesLoad(boolean reusable) {
+        var store = mixedSourceStore("['/old_.*/']");
+        String sync = "sync: [{id: sink, source: target, rename: {prefix: live_}}]";
+        if (reusable) store.artifacts().save(new DslParser().parse(
+                "version: tapstate/v1\nkind: serve\nid: publish\n" + sync + "\n"));
+        pipeline(store, "serve: {from: src, " + (reusable ? "use: publish" : sync) + "}");
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.outputTargets().outputs()).isEmpty();
+            assertThat(view.dag().nodes()).filteredOn(n -> n.type().equals("target")).hasSize(1);
+            assertThat(view.dag().edges()).hasSize(1);
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void clearedRulesKeepDiscoveredTargets(boolean reusable) {
         var store = mixedSourceStore("[orders, '/old_.*/']");
@@ -780,7 +797,7 @@ class PipelineOutputNamesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"missing", "explicit", "dynamic", "regex", "bare"})
+    @ValueSource(strings = {"missing", "explicit", "dynamic", "regex", "bare", "qualifiedRegex"})
     void displayedDagRetainsUnexpandedSelectorsBesideHealthyResolvedOutputs(String mode) {
         boolean healthy = !mode.equals("missing");
         boolean dynamic = mode.equals("dynamic") || mode.equals("regex");
@@ -791,7 +808,7 @@ class PipelineOutputNamesTest {
         var parser = new DslParser();
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: broken\nconnector: mongodb\ntables: ['/unavailable.*/']\n"));
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, broken]\nserve: {from: "
-                + (mode.equals("bare") ? "[orders, broken]" : mode.equals("regex") ? "['/ord.*/', broken]" : dynamic ? "[src, broken]" : healthy ? "[src.orders, broken]" : "broken")
+                + (mode.equals("qualifiedRegex") ? "[src.orders, '/^broken[.]orders$/']" : mode.equals("bare") ? "[orders, broken]" : mode.equals("regex") ? "['/ord.*/', broken]" : dynamic ? "[src, broken]" : healthy ? "[src.orders, broken]" : "broken")
                 + ", sync: [{id: sink, source: target, rename: {" + (mode.equals("bare") ? "map: {src.orders: out_orders}" : "prefix: out_") + "}}]}\n"));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
@@ -801,7 +818,7 @@ class PipelineOutputNamesTest {
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
                 if (healthy) {
                     assertThat(node.label()).isEqualTo("out_orders");
-                    assertThat(node.tableRefs()).containsExactly("out_orders", "broken");
+                    assertThat(node.tableRefs()).containsExactly("out_orders", mode.equals("qualifiedRegex") ? "/^broken[.]orders$/" : "broken");
                 } else {
                     assertThat(node.label()).isEqualTo("broken");
                     assertThat(node.id()).isEqualTo("target:target:broken");

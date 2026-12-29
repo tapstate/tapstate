@@ -1906,12 +1906,7 @@ class StoreBackedDagSourceTargetModelTest {
         var rule = new RenameSpec(Map.of("orders_src.orders", "archive", "other.orders", "other_orders"),
                 null, "live_", null, null, List.of("orders_src.orders"));
         var sink = new SyncElement("a", "orders_dest", null, rule, null);
-        var store = discoveredCopy(List.of("orders", "orders_src.orders"), sink);
-        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "other"),
-                SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
-        store.schemas().save(discovered("other", "mysql", new SourceTable("orders",
-                List.of(new SourceField("id", "INT")), List.of("id"), List.of())));
-        OpenRingGenerations.forSources(store, "other");
+        var store = dottedSources(sink);
         var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
                 null, null, new ServeBlock.Inline(null, FromRef.regex(".*"), List.of(sink), null, null), null, null);
         store.artifacts().save(pipeline);
@@ -1919,6 +1914,34 @@ class StoreBackedDagSourceTargetModelTest {
         var report = new StoreBackedPipelineOutputNames(store, false).resolve(pipeline);
         assertThat(report.unresolved()).isNotEmpty();
         assertThat(report.outputs()).noneMatch(output -> output.table().equals("archive"));
+    }
+
+    private static InMemoryStorePort dottedSources(SyncElement sink) {
+        var store = discoveredCopy(List.of("orders", "orders_src.orders"), sink);
+        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "other"),
+                SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
+        store.schemas().save(discovered("other", "mysql", new SourceTable("orders",
+                List.of(new SourceField("id", "INT")), List.of("id"), List.of())));
+        OpenRingGenerations.forSources(store, "other");
+        return store;
+    }
+
+    @Test
+    void unselectedLiteralCannotShadowTheQualifiedWriter() {
+        var aliases = new RenameSpec(Map.of("orders_src.orders", "archive", "other.orders", "other_orders"), null, null, null);
+        var selected = new ServeBlock.Inline(null, FromClause.list(FromRef.literal("other.orders"), FromRef.literal("orders_src.orders")),
+                List.of(new SyncElement("a", "orders_dest", null, aliases, null)), null, null);
+        for (var refs : List.of(List.of(SourceRef.bare("other"), SourceRef.bare("orders_src")),
+                List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")))) {
+            var explicit = new PipelineResource("p", null, List.copyOf(refs), null, null, selected, null, null);
+            var store = dottedSources(selected.sync().getFirst());
+            store.artifacts().save(explicit);
+            var targets = new LinkedHashMap<String, TargetTable>();
+            new StoreBackedDagSource(store, capturingMapBinder(targets)).dagFor("p");
+            assertThat(targets.values()).extracting(TargetTable::name).containsExactlyInAnyOrder("archive", "other_orders");
+            assertThat(new StoreBackedPipelineOutputNames(store, false).resolve(explicit).outputs())
+                    .extracting(output -> output.table()).containsExactlyInAnyOrder("archive", "other_orders");
+        }
     }
 
     @Test

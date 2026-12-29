@@ -23,10 +23,15 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 value.fields().stream().map(ValidationTaskCompiler.Pair::source).toList(),value.fields().stream().map(ValidationTaskCompiler.Pair::target).toList())));
         boolean saved = request.savedRead() && request.previous() != null && !request.inspectMetadata()
                 && request.previousMethod() == request.method() && sameSelection(request);
-        var choices = saved
-                ? request.previous().mappings().stream().map(ValidationSelectedDeclarations.Choice::saved).toList()
-                : request.choices().stream().map(choice -> new ValidationSelectedDeclarations.Choice(
-                        choice.mappingId(), choice.outputId(), choice.sourceId(), choice.table())).toList();
+        var prior = new HashMap<String, ValidationSelectedDeclarations.Choice>();
+        if (request.previous() != null) for (var mapping : request.previous().mappings())
+            prior.put(mapping.mappingId(), ValidationSelectedDeclarations.Choice.saved(mapping));
+        var choices = request.choices().stream().map(choice -> {
+            var old = prior.get(choice.mappingId());
+            if (old != null && old.outputId().equals(choice.outputId()) && old.sourceId().equals(choice.sourceId())
+                    && old.table().equals(choice.table())) return old;
+            return new ValidationSelectedDeclarations.Choice(choice.mappingId(), choice.outputId(), choice.sourceId(), choice.table());
+        }).toList();
         var scope = saved
                 ? metadata.inspectSaved(request.selection(), choices, request.method(), projections, request.deadline())
                 : metadata.inspect(request.selection(), choices, request.method(), projections, request.deadline(), request.inspectMetadata());

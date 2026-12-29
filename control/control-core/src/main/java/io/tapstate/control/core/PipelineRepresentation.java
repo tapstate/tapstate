@@ -28,6 +28,7 @@ import io.tapstate.core.model.RenameCase;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
 import io.tapstate.core.model.Settings;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
@@ -71,11 +72,11 @@ public final class PipelineRepresentation {
             String contentHash,
             List<PipelineSourceSummary> sourceSummaries,
             PipelineStatus status) {
-        return toView(pipeline, contentHash, sourceSummaries, status, null);
+        return toView(pipeline, contentHash, sourceSummaries, status, null, null);
     }
 
     PipelineView toView(PipelineResource pipeline, String contentHash, List<PipelineSourceSummary> sourceSummaries,
-            PipelineStatus status, PipelineOutputNames.Result resolved) {
+            PipelineStatus status, PipelineOutputNames.Result resolved, ServeResource shared) {
         Objects.requireNonNull(pipeline, "pipeline");
         Objects.requireNonNull(contentHash, "contentHash");
         Objects.requireNonNull(sourceSummaries, "sourceSummaries");
@@ -99,7 +100,7 @@ public final class PipelineRepresentation {
                 serveValue(pipeline.serve()),
                 settingsValue(pipeline.settings()),
                 pipeline.experimental(),
-                dagProjection.project(pipeline, summaries, resolved),
+                dagProjection.project(pipeline, summaries, resolved, shared),
                 contentHash,
                 status);
     }

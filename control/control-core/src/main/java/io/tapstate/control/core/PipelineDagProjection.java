@@ -5,6 +5,7 @@ import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.PushElement;
 import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRename;
@@ -24,11 +25,11 @@ import java.util.Set;
 final class PipelineDagProjection {
 
     PipelineDag project(PipelineResource pipeline, List<PipelineSourceSummary> sourceSummaries) {
-        return project(pipeline, sourceSummaries, null);
+        return project(pipeline, sourceSummaries, null, null);
     }
 
     PipelineDag project(PipelineResource pipeline, List<PipelineSourceSummary> sourceSummaries,
-            PipelineOutputNames.Result resolved) {
+            PipelineOutputNames.Result resolved, ServeResource shared) {
         Objects.requireNonNull(pipeline, "pipeline");
         Objects.requireNonNull(sourceSummaries, "sourceSummaries");
         List<Step> transforms = pipeline.transforms() == null ? List.of() : pipeline.transforms();
@@ -67,7 +68,9 @@ final class PipelineDagProjection {
                 destinations.computeIfAbsent(new Sink(output.element(), output.connection()), ignored -> new LinkedHashSet<>())
                         .add(output.table());
             }
-            if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
+            var syncs = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.sync()
+                    : shared == null ? null : shared.sync();
+            if (syncs != null) {
                 var declared = tablesForTerminal(from, stepsById);
                 var missing = new LinkedHashSet<Object>();
                 if (resolved != null) resolved.unresolved().forEach(issue -> missing.add(issue.params().getOrDefault("source", issue.params().get("id"))));
@@ -83,7 +86,7 @@ final class PipelineDagProjection {
                             unavailable.add(literal.ref());
                     }
                 }
-                for (SyncElement sync : serve.sync()) {
+                for (SyncElement sync : syncs) {
                     String key = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
                     var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
@@ -107,7 +110,7 @@ final class PipelineDagProjection {
                     if (resolved != null && from instanceof FromClause.Flow flow) {
                         for (var ref : flow.refs()) if (ref instanceof FromRef.Regex regex
                                 && (resolved.unresolved().stream().anyMatch(issue -> regex.pattern().equals(issue.params().get("regex")))
-                                || !missing.isEmpty() && !matchesOutput(regex, key, resolved, sourceSummaries)))
+                                || !missing.isEmpty() && !matchesOutput(regex, key, resolved, sourceSummaries, missing)))
                             names.add(referenceLabel(ref));
                     }
                     if (names.isEmpty()) names.addAll(declared);
@@ -402,7 +405,7 @@ final class PipelineDagProjection {
     }
 
     private static boolean matchesOutput(FromRef.Regex regex, String key, PipelineOutputNames.Result result,
-            List<PipelineSourceSummary> sources) {
+            List<PipelineSourceSummary> sources, Set<Object> missing) {
         var pattern = java.util.regex.Pattern.compile(regex.pattern());
         for (var output : result.outputs()) {
             if (!key.equals(output.element()) || !output.identity().startsWith(key + ":")) continue;
@@ -410,8 +413,8 @@ final class PipelineDagProjection {
             if (pattern.matcher(name).matches()) return true;
             for (var source : sources) {
                 String prefix = source.binding() + ".";
-                if (pattern.matcher(prefix + name).matches() || name.startsWith(prefix)
-                        && pattern.matcher(name.substring(prefix.length())).matches()) return true;
+                if (name.startsWith(prefix) && pattern.matcher(name.substring(prefix.length())).matches()) return true;
+                if (!missing.contains(source.id()) && pattern.matcher(prefix + name).matches()) return true;
             }
         }
         return false;

@@ -5,6 +5,7 @@ import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.IoError;
@@ -20,6 +21,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 /** Read-only Pipeline projection over the generic artifact query path. */
 public final class PipelineViewService {
@@ -83,7 +85,7 @@ public final class PipelineViewService {
 
     private List<PipelineView> renderPage(List<StoredResource> page, Map<String, PipelineStatus> statuses,
             java.util.function.Function<String, StoredResource> sources,
-            java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputs) {
+            OutputResolver outputs) {
         return page.stream().map(stored -> view(stored, statuses.get(stored.resource().id()), sources, outputs)).toList();
     }
 
@@ -114,11 +116,26 @@ public final class PipelineViewService {
         return view(stored, status, sourceLookup(Map.of()), pointOutputResolver());
     }
 
-    private java.util.function.Function<PipelineResource, PipelineOutputNames.Result> pointOutputResolver() {
+    private record OutputResolver(Function<PipelineResource, PipelineOutputNames.Result> names,
+                                  Map<String, ServeResource> serves) {}
+
+    // Project the same reusable declaration the output resolver read, even before table discovery.
+    private OutputResolver resolver(Function<String, Optional<Resource>> lookup, Set<String> sources) {
+        var serves = new HashMap<String, ServeResource>();
+        Function<String, Optional<Resource>> cached = id -> {
+            var resource = lookup.apply(id);
+            if (resource.orElse(null) instanceof ServeResource serve) serves.put(id, serve);
+            return resource;
+        };
+        return new OutputResolver(sources == null ? outputNames.forArtifactPage(cached)
+                : outputNames.forArtifactPage(cached, sources), serves);
+    }
+
+    private OutputResolver pointOutputResolver() {
         if (outputNames == null) return null;
         var outputResources = new HashMap<String, Optional<Resource>>();
-        return outputNames.forArtifactPage(id -> outputResources
-                .computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource)));
+        return resolver(id -> outputResources.computeIfAbsent(id,
+                key -> artifacts.getResource(key).map(StoredResource::resource)), null);
     }
 
     private java.util.function.Function<String, StoredResource> sourceLookup(Map<String, StoredResource> prefetched) {
@@ -133,18 +150,20 @@ public final class PipelineViewService {
 
     private PipelineView view(StoredResource stored, PipelineStatus status,
             java.util.function.Function<String, StoredResource> sources,
-            java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputs) {
+            OutputResolver outputs) {
         PipelineResource pipeline = pipeline(stored.resource());
         var summaries = sourceSummaries(pipeline, sources);
-        var resolved = outputs == null ? null : outputs.apply(pipeline);
-        var view = representation.toView(pipeline, stored.contentHash(), summaries, status, resolved);
+        var resolved = outputs == null ? null : outputs.names().apply(pipeline);
+        var shared = outputs != null && pipeline.serve() instanceof ServeBlock.Use use
+                ? outputs.serves().get(use.use()) : null;
+        var view = representation.toView(pipeline, stored.contentHash(), summaries, status, resolved, shared);
         return resolved == null ? view : view.withOutputTargets(resolved);
     }
 
-    private java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputResolver(PrefetchedPage prefetched) {
+    private OutputResolver outputResolver(PrefetchedPage prefetched) {
         if (outputNames == null) return null;
         var fallback = new HashMap<String, Optional<Resource>>();
-        return outputNames.forArtifactPage(id -> {
+        return resolver(id -> {
             if (prefetched.exactLookupIds().contains(id)) return Optional.of(prefetched.byId().get(id).resource());
             return fallback.computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource));
         }, prefetched.schemaSourceIds());
