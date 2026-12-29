@@ -113,11 +113,19 @@ class PipelineDirectPreparationIT {
     void sharedRecoveryRejectsAnotherActiveArtifactBeforeRetiringOffsets(String mode) {
         nativeSharedRecoveryCase(mode);
     }
+    @ParameterizedTest @ValueSource(strings={"omitted-plan","omitted-run","legacy-plan"})
+    void sharedRecoveryChecksTheSubscriptionAfterClearingState(String mode) {
+        nativeSharedRecoveryCase(mode);
+    }
     private void nativeSharedRecoveryCase(String mode) {
         withFixture(true, f -> {
             f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.SNAPSHOT_AND_CDC,"latest",null));
-            if (mode.equals("incompatible")) {
+            if (mode.equals("legacy-plan"))
+                f.configuration.artifacts().save(new PipelineResource("flow", null,
+                        List.of(new SourceRef.Spec("input", true, Map.of("preImage", false))),
+                        null, null, null, f.pipeline().settings(), null));
+            if (mode.equals("incompatible") || mode.startsWith("omitted-")) {
                 var source = f.source();
                 var settings = new LinkedHashMap<>(source.config());
                 settings.put("preImage", true);
@@ -169,9 +177,9 @@ class PipelineDirectPreparationIT {
                                 null, null, null, f.pipeline().settings(), null);
                         f.configuration.artifacts().save(reader);
                     }
-                    if (mode.equals("incompatible") || mode.startsWith("catalog-")) {
+                    if (mode.equals("incompatible") || mode.endsWith("-plan") || mode.endsWith("-run")) {
                         StorageRecoveryCommands.Plan confirmedPlan = null;
-                        if (mode.equals("catalog-run")) {
+                        if (mode.endsWith("-run")) {
                             var initial = recovery.inspect(selection);
                             var planned = f.configuration.recoveryCommands().guardedBy(() -> recovery.requirePlanningCurrent(initial))
                                     .plan(auth, initial, null, null);
@@ -181,6 +189,14 @@ class PipelineDirectPreparationIT {
                         if (mode.startsWith("catalog-")) {
                             var next = fixtureProvisioner("d".repeat(64)).resolve("mongodb");
                             when(catalog.resolve("mongodb")).thenReturn(next);
+                        }
+                        if (mode.startsWith("omitted-")) {
+                            // Model an older origin without inherited node values, including an already confirmed plan.
+                            var hash = catalog.resolve("mongodb").contentHash();
+                            var declared = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "not.loaded", "2.0.8", null,
+                                    "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", hash, false);
+                            when(catalog.resolve("mongodb")).thenReturn(declared);
+                            when(catalog.resolve("mongodb", hash)).thenReturn(declared);
                         }
                         // A normal cursor read would require the model bodies removed by this fixture.
                         var retained = List.of("srs_consumers", "srs_consumer_offsets", "srs_events", "srs_chains");

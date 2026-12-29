@@ -48,6 +48,8 @@ class SharedSrsRecoveryInspectorTest {
         var token=new RequiredNoteScope(new RequiredNoteOwner(1,"pdk.chain."+canonical,RequiredNoteOwner.Kind.CHAIN,canonical,0),1);
         when(notes.open(token.owner())).thenReturn(token);
         when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capture(input.connector(),"a".repeat(64),input.config()));
+        when(connectors.resolve(input.connector())).thenReturn(new io.tapstate.adapters.pdk.ConnectorRef(
+                List.of(), "fixture.Connector", "1.0", null, null, "a".repeat(64), false));
         when(configuration.configurationRevision()).thenReturn(10L);when(captures.read(BUSINESS,previous.captureId())).thenReturn(Optional.of(previous));
         when(cache.srs(eq(BUSINESS),any())).thenReturn(new SrsStores(mock(SrsChainStore.class),mock(SrsModelStore.class),mock(SrsLogStore.class),consumers));
         var members=new ArrayList<SrsConsumerMembership>();var pipelines=new TreeMap<String,SharedSrsRecoverySnapshot.Pipeline>();
@@ -84,6 +86,31 @@ class SharedSrsRecoveryInspectorTest {
         assertThat(result.definitionHashes()).containsOnlyKeys("a","b","input","target");
         verify(mappings,never()).read("c");verifyNoInteractionsExceptRead();
     }
+    @Test void aReaderOnAnOlderCoordinateMustBeAbleToJoinTheActualSourceCapture() {
+        var destination = PipelineSourceConfig.chain(SourceRef.bare(input.id()), input);
+        var capture = SourceCaptureIdentity.sharedCapture(destination);
+        var existing = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, destination, capture,
+                previous.sourceIdentityHash(), UUID.randomUUID().toString());
+        var token = new RequiredNoteScope(new RequiredNoteOwner(1, "pdk.chain." + destination,
+                RequiredNoteOwner.Kind.CHAIN, destination, 0), 1);
+        when(captures.read(BUSINESS, capture)).thenReturn(Optional.of(existing));
+        when(notes.open(token.owner())).thenReturn(token);
+        var active = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "fixture.Connector", "2.0", null,
+                null, "c".repeat(64), false);
+        when(connectors.resolve(input.connector())).thenReturn(active);
+        when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capture(input.connector(), active.contentHash(), input.config()));
+        var approved = inspector.inspect(selection);
+        when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capture(input.connector(), "b".repeat(64), input.config()));
+        assertThatThrownBy(() -> inspector.inspect(selection)).isInstanceOfSatisfying(TapstateException.class, error -> {
+            assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+            assertThat(error.args()).containsEntry("capture", capture);
+        });
+        assertThatThrownBy(() -> inspector.requireConfiguration(approved, true))
+                .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        verifyNoInteractionsExceptRead();
+    }
+
     @Test void configurationGuardDoesNotReadAnyCacheBusinessFacet() {
         var manifest=inspector.inspect(selection);clearInvocations(cache,consumers,states.get("a"),states.get("b"));
         inspector.requireConfiguration(manifest);verifyNoInteractions(cache,consumers,states.get("a"),states.get("b"));
@@ -145,7 +172,16 @@ class SharedSrsRecoveryInspectorTest {
         when(consumers.inspectSharedRecovery(prepared)).thenReturn(observed);
         when(connectors.resolve(saved.connector(), ref.contentHash())).thenReturn(ref);
         when(connectors.resolve(saved.connector())).thenReturn(ref);
-        if (switchedToDirect) {
+        if (!switchedToDirect) {
+            assertThatThrownBy(() -> inspector.inspect(selected)).isInstanceOfSatisfying(TapstateException.class, failure ->
+                    assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+            verifyNoInteractionsExceptRead();
+            store.artifacts().saveAll(List.of(
+                    new PipelineResource("a", null, List.of(new SourceRef.Spec("input", false, options)),
+                            null, localA.view(), null, null, null),
+                    new PipelineResource("b", null, List.of(new SourceRef.Spec("input", false, options)),
+                            null, localB.view(), null, null, null)));
+        } else {
             var old = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "fixture.Connector", "1.0", null,
                     ref.spec().replace("boolean", "string"), ref.contentHash(), false);
             var prior = ConnectorNoteOrigin.capturePipeline(saved.connector(), old, saved.config(), Map.of());
@@ -154,6 +190,10 @@ class SharedSrsRecoveryInspectorTest {
             assertThatThrownBy(() -> inspector.inspect(selected)).isInstanceOfSatisfying(TapstateException.class, failure ->
                     assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
             verifyNoInteractionsExceptRead();
+            store.artifacts().saveAll(List.of(pipeline("a"),pipeline("b")));
+            assertThatThrownBy(() -> inspector.inspect(selected)).isInstanceOfSatisfying(TapstateException.class, failure ->
+                    assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+            store.artifacts().saveAll(List.of(localA,localB));
             when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capturePipeline(saved.connector(), ref, saved.config(), Map.of()));
         }
         var manifest = inspector.inspect(selected);
@@ -164,6 +204,12 @@ class SharedSrsRecoveryInspectorTest {
             inspector.requireConfiguration(manifest, true);
             verify(connectors, atLeastOnce()).resolve(saved.connector(), ref.contentHash());
             verify(connectors).resolve(saved.connector());
+        } else {
+            inspector.requireConfiguration(manifest, true);
+            store.artifacts().saveAll(List.of(localA,localB));
+            assertThatThrownBy(() -> inspector.requireConfiguration(manifest, true))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
         }
         assertThat(manifest.affectedPipelineIds()).containsExactly("a", "b");
         assertThat(manifest.definitionHashes()).containsEntry("input", CanonicalHash.of(saved));

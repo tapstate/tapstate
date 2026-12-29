@@ -1049,12 +1049,19 @@ final class PipelineConnectorExecutions {
     }
 
     private ConnectorRef newSubscription(PipelineIntentScope scope, Node authored, RequiredNoteStore fixed, Runnable guard) {
+        var ref = subscriptionArtifact(scope, authored, connectors::resolve);
+        var node = authored.subscription();
+        if (node.nodeConfig() != null) requireCompatibleSourceCapture(scope, node, ref, fixed, guard);
+        return ref;
+    }
+
+    static ConnectorRef subscriptionArtifact(PipelineIntentScope scope, Node authored,
+            java.util.function.Function<String, ConnectorRef> resolve) {
         var node = authored.subscription();
         if (!node.sourceSharedChain().equals(node.canonicalSharedChain())) throw settingsConflict(scope, node);
-        var ref = connectors.resolve(node.connectorId());
+        var ref = resolve.apply(node.connectorId());
         if (node != authored && !ConnectorNoteOrigin.inheritsNodeSettings(
                 node.connectorId(), ref, node.settings(), authored.nodeConfig())) throw settingsConflict(scope, authored);
-        if (node.nodeConfig() != null) requireCompatibleSourceCapture(scope, node, ref, fixed, guard);
         return ref;
     }
 
