@@ -522,7 +522,7 @@ def check_shared_java_and_budget(maven, publisher, connectors, reactor, images, 
         assert 'actions/setup-java@' not in block
     assert "ref: ${{ github.workflow_sha }}" in maven and "/.github/actions/setup-ci-java/action.yml" in maven
     assert "ref: ${{ github.workflow_sha }}" in jars and "            .github/actions/setup-ci-java\n" in jars
-    assert "timeout-minutes: 30" in jars
+    assert "timeout-minutes: ${{ inputs.connector-inputs == 'upstream' && 60 || 30 }}" in jars
 
     def check_tool_checkout(block, tool_path):
         checkouts = [step for step in re.split(r'(?m)(?=^      - )', block)
@@ -669,7 +669,7 @@ def check(text):
     assert jars.index('connector-cache.sh verify') < jars.index('name: Cache verified remote PDK dependencies')
     assert "if: env.CONNECTOR_INPUT_MODE == 'upstream' && (steps.pdk.outputs.cache-hit != 'true')" in jars
     assert 'connector-cache.sh prepare' in jars and 'connector-cache.sh seal' in jars and 'connector-cache.sh verify' in jars
-    assert 'timeout-minutes: 30' in jars
+    assert "timeout-minutes: ${{ inputs.connector-inputs == 'upstream' && 60 || 30 }}" in jars
     assert jars.index('Build current connector jars on a miss') < jars.index('prepare-oracle-protoc')
     assert jars.index('prepare-oracle-protoc') < jars.index('scripts/build-real-connectors.sh --modules')
     selected = re.findall(r'^      CONNECTOR_MODULES: (.+)$', jars, re.M)
@@ -787,6 +787,92 @@ except AssertionError:
     pass
 else:
     raise AssertionError('Moving the connector cap away from the plan step survived')
+# Exercise the same Bash steps Actions runs using an isolated producer substitute.
+import shutil
+import time
+
+def producer_step(name):
+    block = workflow.split(f'      - name: {name}\n', 1)[1].split('\n      - ', 1)[0]
+    run = block.split('        run: ', 1)[1]
+    return run[2:] if run.startswith('|\n') else run
+
+start = producer_step('Start the upstream connector production budget')
+copy_runner = producer_step('Preserve the budget runner across source checkouts')
+build = producer_step('Build current connector jars on a miss')
+
+# GitHub's implicit success gate must protect every consumer of the verified jars.
+producer = workflow.split('\n  connector-jars:\n', 1)[1].split('\n  connector-witnesses:', 1)[0]
+verified = producer.index('Verify exact connector jar evidence')
+for target in ('actions/cache/save@v4', 'Record upstream connector inputs',
+               'Verify selected input identities', 'actions/upload-artifact@v4'):
+    assert producer.index(target) > verified
+for step in producer.split('\n      - ')[1:]:
+    assert 'continue-on-error:' not in step
+    assert not any(gate in step for gate in ('always()', 'failure()', 'cancelled()'))
+
+# The child may already have returned success after a slow spawn crossed the cutoff.
+import importlib.util
+import signal
+import sys
+from unittest.mock import Mock
+spec = importlib.util.spec_from_file_location(
+    'connector_deadline', root/'.github/scripts/connector-production-deadline.py')
+deadline = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(deadline)
+for child_exit, expected in ((0, 124), (47, 47)):
+    child = Mock()
+    child.wait.return_value = child_exit
+    with patch.object(deadline.time, 'clock_gettime_ns', side_effect=(99, 101, 102)), \
+         patch.object(deadline.signal, 'signal'), \
+         patch.object(deadline.subprocess, 'Popen', return_value=child), \
+         patch.object(deadline.os, 'killpg') as kill, \
+         patch.object(sys, 'argv', ['deadline', 'build', '100', 'fixture']):
+        assert deadline.main() == expected
+    child.wait.assert_any_call(timeout=0)
+    if expected == 124:
+        assert [call.args[1] for call in kill.call_args_list] == [signal.SIGTERM, signal.SIGKILL]
+    else:
+        kill.assert_not_called()
+with TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    scripts = work / '.github/scripts'
+    scripts.mkdir(parents=True)
+    (work / 'scripts').mkdir()
+    shutil.copyfile(root / '.github/scripts/connector-production-deadline.py',
+                    scripts / 'connector-production-deadline.py')
+    (scripts / 'nightly-maven-releases.py').write_text('raise SystemExit(0)\n')
+    fake_build = work / 'scripts/build-real-connectors.sh'
+    fake_build.write_text('#!/bin/bash\n: > "$RUNNER_TEMP/started"\nif [[ "$BUILD_STATUS" == 143 ]]; then kill -TERM "$PPID"; fi\nsleep "$BUILD_DELAY"\nexit "$BUILD_STATUS"\n')
+    fake_build.chmod(0o700)
+    seal = scripts / 'connector-cache.sh'
+    seal.write_text('#!/bin/bash\ntest "$1" = seal && test "$BUNDLE_FILES" -eq 7 && : > "$RUNNER_TEMP/sealed"\n')
+    seal.chmod(0o700)
+    env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_ENV=str(work / 'github-env'), CONNECTOR_MODULES='fixture')
+    subprocess.run(['bash', '-eo', 'pipefail', '-c', start + '\n' + copy_runner], cwd=work, env=env, check=True)
+    deadline_name, value = (work / 'github-env').read_text().strip().split('=')
+    clock = lambda: time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    assert deadline_name == 'CONNECTOR_PRODUCER_DEADLINE_NS'
+    assert 2990 * 10**9 < int(value) - clock() <= 3000 * 10**9
+    # Only the runner copy in RUNNER_TEMP survives checkout of a historical source.
+    (scripts / 'connector-production-deadline.py').unlink()
+    for seconds, delay, status, files, expected, started, sealed in (
+        (10, 0, 0, 7, 0, True, True),
+        (10, 0, 47, 7, 47, True, False),
+        (10, 0, 143, 7, 143, True, False),
+        (10, 0, 0, 6, 1, True, False),
+        (2, 20, 0, 7, 124, True, False),
+        (-1, 0, 0, 7, 124, False, False),
+    ):
+        run_env = dict(env, BUILD_DELAY=str(delay), BUILD_STATUS=str(status), BUNDLE_FILES=str(files))
+        run_env[deadline_name] = str(clock() + seconds * 10**9)
+        for name in ('started', 'sealed'):
+            (work / name).unlink(missing_ok=True)
+        result = subprocess.run(['bash', '-eo', 'pipefail', '-c', build],
+                                cwd=work, env=run_env, capture_output=True, timeout=12)
+        assert result.returncode == expected, result.stderr
+        assert (work / 'started').exists() == started
+        assert (work / 'sealed').exists() == sealed
+
 print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations) + 11} mutations passed')
 PY
 bash "$here/connector-maven-inputs-smoke.sh"

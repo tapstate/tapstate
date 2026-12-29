@@ -104,10 +104,14 @@ jobs:
       artifact-prefix: ${{ steps.identity.outputs.artifact-prefix }}
     needs: connector-plan
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.connector-inputs == 'upstream' && 60 || 30 }}
     env:
       CONNECTOR_MODULES: mysql=connectors/mysql-connector,mongodb=connectors/mongodb-connector,postgres=connectors/postgres-connector,oracle=connectors/oracle-connector,sqlserver=connectors/mssql-connector,mongodb-atlas=connectors/mongodb-atlas-connector,aws-rds-mysql=connectors/aws-rds-mysql-connector
     steps:
+      - name: Start the upstream connector production budget
+        if: env.CONNECTOR_INPUT_MODE == 'upstream'
+        run: |
+          python3 -c 'import time; print("CONNECTOR_PRODUCER_DEADLINE_NS=" + str(time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 3000 * 10**9))' >> "$GITHUB_ENV"
       - name: Load verified dependency tools from the workflow revision
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         uses: actions/checkout@v4
@@ -118,6 +122,9 @@ jobs:
             .github/actions/download-maven-inputs
             .github/actions/setup-ci-java
             .github/scripts
+      - name: Preserve the budget runner across source checkouts
+        if: env.CONNECTOR_INPUT_MODE == 'upstream'
+        run: cp .github/scripts/connector-production-deadline.py "$RUNNER_TEMP/connector-production-deadline.py"
       - uses: ./.github/actions/download-maven-inputs
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         with:
@@ -213,7 +220,8 @@ jobs:
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         id: inputs
         run: |
-          .github/scripts/connector-cache.sh prepare --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --repo-local "$RUNNER_TEMP/connector-m2" --output "$RUNNER_TEMP/connector-inputs.json"
+          python3 -B "$RUNNER_TEMP/connector-production-deadline.py" prepare "$CONNECTOR_PRODUCER_DEADLINE_NS" \
+            .github/scripts/connector-cache.sh prepare --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --repo-local "$RUNNER_TEMP/connector-m2" --output "$RUNNER_TEMP/connector-inputs.json"
           echo "key=$(.github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json")" >> "$GITHUB_OUTPUT"
       # Reuse delays discovering faults outside the resolved source/snapshot inputs.
       # A miss also means possible cache eviction, not necessarily an upstream change.
@@ -232,9 +240,12 @@ jobs:
           if [[ -d .connector-branch-tools ]]; then
             tools=.connector-branch-tools/$tools
           fi
-          python3 -B "$tools/nightly-maven-releases.py" prepare-oracle-protoc \
+          deadline_runner="$RUNNER_TEMP/connector-production-deadline.py"
+          python3 -B "$deadline_runner" build "$CONNECTOR_PRODUCER_DEADLINE_NS" \
+            python3 -B "$tools/nightly-maven-releases.py" prepare-oracle-protoc \
             "$RUNNER_TEMP/connector-enterprise-source/connectors/oracle-connector/pom.xml" "$RUNNER_TEMP/connector-m2"
-          scripts/build-real-connectors.sh --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" "$RUNNER_TEMP/connectors"
+          python3 -B "$deadline_runner" build "$CONNECTOR_PRODUCER_DEADLINE_NS" \
+            scripts/build-real-connectors.sh --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" "$RUNNER_TEMP/connectors"
           .github/scripts/connector-cache.sh seal --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --manifest "$RUNNER_TEMP/connector-inputs.json" --repo-local "$RUNNER_TEMP/connector-m2" --jars "$RUNNER_TEMP/connectors"
       - name: Verify exact connector jar evidence
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
