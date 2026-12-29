@@ -725,7 +725,9 @@ class MongoCacheSrsStoresIT {
         });
     }
 
-    @Test void partialPagesRecountOnlyWithinTheCurrentAttemptAndRetireOnlyAfterConfirmation() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void partialPagesRecountOnlyWithinTheCurrentAttemptAndRetireOnlyAfterConfirmation(boolean keyed) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
         withFixture(f -> {
@@ -734,20 +736,25 @@ class MongoCacheSrsStoresIT {
             var store = joinAcquisition(f, pipeline, issuer, authority).get();
             store.startScan();
             store.beginFact("order", new byte[]{1});
-            var counted = new MongoJoinResultStore.Change("order", "red", new byte[]{2}, 2, false);
-            var keyed = new MongoJoinResultStore.Change("order", "key", new byte[]{3}, 1, true);
-            for (var change : List.of(counted, keyed)) {
+            // A destination keeps one writer mode across every fragment of the fact.
+            long occurrences = keyed ? 1 : 2;
+            var kept = new MongoJoinResultStore.Change("order", "red", new byte[]{2}, occurrences, keyed);
+            var removed = new MongoJoinResultStore.Change("order", "key", new byte[]{3}, 1, keyed);
+            for (var change : List.of(kept, removed)) {
                 assertThat(store.stage(change)).isEqualTo(MongoJoinResultStore.Stage.ACCEPTED);
                 var effect = store.dispatch(store.staged().orElseThrow());
                 store.committed(effect.operation());
                 store.settle(effect.operation());
             }
-            code(() -> store.stage(keyed), IoError.JOIN_RESULT_KEY_CONFLICT);
-            store.stage(counted);
-            assertThat(store.staged().orElseThrow().count()).isEqualTo(4);
+            if (keyed) {
+                code(() -> store.stage(kept), IoError.JOIN_RESULT_KEY_CONFLICT);
+            } else {
+                store.stage(kept);
+                assertThat(store.staged().orElseThrow().count()).isEqualTo(4);
+            }
             store.restartFact("order");
-            store.stage(counted);
-            assertThat(store.staged().orElseThrow().count()).isEqualTo(2);
+            store.stage(kept);
+            assertThat(store.staged().orElseThrow().count()).isEqualTo(occurrences);
             var replacement = store.dispatch(store.staged().orElseThrow());
             store.committed(replacement.operation());
             store.settle(replacement.operation());
