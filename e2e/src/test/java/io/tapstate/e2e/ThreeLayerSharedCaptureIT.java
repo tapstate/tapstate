@@ -313,12 +313,7 @@ class ThreeLayerSharedCaptureIT {
             var snapshot=newOffset.get("snapshot",Document.class);assertThat(snapshot).isNotNull();
             var modelKey=snapshot.getList("models",Document.class).stream().filter(value -> "orders".equals(value.getString("table")))
                     .findFirst().orElseThrow().get("model",Document.class);
-            assertThat(oldModels).as("the new full must publish its own sample after rediscovery")
-                    .extracting(old -> old.get("_id")).doesNotContain(modelKey);
-            var model=cache.getCollection("srs_models").find(new Document("_id",modelKey)).first();assertThat(model).isNotNull();
-            assertThat(model.get("schema",Document.class).getList("fields",Document.class)).extracting(field -> field.getString("name")).contains("id","seq","note");
-            assertThat(modelKey.get("captureContext",Document.class).getLong("epoch")).isEqualTo(snapshot.getLong("snapshotEpoch"));
-            assertThat(newOffset.get("progress",Document.class).getLong("snapshotEpoch")).isEqualTo(snapshot.getLong("snapshotEpoch"));
+            var model = verifiedFullModel(cache, oldModels, modelKey, snapshot, newOffset);
             String fullAck=Await.answered("the new full's durable acknowledgement",columnBound,() -> control.durablePosition(pipeline,"orders"));
             mongo.update(source,"orders",Map.of("id",3L),Map.of("seq",303L,"note","new-cdc"));
             Await.until("real CDC after the new Mongo full",columnBound,() -> columnRows(mongo,source).equals(columnRows(mongo,target)),
@@ -328,6 +323,21 @@ class ThreeLayerSharedCaptureIT {
             assertPreviousModelsRetainedOrTrimmed(cache,oldModels,modelKey,model);
             assertThat(membership(cache,pipeline,"input")).containsEntry("stateGeneration",2L);
         }
+    }
+
+    private static Document verifiedFullModel(MongoDatabase cache, List<Document> oldModels, Document modelKey,
+            Document snapshot, Document newOffset) {
+        assertThat(oldModels).as("the new full must publish its own sample after rediscovery")
+                .extracting(old -> old.get("_id")).doesNotContain(modelKey);
+        var model = cache.getCollection("srs_models").find(new Document("_id", modelKey)).first();
+        assertThat(model).isNotNull();
+        assertThat(model.get("schema", Document.class).getList("fields", Document.class))
+                .extracting(field -> field.getString("name")).contains("id", "seq", "note");
+        assertThat(modelKey.get("captureContext", Document.class).getLong("epoch"))
+                .isEqualTo(snapshot.getLong("snapshotEpoch"));
+        assertThat(newOffset.get("progress", Document.class).getLong("snapshotEpoch"))
+                .isEqualTo(snapshot.getLong("snapshotEpoch"));
+        return model;
     }
 
     private static void assertFullCheckpoint(MongoDatabase cache, String chain, Duration columnBound,
