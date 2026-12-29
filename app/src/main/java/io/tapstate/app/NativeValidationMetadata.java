@@ -115,8 +115,7 @@ final class NativeValidationMetadata {
         var selections = new ArrayList<ValidationSelectedDeclarations.Choice>();
         var confirmations = new LinkedHashMap<String,ValidationTaskCompiler.Confirmation>();
         for (var mapping : comparison.mappings()) {
-            selections.add(new ValidationSelectedDeclarations.Choice(mapping.mappingId(),mapping.outputId(),
-                    mapping.source().sourceId(),mapping.source().table()));
+            selections.add(ValidationSelectedDeclarations.Choice.saved(mapping));
             if (method == ValidationMethod.COUNT) continue;
             var keys = ValidationOperatorProgram.keys(mapping);
             var pairs = new ArrayList<ValidationTaskCompiler.Pair>();

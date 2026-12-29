@@ -92,17 +92,20 @@ final class PipelineDagProjection {
                         String table = ref.substring(ref.indexOf('.') + 1);
                         boolean unique = !(from instanceof FromClause.Flow flow) || flow.refs().stream()
                                 .filter(r -> tableForTerminal(r).equals(table)).limit(2).count() == 1;
-                        String binding = ref.contains(".") ? ref.substring(0, ref.indexOf('.')) : null;
+                        String binding = ref.contains(".") ? ref.substring(0, ref.indexOf('.'))
+                                : sourceSummaries.size() == 1 ? sourceSummaries.getFirst().binding() : null;
                         String mapped = TableRename.mappingKey(table, binding, sync.rename());
                         if (resolved != null && resolved.outputs().stream().anyMatch(output -> output.element().equals(key)
                                 && output.table().equals(TableRename.apply(mapped, sync.rename()))
                                 && ((key + ":" + ref).equals(output.identity())
+                                || !ref.contains(".") && (key + ":" + mapped).equals(output.identity())
                                 || unique && (key + ":" + table).equals(output.identity())))) continue;
                         names.add(ref);
                     }
                     if (resolved != null && from instanceof FromClause.Flow flow) {
-                        for (var ref : flow.refs()) if (ref instanceof FromRef.Regex regex && resolved.unresolved().stream()
-                                .anyMatch(issue -> regex.pattern().equals(issue.params().get("regex"))))
+                        for (var ref : flow.refs()) if (ref instanceof FromRef.Regex regex
+                                && (resolved.unresolved().stream().anyMatch(issue -> regex.pattern().equals(issue.params().get("regex")))
+                                || !missing.isEmpty() && !matchesOutput(regex, key, resolved, sourceSummaries)))
                             names.add(referenceLabel(ref));
                     }
                     if (names.isEmpty()) names.addAll(declared);
@@ -394,6 +397,22 @@ final class PipelineDagProjection {
         } catch (RuntimeException ignored) {
             return null;
         }
+    }
+
+    private static boolean matchesOutput(FromRef.Regex regex, String key, PipelineOutputNames.Result result,
+            List<PipelineSourceSummary> sources) {
+        var pattern = java.util.regex.Pattern.compile(regex.pattern());
+        for (var output : result.outputs()) {
+            if (!key.equals(output.element()) || !output.identity().startsWith(key + ":")) continue;
+            String name = output.identity().substring(key.length() + 1);
+            if (pattern.matcher(name).matches()) return true;
+            for (var source : sources) {
+                String prefix = source.binding() + ".";
+                if (pattern.matcher(prefix + name).matches() || name.startsWith(prefix)
+                        && pattern.matcher(name.substring(prefix.length())).matches()) return true;
+            }
+        }
+        return false;
     }
 
     private static String tableForTerminal(FromRef reference) {

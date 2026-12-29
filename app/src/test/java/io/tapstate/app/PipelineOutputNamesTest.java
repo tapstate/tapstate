@@ -870,6 +870,20 @@ class PipelineOutputNamesTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void partialDiscoveryKeepsOnlyPendingSelectors(boolean regex) {
+        var store = mixedSourceStore("[orders, '/customer.*/']");
+        String pending = regex ? "/^customers$/" : "src.customers";
+        pipeline(store, "serve: {from: [orders, '" + pending + "'], sync: [{id: sink, source: target, rename: {map: {src.orders: archive}}}]}");
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly("archive", pending));
+        }
+    }
+
     @Test
     void aPendingBindingIsNotTheKnownTablesOwner() {
         var store = sources();

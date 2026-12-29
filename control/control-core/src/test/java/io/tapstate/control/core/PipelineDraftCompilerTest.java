@@ -1364,9 +1364,13 @@ class PipelineDraftCompilerTest {
         var draft = dagDraft(new PipelineDraft.Graph(List.of(source, peer, target), List.of(
                 new PipelineDraft.Edge("a", "s", "t"), new PipelineDraft.Edge("b", "p", "t")),
                 new PipelineDraft.Viewport(0, 0, 1)));
-        for (String owner : List.of("src", "peer")) {
+        for (String owner : List.of("src", "peer", "disconnected")) {
+            if (owner.equals("disconnected")) {
+                draft = dagDraft(new PipelineDraft.Graph(draft.graph().nodes(), List.of(draft.graph().edges().getFirst()),
+                        draft.graph().viewport()));
+            }
             var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null,
-                    id -> java.util.Optional.of(id.equals(owner) ? java.util.Set.of("orders", "src.orders") : java.util.Set.of("items")));
+                    id -> java.util.Optional.of(id.equals(owner.equals("disconnected") ? "peer" : owner) ? java.util.Set.of("orders", "src.orders") : java.util.Set.of("items")));
             var sync = ((ServeBlock.Inline) resolved.serve()).sync().getFirst();
             assertThat(sync.rename().literalTables()).containsExactly("src.orders");
             assertThat(sync.matchFieldsByTable()).as(owner).containsEntry("archive", List.of("id"));

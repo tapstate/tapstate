@@ -11,7 +11,14 @@ import java.util.*;
 
 /** Server-derived direct physical choices before task creation; no model, key, owner or run is invented. */
 final class ValidationSelectedDeclarations {
-    record Choice(String mappingId,String outputId,String sourceId,String table){
+    record Choice(String mappingId,String outputId,String sourceId,String table,String savedTarget){
+        Choice(String mappingId,String outputId,String sourceId,String table){
+            this(mappingId,outputId,sourceId,table,null);
+        }
+        static Choice saved(ValidationTaskSpec.Mapping mapping) {
+            return new Choice(mapping.mappingId(), mapping.outputId(), mapping.source().sourceId(),
+                    mapping.source().table(), mapping.target().table());
+        }
         Choice{identifier(mappingId);identifier(outputId);identifier(sourceId);identifier(table);}
         @Override public String toString(){return "ValidationTableChoice[mapping="+mappingId+"]";}
     }
@@ -81,7 +88,7 @@ final class ValidationSelectedDeclarations {
             boolean view=inspection.output().kind()==ValidationDeclarations.OutputKind.VIEW;
             var target=StoredArtifacts.requireSource(artifacts,view?original.managedSource():inspection.sync().source());
             String destination=view?ViewTargetResolver.resolve(inspection.view(),target.id()).collection()
-                    :syncTable(pipeline, inspection, choice.sourceId(), choice.table(), null);
+                    :syncTable(pipeline, inspection, choice.sourceId(), choice.table(), choice.savedTarget());
             var mapping=new ValidationTaskSpec.Mapping(choice.mappingId(),view?ValidationTaskSpec.OutputKind.VIEW:ValidationTaskSpec.OutputKind.SYNC,
                     choice.outputId(),table(source.id(),source,choice.table()),table(choice.outputId(),target,destination),null);
             if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {

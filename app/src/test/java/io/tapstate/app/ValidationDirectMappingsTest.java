@@ -59,6 +59,17 @@ class ValidationDirectMappingsTest {
                     List.of("orders", "orders"), List.of("orders", "archive"), false, false,
                     "[{id: input, as: left}, {id: input, as: right}]");
             assertThat(ValidationDirectMappings.declare(task)).hasSize(2);
+            var inputs = task.original();
+            var spec = inputs.task().comparison();
+            var declarations = new ValidationTaskStore.DeclarationInputs(new ValidationTaskStore.Selection("flow", List.of("out")),
+                    5, spec.dependencyHashes(), inputs.canonicalResources(), UUID.randomUUID());
+            var choices = spec.mappings().stream().map(m -> new ValidationSelectedDeclarations.Choice(
+                    m.mappingId(), m.outputId(), m.source().sourceId(), m.source().table())).toList();
+            assertThatThrownBy(() -> ValidationSelectedDeclarations.preflight(declarations, choices))
+                    .isInstanceOf(TapstateException.class).hasMessageContaining("targetTableScope");
+            var checked = ValidationSelectedDeclarations.preflight(declarations,
+                    spec.mappings().stream().map(ValidationSelectedDeclarations.Choice::saved).toList());
+            assertThat(checked.mappings()).extracting(m -> m.mapping().target().table()).containsExactly("orders", "archive");
         }
     }
 

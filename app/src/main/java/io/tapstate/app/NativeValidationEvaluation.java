@@ -21,10 +21,13 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
         var projections=new LinkedHashMap<String,NativeValidationMetadata.Projection>();
         if(request.method()==ValidationMethod.UNIQUE_KEY)confirmations.forEach((id,value)->projections.put(id,new NativeValidationMetadata.Projection(
                 value.fields().stream().map(ValidationTaskCompiler.Pair::source).toList(),value.fields().stream().map(ValidationTaskCompiler.Pair::target).toList())));
-        var choices = request.choices().stream().map(choice -> new ValidationSelectedDeclarations.Choice(
-                choice.mappingId(), choice.outputId(), choice.sourceId(), choice.table())).toList();
-        var scope = request.savedRead() && request.previous() != null && !request.inspectMetadata()
-                && request.previousMethod() == request.method() && sameSelection(request)
+        boolean saved = request.savedRead() && request.previous() != null && !request.inspectMetadata()
+                && request.previousMethod() == request.method() && sameSelection(request);
+        var choices = saved
+                ? request.previous().mappings().stream().map(ValidationSelectedDeclarations.Choice::saved).toList()
+                : request.choices().stream().map(choice -> new ValidationSelectedDeclarations.Choice(
+                        choice.mappingId(), choice.outputId(), choice.sourceId(), choice.table())).toList();
+        var scope = saved
                 ? metadata.inspectSaved(request.selection(), choices, request.method(), projections, request.deadline())
                 : metadata.inspect(request.selection(), choices, request.method(), projections, request.deadline(), request.inspectMetadata());
         try{

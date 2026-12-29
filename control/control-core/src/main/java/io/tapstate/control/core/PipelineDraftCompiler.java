@@ -1854,7 +1854,9 @@ public final class PipelineDraftCompiler {
             String prefix = Pattern.quote(graph.bindings().get(node).binding()) + "\\.";
             for (var pattern : input.regexTables()) scoped.add(Pattern.compile(prefix + pattern.pattern()));
         }
-        if (!scoped.isEmpty()) inputs.replaceAll((node, input) -> {
+        if (scoped.isEmpty()) return inputs;
+        graph.bindings().forEach((node, ref) -> inputs.putIfAbsent(node, InputBinding.ofSingle(ref.id(), null)));
+        inputs.replaceAll((node, input) -> {
             var patterns = new ArrayList<>(input.regexTables());
             patterns.addAll(scoped);
             return new InputBinding(input.source(), input.table(), input.literalTables(), patterns, input.srs());
