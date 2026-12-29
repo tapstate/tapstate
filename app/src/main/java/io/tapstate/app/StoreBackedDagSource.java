@@ -2787,15 +2787,7 @@ final class StoreBackedDagSource implements DagSource {
             if (root == null) {
                 continue;
             }
-            // A second Nest lands on the producing step name but inherits its root columns.
-            var producer = assembled.get(root.name());
-            if (producer != null && stepOf(pipeline, root.name()) instanceof Step.Inline prior
-                    && prior.body() instanceof TransformBody.Nest) {
-                var input = new TargetTable(root.name(), producer.fields(), producer.indexes(), producer.unwindIdentity());
-                assembled.put(step.id(), nestTarget(root, nest, Map.of(root.name(), input)));
-            } else {
-                assembled.put(step.id(), nestTarget(root, nest, bySourceTable));
-            }
+            assembled.put(step.id(), nestTarget(root, nest, bySourceTable, assembled));
         }
         // An aggregate step publishes a table of its own, named by the step and keyed by its group names.
         // One whose input cannot be described yet still contributes the name, for the reason a nest does.
@@ -6876,7 +6868,8 @@ final class StoreBackedDagSource implements DagSource {
                                 || !table.equals(names.get(stream).name())) continue;
                         String mapped = (entry == pair.getFirst() ? pair.getLast() : pair.getFirst()).getKey();
                         String key = TargetModelResolver.mappingKey(mapped, names.get(mapped).name(), rule, owners);
-                        if (table.equals(rule.map().get(key))) joined.add(table);
+                        if (table.equals(rule.map().get(key)) && table.equals(rule.map().getOrDefault(table, table)))
+                            joined.add(table);
                     }
                 });
             }
@@ -7059,9 +7052,23 @@ final class StoreBackedDagSource implements DagSource {
             if (shared.isEmpty()) return;
             var bySource = new HashMap<String, Map<String, SourceTable>>();
             Map<String, SourceTable> inputs = new HashMap<>();
+            var tables = sourceTablesByName(vertices);
+            var aliases = nestTableNamesByAlias(pipeline, tables);
+            var required = new LinkedHashSet<>(shared);
+            var roots = new LinkedHashMap<String, RootTable>();
+            var pending = new java.util.ArrayDeque<>(shared);
+            while (!pending.isEmpty()) {
+                String id = pending.removeFirst();
+                if (stepOf(pipeline, id) instanceof Step.Inline step && step.body() instanceof TransformBody.Nest nest) {
+                    var root = assembledRootTable(pipeline, nest, aliases, tables);
+                    if (root == null) continue;
+                    roots.put(id, root);
+                    if (required.add(root.name())) pending.add(root.name());
+                }
+            }
             Map<String, TargetTable> physicalTargets = new HashMap<>();
             for (var vertex : vertices.values()) {
-                if (!shared.contains(vertex.stream())) continue;
+                if (!required.contains(vertex.stream())) continue;
                 var source = bySource.computeIfAbsent(vertex.sourceId(),
                         binding -> TargetModelResolver.tablesByName(discoveries.get(binding))).get(vertex.table());
                 if (source != null) {
@@ -7071,8 +7078,12 @@ final class StoreBackedDagSource implements DagSource {
                     names.put(vertex.stream(), target);
                 }
             }
-            var tables = sourceTablesByName(vertices);
-            var aliases = nestTableNamesByAlias(pipeline, tables);
+            var producers = new LinkedHashMap<String, TargetTable>();
+            for (Step step : pipeline.transforms()) {
+                var root = roots.get(step.id());
+                if (root != null && step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest)
+                    producers.put(step.id(), nestTarget(root, nest, physicalTargets, producers));
+            }
             var routes = new LinkedHashSet<String>();
             for (String stream : streams) {
                 if (java.util.Collections.disjoint(arrivingStreams(stream), shared)) continue;
@@ -7080,7 +7091,7 @@ final class StoreBackedDagSource implements DagSource {
                 if (stepOf(pipeline, stream) instanceof Step.Inline inline
                         && inline.body() instanceof TransformBody.Nest nest) {
                     var root = assembledRootTable(pipeline, nest, aliases, tables);
-                    if (root != null) names.put(stream, nestTarget(root, nest, physicalTargets));
+                    if (root != null) names.put(stream, nestTarget(root, nest, physicalTargets, producers));
                 }
             }
             names.putAll(publishedTargets(pipeline, from, routes, names, assemblies, vertices, vertex -> {
@@ -7164,11 +7175,25 @@ final class StoreBackedDagSource implements DagSource {
             return false;
         }
 
+        private boolean missingMatches(FromRef.Regex regex, String source, List<TapstateException> problems) {
+            if (regexMayMatch(regex.pattern(), source)) return true;
+            for (var problem : problems) {
+                if (!(problem.args().get("table") instanceof String table)
+                        || regexMayMatch(regex.pattern(), table)
+                        || regexMayMatch(regex.pattern(), source + "." + table)) return true;
+            }
+            return false;
+        }
+
         private Set<String> unresolvedSources(java.util.Collection<FromRef> references) {
             if (failures.isEmpty()) return Set.of();
             Set<String> unavailable = new LinkedHashSet<>();
             java.util.function.Predicate<FromRef> observe = ref -> {
-                if (ref instanceof FromRef.Regex) unavailable.addAll(failures.keySet());
+                if (ref instanceof FromRef.Regex regex) {
+                    failures.forEach((source, problems) -> {
+                        if (missingMatches(regex, source, problems)) unavailable.add(source);
+                    });
+                }
                 else {
                     String token = ((FromRef.Literal) ref).ref();
                     for (String source : failures.keySet()) {
@@ -7514,8 +7539,14 @@ final class StoreBackedDagSource implements DagSource {
         return streams.size() == 1 ? streams.iterator().next() : null;
     }
 
-    private static TargetTable nestTarget(RootTable root, TransformBody.Nest nest, Map<String, TargetTable> sources) {
+    private static TargetTable nestTarget(RootTable root, TransformBody.Nest nest, Map<String, TargetTable> sources,
+            Map<String, TargetTable> producers) {
         TargetTable source = sources.get(root.name());
+        TargetTable producer = producers.get(root.name());
+        if (producer != null) {
+            // A second Nest lands on the producing step name but inherits its root columns.
+            source = new TargetTable(root.name(), producer.fields(), producer.indexes(), producer.unwindIdentity());
+        }
         TargetTable model = source == null ? new TargetTable(root.name(), List.of())
                 : TargetModelResolver.keyedOn(projectedModel(source, root.projections()), nest.root().key());
         return root.destination() == null ? model

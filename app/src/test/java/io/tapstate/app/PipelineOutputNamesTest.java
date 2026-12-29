@@ -2090,6 +2090,78 @@ class PipelineOutputNamesTest {
         assertThat(bound).isEmpty();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"cust_no", "id"})
+    void chainedNestsCompareTheirInheritedKeys(String key) {
+        var store = sources();
+        var fields = List.of(new io.tapstate.spi.store.SourceField("id", "long"),
+                new io.tapstate.spi.store.SourceField("cust_no", "long"));
+        var tables = List.of("orders", "customers").stream()
+                .map(table -> new io.tapstate.spi.store.SourceTable(table, fields, List.of("id"), List.of())).toList();
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(tables)));
+        var flow = pipeline(store, """
+                transforms:
+                  - {id: first, type: nest, from: {r: customers, c: orders}, root: {from: r, key: [id], embed: [{from: c, on: {id: id}, as: array, path: children}]}}
+                  - {id: second, type: nest, from: {a: first}, root: {from: a, key: [id]}}
+                  - {id: third, type: nest, from: {b: first}, root: {from: b, key: [%s]}}
+                serve:
+                  from: [second, third, orders]
+                  sync: [{id: sink, source: target, rename: {prefix: live_}}]
+                """.formatted(key));
+        var result = new StoreBackedDagSource(store).outputNameResult(flow);
+        if ("id".equals(key)) {
+            assertThat(result.unresolved()).isEmpty();
+            assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactlyInAnyOrder("live_orders", "live_first");
+        } else {
+            assertThat(result.unresolved()).anySatisfy(problem ->
+                    assertThat(problem.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS.code()));
+            assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_orders");
+        }
+    }
+
+    @Test
+    void aggregateIgnoresUnrelatedMissingTable() {
+        var store = sources();
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
+        var flow = pipeline(store, """
+                transforms: [{id: totals, type: aggregate, from: /orders/, key: [id], fields: {total: {count: true}}}]
+                serve: {from: totals, sync: [{id: sink, source: target, on_full_load: clear, rename: {prefix: live_}}]}
+                """);
+        var result = new StoreBackedDagSource(store).outputNameResult(flow);
+        assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_totals");
+        assertThat(result.unresolved()).anySatisfy(problem -> assertThat(problem.params()).containsEntry("table", "customers"));
+    }
+
+    @Test
+    void literalOnlyExceptionCannotCreateHistoricSharing() {
+        var store = sources();
+        var parser = new DslParser();
+        for (String id : List.of("left", "right")) {
+            store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
+                    + "\nconnector: mongodb\ntables: " + (id.equals("left") ? "[orders]" : "[orders, items]") + "\n"));
+        }
+        var flow = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [left, right]
+                transforms:
+                  - {id: shaped, type: join, from: {o: right.orders, c: left.orders}, engine: builtin,
+                     sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                serve:
+                  from: [right.items, shaped]
+                  sync: [{id: sink, source: target, rename: {literalTables: [right.orders], map: {right.orders: archive, items: right.orders}}}]
+                """);
+        store.artifacts().save(flow);
+        var result = new StoreBackedDagSource(store).outputNameResult(flow);
+        assertThat(result.unresolved()).anySatisfy(problem ->
+                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
+        assertThat(result.outputs()).isEmpty();
+    }
+
     @Test
     void incompatibleLandingKeysExcludeOnlyTheSharedTable() {
         var store = sources();

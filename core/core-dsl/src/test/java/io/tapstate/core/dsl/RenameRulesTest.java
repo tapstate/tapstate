@@ -983,27 +983,53 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"src", "other"})
-    void onlyReachableBindingsCanOwnAggregates(String owner) {
+    @org.junit.jupiter.params.provider.CsvSource({"src,false", "other,false", "src,true", "other,true"})
+    void onlyReachableBindingsCanOwnAggregates(String owner, boolean regex) {
         var parser = new DslParser();
         var resources = List.of(
                 parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: ['/ord.*/']\n"),
-                parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: [items]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mysql\nmode: cdc\ntables: ['/items/']\n"),
                 parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
                 parser.parse("""
                         version: tapstate/v1
                         kind: pipeline
                         id: p
                         source: [src, other]
-                        transforms: [{id: old_, type: aggregate, from: src, key: [id], fields: {total: {count: true}}}]
+                        transforms: [{id: old_, type: aggregate, from: %s, key: [id], fields: {total: {count: true}}}]
                         view: {id: managed, from: other.items, primary_key: id}
                         serve:
                           from: old_
                           sync: [{id: sink, source: dst, on_full_load: clear, rename: {map: {%s.old_: archive}, replace: {from: old_, to: ''}}}]
-                        """.formatted(owner)));
+                        """.formatted(regex ? "/^src$/" : "src", owner)));
         if (owner.equals("src")) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
         else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
                 failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"second, src.backup", "src.backup, second"})
+    void chainedNestRetainsRootOwnership(String terminals) {
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, items, backup]\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: src
+                        transforms:
+                          - id: first
+                            type: nest
+                            from: {r: src.orders, c: src.items}
+                            root: {from: r, key: [id], embed: [{from: c, on: {id: id}, as: array, path: children}]}
+                          - {id: second, type: nest, from: {prev: first}, root: {from: prev, key: [id]}}
+                        serve:
+                          from: [%s]
+                          sync: [{id: sink, source: dst, rename: {map: {src.first: archive, backup: archive}, replace: {from: old_, to: ''}}}]
+                        """.formatted(terminals)));
+        assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
     }
 
     @org.junit.jupiter.params.ParameterizedTest

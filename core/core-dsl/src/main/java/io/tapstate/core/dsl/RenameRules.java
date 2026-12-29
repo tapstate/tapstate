@@ -381,18 +381,20 @@ public final class RenameRules {
                 .anyMatch(entry -> candidates.containsKey(entry.getKey()) && entry.getValue().contains(name));
     }
 
-    private static PublishedTable aggregateOutput(String name, String assembly, Step step, Set<String> bindings,
+    private static PublishedTable assemblyOutput(String name, String assembly, Step step, Set<String> bindings,
             Set<Upstream> declared, Map<String, Step> steps, Map<String, List<TableRef>> selectors) {
         var unresolved = new PublishedTable(null, name, assembly, null);
-        if (!(step.from() instanceof FromClause.Flow flow)) return unresolved;
         Set<String> seen = new LinkedHashSet<>();
-        var pending = new java.util.ArrayDeque<>(flow.refs());
+        var pending = new java.util.ArrayDeque<FromRef>();
+        if (step.from() instanceof FromClause.Flow flow) pending.addAll(flow.refs());
+        else pending.addAll(publishedInputs(step));
         var inputs = new LinkedHashSet<Upstream>();
         Set<String> open = new LinkedHashSet<>();
         while (!pending.isEmpty()) {
             var ref = pending.removeFirst();
             if (ref instanceof FromRef.Regex regex) {
-                bindings.stream().filter(binding -> openBinding(binding, selectors)).forEach(open::add);
+                bindings.stream().filter(binding -> openBinding(binding, selectors)
+                        && reachable(regex.pattern(), binding, selectors.get(binding))).forEach(open::add);
                 selectMatching(regex.pattern(), declared, inputs, steps.keySet(), pending);
                 continue;
             }
@@ -402,9 +404,9 @@ public final class RenameRules {
                 if (bindings.contains(token) && openBinding(token, selectors)) open.add(token);
                 selectLiteral(token, bindings, declared, inputs, selectors);
             } else if (seen.add(token)) {
-                if (!(branch instanceof Step.Inline inline)
-                        || !(preservesTable(inline) || inline.body() instanceof TransformBody.Union)) return unresolved;
-                pending.addAll(publishedInputs(branch));
+                var upstream = publishedInputs(branch);
+                if (upstream.isEmpty()) return unresolved;
+                pending.addAll(upstream);
             }
         }
         // Ownership follows distinct arriving streams, including branches behind maps and filters.
@@ -416,6 +418,17 @@ public final class RenameRules {
         if (inputs.isEmpty() && !open.isEmpty())
             return new PublishedTable(null, name, assembly, null, Qualification.DEFAULT, Set.copyOf(open));
         return unresolved;
+    }
+
+    // For exact selectors we can rule out disjoint dynamic tables without discovery.
+    private static boolean reachable(String expression, String binding, List<TableRef> selectors) {
+        if (selectors == null || selectors.isEmpty()) return true;
+        String body = expression.startsWith("^") ? expression.substring(1) : expression;
+        String token = body.endsWith("$") ? body.substring(0, body.length() - 1) : body;
+        if (token.equals(binding)) return true;
+        if (token.matches("[A-Za-z0-9_-]+"))
+            return selectors.stream().anyMatch(selector -> maySelect(selector, token));
+        return true;
     }
 
     private static boolean openBinding(String binding, Map<String, List<TableRef>> selectors) {
@@ -509,13 +522,13 @@ public final class RenameRules {
                 var step = steps.get(name);
                 if (view != null) pending.add(view);
                 else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
-                    selected.add(aggregateOutput(name, name, step, bindings, established, steps, selectors));
+                    selected.add(assemblyOutput(name, name, step, bindings, established, steps, selectors));
                 } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest) {
                     String assembly = nest.root().embed() == null || nest.root().embed().isEmpty() ? null : step.id();
                     for (var root : publishedInputs(inline)) {
                         FromRef published = nestRootTable(root, steps);
                         if (published instanceof FromRef.Literal literal && steps.containsKey(literal.ref())) {
-                            selected.add(aggregateOutput(literal.ref(), assembly == null ? literal.ref() : assembly,
+                            selected.add(assemblyOutput(literal.ref(), assembly == null ? literal.ref() : assembly,
                                     steps.get(literal.ref()), bindings, established, steps, selectors));
                         } else if (published instanceof FromRef.Literal literal) {
                             var physical = new LinkedHashSet<Upstream>();
