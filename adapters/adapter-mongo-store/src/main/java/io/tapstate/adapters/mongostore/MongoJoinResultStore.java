@@ -358,6 +358,7 @@ public final class MongoJoinResultStore {
         boolean writerBound = countedIdentity != null || checkReplacement != null;
         if (state.containsKey("input") || writerBound && state.containsKey("fact"))
             recoveryInput(state, state.get("fact"));
+        if (state.containsKey("fact")) attempt(state);
         old.remove("application");
         old.put("writer", expected.writer());
         old.put("allocation", receipt.allocation());
@@ -628,6 +629,7 @@ public final class MongoJoinResultStore {
                     if (change.keyed() != contribution.getBoolean("keyed")) throw refused();
                     if (!change.keyed() && !sameCountedRow(row, contribution)) throw refused();
                     if (change.fact().equals(contribution.get("fact"))) {
+                        if (!change.keyed()) requireCountIncrease(state, contribution, change.count());
                         if (change.keyed() && change.count() != 0 && !row.equals(contribution.get("row"))) {
                             verifyReplacement(contribution, change.row());
                         }
@@ -871,6 +873,12 @@ public final class MongoJoinResultStore {
                 || !(state.get("items") instanceof Long slots) || items > slots || slots > WINDOW_ITEMS) throw access.unreadable(field);
     }
 
+    private void requireCountIncrease(Document state, Document owner, long count) {
+        // A later page in the same attempt adds at least one occurrence.
+        if (sameAttempt(owner, state) && count <= owner.getLong("count"))
+            throw access.unreadable("join-results");
+    }
+
     // The serialized writer freezes the active group until settlement. Check the
     // retained total against that group before clearing any markers on takeover.
     private void checkCountedReplay(ClientSession session, Document state, Document head) {
@@ -884,9 +892,7 @@ public final class MongoJoinResultStore {
                 if (row.getBoolean("keyed") || !sameCountedRow(head.get("row", Binary.class), row))
                     throw access.unreadable("join-results");
                 if (head.get("fact").equals(row.get("fact"))) {
-                    // Staging another page adds at least one occurrence to this attempt.
-                    if (sameAttempt(row, state) && head.getLong("count") <= row.getLong("count"))
-                        throw access.unreadable("join-results");
+                    requireCountIncrease(state, row, head.getLong("count"));
                     // A receipt confirms the proposed total. The prior total must still fit.
                     addCount(others, row.getLong("count"));
                     foundOwner = true;
@@ -1176,10 +1182,13 @@ public final class MongoJoinResultStore {
         var settled = new Document("_id", range).append("_id.value", new Document("$exists", true))
                 .append("_id.staged", new Document("$exists", false));
         var filter = new Document("$or", java.util.List.of(owner.append("active", true), settled));
-        // A deletion has no new contributions. On replacement compare whole values:
-        // scalar query equality would also skip a malformed array containing this attempt.
-        if (!deletion(state))
-            filter.append("$expr", new Document("$ne", java.util.List.of("$attempt", state.get("attempt"))));
+        // Only a settled replacement fragment can own rows in the current batch.
+        // Compare whole values so an array containing the attempt cannot hide an old owner.
+        if (!deletion(state) && fragment(state) > 0)
+            filter.append("$expr", new Document("$or", java.util.List.of(
+                    new Document("$ne", java.util.List.of("$attempt", state.get("attempt"))),
+                    new Document("$ne", java.util.List.of("$revision", state.getLong("prefix") + 1)),
+                    new Document("$ne", java.util.List.of(new Document("$type", "$revision"), "long")))));
         var row = results.find(session, filter).first();
         return row == null ? null : checkedOwner(row, state);
     }

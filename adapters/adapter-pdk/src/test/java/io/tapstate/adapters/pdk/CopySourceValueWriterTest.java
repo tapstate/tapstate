@@ -588,6 +588,49 @@ class CopySourceValueWriterTest {
         assertThat(writes).hasSize(2);
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"decline,true", "decline,false", "unrelated,true", "unrelated,false"})
+    void arrayConversionUsesOnlyTheSourceClass(String registration, boolean exact, @TempDir Path directory) throws Exception {
+        var calls = new ArrayList<String>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            calls.add("number");
+            return TapNumberValue.ofNumber(((DriverNumber) value).value());
+        });
+        boolean decline = registration.equals("decline");
+        if (decline) source.registerToTapValue(DriverNumber[].class, (value, type) -> {
+            calls.add("array");
+            return new io.tapdata.entity.schema.value.TapStringValue(null);
+        });
+        source.registerToTapValue(Object[].class, (value, type) -> {
+            calls.add("unrelated");
+            return new TapRawValue(((TapNumberValue) ((Object[]) value)[0]).getValue());
+        });
+        var number = exact ? BigInteger.TEN.pow(38) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var original = new DriverNumber[] {new DriverNumber(number)};
+        try (var writer = writer(directory)) {
+            for (var snapshot : List.of(true, false)) {
+                calls.clear();
+                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", original));
+                java.util.function.Supplier<Envelope> decode = () -> snapshot
+                        ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                if (exact) {
+                    writer.write(List.of(decode.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                    var output = ((TapInsertRecordEvent) writes.getLast()).getAfter();
+                    assertThat(output.get("data")).as("calls %s", calls).isEqualTo(new Object[] {new BigDecimal(number)});
+                } else {
+                    assertThatThrownBy(decode::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
+                        assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
+                    });
+                }
+                assertThat(calls).containsExactlyElementsOf(decline ? List.of("array", "number") : List.of("number"));
+                assertThat(original[0].value()).isSameAs(number);
+            }
+        }
+        assertThat(writes).hasSize(exact ? 2 : 0);
+    }
+
     @Test
     void registeredNumbersInReferenceArraysFollowTheSourceCodec(@TempDir Path directory) throws Exception {
         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,

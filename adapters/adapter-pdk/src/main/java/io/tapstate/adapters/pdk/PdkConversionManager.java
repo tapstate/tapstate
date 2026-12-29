@@ -43,18 +43,21 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if (value instanceof Number) checkPrecision(value);
         if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE
                 && codecsRegistry.getCustomToTapValueCodec(n.getClass()) == null) return n;
-        // The array codec requires its original component type. Other registered containers
-        // receive converted children, including exact numbers behind a floating PDK view.
-        boolean deferred = value instanceof Object[] && codecsRegistry.getCustomToTapValueCodec(value.getClass()) != null;
+        // Select the array codec before a child conversion can widen the array to Object[].
+        boolean array = value instanceof Object[];
         boolean custom = retainContainerClass(value);
-        Object traversed = deferred ? value : children(value, path, filter, custom, originals, true);
-        boolean registered = deferred || custom || traversed != value && retainContainerClass(traversed);
+        Object traversed = array ? value : children(value, path, filter, custom, originals, true);
+        boolean registered = custom || traversed != value && retainContainerClass(traversed);
         if (registered) checkPrecision(traversed);
         Object converted = filter.filter(path, traversed, nested);
+        // A declined conversion keeps the array, not the unconverted driver elements.
+        if (array && (converted == null || converted == value || converted instanceof TapValue<?, ?> tap
+                && PdkValueConversions.payloadValue(tap) == null))
+            return children(value, path, filter, false, originals, true);
         // A driver codec can introduce children even when it returns the original container.
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && PdkValueConversions.containerFactory(box) != null
-                && (registered || box.getValue() != traversed)) {
+                && (array || registered || box.getValue() != traversed)) {
             converted = children(box, path, filter, false, originals, false);
         }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {
@@ -139,7 +142,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     }
 
     private boolean retainContainerClass(Object value) {
-        if (!(value instanceof Map<?, ?> || value instanceof Collection<?>)) return false;
+        if (!(value instanceof Object[] || value instanceof Map<?, ?> || value instanceof Collection<?>)) return false;
         return codecsRegistry.getCustomToTapValueCodec(value.getClass()) != null;
     }
 
