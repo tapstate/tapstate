@@ -373,7 +373,7 @@ class DefaultKeyMoveRecoveryIT {
     @EnumSource(RootDeleteWindow.class)
     void aRootDeleteAfterMoveRetirementUsesItsOriginalTargetDocument(RootDeleteWindow window) throws Exception {
         DockerGate.require();
-        RealConnectorGate.require("mysql", "mongodb-atlas");
+        RealConnectorGate.require("mysql", "mongodb-atlas", "mongodb");
         String database = "root_delete_" + UUID.randomUUID().toString().replace("-", "");
         String application = "root-delete-" + database;
         var mysql = SharedMySql.settings(database);
@@ -405,6 +405,7 @@ class DefaultKeyMoveRecoveryIT {
                     storage.loginAndAwaitBusiness(control);
                     control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
                     control.registerConnector("mongodb-atlas", ConnectorJars.bytesFor("mongodb-atlas"));
+                    control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                     var definitions = new java.util.LinkedHashMap<>(workspace(mysql, uri, PIPELINE, "recovery-mongo",
                             "mongodb-atlas", Crash.SHARED_NEST_CONFIRMED));
                     definitions.compute("pipeline.tap.yml", (name, pipeline) ->
@@ -457,10 +458,18 @@ class DefaultKeyMoveRecoveryIT {
                             assertThat(rootProgress(log, consumer)).isZero();
                             assertThat(log.largestSequence(consumer.getString("chain"), TABLE)).isEqualTo(1);
                         }
-                        assertThat(SystemCollections.CACHE_NEST_STATE.on(cache).find().into(new ArrayList<>()))
-                                .anySatisfy(state -> assertThat(new String(state.get("state", org.bson.types.Binary.class)
-                                        .getData(), java.nio.charset.StandardCharsets.US_ASCII))
-                                        .endsWith("/" + original.getObjectId("_id").toHexString()));
+                        String receiptPrefix = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+                                io.tapstate.core.common.NestDeleteReceiptKey.PREFIX
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_16BE));
+                        var receiptScope = new Document("_id.placement.scope.pipelineId", PIPELINE)
+                                .append("_id.key", new Document("$regex", "^" + receiptPrefix));
+                        var receipts = SystemCollections.CACHE_NEST_STATE.on(cache).find(receiptScope);
+                        assertThat(receipts.into(new ArrayList<>())).anySatisfy(receipt -> {
+                            assertThat(receipt).containsEntry("formatVersion", 2);
+                            assertThat(receipt.get("state")).isInstanceOfSatisfying(org.bson.types.Binary.class,
+                                    state -> assertThat(new String(state.getData(), java.nio.charset.StandardCharsets.US_ASCII))
+                                            .endsWith("/" + original.getObjectId("_id").toHexString()));
+                        });
                         boot = originalBoot(storage, cache);
                         first.kill();
                     } finally {
@@ -531,8 +540,11 @@ class DefaultKeyMoveRecoveryIT {
         boolean handover = crash == Crash.NEST_HANDOVER_UNACKED;
         DockerGate.require();
         String connector = explicit ? "mongodb-atlas" : "mongodb";
+        boolean needsReplicaSink = crash.nested() && crash.shared();
         RealConnectorGate.require("mysql", connector);
-        if (handover) RealConnectorGate.require("mongodb");
+        if (needsReplicaSink) {
+            RealConnectorGate.require("mongodb");
+        }
         var mysql = SharedMySql.settings(database);
         boolean profileTarget = externalUri == null;
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
@@ -571,7 +583,9 @@ class DefaultKeyMoveRecoveryIT {
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
                 control.registerConnector(connector, ConnectorJars.bytesFor(connector));
-                if (handover) control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                if (needsReplicaSink) {
+                    control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                }
                 var definitions = workspace(mysql, targetUri, PIPELINE, "recovery-mongo", connector, crash);
                 if (explicit) {
                     control.apply(Map.of("source.tap.yml", definitions.get("source.tap.yml"),
