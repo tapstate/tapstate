@@ -481,6 +481,15 @@ class ValidationReportServiceTest {
                 });
     }
 
+    @Test void duplicateTargetOnlyKeyWithholdsPercentagesEvenWhenEveryExpectedRootMatches() {
+        var totals = new ValidationAggregate("orders", "out", 1, 1, 1, 1, 1, 0, 0, 0, 0);
+        var result = measured(totals, null, null);
+        assertThat(result.aggregates().extraRoots()).isEqualTo("1");
+        assertThat(result.aggregates().duplicateTargetRoots()).isEqualTo("1");
+        assertThat(result.aggregates().uncomparedRoots()).isEqualTo("0");
+        assertThat(result.measurementReason()).isEqualTo("INCOMPLETE_COMPARISON");
+    }
+
     @Test void incompleteAndForeignMeasurementsNeverBecomeCleanRatios() {
         var unsettled = new ValidationAggregate("orders", "out", 1, 1, 1, 0, 0, 0, 0, 0, 1);
         var problem = new ValidationAggregate("orders", "out", 1, 0, 0, 0, 0, 0, 1, 0, 0);

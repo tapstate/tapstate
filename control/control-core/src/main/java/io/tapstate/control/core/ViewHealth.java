@@ -173,7 +173,8 @@ public final class ViewHealth {
         if (row.specification().method() == ValidationMethod.UNIQUE_KEY) return "METHOD_KEY_ONLY";
         if (row.window() == null || row.window().finishedAt() == null) return "WINDOW_UNAVAILABLE";
         if (totals == null) return "AGGREGATE_ABSENT";
-        if (totals.unsettledRoots() > 0 || totals.sourceProblemRoots() > 0 || totals.uncomparedRoots() > 0)
+        if (totals.unsettledRoots() > 0 || totals.sourceProblemRoots() > 0
+                || totals.uncomparedRoots() > 0 || totals.duplicateTargetRoots() > 0)
             return "INCOMPLETE_COMPARISON";
         return totals.expectedRoots() == 0 ? "EMPTY_SCOPE" : null;
     }
