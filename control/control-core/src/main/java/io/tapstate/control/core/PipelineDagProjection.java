@@ -78,7 +78,7 @@ final class PipelineDagProjection {
                 var unavailable = new LinkedHashSet<String>();
                 if (from instanceof FromClause.Flow flow && !missing.isEmpty()) {
                     for (var source : sourceSummaries) {
-                        if (!missing.contains(source.id())) continue;
+                        if (!missing.contains(source.id()) && !missing.contains(source.binding())) continue;
                         String binding = source.binding();
                         for (var ref : flow.refs()) if (ref instanceof FromRef.Literal literal
                                 && (literal.ref().equals(binding) || literal.ref().startsWith(binding + ".")

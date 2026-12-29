@@ -736,13 +736,13 @@ final class StoreBackedDagSource implements DagSource {
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
         if (pipeline.view() != null || !stepIds(pipeline).isEmpty()) return;
-        if (serve.sync().stream().noneMatch(io.tapstate.core.dsl.RenameRules::renamesTables)) return;
         // Even an affix alone can collide when two bindings publish the same physical name.
         var keys = sourceKeyByTable(vertices);
         var sources = sourceKeysById(vertices);
         var steps = stepIds(pipeline);
         var streams = streamsReaching(pipeline, serve.from(), keys, sources, vertices, steps);
         rejectDuplicateStreams(vertices, streams, error -> { throw error; });
+        if (serve.sync().stream().noneMatch(io.tapstate.core.dsl.RenameRules::renamesTables)) return;
         var names = outputModelsWithoutColumns(pipeline, vertices, streams);
 
         var owners = sourceIdByTable(pipeline, vertices);
@@ -6747,8 +6747,7 @@ final class StoreBackedDagSource implements DagSource {
             streams.addAll(matched);
         }
         boolean directCopy = pipeline.view() == null && stepIds(pipeline).isEmpty();
-        if (directCopy && serve.sync().stream().anyMatch(io.tapstate.core.dsl.RenameRules::renamesTables))
-            rejectDuplicateStreams(vertices, streams, partial::record);
+        if (directCopy) rejectDuplicateStreams(vertices, streams, partial::record);
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
         String kind = pipeline.transforms() == null || pipeline.transforms().isEmpty() ? "replica" : "view";

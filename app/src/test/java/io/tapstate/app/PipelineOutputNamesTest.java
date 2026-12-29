@@ -929,15 +929,18 @@ class PipelineOutputNamesTest {
                     .satisfies(node -> assertThat(node.tableRefs()).containsExactly(whole ? "orders" : "out_orders", "other.orders"));
     }
 
-    @Test
-    void onlyUnresolvedQualifiedReferencesStayOnTheGraph() {
-        var store = mixedSourceStore("[orders, '/customer.*/']");
-        pipeline(store, "serve: {from: [src.orders, src.customers], sync: [{source: target, rename: {prefix: out_}}]}");
+    @ParameterizedTest
+    @ValueSource(strings = {"src", "local"})
+    void onlyUnresolvedQualifiedReferencesStayOnTheGraph(String binding) {
+        var store = mixedSourceStore(binding.equals("src") ? "[orders, '/customer.*/']" : "[orders]");
+        String source = binding.equals("src") ? "src" : "[{id: src, as: local}]";
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: " + source
+                + "\nserve: {from: [" + binding + ".orders, " + binding + ".customers], sync: [{source: target, rename: {prefix: out_}}]}"));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
-                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly("out_orders", "src.customers"));
+                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly("out_orders", binding + ".customers"));
     }
 
     @org.junit.jupiter.params.ParameterizedTest

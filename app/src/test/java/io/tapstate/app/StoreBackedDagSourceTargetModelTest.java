@@ -1907,13 +1907,19 @@ class StoreBackedDagSourceTargetModelTest {
         var rule = new RenameSpec(Map.of("orders_src.orders", "archive", "other.orders", "other_orders"),
                 null, "live_", null, null, List.of("orders_src.orders"));
         var sink = new SyncElement("a", "orders_dest", null, rule, null);
+        assertAmbiguousCopy(reverse, sink);
+        assertAmbiguousCopy(reverse, new SyncElement("a", "orders_dest", null, null, null));
+        assertAmbiguousCopy(reverse, new SyncElement("a", "orders_dest", null, new RenameSpec(null, null, null, null), null));
+    }
+
+    private static void assertAmbiguousCopy(boolean reverse, SyncElement sink) {
         var store = dottedSources(sink, reverse);
         var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
                 null, null, new ServeBlock.Inline(null, FromRef.regex(".*"), List.of(sink), null, null), null, null);
         store.artifacts().save(pipeline);
         var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
         var upstream = new PipelineResource("p", null, pipeline.sources(), List.of(), null, null, null, null);
-        var branch = new PipelineDraftCompiler.ModelBranch(upstream, List.of(FromRef.regex(".*")), rule);
+        var branch = new PipelineDraftCompiler.ModelBranch(upstream, List.of(FromRef.regex(".*")), sink.rename());
         assertThat(new StoreBackedDagSource(store).forDraftModels(inputs).draftModelOutputs("a", branch, inputs, null))
                 .anySatisfy(plan -> {
                     assertThat(plan.diagnostic()).isEqualTo(DslError.COMPOSITION.code());
@@ -1921,8 +1927,8 @@ class StoreBackedDagSourceTargetModelTest {
                 }).noneMatch(plan -> "orders_src.orders".equals(plan.output().stream()));
         assertRefusedBeforeBinding(store, DslError.COMPOSITION);
         var report = new StoreBackedPipelineOutputNames(store, false).resolve(pipeline);
-        assertThat(report.unresolved()).isNotEmpty();
-        assertThat(report.outputs()).noneMatch(output -> output.table().equals("archive"));
+        assertThat(report.unresolved()).anyMatch(problem -> problem.code().equals(DslError.COMPOSITION.code()));
+        assertThat(report.outputs()).noneMatch(output -> output.table().equals("archive") || output.table().equals("orders_src.orders"));
     }
 
     private static InMemoryStorePort dottedSources(SyncElement sink) {
