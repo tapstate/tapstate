@@ -70,7 +70,16 @@ public interface ValidationReports {
     record Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
             ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure,
             long rootCount,long retainedBytes,List<ValidationCountCheck> counts,List<ValidationTableFailure> tableFailures,
-            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds, Instant drainedAt, Confirmation confirmation, MonitorWindow monitorWindow){
+            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds, Instant drainedAt, Confirmation confirmation, MonitorWindow monitorWindow,
+            List<ValidationAggregate> aggregates){
+        public Snapshot(ValidationReportAdmission.Start admission, ValidationRunSpec specification, boolean closed,
+                ValidationRunState terminal, Instant terminalKnownAt, Instant endedAt, ValidationReportMetadata.Window window,
+                ValidationReportMetadata.Failure failure, long rootCount, long retainedBytes, List<ValidationCountCheck> counts,
+                List<ValidationTableFailure> tableFailures, ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds,
+                Instant drainedAt, Confirmation confirmation, MonitorWindow monitorWindow) {
+            this(admission, specification, closed, terminal, terminalKnownAt, endedAt, window, failure, rootCount, retainedBytes,
+                    counts, tableFailures, stopReason, generatedRootIds, drainedAt, confirmation, monitorWindow, List.of());
+        }
         public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
                 ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
                 ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
@@ -105,6 +114,10 @@ public interface ValidationReports {
             this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,counts,List.of());
         }
         public Snapshot{
+            aggregates = List.copyOf(aggregates);
+            if (!aggregates.isEmpty() && (!closed || terminal != ValidationRunState.COMPLETED || failure != null
+                    || stopReason != null || window == null || window.finishedAt() == null))
+                throw invalid("report.aggregateWindow");
             if (monitorWindow != null && (confirmation != null || !monitorWindow.applies(specification,terminal,window)
                     || rootCount != 0 || !tableFailures.isEmpty() || failure != null || stopReason != null || !counts.isEmpty()))
                 throw invalid("report.monitorScope");
@@ -116,7 +129,7 @@ public interface ValidationReports {
             checkDrain(drainedAt, terminal, admission.run().mode());
             if(!admission.run().specHash().equals(specification.fingerprint())||rootCount<0||retainedBytes<0
                     ||terminal!=null&&(!terminal.terminal()||!closed||terminalKnownAt==null)||terminal==null&&terminalKnownAt!=null
-                    ||counts.size()+tableFailures.size()>specification.task().mappings().size())
+                    ||aggregates.size()+counts.size()+tableFailures.size()>specification.task().mappings().size())
                 throw invalid("report.snapshot");
         }
         public ValidationResultStore.Report report(){return admission.report();}
