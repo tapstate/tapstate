@@ -96,8 +96,14 @@ class HistoricalRuntimeCandidateTests(unittest.TestCase):
                              lambda path: {"protected": False, "commit": {"sha": "d" * 40}})
         def unavailable(path):
             raise subprocess.CalledProcessError(1, ["gh", "api", path])
-        with self.assertRaisesRegex(ValueError, "outside"):
+        with self.assertRaisesRegex(ValueError, r"Could not verify protected maintenance ancestry.*exit 1"):
             candidate_source(self.event, self.environment, lambda *args: False, unavailable)
+        def failed_comparison(path):
+            if "/branches/" in path:
+                return {"protected": True, "commit": {"sha": "d" * 40}}
+            raise subprocess.CalledProcessError(2, ["gh", "api", path])
+        with self.assertRaisesRegex(ValueError, r"Could not verify protected maintenance ancestry.*exit 2"):
+            candidate_source(self.event, self.environment, lambda *args: False, failed_comparison)
 
 
 if __name__ == "__main__":

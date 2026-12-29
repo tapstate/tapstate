@@ -63,18 +63,27 @@ def candidate_source(event, environment, ancestor=git_ancestor, api=github):
     head = environment["GITHUB_SHA"]
     if ancestor(source, head):
         return source
+    unavailable = []
     for family, baseline in BASELINES.items():
         try:
             branch = api("repos/tapstate/tapstate/branches/maintenance%2F" + family)
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as error:
+            unavailable.append((family, error.returncode))
             continue
         branch_head = branch.get("commit", {}).get("sha", "")
         if not branch.get("protected") or not re.fullmatch(r"[a-f0-9]{40}", branch_head):
             continue
-        before = api("repos/tapstate/tapstate/compare/" + baseline + "..." + source)
-        after = api("repos/tapstate/tapstate/compare/" + source + "..." + branch_head)
+        try:
+            before = api("repos/tapstate/tapstate/compare/" + baseline + "..." + source)
+            after = api("repos/tapstate/tapstate/compare/" + source + "..." + branch_head)
+        except subprocess.CalledProcessError as error:
+            unavailable.append((family, error.returncode))
+            continue
         if before.get("status") in {"ahead", "identical"} and after.get("status") in {"ahead", "identical"}:
             return source
+    if unavailable:
+        failures = ", ".join(f"{family} (exit {code})" for family, code in unavailable)
+        raise ValueError("Could not verify protected maintenance ancestry: " + failures)
     raise ValueError("Runtime candidate is outside the current branch and supported protected maintenance ancestry")
 
 
