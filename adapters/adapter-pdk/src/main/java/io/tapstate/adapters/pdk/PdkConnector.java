@@ -75,13 +75,16 @@ final class PdkConnector implements AutoCloseable {
     private final boolean sharedMongoUpdateEvidence;
     private final String sharedArtifact;
     private final boolean verifiedMongoArtifact;
+    private final boolean verifiedStopRetry;
     private PdkRuntimeDiagnostic runtimeDiagnostic;
 
     private PdkConnector(String connectorId, ConnectorClassLoader.SharedUse loaderUse, TapConnector connector,
                          ConnectorFunctions functions, TapConnectorContext context,
                          TapCodecsRegistry codecs, String stateNamespace, String pipelineId, long logStateGeneration,
                          Runnable closeNotes, Runnable driveGuard, ConnectorTrustMaterial trust,
-                         String specification, boolean sharedMongoUpdateEvidence, boolean verifiedMongoArtifact, String sharedArtifact) {
+                         String specification, boolean sharedMongoUpdateEvidence, boolean verifiedMongoArtifact, String sharedArtifact,
+                         boolean verifiedStopRetry) {
+        this.verifiedStopRetry = verifiedStopRetry;
         this.sharedArtifact = sharedArtifact;
         this.specification=specification;
         this.verifiedMongoArtifact = verifiedMongoArtifact;
@@ -329,7 +332,8 @@ final class PdkConnector implements AutoCloseable {
                     connectorId, loaderUse, connector, functions, context, codecs, stateNamespace, pipelineId, logGeneration,
                     () -> notesActive.set(false), driveGuard, material, ref.spec(),
                     notes != null && MongoUpdateEvidence.usesMongoEvents(connectorId, ref),
-                    MongoUpdateEvidence.isVerifiedArtifact(connectorId, ref), notes == null ? null : ref.contentHash());
+                    MongoUpdateEvidence.isVerifiedArtifact(connectorId, ref), notes == null ? null : ref.contentHash(),
+                    ref.verifiedStopRetry(connectorClass, config));
             result.runtimeDiagnostic = PdkRuntimeDiagnostic.bind(connectorId, ref, settings, node, purpose, connector.getClass().getClassLoader());
             try {
                 result.requireActive();
@@ -700,9 +704,21 @@ final class PdkConnector implements AutoCloseable {
 
     /** Recovery cannot treat a plugin stop failure as proof that its original source resources ended. */
     void stopForCleanup() throws Throwable {
+        stopForCleanup(ignored -> {});
+    }
+
+    void stopForCleanup(java.util.function.Consumer<Throwable> onRetryableFailure) throws Throwable {
         stopped = true;
         try {
-            underLoaderForCleanup(() -> { connector.stop(context); return null; });
+            underLoaderForCleanup(() -> {
+                try {
+                    connector.stop(context);
+                } catch (Exception | LinkageError failure) {
+                    if (verifiedStopRetry) onRetryableFailure.accept(failure);
+                    throw failure;
+                }
+                return null;
+            });
         } catch (Throwable failure) {
             loaderUse.keep();
             throw failure;

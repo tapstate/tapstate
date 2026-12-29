@@ -2,6 +2,20 @@ package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.StoreError;
+import io.tapstate.control.core.ApplyService;
+import io.tapstate.control.core.ArtifactMutationService;
+import io.tapstate.control.core.ArtifactQueryService;
+import io.tapstate.control.core.AuditGate;
+import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.PlanAdvisories;
+import io.tapstate.control.core.SchemaDerivation;
+import io.tapstate.control.core.SourceDraft;
+import io.tapstate.control.core.SourceError;
+import io.tapstate.control.core.SourceInput;
+import io.tapstate.control.core.SourceRepresentation;
+import io.tapstate.control.core.SourceTableDraft;
+import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -22,6 +36,7 @@ import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -36,6 +51,63 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class NativeSrsManagementTest {
+    @Test
+    void onlyAnAuditedAndCommittedLogDisableSignalsTheNativeStore() {
+        var artifacts = spy(new InMemoryArtifactStore());
+        var store = mock(ThreeLayerStorePort.class);
+        var catalog = TapstateCatalog.load();
+        var audits = mock(AuditStore.class);
+        var apply = new ApplyService(() -> catalog, artifacts, new AuditGate(audits, Clock.systemUTC()),
+                new InMemoryStorePort().schemas(), PlanAdvisories.none(), SchemaDerivation.none());
+        var queries = spy(new ArtifactQueryService(artifacts));
+        var sources = new ControlPlaneConfiguration().sourceProjectionService(apply,
+                queries, mock(ArtifactMutationService.class), new SourceRepresentation(catalog), store);
+        var enabled = new SourceInput(SOURCE, null, "mysql",
+                Map.of("host", "localhost", "port", "3306", "database", "orders", "username", "app"),
+                "cdc", List.of(new SourceTableDraft("literal", TABLE, null, null, null, null)),
+                Map.of(), null, Map.of(), List.of());
+        var disabled = new SourceInput(SOURCE, null, enabled.connector(), enabled.config(), enabled.mode(),
+                enabled.tables(), enabled.options(), new SourceDraft.SourceSrs(null, null, null, null, false),
+                Map.of(), List.of());
+        String hash = sources.create("alice", enabled).contentHash();
+        var original = artifacts.get(SOURCE).orElseThrow();
+        var auditFailure = new IllegalStateException("audit unavailable");
+        doThrow(auditFailure).doNothing().when(audits).record(any());
+        assertThatThrownBy(() -> sources.replace("alice", SOURCE, hash, disabled))
+                .isInstanceOfSatisfying(TapstateException.class, refusal -> {
+                    assertThat(refusal.code()).isEqualTo(ControlError.AUDIT_BLOCKED);
+                    assertThat(refusal.getCause()).isSameAs(auditFailure);
+                });
+        String stale = "0".repeat(64);
+        assertThatThrownBy(() -> sources.replace("alice", SOURCE, stale, disabled))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        refusal -> assertThat(refusal.code()).isEqualTo(SourceError.VERSION_CONFLICT));
+        var blocked = new TapstateException(StoreError.SRS_HAS_ENABLED_REPLICAS,
+                Map.of("id", SOURCE, "tables", List.of(TABLE)), null);
+        doThrow(blocked).doCallRealMethod().when(artifacts).writeAll(anyList());
+        assertThatThrownBy(() -> sources.replace("alice", SOURCE, hash, disabled)).isSameAs(blocked);
+        verify(store, never()).sourceLogDisabled();
+        doAnswer(call -> {
+            assertThat(((SourceResource) artifacts.get(SOURCE).orElseThrow()).srsEnabled()).isFalse();
+            return null;
+        }).when(store).sourceLogDisabled();
+        var off = sources.replace("alice", SOURCE, hash, disabled);
+        var unchanged = sources.replace("alice", SOURCE, off.contentHash(), disabled);
+        sources.replace("alice", SOURCE, unchanged.contentHash(), enabled);
+        verify(store).sourceLogDisabled();
+
+        // The read sees a disabled version. A concurrent writer restores the matching
+        // enabled version before the conditional write checks its precondition.
+        artifacts.save(new SourceRepresentation(catalog).toModel(disabled, (SourceResource) original));
+        doAnswer(call -> {
+            var snapshot = call.callRealMethod();
+            artifacts.save(original);
+            return snapshot;
+        }).when(queries).getResource(SOURCE);
+        assertThat(sources.replace("alice", SOURCE, hash, disabled).contentHash()).isEqualTo(off.contentHash());
+        verify(store, times(2)).sourceLogDisabled();
+    }
+
     private static final CachePreparation CACHE = new CachePreparation("setup",
             new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1));
     private static final String SOURCE = "input";
