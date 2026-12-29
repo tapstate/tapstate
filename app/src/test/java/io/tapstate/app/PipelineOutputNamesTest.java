@@ -850,11 +850,12 @@ class PipelineOutputNamesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"collision", "blank", "partial"})
+    @ValueSource(strings = {"collision", "blank", "partial", "bare"})
     void rejectedOrPendingTargetsKeepTheirSourceEdges(String mode) {
-        boolean partial = mode.equals("partial");
-        var store = mixedSourceStore(partial ? "[orders]" : mode.equals("blank") ? "[old_]" : "[old_orders, orders]");
-        pipeline(store, partial
+        boolean bare = mode.equals("bare");
+        boolean partial = bare || mode.equals("partial");
+        var store = mixedSourceStore(bare ? "[orders, '/customer.*/']" : partial ? "[orders]" : mode.equals("blank") ? "[old_]" : "[old_orders, orders]");
+        pipeline(store, bare ? "serve: {from: [orders, customers], sync: [{source: target}]}" : partial
                 ? "serve: {from: [src.orders, '/^items$/'], sync: [{source: target}]}"
                 : "serve: {from: src, sync: [{source: target, rename: {replace: {from: old_, to: ''}}}]}");
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
@@ -862,7 +863,7 @@ class PipelineOutputNamesTest {
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.outputTargets().outputs()).hasSize(partial ? 1 : 0);
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
-                if (partial) assertThat(node.tableRefs()).containsExactly("orders", "/^items$/");
+                if (partial) assertThat(node.tableRefs()).containsExactly("orders", bare ? "customers" : "/^items$/");
                 else assertThat(node.label()).isEqualTo("src");
             });
             assertThat(view.dag().edges()).isNotEmpty();

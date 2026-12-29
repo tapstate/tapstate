@@ -1783,8 +1783,9 @@ public final class PipelineDraftCompiler {
                 .allMatch(id -> id.equals(target.id()) || graph.bindings().containsKey(id));
         Object retained = direct ? target.metadata().get("retainedTableNames") : null;
         Object literals = target.metadata().get("retainedLiteralTables");
-        Set<String> active = direct && (retained instanceof List<?> || literals instanceof List<?>)
-                ? selectedOutputs(graph, target.id(), tableMappings.keySet(), retained) : Set.of();
+        var inputs = direct && (retained instanceof List<?> || literals instanceof List<?>)
+                ? copyInputs(graph, target.id()) : Map.<String, InputBinding>of();
+        Set<String> active = selectedOutputs(inputs.values(), tableMappings.keySet(), retained);
         // Keep provenance through publication. An absent sibling is not a map entry and can
         // only trigger validation if it is actually selected or discovered.
         List<String> physical = new ArrayList<>();
@@ -1800,7 +1801,7 @@ public final class PipelineDraftCompiler {
             rename = new RenameSpec(rename.map(), rename.caseMode(), rename.prefix(), rename.suffix(), rename.replace(),
                     physical.stream().distinct().sorted().toList());
         }
-        return new GraphTargetNames(rename, detachedTargets(retained, active, rename, graph, target.id(), Map.of()));
+        return new GraphTargetNames(rename, detachedTargets(retained, active, rename, graph, inputs, Map.of()));
     }
 
     /** Intersect dynamic copy keys with the same discovery snapshot used by validation. */
@@ -1817,8 +1818,9 @@ public final class PipelineDraftCompiler {
         var active = new LinkedHashSet<String>();
         var discoveredByNode = new HashMap<String, Set<String>>();
         boolean dynamic = false;
-        for (var node : graph.inputs().getOrDefault(target.id(), List.of())) {
-            var input = copyInput(graph, node);
+        var inputs = copyInputs(graph, target.id());
+        for (var node : inputs.keySet()) {
+            var input = inputs.get(node);
             active.addAll(input.literalTables());
             if (input.regexTables().isEmpty()) continue;
             dynamic = true;
@@ -1831,7 +1833,7 @@ public final class PipelineDraftCompiler {
         }
         if (!dynamic) return candidate;
         var sync = serve.sync().getFirst();
-        var detached = detachedTargets(retained, active, sync.rename(), graph, target.id(), discoveredByNode);
+        var detached = detachedTargets(retained, active, sync.rename(), graph, inputs, discoveredByNode);
         var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), sync.rename(), target.config(), detached);
         return withSelectedSync(candidate, serve, selected);
     }
@@ -1843,16 +1845,24 @@ public final class PipelineDraftCompiler {
     }
 
     /** The writer checks scoped regular expressions against both the physical and qualified name. */
-    private static InputBinding copyInput(GraphInputs graph, String node) {
-        var input = graphInputBinding(graph.nodes().get(node));
-        if (input.regexTables().isEmpty()) return input;
-        String prefix = Pattern.quote(graph.bindings().get(node).binding()) + "\\.";
-        var patterns = new ArrayList<>(input.regexTables());
-        for (var pattern : input.regexTables()) patterns.add(Pattern.compile(prefix + pattern.pattern()));
-        return new InputBinding(input.source(), input.table(), input.literalTables(), patterns, input.srs());
+    private static Map<String, InputBinding> copyInputs(GraphInputs graph, String target) {
+        var inputs = new LinkedHashMap<String, InputBinding>();
+        var scoped = new ArrayList<Pattern>();
+        for (String node : graph.inputs().getOrDefault(target, List.of())) {
+            var input = graphInputBinding(graph.nodes().get(node));
+            inputs.put(node, input);
+            String prefix = Pattern.quote(graph.bindings().get(node).binding()) + "\\.";
+            for (var pattern : input.regexTables()) scoped.add(Pattern.compile(prefix + pattern.pattern()));
+        }
+        if (!scoped.isEmpty()) inputs.replaceAll((node, input) -> {
+            var patterns = new ArrayList<>(input.regexTables());
+            patterns.addAll(scoped);
+            return new InputBinding(input.source(), input.table(), input.literalTables(), patterns, input.srs());
+        });
+        return inputs;
     }
 
-    private static Set<String> selectedOutputs(GraphInputs graph, String target, Set<String> mapped, Object retained) {
+    private static Set<String> selectedOutputs(Collection<InputBinding> inputs, Set<String> mapped, Object retained) {
         Set<String> active = new LinkedHashSet<>();
         Set<String> candidates = new LinkedHashSet<>(mapped);
         if (retained instanceof List<?> entries) {
@@ -1864,8 +1874,7 @@ public final class PipelineDraftCompiler {
                         ? source.substring(owner.length() + 1) : source);
             }
         }
-        for (String node : graph.inputs().getOrDefault(target, List.of())) {
-            var input = copyInput(graph, node);
+        for (var input : inputs) {
             active.addAll(input.literalTables());
             candidates.stream().filter(input::selectsTable).forEach(active::add);
         }
@@ -1874,7 +1883,7 @@ public final class PipelineDraftCompiler {
 
     /** Keep inactive overrides in the editable draft. Unmarked unknown fields still require validation. */
     private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename,
-            GraphInputs graph, String target, Map<String, Set<String>> discoveredByNode) {
+            GraphInputs graph, Map<String, InputBinding> inputs, Map<String, Set<String>> discoveredByNode) {
         if (!(retained instanceof List<?> entries)) return Set.of();
         Set<String> detached = new HashSet<>();
         for (Object entry : entries) {
@@ -1885,12 +1894,12 @@ public final class PipelineDraftCompiler {
             // destination can reclaim a retained override, even when all owners return.
             if (source != null && output != null) detached.add(output);
         }
-        for (String node : graph.inputs().getOrDefault(target, List.of())) {
+        for (String node : inputs.keySet()) {
             if (detached.isEmpty()) break;
             var ref = graph.bindings().get(node);
-            var input = graph.bindings().size() == 1 ? null : copyInput(graph, node);
+            var input = inputs.get(node);
             for (String table : active) {
-                if (input != null && !input.selectsTable(table)) continue;
+                if (!input.selectsTable(table)) continue;
                 if (!discoveredByNode.getOrDefault(node, active).contains(table)) continue;
                 String key = TableRename.mappingKey(table, ref.binding(), rename);
                 detached.remove(TableRename.apply(key, rename));

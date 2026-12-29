@@ -77,7 +77,9 @@ final class PipelineDagProjection {
                         if (!missing.contains(source.id())) continue;
                         String binding = source.binding();
                         for (var ref : flow.refs()) if (ref instanceof FromRef.Literal literal
-                                && (literal.ref().equals(binding) || literal.ref().startsWith(binding + ".")))
+                                && (literal.ref().equals(binding) || literal.ref().startsWith(binding + ".")
+                                || !literal.ref().contains(".") && !stepsById.containsKey(literal.ref())
+                                && sourceSummaries.stream().noneMatch(other -> other.binding().equals(literal.ref()))))
                             unavailable.add(literal.ref());
                     }
                 }

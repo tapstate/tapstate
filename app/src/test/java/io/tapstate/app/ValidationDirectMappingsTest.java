@@ -53,6 +53,16 @@ class ValidationDirectMappingsTest {
     }
 
     @Test
+    void eitherQualifiedRouteMayOwnASavedDestination() {
+        for (String refs : List.of("[left.orders, right.orders]", "[right.orders, left.orders]")) {
+            var task = saved("serve: {from: " + refs + ", sync: [{id: out, source: target, rename: {map: {left.orders: archive}}}]}",
+                    List.of("orders", "orders"), List.of("orders", "archive"), false, false,
+                    "[{id: input, as: left}, {id: input, as: right}]");
+            assertThat(ValidationDirectMappings.declare(task)).hasSize(2);
+        }
+    }
+
+    @Test
     void bareValidationUsesTheResolvedAlias() {
         var task = saved("serve: {from: orders, sync: [{id: out, source: target, rename: {map: {local.orders: archive}}}]}",
                 List.of("orders"), List.of("archive"), false, false, "[{id: input, as: local}]");
