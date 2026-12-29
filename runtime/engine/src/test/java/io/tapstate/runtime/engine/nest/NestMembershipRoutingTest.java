@@ -39,12 +39,16 @@ class NestMembershipRoutingTest {
                     boolean patientRow = branch.edge().alias().equals("patients");
                     descendants.add(new NestBinding.SnapshotChild(branch.ordinal(), NestMembershipRoutingTest.read(branch.edge().alias(), patientRow
                             ? row("id", 7, "region", "west") : row("visit", 11, "patient", 7))));
+                    if (!patientRow && roots.getFirst().after().get("case").equals(2)) {
+                        descendants.add(new NestBinding.SnapshotChild(branch.ordinal(),
+                                NestMembershipRoutingTest.read("visits", row("visit", 12, "patient", 7))));
+                    }
                 }
                 return Optional.of(descendants);
             }
         };
         var processor = new NestMembershipProcessor(tree, NestSettings.defaults(), HeapNestStores.onHeap(),
-                Map.of(0, "cases"), null, Map.of()).withReplicas(new NestBinding.ReplicaLookups() {
+                Map.of(0, "cases", 1, "visits"), null, Map.of()).withReplicas(new NestBinding.ReplicaLookups() {
                     @Override public NestBinding.ReplicaLookup bind(HazelcastInstance member, NestLookup lookup) { return null; }
                     @Override public NestBinding.ReplicaSnapshotRows bindSnapshot(HazelcastInstance member, NestVertex root) {
                         return snapshots;
@@ -68,6 +72,60 @@ class NestMembershipRoutingTest {
                 row("case", 1, "patient", 7, "region", "west", "note", "changed"), null)
                 .withOrder(new SourceOrder(1, 2)))));
         assertThat(discovered).containsExactly("east", "west");
+
+        output.queue(0).clear();
+        var second = read("cases", row("case", 2, "patient", 7, "region", "west"));
+        processor.process(0, new TestInbox(List.of(second)));
+        assertThat(output.queue(0)).singleElement().satisfies(value -> {
+            var entry = (Tuple2<?, ?>) value;
+            assertThat(entry.f0()).isSameAs(second);
+            var update = (NestMembership.Update) entry.f1();
+            assertThat(update.key()).isEqualTo(List.of(2));
+            assertThat(update.elements()).hasSize(3);
+        });
+        output.queue(0).clear();
+        var visit = Envelope.insert(3, "visits", row("visit", 12, "patient", 7), null)
+                .withOrder(new SourceOrder(1, 3));
+        processor.process(1, new TestInbox(List.of(visit)));
+        var updates = output.queue(0).stream().map(value -> {
+            var entry = (Tuple2<?, ?>) value;
+            assertThat(entry.f0()).isSameAs(visit);
+            return (NestMembership.Update) entry.f1();
+        }).toList();
+        assertThat(updates).extracting(NestMembership.Update::key).containsExactlyInAnyOrder(List.of(1), List.of(2));
+        assertThat(updates).extracting(NestMembership.Update::last).containsExactly(false, true);
+        assertThat(updates).allSatisfy(update -> assertThat(update.elements()).hasSize(3));
+    }
+
+    @Test void sparseUpdateUsesRegisteredRelationWhenTheChildIdentityIsStable() {
+        var child = keyed(embed("people", "group_id", "group_id", EmbedAs.OBJECT, "person", null), List.of("id"));
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"), child),
+                alias -> new NestTable(alias, List.of("id")));
+        var step = membership(tree);
+        feed(step, read("orders", row("id", 1, "group_id", "A")));
+        feed(step, read("orders", row("id", 2, "group_id", "B")));
+        feed(step, read("people", row("id", 7, "group_id", "A")));
+        var updates = feed(step, Envelope.update(1, "people", row("id", 7),
+                row("id", 7, "group_id", "B"), null).withOrder(new SourceOrder(1, 1)));
+        assertThat(updates).extracting(NestMembership.Update::key).containsExactlyInAnyOrder(List.of(1), List.of(2));
+        assertThat(updates).allSatisfy(update ->
+                assertThat(update.elements()).hasSize(update.key().equals(List.of(1)) ? 0 : 1));
+    }
+
+    @Test void sparseUpdateWithdrawsThePreviousAlternativeLookup() {
+        var child = new Embed("people", Map.of("code", "code"), EmbedAs.OBJECT, "person", null,
+                null, null, null, null, List.of(Map.of("id", "fallback")));
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"), child),
+                alias -> new NestTable(alias, List.of("id")));
+        var codes = new HeapNestStore<Map<String, Object>>();
+        var step = new NestMembership(tree, new HeapNestStore<>(), new HeapNestStore<>(), NestSettings.defaults(),
+                lookup -> lookup.partitionKey().equals(List.of("code")) ? codes : new HeapNestStore<>());
+        feed(step, read("people", row("id", 7, "code", "A")));
+        assertThat(codes.load(List.of("A"))).containsEntry("id", 7);
+        feed(step, Envelope.update(1, "people", row("id", 7),
+                row("id", 7, "code", "B"), null).withOrder(new SourceOrder(1, 1)));
+        assertThat(codes.load(List.of("A"))).isEqualTo(NestLookup.gone());
+        assertThat(codes.load(List.of("B"))).containsEntry("id", 7);
     }
 
     @Test void aReusedAliasRefreshesOtherRootsOnInsertUpdateAndDelete() {
