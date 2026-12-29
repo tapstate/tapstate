@@ -1978,6 +1978,42 @@ class StoreBackedDagSourceTargetModelTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void ambiguousBareInputStaysUnresolvedAfterSelectingQualifiedInput(boolean reverse) {
+        var sink = new SyncElement("sink", "orders_dest", null, null, null);
+        var store = dottedSources(sink);
+        List<SourceRef> refs = List.of(SourceRef.bare("orders_src"), SourceRef.bare("other"));
+        var inputs = FromClause.list(FromRef.literal("orders_src.orders"), FromRef.literal("orders"));
+        var task = new PipelineResource("p", null, reverse ? refs.reversed() : refs, null, null,
+                new ServeBlock.Inline(null, inputs, List.of(sink), null, null), null, null);
+        var report = new StoreBackedPipelineOutputNames(store, false).resolve(task);
+        assertThat(report.unresolved()).anyMatch(problem -> problem.code().equals(ActuationError.SOURCE_TABLE_AMBIGUOUS.code()));
+        assertThat(report.outputs()).extracting(row -> row.table()).containsExactly("orders");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"customers", "orders_src.orders"})
+    void dynamicCopyReadsOnlyPotentialContributors(String table) {
+        var store = discoveredCopy(List.of("orders"));
+        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "other"),
+                SourceMode.CDC, List.of(TableRef.literal(table)), null, null));
+        var upstream = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
+                List.of(), null, null, null, null);
+        var inputs = new DraftModelInputs(store.artifacts(), id -> {
+            if (id.equals("other")) {
+                if (table.equals("customers")) throw new AssertionError("unrelated schema read");
+                return java.util.Optional.of(discovered(id, "mysql", new SourceTable(table,
+                        List.of(new SourceField("id", "INT")), List.of("id"), List.of())));
+            }
+            return store.schemas().get(id);
+        });
+        var branch = new PipelineDraftCompiler.ModelBranch(upstream, List.of(FromRef.regex("orders_src\\.orders")), null);
+        var plans = new StoreBackedDagSource(store).forDraftModels(inputs).draftModelOutputs("sink", branch, inputs, null);
+        assertThat(plans).extracting(plan -> plan.output().table()).containsExactlyInAnyOrderElementsOf(
+                table.equals("customers") ? List.of("orders") : List.of("orders", table));
+    }
+
     @Test
     void unselectedLiteralCannotShadowTheQualifiedWriter() {
         var aliases = new RenameSpec(Map.of("orders_src.orders", "archive", "other.orders", "other_orders"), null, null, null);

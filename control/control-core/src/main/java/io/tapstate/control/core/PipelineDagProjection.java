@@ -73,34 +73,17 @@ final class PipelineDagProjection {
                     : shared == null ? null : shared.sync();
             if (syncs != null) {
                 var declared = tablesForTerminal(from, stepsById);
-                var missing = new LinkedHashSet<Object>();
-                if (resolved != null) resolved.unresolved().forEach(issue -> missing.add(issue.params().getOrDefault("source", issue.params().get("id"))));
-                var unavailable = new LinkedHashSet<String>();
-                if (from instanceof FromClause.Flow flow && !missing.isEmpty()) {
-                    for (var source : sourceSummaries) {
-                        if (!missing.contains(source.id()) && !missing.contains(source.binding())) continue;
-                        String binding = source.binding();
-                        for (var ref : flow.refs()) if (ref instanceof FromRef.Literal literal
-                                && (literal.ref().equals(binding) || literal.ref().startsWith(binding + ".")
-                                || !literal.ref().contains(".") && !stepsById.containsKey(literal.ref())
-                                && sourceSummaries.stream().noneMatch(other -> other.binding().equals(literal.ref()))))
-                            unavailable.add(literal.ref());
-                    }
-                }
+                var pending = new LinkedHashSet<String>();
+                // Only the resolver knows which selectors contributed an actual output.
+                if (projection != null && from instanceof FromClause.Flow flow)
+                    for (var ref : flow.refs()) if (projection.unmatchedSelectors().contains(ref))
+                        pending.add(referenceLabel(ref));
                 for (SyncElement sync : syncs) {
                     String key = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
                     var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());
+                    names.addAll(pending);
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
-                    // A different source can produce the same table name as an unresolved selector.
-                    for (String ref : unavailable)
-                        if (!projection.matchedSelectors().contains(FromRef.literal(ref))) names.add(ref);
-                    if (resolved != null && from instanceof FromClause.Flow flow) {
-                        for (var ref : flow.refs()) if (ref instanceof FromRef.Regex regex
-                                && (resolved.unresolved().stream().anyMatch(issue -> regex.pattern().equals(issue.params().get("regex")))
-                                || !missing.isEmpty() && !projection.matchedSelectors().contains(regex)))
-                            names.add(referenceLabel(ref));
-                    }
                     if (names.isEmpty()) names.addAll(declared);
                 }
             }

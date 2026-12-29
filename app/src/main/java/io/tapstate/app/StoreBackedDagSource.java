@@ -2493,17 +2493,13 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered) {
-        return sourceVertices(pipeline, skipUndiscovered, null);
+        return sourceVertices(pipeline, skipUndiscovered, null, null);
     }
 
-    /** A non-null failure map is used only by name queries; write and start callers remain fail-fast. */
+    /** Partial queries retain selector failures from the complete input set. Writers fail fast. */
     private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered,
-            Map<String, List<TapstateException>> failures) {
-        return sourceVertices(pipeline, skipUndiscovered, failures, null);
-    }
-
-    private Map<String, SourceVertex> sourceVertices(PipelineResource pipeline, boolean skipUndiscovered,
-            Map<String, List<TapstateException>> failures, FromClause editTerminal) {
+            PartialOutputStreams partial, FromClause editTerminal) {
+        var failures = partial == null ? null : partial.failures;
         Map<String, SourceVertex> vertices = new LinkedHashMap<>();
         for (String binding : pipeline.sourceBindings()) {
             var ref = pipeline.sourceReference(binding);
@@ -2538,8 +2534,8 @@ final class StoreBackedDagSource implements DagSource {
                 try {
                     selected.addAll(upstreams(ref, keys, sources, vertices, Set.of()));
                 } catch (TapstateException failure) {
-                    if (failures == null) throw failure;
-                    // The partial resolver reports unavailable selectors separately.
+                    if (partial == null) throw failure;
+                    partial.selectorFailures.put(ref, failure);
                 }
             }
             vertices.keySet().retainAll(selected);
@@ -2557,6 +2553,16 @@ final class StoreBackedDagSource implements DagSource {
                 : artifacts().get(sourceId).filter(SourceResource.class::isInstance).map(SourceResource.class::cast)
                         .orElseThrow(() -> new TapstateException(io.tapstate.core.dsl.DslError.MISSING_REFERENCE,
                                 Map.of("path", "sources", "ref", sourceId), null));
+        // Scoped patterns may match a dotted table on another binding. Skip discovery only
+        // when a complete literal declaration proves that the binding cannot contribute.
+        if (editTerminal != null && pipeline.view() == null && stepIds(pipeline).isEmpty()
+                && refsOf(editTerminal).stream().anyMatch(FromRef.Regex.class::isInstance)
+                && source.tables() != null && !source.tables().isEmpty()
+                && source.tables().stream().noneMatch(TableRef.Regex.class::isInstance)) {
+            var declared = SourceTableSelection.forOutputNames(source, null);
+            if (declared.unresolved().isEmpty()
+                    && PipelineTableSelection.forOutputNames(pipeline, ref, declared.tables(), editTerminal).isEmpty()) return;
+        }
         SourceModel discovered = modelInputs.apply(ref.binding(), source);
         if (skipUndiscovered && discovered == null) return;
         Optional<SourceCaptureResolution> selected;
@@ -6594,7 +6600,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, PipelineOutputNames.NestMeasurement> nestMeasurements = Map.of();
         Set<String> qualifiedTables = Set.of();
         Set<String> physicalTables = new HashSet<>();
-        Set<FromRef> matchedSelectors = new HashSet<>();
+        Set<FromRef> unmatchedSelectors = new HashSet<>();
         try {
             if (pipeline.view() instanceof ViewBlock.Inline view) {
                 ViewTargetResolver.ViewTarget target = ViewTargetResolver.resolve(view, viewStoreId());
@@ -6614,7 +6620,7 @@ final class StoreBackedDagSource implements DagSource {
                     if (view.from() instanceof FromRef.Literal && terminal.size() == 1)
                         inputs.put(view.id(), inputLineage(pipeline, partial, FromClause.list(view.from())));
                 }
-                if (sync) outputs.addAll(syncOutputNames(pipeline, partial, resources != null, inputs, outputStreams, matchedSelectors));
+                if (sync) outputs.addAll(syncOutputNames(pipeline, partial, resources != null, inputs, outputStreams, unmatchedSelectors));
                 if (resources != null) {
                     qualifiedTables = qualifiedTables(pipeline, partial);
                     // Even an invalid landing reserves its physical input measurement.
@@ -6627,7 +6633,7 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         return new PipelineOutputNames.Description(
-                new PipelineOutputNames.Result(outputs, unresolved), inputs, qualifiedTables, nestMeasurements, physicalTables, matchedSelectors);
+                new PipelineOutputNames.Result(outputs, unresolved), inputs, qualifiedTables, nestMeasurements, physicalTables, unmatchedSelectors);
     }
 
     private Map<String, PipelineOutputNames.NestMeasurement> nestMeasurements(PipelineResource pipeline, PartialOutputStreams partial,
@@ -6736,17 +6742,17 @@ final class StoreBackedDagSource implements DagSource {
 
     private List<PipelineOutputNames.Output> syncOutputNames(PipelineResource pipeline, PartialOutputStreams partial,
             boolean includeInputs, Map<String, Set<PipelineInputs.Input>> inputs, Map<String, Set<String>> outputStreams,
-            Set<FromRef> matchedSelectors) {
+            Set<FromRef> unmatchedSelectors) {
         ServeBlock.Inline serve = (ServeBlock.Inline) pipeline.serve();
         Map<String, SourceVertex> vertices = partial.vertices;
+        boolean directCopy = pipeline.view() == null && stepIds(pipeline).isEmpty();
         Set<String> streams = new LinkedHashSet<>();
         for (FromRef ref : refsOf(serve.from())) {
             Set<String> matched = new LinkedHashSet<>();
             partial.collect(ref, matched, new HashSet<>());
-            if (!matched.isEmpty()) matchedSelectors.add(ref);
+            if (matched.isEmpty() && (directCopy || ref instanceof FromRef.Regex)) unmatchedSelectors.add(ref);
             streams.addAll(matched);
         }
-        boolean directCopy = pipeline.view() == null && stepIds(pipeline).isEmpty();
         if (directCopy) rejectDuplicateStreams(vertices, streams, partial::record);
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
@@ -6789,6 +6795,7 @@ final class StoreBackedDagSource implements DagSource {
         private final PipelineResource pipeline;
         private final List<PipelineOutputNames.Unresolved> unresolved;
         private final Map<String, List<TapstateException>> failures = new LinkedHashMap<>();
+        private final Map<FromRef, TapstateException> selectorFailures = new HashMap<>();
         private final Map<String, Optional<SourceResource>> failedDefinitions = new LinkedHashMap<>();
         private final Map<String, SourceVertex> vertices;
         private final Map<String, String> keys;
@@ -6806,7 +6813,7 @@ final class StoreBackedDagSource implements DagSource {
         private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved, FromClause editTerminal) {
             this.pipeline = pipeline;
             this.unresolved = unresolved;
-            vertices = sourceVertices(pipeline, false, failures, editTerminal);
+            vertices = sourceVertices(pipeline, false, this, editTerminal);
             sourceStreams = vertices.values().stream().map(SourceVertex::stream)
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
             keys = sourceKeyByTable(vertices);
@@ -6831,6 +6838,7 @@ final class StoreBackedDagSource implements DagSource {
                 return;
             }
             requireAvailableReference(ref);
+            if (selectorFailures.containsKey(ref)) throw selectorFailures.get(ref);
             for (String key : upstreams(ref, keys, sources, vertices, steps)) {
                 SourceVertex source = vertices.get(key);
                 if (source != null) {

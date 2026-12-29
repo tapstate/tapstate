@@ -929,6 +929,23 @@ class PipelineOutputNamesTest {
                     .satisfies(node -> assertThat(node.tableRefs()).containsExactly(whole ? "orders" : "out_orders", "other.orders"));
     }
 
+    @Test
+    void unmatchedBareTableStaysVisibleUntilDiscovery() {
+        var store = mixedSourceStore("['/.*/']");
+        pipeline(store, "serve: {from: [orders, customers], sync: [{source: target, rename: {prefix: live_}}]}");
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var names : List.of(List.of("orders"), List.of("orders", "customers"))) {
+            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", names.size(),
+                    new io.tapstate.spi.store.SourceModel(names.stream().map(name -> new io.tapstate.spi.store.SourceTable(
+                            name, List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())).toList())));
+            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+                assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                        .satisfies(node -> assertThat(node.tableRefs()).containsExactly("live_orders",
+                                names.size() == 1 ? "customers" : "live_customers"));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"src", "local"})
     void onlyUnresolvedQualifiedReferencesStayOnTheGraph(String binding) {
