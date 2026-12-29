@@ -435,6 +435,24 @@ class NativeValidationFullJobIT {
             await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
         }
     }
+    @Test void directJobCountsAgreementAndDifferencesAfterDraining() throws Exception {
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture();
+             var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers);
+             var registry = new ValidationProcessorRegistry(f.member, () -> {})) {
+            var start = prepare(f);
+            var reservation = f.owners.take(start);
+            var plan = new Plan(start.run(), f.comparison.mappings().getFirst(), true);
+            runs.start(start, new NativeValidationFullJob(reservation, registry, f.member, f.process, runs, ignored -> plan));
+            var reports = f.raw.getDatabase(f.configName).getCollection("validation_reports");
+            await(() -> reports.find(new org.bson.Document("terminalMetadata.state", "COMPLETED")).first() != null);
+            var saved = reports.find().first();
+            assertThat(saved).containsEntry("closed", true).containsEntry("rootCount", 3L);
+            assertThat(saved.getList("aggregateSummaries", org.bson.Document.class)).singleElement().satisfies(entry ->
+                    assertThat(entry).containsEntry("expected", 4L).containsEntry("present", 3L).containsEntry("matched", 2L)
+                            .containsEntry("sourceProblems", 1L).containsEntry("mismatched", 1L).containsEntry("extra", 1L));
+        }
+    }
+
     @Test void theThousandAndFirstLocatedProblemStopsTheOriginalJobAndKeepsItsFirstThousandRoots()throws Exception {
         try(var f=new NativeValidationOwnerReservationsIT.Fixture();var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers);
             var registry=new ValidationProcessorRegistry(f.member,()->{})) {
@@ -465,7 +483,7 @@ class NativeValidationFullJobIT {
                     .append("_id.pipelineId",start.run().owner().pipelineId())).first();
             assertThat(pipeline).containsEntry("problemLimit",true).containsEntry("countingGeneration",original.countingGeneration());
             var report=f.raw.getDatabase(f.configName).getCollection("validation_reports").find().first();
-            assertThat(report).containsEntry("closed",true).containsEntry("rootCount",1000L);
+            assertThat(report).containsEntry("closed",true).containsEntry("rootCount",1000L).doesNotContainKey("aggregateSummaries");
             assertThat(f.raw.getDatabase(f.configName).getCollection("validation_differences").countDocuments()).isEqualTo(1000);
             assertThat(plan.checked).hasValue(1001);
             await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());

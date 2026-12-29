@@ -108,6 +108,31 @@ with tempfile.TemporaryDirectory() as tmp:
                               for e in sorted(release_lock['connectors'],key=lambda e:e['id']) if e['id'] in release_ids])
     release_plan=copy.deepcopy(plan);release_plan['connector_input_mode']='release'
     put('release-plan.json',json.dumps(release_plan));put('selected-inputs.json',json.dumps(identity))
+    # Exercise the actual verifier with no shard evidence to distinguish its first failure.
+    historical = dict(plan)
+    del historical['nightly_lane'], historical['connector_input_mode']
+    empty = root/'empty-results'
+    empty.mkdir()
+    for fields, mode, accepted in (
+        ({}, 'upstream', True),
+        ({'connector_input_mode': 'upstream'}, 'upstream', True),
+        ({'connector_input_mode': None}, 'upstream', False),
+        ({'connector_input_mode': False}, 'upstream', False),
+        ({'connector_input_mode': 'invalid'}, 'upstream', False),
+        ({'connector_input_mode': 'release'}, 'upstream', False),
+        ({}, 'release', False),
+        ({'connector_input_mode': 'upstream'}, 'release', False),
+        ({'connector_input_mode': 'release'}, 'release', True),
+    ):
+        put('historical.json', json.dumps(dict(historical, **fields)))
+        inputs = ['--inputs', root/'selected-inputs.json'] if mode == 'release' else []
+        result = call('verify', '--plan', root/'historical.json', '--input-mode', mode, *inputs,
+                      '--artifacts', empty, '--restore', root/'historical-restored', ok=False)
+        reason = ('connector shard evidence differs: ' + plan['shards'][0]['id'] if accepted
+                  else 'connector input mode differs from plan')
+        assert result.stderr.strip() == 'connector-witnesses: ' + reason, (fields, mode, result.stderr)
+        assert not (root/'historical-restored').exists()
+    print('Historical verifier: upstream default, invalid values and release isolation passed')
     for selected in plan['shards']:
         (artifacts/selected['id']/'connector-inputs.json').write_text(json.dumps(identity))
     def shipping(ok=True,mode='release',inputs=True):

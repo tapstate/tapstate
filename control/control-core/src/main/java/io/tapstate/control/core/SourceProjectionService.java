@@ -18,16 +18,27 @@ public final class SourceProjectionService {
     private final ArtifactQueryService artifacts;
     private final ArtifactMutationService mutations;
     private final SourceRepresentation representation;
+    private final Runnable sourceLogDisabled;
 
     public SourceProjectionService(
             ApplyService apply,
             ArtifactQueryService artifacts,
             ArtifactMutationService mutations,
             SourceRepresentation representation) {
+        this(apply, artifacts, mutations, representation, () -> {});
+    }
+
+    public SourceProjectionService(
+            ApplyService apply,
+            ArtifactQueryService artifacts,
+            ArtifactMutationService mutations,
+            SourceRepresentation representation,
+            Runnable sourceLogDisabled) {
         this.apply = Objects.requireNonNull(apply, "apply");
         this.artifacts = Objects.requireNonNull(artifacts, "artifacts");
         this.mutations = Objects.requireNonNull(mutations, "mutations");
         this.representation = Objects.requireNonNull(representation, "representation");
+        this.sourceLogDisabled = Objects.requireNonNull(sourceLogDisabled, "sourceLogDisabled");
     }
 
     /** Lists stored Sources in stable id order. */
@@ -76,13 +87,19 @@ public final class SourceProjectionService {
         refuseManaged(input.id());
         refuseStoreMarker(input.metadata());
         requirePrecondition(id, expectedContentHash);
-        SourceResource previous = source(requireSource(id).resource());
+        var observed = requireSource(id);
+        SourceResource previous = source(observed.resource());
         refuseStoreMarker(previous.metadata());
         SourceResource replacement = representation.toModel(input, previous);
         ArtifactWriteResult result = apply.replace(
                 principal, replacement, expectedContentHash, ControlOperations.SOURCE_UPDATE);
         throwForWriteRefusal(id, result.write());
-        return representation.toView(source(result.artifact().resource()), result.artifact().contentHash());
+        SourceResource saved = source(result.artifact().resource());
+        // Only the version matched by the conditional write proves the log was already disabled.
+        if (!saved.srsEnabled() && (previous.srsEnabled() || !expectedContentHash.equals(observed.contentHash()))) {
+            sourceLogDisabled.run();
+        }
+        return representation.toView(saved, result.artifact().contentHash());
     }
 
     /** Deletes a Source through the generic artifact delete path and reprojects its public diagnostics. */

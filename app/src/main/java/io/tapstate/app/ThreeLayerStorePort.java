@@ -599,6 +599,11 @@ final class ThreeLayerStorePort implements StorePort {
     void attachSrsReplicas(NativeSrsReplicaCoordinator replicas) { srsReplicas.set(replicas); }
     void attachSrsCapture(ScopedPipelineCaptureCoordinator capture) { srsCapture.set(capture); }
 
+    void sourceLogDisabled() {
+        var coordinator = srsCapture.get();
+        if (coordinator != null) coordinator.sourceLogDisabled();
+    }
+
     ScopedPipelineCaptureCoordinator.SourceLogFailure srsLogFailure(String source, String capture) {
         var coordinator = srsCapture.get();
         return coordinator == null ? null : coordinator.logFailure(source, capture);
