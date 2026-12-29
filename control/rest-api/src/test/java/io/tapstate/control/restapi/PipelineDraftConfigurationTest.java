@@ -19,7 +19,6 @@ import io.tapstate.control.core.VerifiedToken;
 import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.messages.MessageCatalog;
-import io.tapstate.spi.store.IoError;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,8 +40,6 @@ class PipelineDraftConfigurationTest {
     private final PipelineApiTest.FakeArtifactStore artifacts = new PipelineApiTest.FakeArtifactStore();
     private final PipelineApiTest.FakePipelineDraftStore drafts = new PipelineApiTest.FakePipelineDraftStore(artifacts);
     private PipelineDraftController controller;
-    private TapstateException schemaFailure;
-    private final Map<String, io.tapstate.spi.store.DiscoveredSourceModel> sourceModels = new LinkedHashMap<>();
 
     @BeforeEach
     void setUp() {
@@ -66,13 +63,7 @@ class PipelineDraftConfigurationTest {
                   "preImage":{"type":"boolean"},"callbackToken":{"type":"string","writeOnly":true}
                 }}}}
                 """);
-        var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, new io.tapstate.spi.store.SchemaStore() {
-                    public void save(io.tapstate.spi.store.DiscoveredSourceModel model) { throw new AssertionError("read only schema fixture"); }
-                    public java.util.Optional<io.tapstate.spi.store.DiscoveredSourceModel> get(String id) {
-                        if (schemaFailure != null) throw schemaFailure;
-                        return java.util.Optional.ofNullable(sourceModels.get(id));
-                    }
-                },
+        var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, new EmptySchemaStore(),
                 PlanAdvisories.none(), SchemaDerivation.none(), null, ResourceAttributionPolicy.onPrem(),
                 StateDatabasePolicy.ON_PREM, DeploymentProfile.ON_PREM, id -> new ConnectorDetail(id, id, "", "database",
                         List.of(), "", false, false, "", List.of(), spec, true));
@@ -88,229 +79,6 @@ class PipelineDraftConfigurationTest {
     @AfterEach
     void clearCaller() {
         SecurityContextHolder.clearContext();
-    }
-
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"table,true", "tables,true", "typed,true", "table,false", "tables,false", "typed,false"})
-    void invalidDirectCopySelectorsRefuseBeforeRetainedKeysCanBeDetached(String form, boolean retained) throws Exception {
-        var config = form.equals("tables") ? Map.<String, Object>of("tables", List.of("/[private-/"))
-                : form.equals("typed") ? Map.<String, Object>of("tables", List.of(Map.of("table", "[private-", "tableKind", "regex"))) : Map.<String, Object>of();
-        var source = Map.of("id", "input", "type", "source", "sourceId", "shop", "table", "/[private-/", "config", config);
-        var target = new LinkedHashMap<String, Object>(Map.of("id", "output", "type", "target", "sourceId", "warehouse", "table", "live_orders",
-                "config", Map.of("rename", Map.of("prefix", "live_"))));
-        if (retained) {
-            target.put("config", Map.of("rename", Map.of("prefix", "live_"), "matchFieldsByTable", Map.of("live_orders", List.of("external_no"))));
-            target.put("metadata", Map.of("retainedTableNames", List.of(Map.of("sourceTable", "orders", "targetTable", "live_orders"))));
-        }
-        var candidate = Map.<String, Object>of("pipelineId", FLOW, "mode", "dag", "graph", Map.of("nodes", List.of(source, target),
-                "edges", List.of(Map.of("id", "out", "source", "input", "target", "output")),
-                "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
-        controller.create(FLOW, candidate);
-        var saved = drafts.get(FLOW).orElseThrow();
-        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
-                .setCustomHandlerMapping(() -> {
-                    var mapping = new org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping();
-                    mapping.setPathPrefixes(Map.of("/api", org.springframework.web.method.HandlerTypePredicate.forAnnotation(org.springframework.web.bind.annotation.RestController.class)));
-                    return mapping;
-                }).setControllerAdvice(new ApiExceptionHandler(MessageCatalog.bundled())).build();
-        var mapper = new ObjectMapper();
-        for (boolean transientCandidate : List.of(false, true)) {
-            var request = new LinkedHashMap<String, Object>();
-            request.put("revision", 1); request.put("configurationCheck", true);
-            if (transientCandidate) request.put("candidate", candidate);
-            var checked = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/pipelines/" + FLOW + "/draft:preview")
-                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(request))).andReturn();
-            assertInvalidDirectSelector(checked, mapper);
-            assertThat(drafts.get(FLOW)).contains(saved);
-            assertThat(artifacts.get(FLOW)).isEmpty();
-        }
-        var publication = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/pipelines/" + FLOW + "/draft:publish")
-                .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of("revision", 1)))).andReturn();
-        assertInvalidDirectSelector(publication, mapper);
-        assertThat(drafts.get(FLOW)).contains(saved);
-        assertThat(artifacts.get(FLOW)).isEmpty();
-        var repairedSource = new LinkedHashMap<String, Object>(source);
-        repairedSource.put("table", "/orders/");
-        repairedSource.put("config", Map.of("tables", List.of("/orders/")));
-        var repairedGraph = new LinkedHashMap<>((Map<String, Object>) candidate.get("graph"));
-        repairedGraph.put("nodes", List.of(repairedSource, target));
-        var repaired = new LinkedHashMap<>(candidate);
-        repaired.put("graph", repairedGraph);
-        var accepted = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/pipelines/" + FLOW + "/draft:preview")
-                .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(
-                        Map.of("revision", 1, "configurationCheck", true, "candidate", repaired)))).andReturn();
-        assertThat(accepted.getResponse().getStatus()).isEqualTo(200);
-        assertThat(mapper.readValue(accepted.getResponse().getContentAsString(), Map.class)).containsEntry("findings", List.of());
-        assertThat(drafts.get(FLOW)).contains(saved);
-        assertThat(artifacts.get(FLOW)).isEmpty();
-    }
-
-    private static void assertInvalidDirectSelector(org.springframework.test.web.servlet.MvcResult result,
-            ObjectMapper mapper) throws Exception {
-        String reason = "source.tables contains an invalid regex";
-        var params = Map.<String, Object>of("id", FLOW, "reason", reason);
-        var response = result.getResponse();
-        assertThat(response.getStatus()).isEqualTo(400);
-        assertThat(mapper.readValue(response.getContentAsString(), Map.class))
-                .containsEntry("code", PipelineDraftError.INVALID.code())
-                .containsEntry("params", params)
-                .containsEntry("message", MessageCatalog.bundled().render(PipelineDraftError.INVALID, params).message());
-        assertThat(result.getResolvedException()).isInstanceOfSatisfying(TapstateException.class, failure -> {
-            assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
-            assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, cause -> {
-                assertThat(cause.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
-                assertThat(cause.args()).containsEntry("reason", reason);
-                assertThat(cause.getCause()).isInstanceOf(java.util.regex.PatternSyntaxException.class);
-            });
-        });
-        assertThat(response.getContentAsString()).doesNotContain("private-", "Unclosed", "PatternSyntaxException");
-    }
-
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"src", "old_orders"})
-    void configurationHttpChecksUseTheSameCapturedNestRootAsPreviewAndPublication(String removed) throws Exception {
-        checkCapturedNestConfiguration(removed, false, false);
-    }
-
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"src,false", "old_orders,false", "src,true", "old_orders,true"})
-    void configurationRetainsCapturedNestRootsWithAnIndependentSibling(String removed, boolean siblingDiscovered) throws Exception {
-        checkCapturedNestConfiguration(removed, true, siblingDiscovered);
-    }
-
-    private void assertSchemaReadFailures(org.springframework.test.web.servlet.MockMvc mvc, String endpoint,
-            ObjectMapper mapper, Map<String, ?> candidate, io.tapstate.spi.store.PipelineDraft saved) throws Exception {
-        var failures = Map.<IoError, Map<String, Object>>of(
-                IoError.STORE_UNAVAILABLE, Map.of("detail", "offline"),
-                IoError.SCHEMA_READ_CONTENTION, Map.of("connectionId", "src"),
-                IoError.STORE_UNAUTHORIZED, Map.of(),
-                IoError.CACHE_BUSINESS_FENCED, Map.of(),
-                IoError.DOCUMENT_UNREADABLE, Map.of("id", "src", "field", "tables"));
-        for (var code : failures.keySet()) {
-            var params = failures.get(code);
-            schemaFailure = new TapstateException(code, params, new IllegalStateException("private-driver-detail"));
-            for (boolean checkOnly : List.of(true, false)) {
-                for (boolean transientCandidate : List.of(false, true)) {
-                    var request = new LinkedHashMap<String, Object>();
-                    request.put("revision", 1);
-                    if (checkOnly) request.put("configurationCheck", true);
-                    if (transientCandidate) request.put("candidate", candidate);
-                    var failed = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
-                            .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(request))).andReturn();
-                    assertThat(failed.getResolvedException()).as("check=%s candidate=%s", checkOnly, transientCandidate).isSameAs(schemaFailure);
-                    var response = failed.getResponse();
-                    assertThat(response.getStatus()).isEqualTo(500);
-                    assertThat(mapper.readValue(response.getContentAsString(), Map.class)).containsEntry("code", code.code())
-                            .containsEntry("params", params).containsEntry("message", MessageCatalog.bundled().render(code, params).message());
-                    assertThat(response.getContentAsString()).doesNotContain("private-driver-detail");
-                    assertThat(drafts.get(FLOW)).contains(saved);
-                    assertThat(artifacts.get(FLOW)).isEmpty();
-                }
-            }
-        }
-        schemaFailure = null;
-    }
-
-    private void checkCapturedNestConfiguration(String removed, boolean sibling, boolean siblingDiscovered) throws Exception {
-        artifacts.seed("""
-                version: tapstate/v1
-                kind: source
-                id: src
-                connector: mysql
-                mode: cdc
-                tables: [old_orders, /old_.*/]
-                """);
-        if (sibling) artifacts.seed("""
-                version: tapstate/v1
-                kind: source
-                id: sibling
-                connector: mysql
-                mode: cdc
-                tables: [orders, /ord.*/]
-                """);
-        var nodes = new java.util.ArrayList<Map<String, Object>>(List.of(
-                Map.of("id", "input", "type", "source", "sourceId", "src", "table", "/old_.*/", "metadata", Map.of("sourceSrs", true)),
-                Map.of("id", "nested", "type", "nest", "config", Map.of("from", Map.of("root", "src"),
-                        "root", Map.of("from", "root", "key", List.of("id"), "embed", List.of()))),
-                Map.of("id", "output", "type", "target", "sourceId", "warehouse", "table", "old_orders", "config",
-                        Map.of("rename", Map.of("replace", Map.of("from", removed, "to", ""))))));
-        var edges = new java.util.ArrayList<Map<String, Object>>(List.of(
-                Map.of("id", "i-n", "source", "input", "target", "nested"),
-                Map.of("id", "n-o", "source", "nested", "target", "output")));
-        if (sibling) {
-            nodes.set(2, new LinkedHashMap<>(nodes.get(2)));
-            nodes.get(2).put("metadata", Map.of("retainedTableNames", List.of(
-                    Map.of("sourceTable", "detached", "targetTable", "detached"))));
-            nodes.add(Map.of("id", "sibling-input", "type", "source", "sourceId", "sibling", "table", "/ord.*/",
-                    "metadata", Map.of("sourceSrs", true)));
-            nodes.add(Map.of("id", "sibling-view", "type", "view", "metadata", Map.of("viewId", "independent"),
-                    "config", Map.of("primaryKey", "id")));
-            edges.add(Map.of("id", "s-v", "source", "sibling-input", "target", "sibling-view"));
-        }
-        var candidate = Map.of("pipelineId", FLOW, "mode", "dag", "graph", Map.of("nodes", nodes, "edges", edges, "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
-        controller.create(FLOW, candidate);
-        var saved = drafts.get(FLOW).orElseThrow();
-        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
-                .setCustomHandlerMapping(() -> {
-                    var mapping = new org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping();
-                    mapping.setPathPrefixes(Map.of("/api", org.springframework.web.method.HandlerTypePredicate.forAnnotation(org.springframework.web.bind.annotation.RestController.class)));
-                    return mapping;
-                }).setControllerAdvice(new ApiExceptionHandler(MessageCatalog.bundled())).build();
-        var mapper = new ObjectMapper();
-        String endpoint = "/api/pipelines/" + FLOW + "/draft:preview";
-        for (boolean transientCandidate : List.of(false, true)) {
-            var request = new LinkedHashMap<String, Object>();
-            request.put("revision", 1); request.put("configurationCheck", true);
-            if (transientCandidate) request.put("candidate", candidate);
-            var offline = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
-                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(request))).andReturn().getResponse();
-            assertThat(offline.getStatus()).as("offline configuration candidate=%s", transientCandidate).isEqualTo(removed.equals("src") ? 400 : 200);
-        }
-        sourceModels.put("src", new io.tapstate.spi.store.DiscoveredSourceModel("src", "mysql", 1L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("old_orders", List.of(
-                        new io.tapstate.spi.store.SourceField("id", "int", io.tapstate.core.common.TapstateType.INT64)), List.of("id"), List.of())))));
-        if (siblingDiscovered) sourceModels.put("sibling", new io.tapstate.spi.store.DiscoveredSourceModel("sibling", "mysql", 1L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders", List.of(
-                        new io.tapstate.spi.store.SourceField("id", "int", io.tapstate.core.common.TapstateType.INT64)), List.of("id"), List.of())))));
-        int expected = removed.equals("src") ? 200 : 400;
-        if (!sibling && expected == 200) {
-            assertSchemaReadFailures(mvc, endpoint, mapper, candidate, saved);
-        }
-        for (boolean transientCandidate : List.of(false, true)) {
-            var request = new LinkedHashMap<String, Object>(); request.put("revision", 1);
-            if (transientCandidate) request.put("candidate", candidate);
-            var preview = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
-                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(request))).andReturn();
-            assertThat(preview.getResponse().getStatus()).as("normal preview candidate=%s", transientCandidate).isEqualTo(expected);
-            request.put("configurationCheck", true);
-            var checked = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
-                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(request))).andReturn();
-            assertThat(checked.getResponse().getStatus()).as("configuration check candidate=%s", transientCandidate).isEqualTo(expected);
-            var body = mapper.readValue(checked.getResponse().getContentAsString(), Map.class);
-            if (expected == 200) {
-                assertThat(body).containsEntry("findings", List.of());
-                assertThat(mapper.readValue(preview.getResponse().getContentAsString(), Map.class).get("dsl").toString()).contains("src.old_orders");
-            } else {
-                assertThat(body).containsEntry("code", PipelineDraftError.INVALID.code());
-                assertThat(checked.getResolvedException()).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
-                    assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, cause ->
-                            assertThat(cause.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE));
-                });
-            }
-            assertThat(drafts.get(FLOW)).contains(saved);
-            assertThat(artifacts.get(FLOW)).isEmpty();
-        }
-        var publication = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(
-                "/api/pipelines/" + FLOW + "/draft:publish").contentType(org.springframework.http.MediaType.APPLICATION_JSON)
-                .content(mapper.writeValueAsString(Map.of("revision", 1)))).andReturn().getResponse();
-        assertThat(publication.getStatus()).isEqualTo(expected);
-        if (expected == 200) assertThat(new io.tapstate.core.model.canonical.CanonicalWriter().write(artifacts.get(FLOW).orElseThrow())).contains("src.old_orders");
-        else {
-            assertThat(mapper.readValue(publication.getContentAsString(), Map.class)).containsEntry("code", io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
-            assertThat(artifacts.get(FLOW)).isEmpty();
-            assertThat(drafts.get(FLOW)).contains(saved);
-        }
     }
 
     @Test

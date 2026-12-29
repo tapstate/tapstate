@@ -350,7 +350,10 @@ final class TargetModelResolver {
     }
 
     static boolean renamesTables(SyncElement sync) {
-        return TableRename.active(sync.rename());
+        var rule = sync.rename();
+        return rule != null && (canCollapseNames(rule) || (rule.map() != null && !rule.map().isEmpty())
+                || (rule.prefix() != null && !rule.prefix().isEmpty())
+                || (rule.suffix() != null && !rule.suffix().isEmpty()));
     }
 
     /** Unlike affixes, case conversion and replacement can collapse distinct source names. */
@@ -373,7 +376,7 @@ final class TargetModelResolver {
             java.util.function.BiFunction<SyncElement, String, TargetTable> resolved,
             java.util.function.Consumer<TapstateException> invalid) {
         var conflicts = new LinkedHashSet<Destination>();
-        record Claim(int index, boolean explicit, boolean renames) {}
+        record Claim(int index, String source, boolean renames) {}
         boolean union = RenameRules.servesUnion(pipeline);
         var claimed = new LinkedHashMap<Destination, Claim>();
         for (int index = 0; index < sinks.size(); index++) {
@@ -384,15 +387,12 @@ final class TargetModelResolver {
                 if (model == null) continue; // An invalid single name was already diagnosed by the catalog.
                 var destination = new Destination(sink.source(), model.name());
                 var source = mappingKey(stream, inputs.get(stream).name(), sink.rename(), owners);
-                boolean generated = owners instanceof SourceOwners scope && scope.qualifiedJoins.contains(stream);
-                boolean explicit = TableRename.usesMapping(source, sink.rename(), generated)
-                        && model.name().equals(sink.rename().map().get(source));
-                var previous = claimed.putIfAbsent(destination, new Claim(index, explicit, renames));
+                var previous = claimed.putIfAbsent(destination, new Claim(index, source, renames));
                 // Stored syncs without renames keep their existing writer and target-key checks.
                 // Retain the first claim so a later rename cannot silently overlap either writer.
                 if (previous == null || (!previous.renames() && !renames)) continue;
                 if (previous.index() == index
-                        && (union || RenameRules.explicitSharedTable(sink, previous.explicit(), explicit))) continue;
+                        && (union || RenameRules.explicitSharedTable(sink, model.name(), previous.source(), source))) continue;
                 if (!conflicts.add(destination)) continue;
                 invalid.accept(new TapstateException(DslError.COMPOSITION,
                         Map.of("path", "serve.sync.rename",
@@ -728,25 +728,7 @@ final class TargetModelResolver {
         if (rename == null) return target;
         if (rename.map() == null) return rename(target, rename);
         String key = mappingKey(stream, target.name(), rename, sourceIdByTable);
-        boolean generated = sourceIdByTable instanceof SourceOwners resolved && resolved.qualifiedJoins.contains(stream);
-        return renamedTable(target, TableRename.apply(key, rename, generated));
-    }
-
-    /** Source identity lookup with separate physical-name evidence for resolved graphs. */
-    static final class SourceOwners extends java.util.AbstractMap<String, String> {
-        private final Map<String, String> owners;
-        private final Set<String> physical;
-        private final Set<String> qualifiedJoins;
-
-        SourceOwners(Map<String, String> owners, Set<String> physical, Set<String> qualifiedJoins) {
-            this.qualifiedJoins = Set.copyOf(qualifiedJoins);
-            this.owners = Collections.unmodifiableMap(owners);
-            this.physical = Set.copyOf(physical);
-        }
-
-        @Override public Set<Entry<String, String>> entrySet() { return owners.entrySet(); }
-        @Override public String get(Object key) { return owners.get(key); }
-        @Override public boolean containsKey(Object key) { return owners.containsKey(key); }
+        return key.equals(target.name()) ? rename(target, rename) : renamedTable(target, rename.map().get(key));
     }
 
     /** Keep writer selection, collision checks and catalog identity on the same mapping entry. */
@@ -755,9 +737,7 @@ final class TargetModelResolver {
         // A literal sibling named binding.table owns that spelling. Qualified stream identities
         // used to distinguish two sources of the same table still select their own legacy aliases.
         String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(table));
-        Set<String> physical = sourceIdByTable instanceof SourceOwners resolved ? resolved.physical
-                : stream.equals(table) ? sourceIdByTable.keySet() : Set.of();
-        return TableRename.mappingKey(table, sourceId, rename, physical);
+        return TableRename.mappingKey(table, sourceId, rename, stream.equals(table) ? sourceIdByTable.keySet() : Set.of());
     }
 
     /** The discovered field a key column names; a key naming no discovered field is a broken source model. */

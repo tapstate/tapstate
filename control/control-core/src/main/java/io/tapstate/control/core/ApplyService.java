@@ -30,7 +30,6 @@ import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
-import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.TransformResource;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.ViewResource;
@@ -43,7 +42,6 @@ import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.IoError;
-import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceIndex;
@@ -60,8 +58,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * The resource-type-agnostic apply pipeline. {@link #plan} is the front half — validate -> canonical
@@ -936,24 +932,9 @@ public final class ApplyService {
 
     /** Uses the authored dependency slice without deriving schemas or requesting runtime proof. */
     DraftDefinitionCheck checkDraftDefinition(PipelineResource pipeline, PipelineResource previous) {
-        return checkDraftDefinition(pipeline, previous, null);
-    }
-
-    DraftDefinitionCheck checkDraftDefinition(PipelineResource authored, PipelineResource previous, PipelineDraft draft) {
-        var inventory = store.draftPublicationInventory(authored);
+        var inventory = store.draftPublicationInventory(pipeline);
         var dependencies = inventory.map(ArtifactStore.ReadableInventory::resources)
-                .orElseGet(() -> readDraftDependencies(authored));
-        var managedSource = store.managedDefaultSourceId();
-        PipelineResource resolved;
-        try {
-            resolved = draft == null ? authored : resolveRetainedKeys(authored, draft,
-                    new PublicationReads(inventory.orElseGet(() -> new ArtifactStore.ReadableInventory(
-                            dependencies, Optional.empty(), managedSource)), previous, managedSource, new LinkedHashMap<>()), true);
-        } catch (TapstateException refusal) {
-            if (!(refusal instanceof DslException) && refusal.code() != ControlError.MALFORMED_REQUEST) throw refusal;
-            throw PipelineDraftService.invalidDefinition(authored.id(), refusal);
-        }
-        final PipelineResource pipeline = resolved;
+                .orElseGet(() -> readDraftDependencies(pipeline));
         List<Resource> candidate = new ArrayList<>();
         candidate.add(pipeline);
         dependencies.stream().filter(resource -> !resource.id().equals(pipeline.id()))
@@ -973,7 +954,7 @@ public final class ApplyService {
                 SourceNodeConfigRules.validate(sources.get(ref.id()), ref.nodeConfig(), connectorDetail);
             }
         }
-        validateManagedInputs(List.of(pipeline), managedSource);
+        validateManagedInputs(List.of(pipeline), store.managedDefaultSourceId());
         stateDatabasePolicy.validate(inputs);
         var liveCatalog = inventory.flatMap(ArtifactStore.ReadableInventory::connectorCatalog).orElseGet(catalog);
         try {
@@ -1005,56 +986,13 @@ public final class ApplyService {
         return resources;
     }
 
-    PipelineResource prepareDraft(PipelineResource pipeline, PipelineDraft draft) {
-        var reads = capturePublicationReads(pipeline);
-        var selected = resolveRetainedKeys(pipeline, draft, reads);
-        return (PipelineResource) planResourcesAndWorkspace(List.of(selected), Map.of(), ValidationScope.ONLINE_SOURCE,
-                reads).plan().artifacts().getFirst().resource();
-    }
-
-    private PipelineResource resolveRetainedKeys(PipelineResource pipeline, PipelineDraft draft, PublicationReads reads) {
-        return resolveRetainedKeys(pipeline, draft, reads, false);
-    }
-
-    private PipelineResource resolveRetainedKeys(PipelineResource pipeline, PipelineDraft draft, PublicationReads reads,
-            boolean availableOnly) {
-        var names = new LinkedHashMap<String, Optional<Set<String>>>();
-        return PipelineDraftCompiler.resolveRetainedKeys(draft, pipeline,
-                reads.previous() instanceof PipelineResource previous ? previous : null,
-                id -> reads.inventory().resources().stream().filter(resource -> resource instanceof SourceResource
-                        && resource.id().equals(id)).map(SourceResource.class::cast).findFirst().orElse(null),
-                id -> names.computeIfAbsent(id, key -> {
-                    for (var resource : reads.inventory().resources()) {
-                        if (!(resource instanceof SourceResource source) || !source.id().equals(key)) continue;
-                        return reads.models().computeIfAbsent(key, schemas::get)
-                                .filter(model -> model.connectorId().equals(source.connector()))
-                                .map(model -> {
-                                    validateSourceTableSelectors(source);
-                                    return SourceTableScope.select(source, model.model().tables()).stream()
-                                            .map(SourceTable::name).collect(java.util.stream.Collectors.toSet());
-                                });
-                    }
-                    return Optional.empty();
-                }), availableOnly);
-    }
-
-    private static void validateSourceTableSelectors(SourceResource source) {
-        if (source.tables() == null) return;
-        for (var selector : source.tables()) {
-            if (!(selector instanceof TableRef.Regex regex)) continue;
-            try {
-                Pattern.compile(regex.pattern());
-            } catch (PatternSyntaxException invalid) {
-                throw new TapstateException(ControlError.MALFORMED_REQUEST,
-                        Map.of(REASON, "source.tables contains an invalid regex"), invalid);
-            }
-        }
-    }
-
     /** Validates and materializes one typed resource against the stored workspace without writing it. */
     public Resource prepareTyped(Resource resource) {
         Objects.requireNonNull(resource, "resource");
-        if (resource instanceof PipelineResource pipeline) return prepareDraft(pipeline, null);
+        if (resource instanceof PipelineResource pipeline) {
+            return planResourcesAndWorkspace(List.of(pipeline), Map.of(), ValidationScope.ONLINE_SOURCE,
+                    capturePublicationReads(pipeline)).plan().artifacts().getFirst().resource();
+        }
         return planResources(List.of(resource), Map.of(), ValidationScope.ONLINE_SOURCE)
                 .artifacts().getFirst().resource();
     }
@@ -1079,15 +1017,9 @@ public final class ApplyService {
     record DraftPublicationPlan(ApplyPlan plan, SchemaDerivation.PublishedInputs inputs) {}
 
     DraftPublicationPlan captureDraftPublication(String principal, Resource resource) {
-        return captureDraftPublication(principal, resource, null);
-    }
-
-    DraftPublicationPlan captureDraftPublication(String principal, Resource resource, PipelineDraft draft) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(resource, "resource");
         var reads = capturePublicationReads(resource);
-        if (draft != null && resource instanceof PipelineResource pipeline)
-            resource = resolveRetainedKeys(pipeline, draft, reads);
         var previous = Optional.ofNullable(reads.previous());
         var planned = planResourcesAndWorkspace(List.of(resource), Map.of(), ValidationScope.ONLINE_SOURCE, reads);
         var plan = planned.plan();

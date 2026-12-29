@@ -3,7 +3,6 @@ package io.tapstate.core.dsl;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
-import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
@@ -56,10 +55,7 @@ public final class ValidationDeclarations {
         }
     }
 
-    public record Route(String source, String table, FromRef selector, List<Step.Inline> steps, String binding) {
-        public Route(String source, String table, FromRef selector, List<Step.Inline> steps) {
-            this(source, table, selector, steps, source);
-        }
+    public record Route(String source, String table, FromRef selector, List<Step.Inline> steps) {
         public Route { steps = List.copyOf(steps); }
     }
 
@@ -75,10 +71,6 @@ public final class ValidationDeclarations {
         private final SyncElement sync;
         private final Map<String, Step.Inline> steps;
         private final List<Route> routes;
-        private final Set<String> physical;
-        private final Set<FromRef> qualifiedInputs;
-        private final Set<FromRef> uncertainQualifiedInputs;
-        private final Set<String> possiblePhysical;
         private final List<Pending> pending;
         private final Set<String> requiredResourceIds;
         private final Set<String> upstreamSourceIds;
@@ -91,128 +83,11 @@ public final class ValidationDeclarations {
             sync = inspector.sync;
             steps = Map.copyOf(inspector.steps);
             this.routes = List.copyOf(routes);
-            var names = new LinkedHashSet<String>();
-            var joins = inspector.steps.values().stream().filter(step -> step.body() instanceof TransformBody.Join).toList();
-            var candidates = new LinkedHashSet<String>();
-            for (var join : joins) {
-                if (!(join.from() instanceof FromClause.Aliases aliases)) continue;
-                for (FromRef ref : aliases.aliases().values()) {
-                    inspector.touch();
-                    if (ref instanceof FromRef.Literal literal) {
-                        int dot = literal.ref().indexOf('.');
-                        if (dot > 0) candidates.add(literal.ref().substring(dot + 1));
-                    }
-                }
-            }
-            boolean legacyMappings = false;
-            if (sync != null && sync.rename() != null && sync.rename().map() != null) {
-                var dynamicBindings = new LinkedHashSet<String>();
-                for (Route route : routes) {
-                    inspector.touch();
-                    if (route.table() == null || !route.steps().isEmpty()) {
-                        dynamicBindings.add(route.binding());
-                    } else {
-                        String key = TableRename.mappingKey(route.table(), route.binding(), sync.rename(), Set.of());
-                        if (!key.equals(route.table())) {
-                            candidates.add(key);
-                            legacyMappings = true;
-                        }
-                    }
-                }
-                // Only a reachable alias can depend on a sibling reserving its dotted spelling.
-                for (String binding : dynamicBindings) {
-                    String prefix = binding + ".";
-                    for (String key : sync.rename().map().keySet()) {
-                        inspector.touch();
-                        if (key.startsWith(prefix) && key.equals(TableRename.mappingKey(
-                                key.substring(prefix.length()), binding, sync.rename(), Set.of()))) {
-                            candidates.add(key);
-                            legacyMappings = true;
-                        }
-                    }
-                }
-            }
-            var declared = new LinkedHashMap<String, Set<String>>();
-            var possible = new LinkedHashMap<String, Set<String>>();
-            for (var ref : inspector.pipeline.sources()) {
-                if (!upstreamSourceIds.contains(ref.id()) && joins.isEmpty() && !legacyMappings) continue;
-                var resource = inspector.snapshot.get(ref.id());
-                var source = resource == null ? null : inspector.read(ref.id(), SourceResource.class, "source");
-                inspector.charge(256L + 4L * ref.binding().length());
-                var known = new LinkedHashSet<String>();
-                var potential = new LinkedHashSet<String>();
-                if (source == null || source.tables() == null) {
-                    for (String name : candidates) {
-                        inspector.touch();
-                        potential.add(name);
-                    }
-                } else for (TableRef table : source.tables()) {
-                    inspector.touch();
-                    String selector = switch (table) {
-                        case TableRef.Literal literal -> literal.name();
-                        case TableRef.Spec spec -> spec.name();
-                        case TableRef.Regex regex -> regex.pattern();
-                    };
-                    inspector.charge(128L + 4L * selector.length());
-                    if (table instanceof TableRef.Regex regex) {
-                        final java.util.regex.Pattern pattern;
-                        try { pattern = java.util.regex.Pattern.compile(regex.pattern()); }
-                        catch (java.util.regex.PatternSyntaxException invalid) {
-                            throw new TapstateException(ValidationError.RULE_UNSUPPORTED,
-                                    Map.of("node", output.id(), "field", "tables", "rule", "validation.source-selector"), invalid);
-                        }
-                        for (String candidate : candidates) {
-                            inspector.touch();
-                            if (pattern.matcher(candidate).matches()) potential.add(candidate);
-                        }
-                    } else known.add(selector);
-                }
-                potential.addAll(known);
-                for (String name : potential) inspector.charge(128L + 4L * name.length());
-                declared.put(ref.binding(), known);
-                possible.put(ref.binding(), potential);
-                if (upstreamSourceIds.contains(ref.id())) names.addAll(known);
-                // A declared physical name reserves a dotted spelling even when a
-                // different table on the same sibling is the one routed to a View.
-                else for (String name : known) if (name.contains(".")) names.add(name);
-            }
-            for (Route route : routes) if (route.table() != null) {
-                names.add(route.table());
-                declared.computeIfAbsent(route.binding(), ignored -> new LinkedHashSet<>()).add(route.table());
-                possible.computeIfAbsent(route.binding(), ignored -> new LinkedHashSet<>()).add(route.table());
-            }
-            PipelinePhysicalTables.forEachExplicitTable(inspector.pipeline, name -> {
-                inspector.touch();
-                if (names.add(name)) inspector.charge(64L + 2L * name.length());
-            });
-            var selected = PipelinePhysicalTables.selectedTables(inspector.pipeline, declared);
-            var potential = PipelinePhysicalTables.selectedTables(inspector.pipeline, possible);
-            selected.values().forEach(tables -> tables.forEach(name -> {
-                if (names.add(name)) inspector.charge(64L + 2L * name.length());
-            }));
-            physical = Set.copyOf(names);
-            var possibleNames = new LinkedHashSet<>(names);
-            potential.values().forEach(possibleNames::addAll);
-            possiblePhysical = Set.copyOf(possibleNames);
-            var inputs = new LinkedHashSet<FromRef>();
-            var uncertain = new LinkedHashSet<FromRef>();
-            for (var join : joins) {
-                if (!(join.from() instanceof FromClause.Aliases aliases)) continue;
-                for (FromRef ref : aliases.aliases().values()) {
-                    inspector.touch();
-                    if (TableRename.qualifiedFact(ref, selected.keySet(), selected)) inputs.add(ref);
-                    else if (TableRename.qualifiedFact(ref, potential.keySet(), potential)) uncertain.add(ref);
-                }
-            }
-            inspector.charge(64L * (inputs.size() + uncertain.size() + possibleNames.size()));
-            qualifiedInputs = Set.copyOf(inputs);
-            uncertainQualifiedInputs = Set.copyOf(uncertain);
             this.pending = List.copyOf(pending);
             requiredResourceIds = Set.copyOf(inspector.required);
             this.upstreamSourceIds = Set.copyOf(upstreamSourceIds);
             accountedMetadataBytes = inspector.bytes;
         }
-
         private Inspection(Inspection original, Route route) {
             output = original.output;
             from = original.from;
@@ -222,10 +97,6 @@ public final class ValidationDeclarations {
             for (var step : route.steps()) selected.put(step.id(), step);
             steps = Map.copyOf(selected);
             routes = List.of(route);
-            physical = original.physical;
-            qualifiedInputs = original.qualifiedInputs;
-            uncertainQualifiedInputs = original.uncertainQualifiedInputs;
-            possiblePhysical = original.possiblePhysical;
             pending = original.pending;
             requiredResourceIds = original.requiredResourceIds;
             upstreamSourceIds = Set.of(route.source());
@@ -242,54 +113,12 @@ public final class ValidationDeclarations {
             Route selected = null;
             var destinations = new LinkedHashSet<String>();
             for (var route : routes) {
-                if (route.table() == null || !destinations.add(destination(route, route.table()))) return this;
-                if (route.source().equals(source) && route.table().equals(table)) {
-                    if (selected != null) return this;
-                    selected = route;
-                }
+                if (route.table() == null || !destinations.add(TableRename.apply(route.table(), sync.rename()))) return this;
+                if (route.source().equals(source) && route.table().equals(table)) selected = route;
             }
             return selected == null ? this : new Inspection(this, selected);
         }
 
-        public String destination(Route route, String table) {
-            return destination(route, table, false);
-        }
-
-        private String destination(Route route, String table, boolean qualified) {
-            String target = TableRename.destination(table, route.binding(), sync.rename(), physical, qualified);
-            if (!target.equals(TableRename.destination(table, route.binding(), sync.rename(), possiblePhysical, qualified)))
-                throw unresolvedDestination();
-            return target;
-        }
-
-        public String destination(String source, String table, String published) {
-            String target = null;
-            for (Route route : routes) {
-                if (!route.source().equals(source) || route.table() != null && !route.table().equals(table)) continue;
-                String candidate = destination(route, published, !table.equals(published));
-                if (target != null && !target.equals(candidate))
-                    throw new TapstateException(ValidationError.RULE_UNSUPPORTED,
-                            Map.of("node", output.id(), "field", "rename", "rule", "validation.destination-binding-ambiguous"), null);
-                target = candidate;
-            }
-            return target == null ? TableRename.apply(published, sync.rename(), !table.equals(published)) : target;
-        }
-
-        /** Refuse only when pending discovery can change the comparison address. */
-        public String joinDestination(FromRef ref, String source, String table) {
-            String published = ref instanceof FromRef.Literal literal && qualifiedInputs.contains(ref) ? literal.ref() : table;
-            String target = destination(source, table, published);
-            if (ref instanceof FromRef.Literal literal && uncertainQualifiedInputs.contains(ref)
-                    && !target.equals(destination(source, table, literal.ref()))) throw unresolvedDestination();
-            return target;
-        }
-
-        private TapstateException unresolvedDestination() {
-            return new TapstateException(ValidationError.RULE_UNSUPPORTED,
-                    Map.of("node", output.id(), "field", "rename", "rule", "validation.destination-discovery-required"), null);
-        }
-
-        public boolean qualifiedJoinInput(FromRef ref) { return ref != null && qualifiedInputs.contains(ref); }
         public Output output() { return output; }
         public FromClause from() { return from; }
         /** The selected or traversed view, or null when the selected path does not visit a view. */
@@ -335,7 +164,6 @@ public final class ValidationDeclarations {
         private ViewBlock.Inline view;
         private SyncElement sync;
         private long bytes;
-        private int references;
 
         private Inspector(PipelineResource pipeline, Map<String, Resource> snapshot, Output output, Limits limits) {
             this.pipeline = pipeline; this.snapshot = snapshot; this.output = output; this.limits = limits;
@@ -364,7 +192,7 @@ public final class ValidationDeclarations {
             List<Route> routes = new ArrayList<>();
             for (Wiring.InspectedRoute route : wiring.routes()) {
                 charge(256L + 32L * route.steps().size());
-                routes.add(new Route(route.upstream().source(), route.upstream().table(), route.selector(), expanded(route.steps()), route.binding()));
+                routes.add(new Route(route.upstream().source(), route.upstream().table(), route.selector(), expanded(route.steps())));
             }
             List<Pending> pending = new ArrayList<>();
             for (Wiring.PendingReference reference : wiring.pending()) {
@@ -444,7 +272,6 @@ public final class ValidationDeclarations {
             charge(128L + 2L * id.length());
             required.add(id);
         }
-        private void touch() { if (references++ == limits.references()) throw limit("references"); }
         private void charge(long amount) {
             if (amount > limits.metadataBytes() - bytes) throw limit("bytes");
             bytes += amount;

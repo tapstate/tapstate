@@ -256,7 +256,7 @@ final class Wiring {
                 throw new TapstateException(ValidationError.INVALID_CONTRACT, Map.of("field", "validation.wiringLimits"), null);
         }
     }
-    record InspectedRoute(Upstream upstream, FromRef selector, List<Step> steps, String binding) {}
+    record InspectedRoute(Upstream upstream, FromRef selector, List<Step> steps) {}
     record PendingReference(FromRef reference, List<Step> downstreamSteps) {}
     record Inspection(List<InspectedRoute> routes, Set<String> nodes, Set<String> sourceDeclarations,
                       List<PendingReference> pending, long accountedBytes) {
@@ -446,7 +446,7 @@ final class Wiring {
             List<Step> ordered = List.copyOf(steps.reversed());
             for (Upstream up : upstream) {
                 Upstream physical = physicalUpstream(up);
-                if (inspection != null) inspection.route(physical, selector, ordered, up.source());
+                if (inspection != null) inspection.route(physical, selector, ordered);
                 routes.add(new Route(physical, ordered));
             }
         }
@@ -482,10 +482,10 @@ final class Wiring {
             if (duplicate) throw new DslException(DslError.DUPLICATE_ID, "validation.nodes", 0, 0, null, Map.of("id", id));
             charge(128L + 2L * id.length());
         }
-        private void route(Upstream upstream, FromRef selector, List<Step> steps, String binding) {
+        private void route(Upstream upstream, FromRef selector, List<Step> steps) {
             if (routes.size() + pending.size() == limits.routes()) throw limit("routes");
             charge(192L + 2L * upstream.source().length() + (upstream.table() == null ? 0 : 2L * upstream.table().length()) + 8L * steps.size());
-            routes.add(new InspectedRoute(upstream, selector, steps, binding));
+            routes.add(new InspectedRoute(upstream, selector, steps));
         }
         private void pending(FromRef reference, List<Step> steps) {
             if (routes.size() + pending.size() == limits.routes()) throw limit("routes");

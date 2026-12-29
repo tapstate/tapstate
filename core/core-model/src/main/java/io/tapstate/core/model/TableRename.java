@@ -22,53 +22,6 @@ public final class TableRename {
     private TableRename() {
     }
 
-    /** A Join retains the fact's qualification when another binding reads the same physical name. */
-    public static boolean qualifiedFact(FromRef ref, FromClause from, java.util.Collection<String> bindings) {
-        if (!(ref instanceof FromRef.Literal fact) || !(from instanceof FromClause.Aliases inputs)) return false;
-        int dot = fact.ref().indexOf('.');
-        if (dot <= 0 || !bindings.contains(fact.ref().substring(0, dot))) return false;
-        String suffix = fact.ref().substring(dot);
-        for (FromRef other : inputs.aliases().values()) {
-            if (other instanceof FromRef.Literal literal && !literal.ref().equals(fact.ref())) {
-                int separator = literal.ref().indexOf('.');
-                if (separator > 0 && literal.ref().substring(separator).equals(suffix)
-                        && bindings.contains(literal.ref().substring(0, separator))) return true;
-            }
-        }
-        return false;
-    }
-
-    /** Qualification is determined by selected physical tables across the whole Pipeline. */
-    public static boolean qualifiedFact(FromRef ref, java.util.Collection<String> bindings,
-            Map<String, ? extends java.util.Collection<String>> selectedByBinding) {
-        if (!(ref instanceof FromRef.Literal fact)) return false;
-        int dot = fact.ref().indexOf('.');
-        if (dot <= 0 || !bindings.contains(fact.ref().substring(0, dot))) return false;
-        String physical = fact.ref().substring(dot + 1);
-        var factTables = selectedByBinding.get(fact.ref().substring(0, dot));
-        if (factTables == null || !factTables.contains(physical)) return false;
-        return selectedByBinding.entrySet().stream()
-                .filter(entry -> bindings.contains(entry.getKey()) && entry.getValue().contains(physical))
-                .limit(2).count() > 1;
-    }
-
-    public static boolean active(RenameSpec rule) {
-        return rule != null && (rule.caseMode() != null || rule.replace() != null
-                || (rule.map() != null && !rule.map().isEmpty())
-                || (rule.prefix() != null && !rule.prefix().isEmpty())
-                || (rule.suffix() != null && !rule.suffix().isEmpty()));
-    }
-
-    public static String destination(String table, String binding, RenameSpec rename, java.util.Set<String> physical) {
-        return destination(table, binding, rename, physical, false);
-    }
-
-    /** A Join can publish a qualified fact name that is not a physical dotted table. */
-    public static String destination(String table, String binding, RenameSpec rename,
-            java.util.Set<String> physical, boolean generatedQualification) {
-        return apply(mappingKey(table, binding, rename, physical), rename, generatedQualification);
-    }
-
     /** An authored physical name wins over a legacy binding-qualified alias. */
     public static String mappingKey(String table, String binding, RenameSpec rename,
             java.util.Set<String> physical) {
@@ -81,19 +34,13 @@ public final class TableRename {
 
     /** The target name for {@code sourceName}, or {@code sourceName} itself when no rule reaches it. */
     public static String apply(String sourceName, RenameSpec rename) {
-        return apply(sourceName, rename, false);
-    }
-
-    public static boolean usesMapping(String key, RenameSpec rename, boolean generatedQualification) {
-        return rename != null && rename.map() != null && rename.map().containsKey(key)
-                && !(generatedQualification && rename.literalTables() != null && rename.literalTables().contains(key));
-    }
-
-    public static String apply(String sourceName, RenameSpec rename, boolean generatedQualification) {
         if (rename == null) {
             return sourceName;
         }
-        if (usesMapping(sourceName, rename, generatedQualification)) return rename.map().get(sourceName);
+        Map<String, String> explicit = rename.map();
+        if (explicit != null && explicit.containsKey(sourceName)) {
+            return explicit.get(sourceName);
+        }
         RenameSpec.Replacement replace = rename.replace();
         String name = replace == null ? sourceName : sourceName.replace(replace.from(), replace.to());
         RenameCase caseMode = rename.caseMode();

@@ -1061,31 +1061,6 @@ class ApplyServiceTest {
         assertThat(auditStore.records).isEmpty();
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {
-            "type: nest\nroot: {from: o, key: [id], embed: []}\n",
-            "type: join\nengine: builtin\nsql: SELECT o.id FROM o INNER JOIN i ON o.id = i.owner\n"})
-    void reusableAssemblyRequiresAliasInputs(String body) {
-        String definition = "version: tapstate/v1\nkind: transform\nid: combine\n" + body;
-        String pipeline = """
-                version: tapstate/v1
-                kind: pipeline
-                id: flow
-                source: [src_ora]
-                transforms: [{id: assembled, use: combine, from: [src_ora.ORDERS, src_ora.ORDER_ITEMS]}]
-                serve: {from: assembled, sync: [{source: tgt_mg}]}
-                """;
-        var result = service.validate(List.of(draft(SRC_ORA), draft(TGT_MG), draft(definition), draft(pipeline)));
-        assertThat(result.valid()).isFalse();
-        assertThat(result.outcomes()).isEmpty();
-        assertThat(result.diagnostics()).singleElement().satisfies(diagnostic -> {
-            assertThat(diagnostic.code()).isEqualTo("TS0010011");
-            assertThat(diagnostic.params()).containsEntry("path", "transforms[0].from");
-        });
-        assertThat(store.saveCount).isZero();
-        assertThat(auditStore.records).isEmpty();
-    }
-
     @Test
     void invalidValidationReturnsOneStructuredDiagnosticWithoutWritingOrAuditing() {
         ArtifactValidationResult result = service.validate(List.of(

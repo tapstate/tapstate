@@ -432,7 +432,6 @@ public final class DslParser {
     // ---- pipeline -----------------------------------------------------------------
 
     private PipelineResource pipeline(YamlMap m) {
-        m.requireUniqueKeys();
         m.requireOnly(PIPELINE_KEYS);
         m.requirePresent(REQUIRED_PIPELINE_KEYS);
         List<Step> transforms = transforms(m.seq(TRANSFORMS_FIELD));
@@ -962,7 +961,6 @@ public final class DslParser {
             return new ServeBlock.Use(null, sc.getValue(), naturalFrom(prevId, n));
         }
         YamlMap s = m.mapping(SERVE_TOKEN);
-        s.requireUniqueKeys();
         if (s.has("use")) {
             s.requireOnly(SERVE_USE_KEYS);
             return new ServeBlock.Use(idOf(s), s.string("use"), serveFrom(s, prevId, n));
@@ -1016,19 +1014,7 @@ public final class DslParser {
                 r.string("prefix"),
                 r.string("suffix"),
                 replacement(r.mapping("replace")),
-                literalTables(r));
-    }
-
-    private List<String> literalTables(YamlMap r) {
-        List<String> tables = r.stringList("literalTables");
-        if (tables != null) for (int index = 0; index < tables.size(); index++) {
-            if (tables.get(index).isBlank()) {
-                throw YamlMap.error(DslError.ILLEGAL_VALUE, r.childPath("literalTables") + "[" + index + "]",
-                        r.seq("literalTables").get(index),
-                        Map.of(VALUE_TOKEN, "blank table name", EXPECTED_TOKEN, "a non-blank table name"));
-            }
-        }
-        return tables;
+                r.stringList("literalTables"));
     }
 
     private RenameSpec.Replacement replacement(YamlMap rule) {
@@ -1162,7 +1148,6 @@ public final class DslParser {
 
     /** A reusable publish-surface definition (§8, X19): sync / query / push, no wiring. */
     private ServeResource serveDefinition(YamlMap m) {
-        m.requireUniqueKeys();
         forbidFrom(m);
         m.requireOnly(SERVE_DEF_KEYS);
         m.requirePresent(REQUIRED_DEFINITION_KEYS);

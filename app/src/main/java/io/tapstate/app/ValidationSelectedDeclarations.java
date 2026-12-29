@@ -81,7 +81,7 @@ final class ValidationSelectedDeclarations {
             boolean view=inspection.output().kind()==ValidationDeclarations.OutputKind.VIEW;
             var target=StoredArtifacts.requireSource(artifacts,view?original.managedSource():inspection.sync().source());
             String destination=view?ViewTargetResolver.resolve(inspection.view(),target.id()).collection()
-                    :syncTable(inspection, choice.sourceId(), choice.table());
+                    :syncTable(inspection, choice.table());
             var mapping=new ValidationTaskSpec.Mapping(choice.mappingId(),view?ValidationTaskSpec.OutputKind.VIEW:ValidationTaskSpec.OutputKind.SYNC,
                     choice.outputId(),table(source.id(),source,choice.table()),table(choice.outputId(),target,destination),null);
             if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {
@@ -103,26 +103,10 @@ final class ValidationSelectedDeclarations {
         }
         return new ValidationSelectedDeclarations(original,artifacts,mappings,byMapping,operators);
     }
-    static String syncTable(ValidationDeclarations.Inspection output, String source, String physicalTable) {
+    static String syncTable(ValidationDeclarations.Inspection output, String physicalTable) {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
-        var nestRoute = nestRoute(output);
-        int nestStart = nestStart(nestRoute);
-        // Without a naming rule existing saved validations compare the physical root table.
-        if (TableRename.active(output.sync().rename()) && nestStart >= 0 && nestRoute.size() > nestStart + 1
-                && nestRoute.get(nestStart + 1).body() instanceof TransformBody.Nest)
-            published = nestRoute.get(nestStart).id();
-        if (step != null && step.body() instanceof TransformBody.Join join
-                && step.from() instanceof FromClause.Aliases aliases) {
-            try {
-                String alias = io.tapstate.core.sql.SqlFrontEnd.factSource(join.sql()).declared();
-                FromRef fact = aliases.aliases().get(alias);
-                if (fact instanceof FromRef.Literal) return output.joinDestination(fact, source, physicalTable);
-            } catch (io.tapstate.core.sql.SqlFrontEndException unresolved) {
-                // The Join preflight retains the specific SQL refusal.
-            }
-        }
-        return output.destination(source, physicalTable, published);
+        return TableRename.apply(published, output.sync().rename());
     }
 
     private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {

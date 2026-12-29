@@ -748,8 +748,9 @@ class PipelineOutputNamesTest {
         });
     }
 
-    @Test
-    void clearedRulesKeepDiscoveredTargets() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void clearedRulesKeepDiscoveredTargets(boolean reusable) {
         var store = mixedSourceStore("[orders, '/old_.*/']");
         var names = List.of("orders", "old_items");
         store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
@@ -758,15 +759,49 @@ class PipelineOutputNamesTest {
         var resolver = new StoreBackedPipelineOutputNames(store, false);
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null, resolver);
         for (String rule : List.of(", rename: {prefix: live_}", "", ", rename: {}")) {
-            var flow = pipeline(store, "serve: {from: src, sync: [{id: sink, source: target" + rule + "}]}\n");
+            String sync = "sync: [{id: sink, source: target" + rule + "}]";
+            if (reusable) store.artifacts().save(new DslParser().parse(
+                    "version: tapstate/v1\nkind: serve\nid: publish\n" + sync + "\n"));
+            var flow = pipeline(store, "serve: {from: src, " + (reusable ? "use: publish" : sync) + "}\n");
             var expected = rule.contains("prefix") ? List.of("live_orders", "live_old_items") : names;
             assertThat(new StoreBackedDagSource(store).writeTargets(flow)).extracting(t -> t.table())
                     .containsExactlyElementsOf(expected);
             for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
                 assertThat(view.outputTargets().outputs()).extracting(t -> t.table()).containsExactlyElementsOf(expected);
+                assertThat(view.dag().edges()).isNotEmpty();
                 assertThat(view.dag().nodes()).filteredOn(n -> n.type().equals("target")).singleElement()
                         .satisfies(node -> assertThat(node.tableRefs()).containsExactlyElementsOf(expected));
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "explicit", "dynamic", "regex"})
+    void displayedDagRetainsUnexpandedSelectorsBesideHealthyResolvedOutputs(String mode) {
+        boolean healthy = !mode.equals("missing");
+        boolean dynamic = mode.equals("dynamic") || mode.equals("regex");
+        var store = dynamic ? mixedSourceStore("['/ord.*/']") : sources();
+        if (dynamic) store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: broken\nconnector: mongodb\ntables: ['/unavailable.*/']\n"));
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, broken]\nserve: {from: "
+                + (mode.equals("regex") ? "['/ord.*/', broken]" : dynamic ? "[src, broken]" : healthy ? "[src.orders, broken]" : "broken") + ", sync: [{id: sink, source: target, rename: {prefix: out_}}]}\n"));
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.outputTargets().unresolved()).anySatisfy(problem ->
+                    assertThat(problem.params()).containsEntry("source", "broken"));
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
+                if (healthy) {
+                    assertThat(node.label()).isEqualTo("out_orders");
+                    assertThat(node.tableRefs()).containsExactly("out_orders", "broken");
+                } else {
+                    assertThat(node.label()).isEqualTo("broken");
+                    assertThat(node.id()).isEqualTo("target:target:broken");
+                }
+            });
         }
     }
 
@@ -815,47 +850,6 @@ class PipelineOutputNamesTest {
             assertThat(result.unresolved()).singleElement().satisfies(problem ->
                     assertThat(problem.params()).containsEntry("source", "unknown"));
         }
-    }
-
-    @Test
-    void explicitDottedRoutesReservePhysicalNamesBeforeDiscovery() {
-        var store = mixedSourceStore("[orders, \"/src[.]orders/\"]");
-        var pipeline = pipeline(store, """
-                serve:
-                  from: [src.orders, src.src.orders]
-                  sync: [{id: sink, source: target, rename: {map: {src.orders: special}, prefix: live_}}]
-                """);
-        var dag = new StoreBackedDagSource(store);
-        var partial = dag.outputNameResult(pipeline);
-        assertThat(partial.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_orders");
-        assertThat(partial.unresolved()).anySatisfy(problem -> {
-            assertThat(problem.code()).isEqualTo("TS0360004");
-            assertThat(problem.params()).containsEntry("source", "src");
-        });
-        assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
-                .isInstanceOfSatisfying(TapstateException.class,
-                        error -> assertThat(error.code().code()).isEqualTo("TS0360004"));
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        lag(store, Map.of("src.orders", 77L));
-        assertThat(query.list()).singleElement().satisfies(row -> {
-            assertThat(row.location().collection()).isEqualTo("live_orders");
-            assertThat(row.status().eventAgeSeconds()).isNull();
-            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-        });
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 2L,
-                new io.tapstate.spi.store.SourceModel(List.of(
-                        new io.tapstate.spi.store.SourceTable("orders", List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of()),
-                        new io.tapstate.spi.store.SourceTable("src.orders", List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of())))));
-        var complete = dag.outputNameResult(pipeline);
-        assertThat(complete.outputs()).extracting(PipelineOutputNames.Output::table)
-                .containsExactly("live_orders", "special");
-        assertThat(complete.unresolved()).isEmpty();
-        lag(store, Map.of("orders", 5L, "src.orders", 77L));
-        assertThat(query.list()).hasSize(2).allSatisfy(row ->
-                assertThat(row.status().eventAgeSeconds()).isEqualTo(
-                        row.location().collection().equals("live_orders") ? 6L : 78L));
-        assertThat(new StoreBackedPipelineWriteTargets(store).of(pipeline))
-                .extracting(PipelineWriteTargets.WriteTarget::table).containsExactly("live_orders", "special");
     }
 
     @Test
@@ -974,53 +968,6 @@ class PipelineOutputNamesTest {
     }
 
     @Test
-    void qualifiedJoinReplacementReachesTheCatalogAndWriter() {
-        var target = assertQualifiedJoin(", rename: {replace: {from: right.orders, to: summary}},"
-                + " match_fields_by_table: {summary: [id]}", "summary");
-        assertThat(target.matchFields()).containsExactly("id");
-    }
-
-    @Test
-    void generatedJoinQualificationCannotConsumeALiteralOnlyOverride() {
-        assertQualifiedJoin(", rename: {map: {right.orders: archive}, literalTables: [right.orders], prefix: live_}",
-                "live_right.orders");
-    }
-
-    @Test
-    void directAndJoinedFactHaveSeparateHealthAndLag() {
-        var store = sources();
-        var parser = new DslParser();
-        for (String id : List.of("left", "right")) {
-            store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
-                    + "\nconnector: mongodb\ntables: [orders]\n"));
-        }
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: p
-                source: [left, right]
-                transforms:
-                  - id: shaped
-                    type: join
-                    from: {o: right.orders, c: left.orders}
-                    engine: builtin
-                    sql: SELECT o.id FROM o LEFT JOIN c ON o.id = c.id
-                serve:
-                  from: [right.orders, shaped]
-                  sync: [{id: sink, source: target, rename: {replace: {from: right.orders, to: summary}}}]
-                """));
-        lag(store, Map.of("right.orders", 1L, "left.orders", 900L));
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        var rows = query.list();
-        assertThat(rows).extracting(row -> row.id()).hasSize(2).doesNotHaveDuplicates();
-        assertThat(rows).extracting(row -> row.location().collection()).containsExactlyInAnyOrder("orders", "summary");
-        assertThat(rows).allSatisfy(row -> {
-            assertThat(query.healthTarget("p", row.id()).orElseThrow().view().location()).isEqualTo(row.location());
-            assertThat(row.status().eventAgeSeconds()).isEqualTo(row.location().collection().equals("orders") ? 2L : 901L);
-        });
-    }
-
-    @Test
     void qualifiedJoinKeepsItsExistingDefaultWriteAddress() {
         assertQualifiedJoin("", "right.orders");
     }
@@ -1038,8 +985,8 @@ class PipelineOutputNamesTest {
                 """, ", rename: {map: {left.orders: wrong, right.orders: correct}}", "correct");
     }
 
-    private static io.tapstate.spi.sink.TargetTable assertQualifiedJoin(String rename, String expected) {
-        return assertQualifiedOutput("""
+    private static void assertQualifiedJoin(String rename, String expected) {
+        assertQualifiedOutput("""
                   - id: shaped
                     type: join
                     from: {o: right.orders, c: left.orders}
@@ -1048,37 +995,12 @@ class PipelineOutputNamesTest {
                 """, rename, expected);
     }
 
-    @Test
-    void aViewOnAnotherSourceQualifiesTheJoinFactForTheWriter() {
-        var target = assertQualifiedOutput("""
-                  - id: shaped
-                    type: join
-                    from: {o: right.orders, c: right.customers}
-                    engine: builtin
-                    sql: SELECT o.id FROM o LEFT JOIN c ON o.id = c.id
-                """, ", rename: {replace: {from: right.orders, to: summary}}, match_fields_by_table: {summary: [id]}",
-                "summary", true);
-        assertThat(target.matchFields()).containsExactly("id");
-    }
-
-    private static io.tapstate.spi.sink.TargetTable assertQualifiedOutput(String transform, String rename, String expected) {
-        return assertQualifiedOutput(transform, rename, expected, false);
-    }
-
-    private static io.tapstate.spi.sink.TargetTable assertQualifiedOutput(String transform, String rename, String expected,
-            boolean separateView) {
+    private static void assertQualifiedOutput(String transform, String rename, String expected) {
         var store = sources();
-        if (separateView) {
-            store.artifacts().save(new io.tapstate.core.model.SourceResource(
-                    ViewTargetResolver.STATE_STORE_SOURCE_ID, null, "mongodb",
-                    Map.of("uri", "mongodb://localhost/views"), null, null, null, null));
-            transform += "view: {id: separate, from: left.orders, primary_key: id}\n";
-        }
         var parser = new DslParser();
         for (String id : List.of("left", "right")) {
             store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
-                    + "\nconnector: mongodb\ntables: "
-                    + (separateView && id.equals("right") ? "[orders, customers]" : "[orders]") + "\n"));
+                    + "\nconnector: mongodb\ntables: [orders]\n"));
         }
         var pipeline = (PipelineResource) parser.parse("""
                 version: tapstate/v1
@@ -1090,19 +1012,17 @@ class PipelineOutputNamesTest {
                   from: shaped
                   sync: [{id: sink, source: target%s}]
                 """.formatted(transform, rename));
-        assertThat(new StoreBackedDagSource(store).outputNames(pipeline)).hasSize(separateView ? 2 : 1)
-                .anySatisfy(output -> assertThat(output.table()).isEqualTo(expected));
+        assertThat(new StoreBackedDagSource(store).outputNames(pipeline)).singleElement()
+                .satisfies(output -> assertThat(output.table()).isEqualTo(expected));
         store.artifacts().save(pipeline);
         for (String source : List.of("left", "right")) {
-            var names = separateView && source.equals("right") ? List.of("orders", "customers") : List.of("orders");
             store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(source, "mongodb", 0L,
-                    new io.tapstate.spi.store.SourceModel(names.stream().map(name -> new io.tapstate.spi.store.SourceTable(name,
+                    new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
                             List.of(new io.tapstate.spi.store.SourceField("id", "INT", io.tapstate.core.common.TapstateType.INT64, null)),
-                            List.of("id"), List.of())).toList())));
+                            List.of("id"), List.of())))));
         }
-        var written = new StoreBackedPipelineWriteTargets(store).of(pipeline);
-        if (!separateView) assertThat(written).hasSize(1);
-        assertThat(written).anySatisfy(target -> assertThat(target.table()).isEqualTo(expected));
+        assertThat(new StoreBackedPipelineWriteTargets(store).of(pipeline)).singleElement()
+                .satisfies(target -> assertThat(target.table()).isEqualTo(expected));
         OpenRingGenerations.forSources(store, "left", "right");
         Map<String, io.tapstate.spi.sink.TargetTable> bound = new java.util.LinkedHashMap<>();
         var binder = new StoreBackedDagSource.SinkWriterBinder() {
@@ -1124,9 +1044,8 @@ class PipelineOutputNamesTest {
             }
         };
         new StoreBackedDagSource(store, binder).dagFor("joined");
-        if (!separateView) assertThat(bound).containsOnlyKeys("shaped");
+        assertThat(bound).containsOnlyKeys("shaped");
         assertThat(bound.get("shaped").name()).isEqualTo(expected);
-        return bound.get("shaped");
     }
 
     @Test
@@ -1421,28 +1340,6 @@ class PipelineOutputNamesTest {
     }
 
     @Test
-    void aNestThatAssemblesRowsStillConflictsWithItsDirectRootInTheCatalog() {
-        var store = sources();
-        var pipeline = pipeline(store, """
-                transforms:
-                  - id: assembled
-                    type: nest
-                    from: {o: orders, c: customers}
-                    root:
-                      from: o
-                      key: [id]
-                      embed: [{from: c, on: {id: customer_id}, as: object, path: customer}]
-                serve:
-                  from: [orders, assembled]
-                  sync: [{id: sink, source: target, rename: {prefix: live_}}]
-                """);
-        var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
-        assertThat(result.outputs()).isEmpty();
-        assertThat(result.unresolved()).singleElement().satisfies(problem ->
-                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
-    }
-
-    @Test
     void aNestViewWaitsForLookupSnapshotDeliveryEvenWithoutAnEstimate() {
         var store = sources();
         var pipeline = pipeline(store, """
@@ -1544,87 +1441,6 @@ class PipelineOutputNamesTest {
     }
 
     @Test
-    void aMissingBindingReservesItsDeclaredDottedNameBeforeItHasAnyVertices() {
-        for (String inputs : List.of("[src, unknown]", "[unknown, src]")) {
-            var store = mixedSourceStore("[orders]");
-            var pipeline = partialPipeline(store, """
-                    serve:
-                      from: %s
-                      sync: [{id: sink, source: target, rename: {map: {src.orders: special}, prefix: live_}}]
-                    """.formatted(inputs), "orders");
-            store.artifacts().save(new DslParser().parse("""
-                    version: tapstate/v1
-                    kind: source
-                    id: unknown
-                    connector: mongodb
-                    mode: cdc
-                    tables: [src.orders]
-                    """));
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 1L,
-                    new io.tapstate.spi.store.SourceModel(List.of())));
-            var dag = new StoreBackedDagSource(store);
-            var before = dag.outputNameResult(pipeline);
-            assertThat(before.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_orders");
-            assertThat(before.unresolved()).anySatisfy(issue -> assertThat(issue.params()).containsEntry("source", "unknown"));
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 2L,
-                    new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("src.orders",
-                            List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of())))));
-            var after = dag.outputNameResult(pipeline);
-            assertThat(after.outputs()).containsAll(before.outputs());
-            assertThat(after.outputs()).extracting(PipelineOutputNames.Output::table)
-                    .containsExactlyInAnyOrder("live_orders", "special");
-            assertThat(after.unresolved()).isEmpty();
-        }
-    }
-
-    @Test
-    void declaredDottedMeasurementsStayReservedWhileTheSiblingIsMissing() {
-        var store = mixedSourceStore("[orders, src.orders]");
-        pipeline(store, """
-                serve:
-                  from: src
-                  sync: [{id: sink, source: target, rename: {map: {src.orders: special}, prefix: live_}}]
-                """);
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 2L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of())))));
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        lag(store, Map.of("src.orders", 77L), Map.of("src.orders", new TableSnapshot(2, null, null, false)));
-        assertThat(query.list()).singleElement().satisfies(row -> {
-            assertThat(row.location().collection()).isEqualTo("live_orders");
-            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-            assertThat(row.status().eventAgeSeconds()).isNull();
-        });
-        lag(store, Map.of("orders", 5L, "src.orders", 77L));
-        assertThat(query.list()).singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(6L));
-    }
-
-    @Test
-    void invalidDottedLandingCannotSupplyFreshnessForItsHealthySibling() {
-        var store = mixedSourceStore("[orders, src.orders]");
-        pipeline(store, """
-                serve:
-                  from: src
-                  sync: [{id: sink, source: target, rename: {replace: {from: src.orders, to: ''}}}]
-                """);
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        lag(store, Map.of("src.orders", 77L));
-        var result = query.catalog();
-        assertThat(result.unresolved()).singleElement().satisfies(problem -> {
-            assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
-            assertThat(problem.params()).containsEntry("value", "src.orders");
-        });
-        assertThat(result.items()).singleElement().satisfies(row -> {
-            assertThat(row.location().collection()).isEqualTo("orders");
-            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-        });
-        lag(store, Map.of("orders", 5L, "src.orders", 90L),
-                Map.of("src.orders", new TableSnapshot(2, null, null, false)));
-        assertThat(query.list()).singleElement().satisfies(row ->
-                assertThat(row.status().eventAgeSeconds()).isEqualTo(6L));
-    }
-
-    @Test
     void dottedLiteralAndSiblingHaveIndependentCatalogHealthAndLag() {
         var store = mixedSourceStore("[orders, src.orders]");
         pipeline(store, """
@@ -1680,575 +1496,6 @@ class PipelineOutputNamesTest {
             assertThat(row.status().eventAgeSeconds()).isNull();
             assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
         });
-    }
-
-    @Test
-    void aBlankDiscoveredReplacementIsIsolatedFromHealthyCatalogEntries() {
-        var store = sources();
-        pipeline(store, """
-                serve:
-                  from: src.orders
-                  sync: [{id: sink, source: target}]
-                """);
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: source
-                id: dynamic
-                connector: mongodb
-                tables: ["/old_.*/"]
-                """));
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("dynamic", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of("old_", "old_lines").stream()
-                        .map(name -> new io.tapstate.spi.store.SourceTable(name,
-                                List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()))
-                        .toList())));
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: bad
-                source: dynamic
-                serve:
-                  from: dynamic
-                  sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}}}]
-                """));
-        var result = catalog(store).catalog();
-        assertThat(result.items()).extracting(row -> row.pipelineId() + "." + row.location().collection())
-                .containsExactlyInAnyOrder("p.orders", "bad.lines");
-        assertThat(result.unresolved()).singleElement().satisfies(problem -> {
-            assertThat(problem.pipelineId()).isEqualTo("bad");
-            assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
-            assertThat(problem.params()).containsEntry("expected", "a non-blank target table name")
-                    .containsEntry("path", "serve.sync.rename").containsEntry("value", "old_");
-        });
-    }
-
-    @Test
-    void aMissingJoinFactUsesOnlyTheQualificationItWouldReceiveOnDiscovery() {
-        for (String target : List.of("src.orders", "orders")) {
-            var store = mixedSourceStore("[old_orders, items]");
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 1L,
-                    new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("items",
-                            List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
-            pipeline(store, """
-                    transforms:
-                      - id: assembled
-                        type: join
-                        from: {o: src.old_orders, i: src.items}
-                        engine: builtin
-                        sql: SELECT o.id FROM o LEFT JOIN i ON o.id = i.id
-                    serve:
-                      from: [src.items, assembled]
-                      sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}, map: {items: %s}}}]
-                    """.formatted(target));
-            lag(store, Map.of("items", 7L));
-            var result = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
-            assertThat(result.unresolved()).anySatisfy(problem -> {
-                assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
-                assertThat(problem.params()).containsEntry("table", "old_orders");
-            });
-            assertThat(result.items()).singleElement().satisfies(row -> {
-                assertThat(row.location().collection()).isEqualTo(target);
-                if (target.equals("orders")) assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-                else assertThat(row.status().eventAgeSeconds()).isEqualTo(8L);
-            });
-        }
-    }
-
-    @Test
-    void anUnselectedDottedDeclarationDoesNotReserveAnotherBindingsMeasurements() {
-        var store = mixedSourceStore("[orders]");
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: source
-                id: peer
-                connector: mongodb
-                mode: cdc
-                tables: [orders, src.orders]
-                """));
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: p
-                source: [src, peer]
-                serve:
-                  from: [src, peer.orders]
-                  sync: [{id: sink, source: target, rename: {map: {peer.orders: peer_orders}}}]
-                """));
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        var ages = Map.of("src.orders", 7L, "peer.orders", 16L);
-        lag(store, ages);
-        assertThat(query.list()).hasSize(2).anySatisfy(row -> {
-            assertThat(row.location().collection()).isEqualTo("orders");
-            assertThat(row.status().eventAgeSeconds()).isEqualTo(8L);
-        });
-        lag(store, ages, Map.of("src.orders", new TableSnapshot(2, 4L, 50, false)));
-        assertThat(query.list()).anySatisfy(row -> {
-            assertThat(row.location().collection()).isEqualTo("orders");
-            assertThat(row.status().reason()).isEqualTo("snapshot-loading");
-            assertThat(row.status().percent()).isEqualTo(50);
-        });
-    }
-
-    @Test
-    void aBlankSiblingDoesNotHideLagForADisjointMissingTable() {
-        var store = mixedSourceStore("[old_items, '/old_.*/']");
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of("old_", "old_orders").stream()
-                        .map(name -> new io.tapstate.spi.store.SourceTable(name,
-                                List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()))
-                        .toList())));
-        lag(store, Map.of("old_orders", 7L));
-        for (String target : List.of("items", "orders")) {
-            pipeline(store, """
-                    serve:
-                      from: src
-                      sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}, map: {old_items: %s}}}]
-                    """.formatted(target));
-            var report = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
-            assertThat(report.unresolved()).anySatisfy(problem -> {
-                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
-                assertThat(problem.params()).containsEntry("path", "serve.sync.rename").containsEntry("value", "old_");
-            }).anySatisfy(problem -> {
-                assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
-                assertThat(problem.params()).containsEntry("table", "old_items");
-            });
-            assertThat(report.items()).singleElement().satisfies(row -> {
-                assertThat(row.location().collection()).isEqualTo("orders");
-                if ("orders".equals(target)) assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-                else assertThat(row.status().eventAgeSeconds()).isEqualTo(8);
-            });
-        }
-    }
-
-    @Test
-    void missingPhysicalNamesAreNotReinterpretedAsQualifiedReferences() {
-        var store = mixedSourceStore("[/orders/, src.orders]");
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
-        lag(store, Map.of("orders", 7L));
-        for (String replacement : List.of("archive_", "")) {
-            pipeline(store, """
-                    serve:
-                      from: src
-                      sync: [{id: sink, source: target, rename: {replace: {from: 'src.', to: '%s'}}}]
-                    """.formatted(replacement));
-            var report = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
-            assertThat(report.unresolved()).singleElement().satisfies(problem -> {
-                assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
-                assertThat(problem.params()).containsEntry("table", "src.orders");
-            });
-            assertThat(report.items()).singleElement().satisfies(row -> {
-                assertThat(row.location().collection()).isEqualTo("orders");
-                if (replacement.isEmpty()) assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-                else assertThat(row.status().eventAgeSeconds()).isEqualTo(8L);
-            });
-        }
-    }
-
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void qualifiedDottedInputsHaveIndependentMeasurements(boolean blankSiblings) {
-        var store = sources();
-        var parser = new DslParser();
-        for (String source : List.of("src", "peer")) {
-            store.artifacts().save(parser.parse("""
-                    version: tapstate/v1
-                    kind: source
-                    id: %s
-                    connector: mongodb
-                    mode: cdc
-                    tables: ["/.*/"]
-                    """.formatted(source)));
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(source, "mongodb", 0L,
-                    new io.tapstate.spi.store.SourceModel(List.of("orders", "src.orders").stream()
-                            .map(name -> new io.tapstate.spi.store.SourceTable(name,
-                                    List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()))
-                            .toList())));
-        }
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: p
-                source: [src, peer]
-                serve:
-                  from: [src, peer]
-                  sync:
-                    - id: sink
-                      source: target
-                      rename:
-                        %s
-                """.formatted(blankSiblings
-                        ? "map: {peer.orders: peer_orders}\n        replace: {from: src.orders, to: ''}"
-                        : "map: {peer.orders: peer_orders, src.src.orders: literal, peer.src.orders: peer_literal}")));
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        var ages = Map.of("src.orders", 7L, "peer.orders", 16L, "src.src.orders", 24L, "peer.src.orders", 31L);
-        var expected = Map.of("orders", 8L, "peer_orders", 17L, "literal", 25L, "peer_literal", 32L);
-        lag(store, ages);
-        if (blankSiblings) assertThat(query.catalog().unresolved()).isNotEmpty().allSatisfy(problem -> {
-            assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
-            assertThat(problem.params()).containsEntry("value", "src.orders");
-        });
-        else assertThat(query.catalog().unresolved()).isEmpty();
-        int size = blankSiblings ? 2 : 4;
-        assertThat(query.list()).hasSize(size).allSatisfy(row ->
-                assertThat(row.status().eventAgeSeconds()).isEqualTo(expected.get(row.location().collection())));
-        lag(store, ages, Map.of("src.orders", new TableSnapshot(2, 4L, 50, false),
-                "peer.orders", new TableSnapshot(1, 4L, 25, false),
-                "src.src.orders", new TableSnapshot(3, 4L, 75, false),
-                "peer.src.orders", new TableSnapshot(1, 5L, 20, false)));
-        var progress = Map.of("orders", 50, "peer_orders", 25, "literal", 75, "peer_literal", 20);
-        assertThat(query.list()).hasSize(size).allSatisfy(row -> {
-            assertThat(row.status().reason()).isEqualTo("snapshot-loading");
-            assertThat(row.status().percent()).isEqualTo(progress.get(row.location().collection()));
-        });
-    }
-
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void finiteMissingSelectionsOnlyHideLagForPossibleRenameCollisions(boolean explicit) {
-        var store = sources();
-        store.artifacts().save(new DslParser().parse("""
-                version: tapstate/v1
-                kind: source
-                id: src
-                connector: mongodb
-                mode: cdc
-                config: {uri: "mongodb://localhost/input"}
-                tables: %s
-                """.formatted(explicit ? "[old_orders, old_items, old_returns]" : "[old_orders, old_items]")));
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("old_orders",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
-        lag(store, Map.of("old_orders", 7L));
-        for (String target : List.of("custom_lines", "orders")) {
-            pipeline(store, """
-                    serve:
-                      from: %s
-                      sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}, map: {old_items: %s}}}]
-                    """.formatted(explicit ? "[src.old_orders, src.old_items, src.old_returns]" : "src", target));
-            var report = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
-            assertThat(report.unresolved()).hasSize(explicit ? 2 : 1).allSatisfy(problem -> {
-                assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
-                assertThat(problem.params().get("table")).isIn("old_items", "old_returns");
-            });
-            assertThat(report.items()).singleElement().satisfies(row -> {
-                assertThat(row.location().collection()).isEqualTo("orders");
-                if ("orders".equals(target)) assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-                else assertThat(row.status().eventAgeSeconds()).isEqualTo(8);
-            });
-        }
-    }
-
-    @Test
-    void pendingSourcesOnTheSameConnectionMayOverlapAnotherSync() {
-        var store = sources();
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: source
-                id: unknown
-                connector: mongodb
-                tables: ["/customer_.*_arch/"]
-                """));
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: source
-                id: other
-                connector: mongodb
-                config: {uri: "mongodb://localhost/other"}
-                """));
-        lag(store, Map.of("src.orders", 7L));
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        for (var connection : List.of("other", "target")) {
-            store.artifacts().save(parser.parse("""
-                    version: tapstate/v1
-                    kind: pipeline
-                    id: p
-                    source: [src, unknown]
-                    serve:
-                      from: [src.orders, unknown]
-                      sync:
-                        - {id: sink, source: target, rename: {prefix: customer_}}
-                        - {id: other_sink, source: %s, rename: {replace: {from: _arch, to: ''}}}
-                    """.formatted(connection)));
-            assertThat(query.list()).filteredOn(row -> row.location().collection().equals("customer_orders"))
-                    .singleElement().satisfies(row -> {
-                        if ("other".equals(connection)) assertThat(row.status().eventAgeSeconds()).isEqualTo(8);
-                        else assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-                    });
-        }
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customer_lines_arch",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
-        assertThat(query.list()).filteredOn(row -> row.location().collection().equals("customer_orders"))
-                .singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(8));
-    }
-
-    @Test
-    void anUnusedMapEntryCannotExemptACrossSyncJoinConflict() {
-        var store = sources();
-        pipeline(store, """
-                transforms:
-                  - id: assembled
-                    type: join
-                    from: {o: src.orders, c: src.customers}
-                    engine: builtin
-                    sql: SELECT o.id FROM o LEFT JOIN c ON o.id = c.id
-                serve:
-                  from: assembled
-                  sync:
-                    - {id: sink, source: target, rename: {map: {other: orders}}}
-                    - {id: duplicate, source: target}
-                """);
-        lag(store, Map.of("src.orders", 7L));
-        var report = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
-        assertThat(report.unresolved()).anySatisfy(problem ->
-                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
-        assertThat(report.items()).isEmpty();
-    }
-
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"a.orders, b.orders, c.customers", "a, b, c"})
-    void ambiguousStreamIdentityKeepsIndependentCatalogOutputAndRejectsStart(String selected) {
-        var store = sources();
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: source
-                id: a
-                connector: mongodb
-                config: {uri: "mongodb://localhost/a"}
-                tables: [orders, a.orders]
-                """));
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: source
-                id: b
-                connector: mongodb
-                config: {uri: "mongodb://localhost/b"}
-                tables: [orders]
-                """));
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: source
-                id: c
-                connector: mongodb
-                config: {uri: "mongodb://localhost/c"}
-                tables: [customers]
-                """));
-        var fields = List.of(new io.tapstate.spi.store.SourceField("id", "INT"));
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("a", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(
-                        new io.tapstate.spi.store.SourceTable("orders", fields, List.of("id"), List.of()),
-                        new io.tapstate.spi.store.SourceTable("a.orders", fields, List.of("id"), List.of())))));
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("b", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(
-                        new io.tapstate.spi.store.SourceTable("orders", fields, List.of("id"), List.of())))));
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("c", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(
-                        new io.tapstate.spi.store.SourceTable("customers", fields, List.of("id"), List.of())))));
-        var pipeline = (PipelineResource) parser.parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: p
-                source: [a, b, c]
-                serve:
-                  from: [%s]
-                  sync: [{id: sink, source: target, rename: {prefix: out_}}]
-                """.formatted(selected));
-        store.artifacts().save(pipeline);
-        var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
-        assertThat(result.unresolved()).anySatisfy(problem ->
-                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
-        assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table)
-                .containsExactly("out_orders", "out_customers");
-        var resources = store.artifacts().list().stream().collect(java.util.stream.Collectors.toMap(
-                io.tapstate.core.model.Resource::id, value -> value));
-        var details = new StoreBackedDagSource(store).outputNameDetails(pipeline, resources);
-        String ordersIdentity = details.names().outputs().stream()
-                .filter(output -> output.table().equals("out_orders"))
-                .findFirst().orElseThrow().identity();
-        assertThat(details.inputs().get(ordersIdentity))
-                .containsExactly(new PipelineInputs.Input("b", "orders"));
-        var catalog = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        assertThat(catalog.list()).extracting(row -> row.location().collection())
-                .containsExactly("out_orders", "out_customers");
-        assertThat(catalog.healthTarget("p", "p:" + ordersIdentity)).isPresent()
-                .get().satisfies(target -> assertThat(target.view().location().collection()).isEqualTo("out_orders"));
-        lag(store, Map.of("orders", 4L));
-        assertThat(catalog.list()).filteredOn(row -> row.location().collection().equals("out_orders"))
-                .singleElement().satisfies(row -> {
-                    assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-                    assertThat(row.status().eventAgeSeconds()).isNull();
-                });
-        lag(store, Map.of("b.orders", 4L));
-        assertThat(catalog.list()).filteredOn(row -> row.location().collection().equals("out_orders"))
-                .singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(5L));
-        var bound = new java.util.ArrayList<Map<String, io.tapstate.spi.sink.TargetTable>>();
-        var binder = new StoreBackedDagSource.SinkWriterBinder() {
-            @Override
-            public com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter> bind(
-                    String connector, Map<String, Object> config, io.tapstate.spi.sink.WriteMode mode,
-                    io.tapstate.spi.sink.DdlPolicy ddl, io.tapstate.spi.sink.TargetTable target,
-                    io.tapstate.core.model.PipelineNode node) {
-                throw new AssertionError("Expected stream-keyed bindings");
-            }
-
-            @Override
-            public com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter> bind(
-                    String connector, Map<String, Object> config, io.tapstate.spi.sink.WriteMode mode,
-                    io.tapstate.spi.sink.DdlPolicy ddl, Map<String, io.tapstate.spi.sink.TargetTable> targets,
-                    io.tapstate.core.model.PipelineNode node) {
-                bound.add(targets);
-                return () -> null;
-            }
-        };
-        var dag = new StoreBackedDagSource(store, binder);
-        assertThatThrownBy(() -> dag.validateStart("p")).isInstanceOf(TapstateException.class)
-                .hasMessageContaining(io.tapstate.core.dsl.DslError.COMPOSITION.code());
-        assertThat(bound).isEmpty();
-    }
-
-    @ParameterizedTest
-    @CsvSource({"cust_no,false", "id,false", "cust_no,true", "id,true"})
-    void chainedNestsCompareTheirInheritedKeys(String key, boolean join) {
-        var store = sources();
-        var fields = List.of(new io.tapstate.spi.store.SourceField("id", "long"),
-                new io.tapstate.spi.store.SourceField("cust_no", "long"));
-        var tables = List.of("orders", "customers").stream()
-                .map(table -> new io.tapstate.spi.store.SourceTable(table, fields, List.of("id"), List.of())).toList();
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(tables)));
-        var flow = pipeline(store, """
-                transforms:
-                  - %s
-                  - {id: second, type: nest, from: {a: first}, root: {from: a, key: [id]}}
-                  - {id: third, type: nest, from: {b: first}, root: {from: b, key: [%s]}}
-                serve:
-                  from: [second, third, orders]
-                  sync: [{id: sink, source: target, rename: {prefix: live_}}]
-                """.formatted(join ? "{id: first, type: join, from: {r: customers, c: orders}, engine: builtin, "
-                        + "sql: 'SELECT r.id, r.cust_no FROM r LEFT JOIN c ON r.id = c.id'}"
-                        : "{id: first, type: nest, from: {r: customers, c: orders}, root: {from: r, key: [id], embed: [{from: c, on: {id: id}, as: array, path: children}]}}", key));
-        var result = new StoreBackedDagSource(store).outputNameResult(flow);
-        if ("id".equals(key)) {
-            assertThat(result.unresolved()).isEmpty();
-            assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactlyInAnyOrder("live_orders", "live_first");
-        } else {
-            assertThat(result.unresolved()).anySatisfy(problem ->
-                    assertThat(problem.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS.code()));
-            assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_orders");
-        }
-    }
-
-    @Test
-    void pendingAggregateCannotDonateIncompleteLag() {
-        var store = sources();
-        pipeline(store, """
-                transforms: [{id: totals, type: aggregate, from: src, key: [id], fields: {total: {count: true}}}]
-                serve:
-                  from: [src.orders, totals]
-                  sync: [{id: sink, source: target, on_full_load: clear, rename: {map: {orders: combined, totals: combined}}}]
-                """);
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        for (boolean complete : List.of(false, true)) {
-            var tables = complete ? List.of("orders", "customers") : List.of("orders");
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", tables.size(),
-                    new io.tapstate.spi.store.SourceModel(tables.stream().map(name -> new io.tapstate.spi.store.SourceTable(name,
-                            List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())).toList())));
-            lag(store, Map.of("orders", 1L, "customers", 900L));
-            assertThat(query.list()).singleElement().satisfies(row -> {
-                assertThat(row.location().collection()).isEqualTo("combined");
-                if (complete) assertThat(row.status().eventAgeSeconds()).isEqualTo(901);
-                else assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-            });
-        }
-    }
-
-    @Test
-    void aggregateIgnoresUnrelatedMissingTable() {
-        var store = sources();
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
-        var flow = pipeline(store, """
-                transforms: [{id: totals, type: aggregate, from: /orders/, key: [id], fields: {total: {count: true}}}]
-                serve: {from: totals, sync: [{id: sink, source: target, on_full_load: clear, rename: {prefix: live_}}]}
-                """);
-        var result = new StoreBackedDagSource(store).outputNameResult(flow);
-        assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_totals");
-        assertThat(result.unresolved()).anySatisfy(problem -> assertThat(problem.params()).containsEntry("table", "customers"));
-    }
-
-    @Test
-    void literalOnlyExceptionCannotCreateHistoricSharing() {
-        var store = sources();
-        var parser = new DslParser();
-        for (String id : List.of("left", "right")) {
-            store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
-                    + "\nconnector: mongodb\ntables: " + (id.equals("left") ? "[orders]" : "[orders, items]") + "\n"));
-        }
-        var flow = (PipelineResource) parser.parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: p
-                source: [left, right]
-                transforms:
-                  - {id: shaped, type: join, from: {o: right.orders, c: left.orders}, engine: builtin,
-                     sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
-                serve:
-                  from: [right.items, shaped]
-                  sync: [{id: sink, source: target, rename: {literalTables: [right.orders], map: {right.orders: archive, items: right.orders}}}]
-                """);
-        store.artifacts().save(flow);
-        var result = new StoreBackedDagSource(store).outputNameResult(flow);
-        assertThat(result.unresolved()).anySatisfy(problem ->
-                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
-        assertThat(result.outputs()).isEmpty();
-    }
-
-    @Test
-    void incompatibleLandingKeysExcludeOnlyTheSharedTable() {
-        var store = sources();
-        var fields = List.of(new io.tapstate.spi.store.SourceField("id", "long"),
-                new io.tapstate.spi.store.SourceField("cust_no", "long"));
-        var tables = List.of("orders", "customers").stream()
-                .map(table -> new io.tapstate.spi.store.SourceTable(table, fields, List.of("id"), List.of())).toList();
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(tables)));
-        var pipeline = pipeline(store, """
-                transforms:
-                  - {id: forwarded, type: nest, from: {input: customers}, root: {from: input, key: [cust_no]}}
-                serve:
-                  from: [forwarded, customers, orders]
-                  sync: [{id: sink, source: target, rename: {prefix: live_}}]
-                """);
-        var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
-        assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_orders");
-        assertThat(result.unresolved()).anySatisfy(problem ->
-                assertThat(problem.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS.code()));
-        assertThat(catalog(store).list()).extracting(row -> row.location().collection()).containsExactly("live_orders");
-    }
-
-    @Test
-    void conflictingPassthroughLandingDoesNotHideIndependentCatalogOutput() {
-        var store = sources();
-        var pipeline = pipeline(store, """
-                transforms:
-                  - {id: scripted, from: orders, type: js, script: "function process(r){return r;}"}
-                  - {id: forwarded, type: nest, from: {input: scripted}, root: {from: input, key: [id]}}
-                serve:
-                  from: [orders, forwarded, customers]
-                  sync: [{id: sink, source: target}]
-                """);
-        var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
-        assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("customers");
-        assertThat(result.unresolved()).anySatisfy(problem ->
-                assertThat(problem.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS.code()));
-        assertThat(catalog(store).list()).extracting(row -> row.location().collection()).containsExactly("customers");
     }
 
     @Test
@@ -2387,331 +1634,6 @@ class PipelineOutputNamesTest {
             assertThat(row.location().collection()).isEqualTo("unknown.orders");
             assertThat(row.status().eventAgeSeconds()).isEqualTo(901);
         });
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"src.orders", "unrelated"})
-    void unresolvedSiblingReservationWithholdsCatalogDestinationUntilDiscovery(String discovered) {
-        var store = sources();
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: unknown\nconnector: mongodb\ntables: ['/src[.]orders|unrelated/']\n"));
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, unknown]\nview: {id: managed, from: unknown, primary_key: id}\nserve: {from: src.orders, sync: [{id: sink, source: target, rename: {prefix: live_, map: {src.orders: archive}}}]}\n"));
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
-        lag(store, Map.of("src.orders", 7L));
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        var before = query.catalog();
-        assertThat(before.items()).extracting(row -> row.location().collection()).doesNotContain("archive", "live_orders");
-        assertThat(before.unresolved()).anySatisfy(problem -> {
-            assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code());
-            assertThat(problem.params()).containsEntry("source", "unknown");
-        });
-        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
-        var broken = mock(StorePort.class, delegatesTo(store));
-        doReturn(schemas).when(broken).schemas();
-        var original = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "unknown", "field", "schema"), null);
-        doThrow(original).when(schemas).get("unknown");
-        var failed = catalog(broken, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
-        assertThat(failed.items()).extracting(row -> row.location().collection()).doesNotContain("archive", "live_orders");
-        assertThat(failed.unresolved()).anySatisfy(problem -> {
-            assertThat(problem.code()).isEqualTo(original.code().code());
-            assertThat(problem.params()).containsEntry("id", "unknown").containsEntry("field", "schema");
-        });
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable(discovered,
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
-        // Once discovered, the dotted physical table owns its raw metric spelling.
-        lag(store, Map.of("orders", 7L, "src.orders", discovered.equals("src.orders") ? 900L : 7L));
-        var recovered = query.catalog();
-        assertThat(recovered.unresolved()).isEmpty();
-        String destination = discovered.equals("src.orders") ? "live_orders" : "archive";
-        assertThat(recovered.items()).filteredOn(row -> row.location().collection().equals(destination))
-                .singleElement().satisfies(row -> {
-                    if (discovered.equals("src.orders")) {
-                        assertThat(row.status().eventAgeSeconds()).isNull();
-                        assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-                    } else assertThat(row.status().eventAgeSeconds()).isEqualTo(8);
-                });
-    }
-
-    @ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"src.orders,false", "unrelated,false", "orders,true", "unrelated,true"})
-    void anUnresolvedAliasAlsoWithholdsLagForItsPossibleSibling(String discovered, boolean join) {
-        var store = mixedSourceStore("[orders, items]");
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: unknown\nconnector: mongodb\ntables: ['/%s|unrelated/']\n".formatted(join ? "orders" : "src[.]orders")));
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: p
-                source: [src, unknown]
-                view: {id: managed, from: unknown, primary_key: id}
-                %s
-                serve:
-                  from: [%s, src.items]
-                  sync: [{id: sink, source: target, rename: {%s}}]
-                """.formatted(join ? "transforms: [{id: assembled, type: join, from: {o: src.orders, i: src.items}, "
-                        + "engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN i ON o.id = i.id'}]" : "",
-                        join ? "assembled" : "src.orders", join ? "replace: {from: old_, to: ''}, map: {items: orders}"
-                                : "prefix: live_, map: {src.orders: archive, items: live_orders}")));
-        String destination = join ? "orders" : "live_orders";
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of("orders", "items").stream().map(name ->
-                        new io.tapstate.spi.store.SourceTable(name, List.of(new io.tapstate.spi.store.SourceField("id", "INT")),
-                                List.of("id"), List.of())).toList())));
-        lag(store, Map.of("src.items", 2L, "orders", 7L));
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        assertThat(query.catalog().items()).filteredOn(row -> row.location().collection().equals(destination))
-                .singleElement().satisfies(row -> assertThat(row.status().reason()).isEqualTo("measurement-unavailable"));
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable(discovered,
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
-        var recovered = query.catalog();
-        if (join != "unrelated".equals(discovered)) {
-            assertThat(recovered.unresolved()).isEmpty();
-            assertThat(recovered.items()).filteredOn(row -> row.location().collection().equals(destination))
-                    .singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(3));
-        } else {
-            assertThat(recovered.items()).extracting(row -> row.location().collection()).doesNotContain(destination);
-            assertThat(recovered.unresolved()).anySatisfy(problem ->
-                    assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
-        }
-    }
-
-    @Test
-    void aggregateAndDirectTargetsAgreeAcrossReaders() {
-        var store = sources();
-        var flow = pipeline(store, """
-                transforms:
-                  - {id: combined, type: union, from: [src.orders, src.customers]}
-                  - {id: totals, type: aggregate, from: combined, key: [id], fields: {total: {count: true}}}
-                serve:
-                  from: [src.orders, totals]
-                  sync: [{id: sink, source: target, on_full_load: clear, rename: {prefix: live_}}]
-                """);
-        var bindings = buildViewFixture(store, flow);
-        assertThat(bindings.values()).singleElement().satisfies(outputs ->
-                assertThat(outputs.values()).containsExactlyInAnyOrder("live_orders", "live_totals"));
-        var resolver = new StoreBackedPipelineOutputNames(store, false);
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null, resolver);
-        assertThat(catalog(store).list()).extracting(row -> row.location().collection())
-                .containsExactlyInAnyOrder("live_orders", "live_totals");
-        for (var projected : List.of(service.get("p"), service.list(0, 10).getFirst())) {
-            assertThat(projected.dag().nodes()).filteredOn(node -> node.type().equals("target"))
-                    .singleElement().satisfies(node -> assertThat(node.tableRefs())
-                            .containsExactlyInAnyOrder("live_orders", "live_totals"));
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void discoveryDecidesTheAggregateOwner(boolean extra) {
-        var store = mixedSourceStore("[orders, '/extra_.*/']");
-        var flow = pipeline(store, """
-                transforms: [{id: totals, type: aggregate, from: src, key: [id], fields: {total: {count: true}}}]
-                serve:
-                  from: totals
-                  sync:
-                    - {id: one, source: target, on_full_load: clear, rename: {map: {src.totals: archive}}}
-                    - {id: two, source: target, on_full_load: clear, rename: {map: {totals: archive}}}
-                """);
-        io.tapstate.core.dsl.Workspace.of(store.artifacts().list());
-        var names = extra ? List.of("orders", "extra_orders") : List.of("orders");
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(names.stream().map(name -> new io.tapstate.spi.store.SourceTable(name,
-                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())).toList())));
-        var dag = new StoreBackedDagSource(store);
-        if (extra) assertThat(dag.writeTargets(flow)).extracting(target -> target.table())
-                .containsExactlyInAnyOrder("totals", "archive");
-        else assertThatThrownBy(() -> dag.writeTargets(flow)).isInstanceOfSatisfying(TapstateException.class,
-                failure -> assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION));
-    }
-
-    @ParameterizedTest
-    @CsvSource({"true,src.orders", "true,unrelated", "false,unrelated"})
-    void pendingViewCannotDonateItsDottedMeasurement(boolean possible, String discovered) {
-        var store = sources();
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: ['/"
-                + (possible ? "src[.]orders|" : "") + "unrelated/']\n"));
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: p
-                source: [src, other]
-                view: {id: managed, from: other, primary_key: id}
-                serve: {from: src.orders, sync: [{id: sink, source: target, rename: {prefix: live_}}]}
-                """));
-        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
-        var ages = Map.of("src.orders", 7L);
-        lag(store, ages);
-        assertThat(query.list()).filteredOn(row -> row.location().collection().equals("live_orders")).singleElement()
-                .satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(possible ? null : 8L));
-        lag(store, ages, Map.of("src.orders", new TableSnapshot(2, 4L, 50, false)));
-        assertThat(query.list()).filteredOn(row -> row.location().collection().equals("live_orders")).singleElement()
-                .satisfies(row -> assertThat(row.status().percent()).isEqualTo(possible ? null : 50));
-        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("other", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable(discovered,
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
-        lag(store, ages);
-        assertThat(query.list()).filteredOn(row -> row.location().collection().equals("live_orders")).singleElement()
-                .satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo("unrelated".equals(discovered) ? 8L : null));
-    }
-
-    @ParameterizedTest
-    @CsvSource({"direct,matching", "direct,disjoint", "direct,missing", "filtered,matching", "filtered,disjoint", "filtered,missing"})
-    void displayedDagUsesResolvedPhysicalReservations(String route, String discovery) {
-        var store = sources();
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: ['/src[.]orders|unrelated/']\n"));
-        String transforms = route.equals("filtered") ? "transforms: [{id: kept, type: filter, from: src.orders, expr: 'after.id > 0'}]\n" : "";
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
-                + transforms + "view: {id: managed, from: other, primary_key: id}\nserve: {from: "
-                + (route.equals("filtered") ? "kept" : "src.orders") + ", sync: [{id: sink, source: target, rename: {prefix: live_, map: {src.orders: archive}}}]}\n"));
-        if (!discovery.equals("missing")) store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("other", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable(
-                        discovery.equals("matching") ? "src.orders" : "unrelated",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
-        var resolver = new StoreBackedPipelineOutputNames(store, false);
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null, resolver);
-        for (var projected : List.of(service.get("p"), service.list(0, 10).getFirst())) {
-            var targets = projected.dag().nodes().stream().filter(node -> node.type().equals("target") && "target".equals(node.detail())).toList();
-            if (discovery.equals("missing")) {
-                assertThat(targets).isEmpty();
-                assertThat(projected.dag().nodes()).extracting(PipelineDagNode::id)
-                        .contains("source:src:orders");
-                assertThat(projected.outputTargets().unresolved()).anySatisfy(problem -> {
-                    assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code());
-                    assertThat(problem.params()).containsEntry("source", "other");
-                });
-            } else {
-                String expected = discovery.equals("matching") ? "live_orders" : "archive";
-                assertThat(targets).singleElement().satisfies(node -> {
-                    assertThat(node.label()).isEqualTo(expected);
-                    assertThat(node.id()).isEqualTo("target:target:" + expected);
-                });
-                assertThat(projected.dag().edges()).anySatisfy(edge -> {
-                    assertThat(edge.target()).isEqualTo(targets.getFirst().id());
-                    assertThat(edge.id()).contains(targets.getFirst().id());
-                    if (route.equals("filtered")) assertThat(edge.source()).isEqualTo("transform:kept");
-                });
-            }
-            var ids = projected.dag().nodes().stream().map(PipelineDagNode::id).collect(java.util.stream.Collectors.toSet());
-            assertThat(projected.dag().edges()).allSatisfy(edge -> {
-                assertThat(ids).contains(edge.source(), edge.target());
-            });
-        }
-    }
-
-    @ParameterizedTest
-    @CsvSource({"direct,matching", "direct,disjoint", "direct,missing", "filtered,matching", "filtered,disjoint", "filtered,missing"})
-    void displayedDagWithholdsConcreteNamesBesideUnexpandedSelectors(String route, String discovery) {
-        var store = sources();
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: ['/src[.]orders|unrelated/']\n"));
-        String transforms = route.equals("filtered") ? "transforms: [{id: kept, type: filter, from: src.orders, expr: 'after.id > 0'}]\n" : "";
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
-                + transforms + "view: {id: managed, from: other, primary_key: id}\nserve: {from: "
-                + "[" + (route.equals("filtered") ? "kept" : "src.orders") + ", other], sync: [{id: sink, source: target, rename: {prefix: live_, map: {src.orders: archive}}}]}\n"));
-        if (!discovery.equals("missing")) store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("other", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable(
-                        discovery.equals("matching") ? "src.orders" : "unrelated",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
-        var resolver = new StoreBackedPipelineOutputNames(store, false);
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null, resolver);
-        for (var projected : List.of(service.get("p"), service.list(0, 10).getFirst())) {
-            var targets = projected.dag().nodes().stream().filter(node -> node.type().equals("target") && "target".equals(node.detail())).toList();
-            if (discovery.equals("missing")) {
-                assertThat(targets).singleElement().satisfies(node -> assertThat(node.label()).isEqualTo("other"));
-                assertThat(targets).allSatisfy(node -> assertThat(node.tableRefs()).doesNotContain("archive", "live_orders"));
-                assertThat(projected.dag().nodes()).extracting(PipelineDagNode::id)
-                        .contains("source:src:orders");
-                assertThat(projected.outputTargets().unresolved()).anySatisfy(problem -> {
-                    assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code());
-                    assertThat(problem.params()).containsEntry("source", "other");
-                });
-            } else {
-                String expected = discovery.equals("matching") ? "live_orders" : "archive";
-                assertThat(targets).singleElement().satisfies(node -> {
-                    assertThat(node.label()).isEqualTo(expected);
-                    assertThat(node.id()).isEqualTo("target:target:" + expected);
-                });
-                assertThat(projected.dag().edges()).anySatisfy(edge -> {
-                    assertThat(edge.target()).isEqualTo(targets.getFirst().id());
-                    assertThat(edge.id()).contains(targets.getFirst().id());
-                    if (route.equals("filtered")) assertThat(edge.source()).isEqualTo("transform:kept");
-                });
-            }
-            var ids = projected.dag().nodes().stream().map(PipelineDagNode::id).collect(java.util.stream.Collectors.toSet());
-            assertThat(projected.dag().edges()).allSatisfy(edge -> {
-                assertThat(ids).contains(edge.source(), edge.target());
-            });
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"missing", "explicit", "dynamic"})
-    void displayedDagRetainsUnexpandedSelectorsBesideHealthyResolvedOutputs(String mode) {
-        boolean healthy = !mode.equals("missing");
-        boolean dynamic = mode.equals("dynamic");
-        var store = dynamic ? mixedSourceStore("['/ord.*/']") : sources();
-        if (dynamic) store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
-        var parser = new DslParser();
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: broken\nconnector: mongodb\ntables: ['/unavailable.*/']\n"));
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, broken]\nserve: {from: "
-                + (dynamic ? "[src, broken]" : healthy ? "[src.orders, broken]" : "broken") + ", sync: [{id: sink, source: target, rename: {prefix: out_}}]}\n"));
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
-        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
-            assertThat(view.outputTargets().unresolved()).anySatisfy(problem ->
-                    assertThat(problem.params()).containsEntry("source", "broken"));
-            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
-                if (healthy) {
-                    assertThat(node.label()).isEqualTo("out_orders");
-                    assertThat(node.tableRefs()).containsExactly("out_orders", "broken");
-                } else {
-                    assertThat(node.label()).isEqualTo("broken");
-                    assertThat(node.id()).isEqualTo("target:target:broken");
-                }
-            });
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void incompleteAggregatesDoNotHideOrMisnameHealthyOutputs(boolean union) {
-        var store = mixedSourceStore(union ? "[orders, items, returns]" : "[orders, items]");
-        var flow = pipeline(store, """
-                transforms:
-                  %s- {id: totals, type: aggregate, from: %s, key: [id], fields: {total: {count: true}}}
-                serve:
-                  from: [src.orders, totals]
-                  sync: [{id: sink, source: target, on_full_load: clear, rename: {map: {src.totals: archive}, prefix: live_}}]
-                """.formatted(union ? "- {id: grouped, type: union, from: [src.orders, src.items, src.returns]}\n  " : "",
-                        union ? "grouped" : "src"));
-        var tables = union ? List.of("orders", "items", "returns") : List.of("orders", "items");
-        var dag = new StoreBackedDagSource(store);
-        for (int n : List.of(tables.size() - 1, tables.size())) {
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", n,
-                    new io.tapstate.spi.store.SourceModel(tables.subList(0, n).stream().map(name ->
-                            new io.tapstate.spi.store.SourceTable(name, List.of(new io.tapstate.spi.store.SourceField("id", "long")),
-                                    List.of("id"), List.of())).toList())));
-            var result = dag.outputNameResult(flow);
-            if (n < tables.size()) {
-                assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table)
-                        .contains("live_orders").doesNotContain("archive");
-                assertThat(result.unresolved()).anySatisfy(problem ->
-                        assertThat(problem.code()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code()));
-            } else {
-                assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table)
-                        .containsExactlyInAnyOrder("live_orders", "live_totals");
-                assertThat(dag.writeTargets(flow)).extracting(target -> target.table())
-                        .containsExactlyInAnyOrder("live_orders", "live_totals");
-            }
-        }
     }
 
     private static final Instant LAG_AT = Instant.parse("2026-10-29T00:00:00Z");

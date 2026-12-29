@@ -36,11 +36,7 @@ public interface PipelineOutputNames {
 
     /** Request-local lineage is kept separate from the output-name wire projection. */
     record Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
-            Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables, Set<String> duplicateTables) {
-        public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
-                Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables) {
-            this(names, inputs, qualifiedTables, nestMeasurements, physicalTables, Set.of());
-        }
+            Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables) {
         public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
                 Map<String, NestMeasurement> nestMeasurements) {
             this(names, inputs, qualifiedTables, nestMeasurements, Set.of());
@@ -56,7 +52,6 @@ public interface PipelineOutputNames {
             qualifiedTables = Set.copyOf(qualifiedTables);
             nestMeasurements = Map.copyOf(nestMeasurements);
             physicalTables = Set.copyOf(physicalTables);
-            duplicateTables = Set.copyOf(duplicateTables);
         }
     }
 
@@ -83,18 +78,6 @@ public interface PipelineOutputNames {
             Function<String, Optional<Resource>> lookup,
             Set<String> referencedSourceIds) {
         return forArtifactPage(lookup);
-    }
-
-    /** Keeps request-local projection evidence on the same page snapshot as resolved names. */
-    default Function<PipelineResource, Description> forArtifactPageDescriptions(Function<String, Optional<Resource>> lookup) {
-        var names = forArtifactPage(lookup);
-        return pipeline -> new Description(names.apply(pipeline), Map.of());
-    }
-
-    default Function<PipelineResource, Description> forArtifactPageDescriptions(Function<String, Optional<Resource>> lookup,
-            Set<String> referencedSourceIds) {
-        var names = forArtifactPage(lookup, referencedSourceIds);
-        return pipeline -> new Description(names.apply(pipeline), Map.of());
     }
 
     default Result resolve(PipelineResource pipeline) {

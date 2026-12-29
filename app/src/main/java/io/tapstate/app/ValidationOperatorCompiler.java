@@ -194,7 +194,7 @@ final class ValidationOperatorCompiler {
             var branches=new ArrayList<ValidationOperatorBinding.Branch>();
             if (union) {
                 for(var route:output.routes()) {
-                    if(route.table()==null || !output.destination(route, route.table())
+                    if(route.table()==null || !io.tapstate.core.model.TableRename.apply(route.table(),output.sync().rename())
                             .equals(draft.target().table()))return null;
                     if(route.source().equals(draft.source().sourceId()) && route.table().equals(draft.source().table()))continue;
                     var resource=StoredArtifacts.requireSource(selected.artifacts(),route.source());
@@ -363,7 +363,7 @@ final class ValidationOperatorCompiler {
             var keys = model.model().model().primaryKey();
             if (keys.isEmpty()) return false;
             if (expected == null) {
-                var target = output.destination(input.sourceId(), input.table(), input.table());
+                var target = io.tapstate.core.model.TableRename.apply(input.table(), output.sync().rename());
                 if (!keys.equals(output.sync().matchFieldsForTable(target).orElse(keys))) return false;
                 if (confirmed != null && (!keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())
                         || !keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList()))) return false;

@@ -117,9 +117,6 @@ final class DraftModelPlanner {
             var branch = branchCompiler.compile().apply(id);
             branches.put(id, branch);
             sourceIds.addAll(branch.pipeline().sourceIds());
-            sourceIds.addAll(branch.reservations().sources());
-            branch.qualificationSources().values().forEach(refs -> refs.stream()
-                    .filter(ref -> !ref.confirmed()).forEach(ref -> sourceIds.add(ref.source().id())));
         } catch (PipelineDraftCompiler.StoredBindingConflictException conflict) {
             result.add(unresolved(id, INVALID_DRAFT_GRAPH));
         } catch (IllegalArgumentException incomplete) {

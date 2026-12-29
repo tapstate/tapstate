@@ -4,8 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
-import io.tapstate.core.model.TransformBody;
-import io.tapstate.core.validation.ValidationOperatorBinding;
+import io.tapstate.core.model.TableRename;
 import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.spi.store.SourceTable;
@@ -30,8 +29,7 @@ final class ValidationDirectMappings {
     }
 
     record Declared(ValidationTaskSpec.Mapping mapping, SourceResource source, SourceResource target,
-            io.tapstate.core.model.SyncElement sync, List<ValidationDeclarations.Route> sourceRoutes,
-            ValidationDeclarations.Inspection output) {
+            io.tapstate.core.model.SyncElement sync, List<ValidationDeclarations.Route> sourceRoutes) {
         boolean selectsSourceTable(String name) {
             return SourceTableSelection.selectsTableName(source, name)
                     && sourceRoutes.stream().anyMatch(route -> route.table() == null || route.table().equals(name));
@@ -76,7 +74,7 @@ final class ValidationDirectMappings {
                 var destination=ViewTargetResolver.resolve(selected.view(),artifacts.managedDefaultSourceId().orElseThrow(()->invalid("viewStore")));
                 if(!target.id().equals(destination.sourceId()) || !mapping.target().table().equals(destination.collection())
                         || !mapping.target().nodeId().equals(mapping.outputId()) || !mapping.source().nodeId().equals(source.id()))throw invalid("viewBinding");
-                var declared=new Declared(mapping,source,target,null,selected.routes().stream().filter(route->route.source().equals(source.id())).toList(), selected);
+                var declared=new Declared(mapping,source,target,null,selected.routes().stream().filter(route->route.source().equals(source.id())).toList());
                 if(!declared.selectsSourceTable(mapping.source().table()))throw invalid("sourceTableScope");
                 requireUniqueTarget(targets,mapping,target);
                 declarations.add(declared);
@@ -98,16 +96,13 @@ final class ValidationDirectMappings {
             var target = resources.computeIfAbsent(mapping.target().sourceId(),id->StoredArtifacts.requireSource(artifacts,id));
             if (!mapping.source().nodeId().equals(source.id()) || !mapping.target().nodeId().equals(mapping.outputId()))
                 throw invalid("nodeBinding");
-            if (!ValidationSelectedDeclarations.syncTable(selected, source.id(), mapping.source().table()).equals(mapping.target().table()))
+            if (!ValidationSelectedDeclarations.syncTable(selected, mapping.source().table()).equals(mapping.target().table()))
                 throw invalid("targetTableScope");
-            // Operator dependencies do not independently publish rows. Match their saved
-            // transform steps because a parent COUNT can omit the relation list.
-            var published = selected.routes().stream()
-                    .filter(route -> !operatorDependency(mapping, route)).toList();
+            // Inspection has already resolved aliases to the physical sources reached by this output.
             var declaration = new Declared(mapping, source, target, selected.sync(),
-                    published.stream().filter(route -> route.source().equals(source.id())).toList(), selected);
+                    selected.routes().stream().filter(route -> route.source().equals(source.id())).toList());
             // The output scope includes routes omitted from the user's comparison selection.
-            for (var route : published) {
+            for (var route : selected.routes()) {
                 if (route.table() == null) {
                     if (!route.source().equals(source.id()))
                         throw unsupported(mapping.outputId(), "from", "direct.table-scope-unknown");
@@ -126,21 +121,13 @@ final class ValidationDirectMappings {
                 if (route.source().equals(source.id()) && route.table().equals(mapping.source().table())) continue;
                 if (mapping.operator()!=null && mapping.operator().branches().stream().anyMatch(branch->
                         branch.table().sourceId().equals(route.source()) && branch.table().table().equals(route.table()))) continue;
-                if (selected.destination(route, route.table()).equals(mapping.target().table()))
+                if (TableRename.apply(route.table(), selected.sync().rename()).equals(mapping.target().table()))
                     throw unsupported(mapping.outputId(), "table", "direct.target-fan-in");
             }
             requireUniqueTarget(targets,mapping,target);
             declarations.add(declaration);
         }
         return List.copyOf(declarations);
-    }
-
-    private static boolean operatorDependency(ValidationTaskSpec.Mapping mapping, ValidationDeclarations.Route route) {
-        if (mapping.operator() == null || route.table() == null) return false;
-        if (route.source().equals(mapping.source().sourceId()) && route.table().equals(mapping.source().table())) return false;
-        return route.steps().stream().anyMatch(step ->
-                (step.body() instanceof TransformBody.Join || step.body() instanceof TransformBody.Nest)
-                        && mapping.operator().rules().stream().anyMatch(rule -> rule.stepId().equals(step.id())));
     }
 
     private static void requireUniqueTarget(java.util.Set<List<Object>> targets,ValidationTaskSpec.Mapping mapping,SourceResource target){
@@ -163,7 +150,7 @@ final class ValidationDirectMappings {
     static void requireObservedSourceTable(Declared declaration,String nativeName){
         if(nativeName.equals(declaration.mapping().source().table())){requireSourceTable(declaration,nativeName);return;}
         if(declaration.selectsSourceTable(nativeName)
-                &&declaration.output().destination(declaration.source().id(), nativeName, nativeName).equals(declaration.mapping().target().table()))
+                &&TableRename.apply(nativeName,declaration.sync().rename()).equals(declaration.mapping().target().table()))
             throw unsupported(declaration.mapping().outputId(),"table","direct.target-fan-in");
     }
 
