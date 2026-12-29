@@ -131,12 +131,25 @@ class ScopedSrsReplicaHealthTest {
                 f.check("customers");
                 return true;
             });
-            verify(f.claims, times(2 * (i + 1))).read(f.key);
+            verify(f.claims, times(3 * (i + 1))).read(f.key);
         }
         assertThat(f.checked).containsExactly("customers", "orders", "items", "customers",
                 "customers", "orders", "items", "customers");
         f.check("orders");
-        verify(f.claims, times(5)).read(f.key);
+        verify(f.claims, times(7)).read(f.key);
+    }
+
+    @Test
+    void nestChecksTheLastTableAgainAfterAClaimChangeDuringTheRead() {
+        var f = new LocalCapture();
+        assertThatThrownBy(() -> f.health.readNestBatch(() -> {
+            f.check("orders");
+            f.generation++;
+            f.broken = "orders";
+            return true;
+        })).isInstanceOfSatisfying(TapstateException.class, failure ->
+                assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+        assertThat(f.checked).containsExactly("orders", "orders");
     }
 
     @Test
@@ -174,7 +187,7 @@ class ScopedSrsReplicaHealthTest {
         })).isInstanceOfSatisfying(TapstateException.class, failure ->
                 assertThat(failure.args()).containsEntry("chain", "chain"));
         verify(f.claims).read(otherKey);
-        verify(f.claims, times(4)).read(f.key);
+        verify(f.claims, times(6)).read(f.key);
         assertThat(f.checked).containsExactly("orders", "payments", "orders", "items");
     }
 

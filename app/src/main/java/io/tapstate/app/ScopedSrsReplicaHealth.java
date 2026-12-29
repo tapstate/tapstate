@@ -105,7 +105,7 @@ final class ScopedSrsReplicaHealth {
         }
 
         void finish() {
-            if (tables.size() > 1 && owner(first).filter(local::equals).isEmpty()) recheck();
+            if (!tables.isEmpty() && owner(first).filter(local::equals).isEmpty()) recheck();
         }
 
         private void recheck() {
