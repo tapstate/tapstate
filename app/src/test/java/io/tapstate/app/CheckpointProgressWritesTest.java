@@ -368,9 +368,18 @@ class CheckpointProgressWritesTest {
 
     @Test void closingRejectsPendingOffersWithTheExistingTypedUnavailableRefusal() {
         var writes = manualWrites(1, 8192);
-        var first = writes.offerWriter(bound(mock(SrsConsumerStore.class), () -> {}), null, "run", "orders", "writer", progress(10, null));
+        var store = mock(SrsConsumerStore.class);
+        var first = writes.offerWriter(bound(store, () -> {}), null, "run", "orders", "writer", progress(10, null));
         writes.close();
         assertThatThrownBy(() -> first.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+        first.handle((result, failure) -> {
+            assertThat(result).isNull();
+            assertThat(failure).isInstanceOfSatisfying(TapstateException.class, refusal ->
+                    assertThat(refusal.code()).isEqualTo(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE));
+            return null;
+        }).join();
+        verifyNoInteractions(store);
+        assertThat(writes.retainedBytes()).isZero();
         assertThat(writes.retainedRequests()).isZero();
         assertThatThrownBy(() -> writes.offerWriter(bound(mock(SrsConsumerStore.class), () -> {}), null, "run", "orders", "writer", progress(20, null)))
                 .isInstanceOf(TapstateException.class);
