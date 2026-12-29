@@ -83,13 +83,14 @@ class DraftModelPlannerTest {
                 assertThat(item.toString()).doesNotContain("private-", "Unclosed");
             });
         }
+        var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
         if (failureKind.equals("structure")) {
-            assertThatThrownBy(() -> new io.tapstate.control.core.PipelineDraftCompiler().compileGraphModelBranch(draft, "broken"))
+            assertThatThrownBy(() -> compiler.compileGraphModelBranch(draft, "broken"))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("source tables require a non-blank table")
                     .hasMessageNotContaining("private-");
             return;
         }
-        assertThatThrownBy(() -> new io.tapstate.control.core.PipelineDraftCompiler().compileGraphModelBranch(draft, "broken"))
+        assertThatThrownBy(() -> compiler.compileGraphModelBranch(draft, "broken"))
                 .isInstanceOfSatisfying(TapstateException.class, refusal -> {
                     assertThat(refusal.code()).isEqualTo(io.tapstate.control.core.ControlError.MALFORMED_REQUEST);
                     assertThat(refusal.args()).containsEntry("reason", (failureKind.equals("filter") ? "transforms.from" : "source.tables") + " contains an invalid regex");
