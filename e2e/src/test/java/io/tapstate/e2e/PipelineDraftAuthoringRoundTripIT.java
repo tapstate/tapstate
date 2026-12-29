@@ -158,8 +158,9 @@ class PipelineDraftAuthoringRoundTripIT {
         Path input = Files.createDirectory(directory.resolve("input"));
         Path output = Files.createDirectory(directory.resolve("output"));
         List<String> tables = List.of("old_orders", "old_items", "old_returns");
+        var rows = List.of("101,1", "202,2", "303,3");
         for (int i = 0; i < tables.size(); i++) {
-            FileEndpoints.replaceTable(input.resolve(tables.get(i) + ".csv"), "id,seq\n1," + (i + 1) + "\n");
+            FileEndpoints.replaceTable(input.resolve(tables.get(i) + ".csv"), "id,seq\n" + rows.get(i) + "\n");
         }
         try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
             var control = new ControlPlane(server.baseUrl());
@@ -197,13 +198,14 @@ class PipelineDraftAuthoringRoundTripIT {
             Await.until("all three named tables", () -> landed.stream()
                     .allMatch(table -> Files.exists(output.resolve(table + ".csv"))),
                     () -> String.valueOf(control.pipelineStatus(pipeline)));
-            for (int i = 0; i < landed.size(); i++) {
-                assertThat(Files.readAllLines(output.resolve(landed.get(i) + ".csv"))).contains("1," + (i + 1));
-            }
             control.stop(pipeline, false);
             Await.until("naming pipeline stopped before server shutdown",
                     () -> control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent(),
                     () -> String.valueOf(control.pipelineStatus(pipeline)));
+            for (int i = 0; i < landed.size(); i++) {
+                assertThat(Files.readAllLines(output.resolve(landed.get(i) + ".csv")))
+                        .containsExactly("id,seq", rows.get(i));
+            }
         }
     }
 

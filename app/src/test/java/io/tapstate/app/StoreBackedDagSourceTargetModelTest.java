@@ -1936,7 +1936,10 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     private static InMemoryStorePort dottedSources(SyncElement sink, boolean reverse) {
-        var tables = List.of("orders", "orders_src.orders");
+        return dottedSources(sink, reverse, List.of("orders", "orders_src.orders"));
+    }
+
+    private static InMemoryStorePort dottedSources(SyncElement sink, boolean reverse, List<String> tables) {
         var store = discoveredCopy(reverse ? tables.reversed() : tables, sink);
         store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "other"),
                 SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
@@ -1944,6 +1947,24 @@ class StoreBackedDagSourceTargetModelTest {
                 List.of(new SourceField("id", "INT")), List.of("id"), List.of())));
         OpenRingGenerations.forSources(store, "other");
         return store;
+    }
+
+    @Test void aHiddenDottedInputCannotShadowAnotherSelectedPhysicalName() {
+        var rename = new RenameSpec(Map.of("other.orders", "sibling"), null, "live_", null);
+        var sink = new SyncElement("sink", "orders_dest", null, rename, null);
+        String dotted = "orders_src.orders_src.orders";
+        var store = dottedSources(sink, false, List.of("orders", "orders_src.orders", dotted));
+        var flow = FromClause.list(FromRef.literal("orders_src.orders"), FromRef.literal("other.orders"),
+                FromRef.literal("orders_src." + dotted));
+        var task = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
+                null, null, new ServeBlock.Inline(null, flow, List.of(sink), null, null), null, null);
+        store.artifacts().save(task);
+        var targets = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(targets));
+        var expected = List.of("live_orders", "sibling", "live_" + dotted);
+        assertThat(dag.outputNames(task)).extracting(row -> row.table()).containsExactlyInAnyOrderElementsOf(expected);
+        dag.dagFor("p");
+        assertThat(targets.values()).extracting(TargetTable::name).containsExactlyInAnyOrderElementsOf(expected);
     }
 
     @org.junit.jupiter.params.ParameterizedTest

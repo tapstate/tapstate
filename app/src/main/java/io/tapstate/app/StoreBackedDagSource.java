@@ -2540,9 +2540,15 @@ final class StoreBackedDagSource implements DagSource {
             }
             // Keep the complete capture roster for the execution fence. An unselected
             // dotted table must not shadow the stream chosen by a qualified reference.
-            vertices.replaceAll((key, vertex) -> selected.contains(key) ? vertex
-                    : new SourceVertex(vertex.pipelineId(), vertex.sourceId(), vertex.artifactId(), vertex.table(),
-                            vertex.resolution(), vertex.sourceId() + "." + vertex.table()));
+            var used = new HashSet<String>();
+            vertices.forEach((key, vertex) -> { if (selected.contains(key)) used.add(vertex.stream()); });
+            vertices.replaceAll((key, vertex) -> {
+                if (selected.contains(key)) return vertex;
+                String stream = vertex.stream();
+                while (!used.add(stream)) stream = vertex.sourceId() + "." + stream;
+                return new SourceVertex(vertex.pipelineId(), vertex.sourceId(), vertex.artifactId(), vertex.table(),
+                        vertex.resolution(), stream);
+            });
         }
         return vertices;
     }
