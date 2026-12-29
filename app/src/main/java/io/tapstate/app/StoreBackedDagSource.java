@@ -5510,6 +5510,12 @@ final class StoreBackedDagSource implements DagSource {
      */
     private CompiledJoin compileJoin(Step.Inline step, TransformBody.Join join,
             Map<String, SourceVertex> sourceTables, Set<String> stepIds) {
+        return compileJoin(step, join, sourceTables, stepIds, this::tableForVertex);
+    }
+
+    private CompiledJoin compileJoin(Step.Inline step, TransformBody.Join join,
+            Map<String, SourceVertex> sourceTables, Set<String> stepIds,
+            java.util.function.Function<SourceVertex, SourceTable> lookup) {
         var inputs = new LinkedHashMap<String, NodeModelEvidence>();
         Map<String, List<String>> keyByTable = new LinkedHashMap<>();
         Map<String, String> tableByName = new LinkedHashMap<>();
@@ -5526,7 +5532,7 @@ final class StoreBackedDagSource implements DagSource {
                 }
                 String tableName = nestTableName(ref, sourceTables);
                 SourceVertex vertex = sourceTables.get(tableName);
-                SourceTable table = vertex == null ? null : tableForVertex(vertex);
+                SourceTable table = vertex == null ? null : lookup.apply(vertex);
                 List<String> key = ref instanceof FromRef.Literal && table != null ? table.primaryKey() : List.of();
                 List<io.tapstate.core.sql.SourceColumn> columns = table == null ? List.of() : table.fields().stream()
                         .map(field -> new io.tapstate.core.sql.SourceColumn(field.name(), field.type(), true)).toList();
@@ -7021,10 +7027,17 @@ final class StoreBackedDagSource implements DagSource {
                 collect(root, roots, visiting);
                 boolean passthrough = passthroughNestRoot(step) != null;
                 boolean aggregate = step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate;
-                if (roots.isEmpty() || !passthrough && !aggregate && roots.size() != 1) return;
+                if (!passthrough && !aggregate && roots.size() != 1) return;
                 // The complete writer may have a different owner. Isolate this route before
                 // strict owner resolution can discard unrelated, already resolved outputs.
-                if (aggregate && !unresolvedSources(List.of(root)).isEmpty()) return;
+                if (aggregate) {
+                    var pending = unresolvedSources(List.of(root));
+                    if (!pending.isEmpty()) {
+                        reserveAggregateDestinations(step.id(), roots, pending);
+                        return;
+                    }
+                }
+                if (roots.isEmpty()) return;
                 requireStableAssemblyName(step, roots);
                 assemblies.add(step.id());
                 if (passthrough) {
@@ -7080,9 +7093,21 @@ final class StoreBackedDagSource implements DagSource {
             }
             var producers = new LinkedHashMap<String, TargetTable>();
             for (Step step : pipeline.transforms()) {
+                if (!required.contains(step.id()) || !(step instanceof Step.Inline inline)) continue;
                 var root = roots.get(step.id());
-                if (root != null && step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest)
+                if (root != null && inline.body() instanceof TransformBody.Nest nest) {
                     producers.put(step.id(), nestTarget(root, nest, physicalTargets, producers));
+                } else if (inline.body() instanceof TransformBody.Join join) {
+                    try {
+                        var plan = compileJoin(inline, join, tables, steps, vertex -> {
+                            var model = discoveries.get(vertex.sourceId());
+                            return model == null ? null : discoveredTable(model, vertex.table());
+                        });
+                        producers.put(step.id(), joinTarget(plan, physicalTargets, true));
+                    } catch (TapstateException unavailable) {
+                        record(unavailable);
+                    }
+                }
             }
             var routes = new LinkedHashSet<String>();
             for (String stream : streams) {
@@ -7115,6 +7140,22 @@ final class StoreBackedDagSource implements DagSource {
                         reserveJoinDestinations(vertex);
                         throw unavailable;
                     }
+                }
+            }
+        }
+
+        private void reserveAggregateDestinations(String name, Set<String> roots, Set<String> pendingSources) {
+            if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
+            var bindings = new LinkedHashSet<>(pendingSources);
+            for (var vertex : vertices.values()) {
+                if (roots.contains(vertex.stream())) bindings.add(vertex.sourceId());
+            }
+            for (var sync : serve.sync()) {
+                var pending = withheldDestinations.computeIfAbsent(sync.source(), ignored -> new HashSet<>());
+                pending.add(io.tapstate.core.model.TableRename.apply(name, sync.rename()));
+                if (roots.size() <= 1) {
+                    for (String binding : bindings)
+                        pending.add(io.tapstate.core.model.TableRename.destination(name, binding, sync.rename(), declaredDotted));
                 }
             }
         }

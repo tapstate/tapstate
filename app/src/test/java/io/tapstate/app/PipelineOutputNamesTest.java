@@ -2091,8 +2091,8 @@ class PipelineOutputNamesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"cust_no", "id"})
-    void chainedNestsCompareTheirInheritedKeys(String key) {
+    @CsvSource({"cust_no,false", "id,false", "cust_no,true", "id,true"})
+    void chainedNestsCompareTheirInheritedKeys(String key, boolean join) {
         var store = sources();
         var fields = List.of(new io.tapstate.spi.store.SourceField("id", "long"),
                 new io.tapstate.spi.store.SourceField("cust_no", "long"));
@@ -2102,13 +2102,15 @@ class PipelineOutputNamesTest {
                 new io.tapstate.spi.store.SourceModel(tables)));
         var flow = pipeline(store, """
                 transforms:
-                  - {id: first, type: nest, from: {r: customers, c: orders}, root: {from: r, key: [id], embed: [{from: c, on: {id: id}, as: array, path: children}]}}
+                  - %s
                   - {id: second, type: nest, from: {a: first}, root: {from: a, key: [id]}}
                   - {id: third, type: nest, from: {b: first}, root: {from: b, key: [%s]}}
                 serve:
                   from: [second, third, orders]
                   sync: [{id: sink, source: target, rename: {prefix: live_}}]
-                """.formatted(key));
+                """.formatted(join ? "{id: first, type: join, from: {r: customers, c: orders}, engine: builtin, "
+                        + "sql: 'SELECT r.id, r.cust_no FROM r LEFT JOIN c ON r.id = c.id'}"
+                        : "{id: first, type: nest, from: {r: customers, c: orders}, root: {from: r, key: [id], embed: [{from: c, on: {id: id}, as: array, path: children}]}}", key));
         var result = new StoreBackedDagSource(store).outputNameResult(flow);
         if ("id".equals(key)) {
             assertThat(result.unresolved()).isEmpty();
@@ -2117,6 +2119,30 @@ class PipelineOutputNamesTest {
             assertThat(result.unresolved()).anySatisfy(problem ->
                     assertThat(problem.code()).isEqualTo(ActuationError.STREAM_LANDS_TWO_WAYS.code()));
             assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("live_orders");
+        }
+    }
+
+    @Test
+    void pendingAggregateCannotDonateIncompleteLag() {
+        var store = sources();
+        pipeline(store, """
+                transforms: [{id: totals, type: aggregate, from: src, key: [id], fields: {total: {count: true}}}]
+                serve:
+                  from: [src.orders, totals]
+                  sync: [{id: sink, source: target, on_full_load: clear, rename: {map: {orders: combined, totals: combined}}}]
+                """);
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        for (boolean complete : List.of(false, true)) {
+            var tables = complete ? List.of("orders", "customers") : List.of("orders");
+            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", tables.size(),
+                    new io.tapstate.spi.store.SourceModel(tables.stream().map(name -> new io.tapstate.spi.store.SourceTable(name,
+                            List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())).toList())));
+            lag(store, Map.of("orders", 1L, "customers", 900L));
+            assertThat(query.list()).singleElement().satisfies(row -> {
+                assertThat(row.location().collection()).isEqualTo("combined");
+                if (complete) assertThat(row.status().eventAgeSeconds()).isEqualTo(901);
+                else assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+            });
         }
     }
 

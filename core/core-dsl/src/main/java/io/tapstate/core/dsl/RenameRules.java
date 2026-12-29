@@ -394,7 +394,7 @@ public final class RenameRules {
             var ref = pending.removeFirst();
             if (ref instanceof FromRef.Regex regex) {
                 bindings.stream().filter(binding -> openBinding(binding, selectors)
-                        && reachable(regex.pattern(), binding, selectors.get(binding))).forEach(open::add);
+                        && reachable(regex.pattern(), binding, selectors.get(binding), declared)).forEach(open::add);
                 selectMatching(regex.pattern(), declared, inputs, steps.keySet(), pending);
                 continue;
             }
@@ -421,13 +421,14 @@ public final class RenameRules {
     }
 
     // For exact selectors we can rule out disjoint dynamic tables without discovery.
-    private static boolean reachable(String expression, String binding, List<TableRef> selectors) {
+    private static boolean reachable(String expression, String binding, List<TableRef> selectors, Set<Upstream> established) {
         if (selectors == null || selectors.isEmpty()) return true;
         String body = expression.startsWith("^") ? expression.substring(1) : expression;
         String token = body.endsWith("$") ? body.substring(0, body.length() - 1) : body;
         if (token.equals(binding)) return true;
         if (token.matches("[A-Za-z0-9_-]+"))
-            return selectors.stream().anyMatch(selector -> maySelect(selector, token));
+            return !established.contains(new Upstream(binding, token))
+                    && selectors.stream().anyMatch(selector -> maySelect(selector, token));
         return true;
     }
 

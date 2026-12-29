@@ -1006,6 +1006,26 @@ class RenameRulesTest {
                 failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
     }
 
+    @Test
+    void exactAggregateCannotGainAnotherMatchingStream() {
+        var parser = new DslParser();
+        var resources = List.of(
+                parser.parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\ntables: [orders, archive, '/ord.*/']\n"),
+                parser.parse("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\n"),
+                parser.parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: p
+                        source: src
+                        transforms: [{id: totals, type: aggregate, from: /^orders$/, key: [id], fields: {total: {count: true}}}]
+                        serve:
+                          from: [totals, src.archive]
+                          sync: [{id: sink, source: dst, on_full_load: clear, rename: {map: {src.totals: archive}, replace: {from: old_, to: ''}}}]
+                        """));
+        assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"second, src.backup", "src.backup, second"})
     void chainedNestRetainsRootOwnership(String terminals) {
