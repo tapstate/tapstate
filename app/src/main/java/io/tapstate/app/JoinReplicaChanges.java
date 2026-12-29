@@ -49,7 +49,6 @@ final class JoinReplicaChanges {
             var source = source(event.stream());
             var record = retained(source, event.sequence());
             if (record.epoch() != event.epoch()) throw unavailable();
-            requireImage(record.op(), record.before(), record.after());
             // An interrupted event bypasses the normal input edges on takeover.
             prepared.inputs().forEach((alias, input) -> {
                 if (!input.stream().equals(event.stream())) return;
@@ -62,7 +61,13 @@ final class JoinReplicaChanges {
     }
 
     private void requireImage(Op op, Map<String, Object> before, Map<String, Object> after) {
-        if ((op == Op.INSERT || op == Op.UPDATE) && after == null || op == Op.DELETE && before == null)
+        boolean invalid = switch (op) {
+            case INSERT -> before != null || after == null;
+            case DELETE -> before == null || after != null;
+            case UPDATE -> after == null;
+            default -> false;
+        };
+        if (invalid)
             throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                     Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), null);
     }
@@ -216,6 +221,7 @@ final class JoinReplicaChanges {
             while (cursor < end) {
                 var row = page.get(++cursor);
                 if (row == null) throw unavailable();
+                requireImage(row.op(), row.before(), row.after());
                 boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after())) && current.equals(row.after());
                 // Each model has one contiguous effective range. Prove both ends of every
                 // run with identical coordinates, including the exact replacement if found.
@@ -240,6 +246,7 @@ final class JoinReplicaChanges {
         String ring = SrsRingbuffer.ringName(run.miningChainId(), input.table());
         var record = prepared.stores().log().readBatch(ring, sequence, 1).records().get(sequence);
         verifyModel(input, ring, sequence, record);
+        requireImage(record.op(), record.before(), record.after());
         return record;
     }
 

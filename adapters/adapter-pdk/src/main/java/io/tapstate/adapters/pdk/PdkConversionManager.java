@@ -7,6 +7,7 @@ import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.TapArrayValue;
 import io.tapdata.entity.schema.value.TapMapValue;
+import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapRawValue;
 import io.tapdata.entity.schema.value.TapValue;
 import java.util.Collection;
@@ -44,6 +45,11 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             }
             return result;
         }
+        // Apply the same traversal to a preconverted box's effective source value.
+        if (value instanceof TapValue<?, ?> box && PdkValueConversions.payloadValue(box) == null
+                && box.getOriginValue() != null && box.getOriginValue() != box) {
+            return to(box.getOriginValue(), path, nested, filter, originals);
+        }
         if (value instanceof Number) checkPrecision(value);
         if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE
                 && codecsRegistry.getCustomToTapValueCodec(n.getClass()) == null) return n;
@@ -66,9 +72,23 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && PdkValueConversions.containerFactory(box) != null
                 && (array || registered || box.getValue() != traversed)) {
+            if (originals != null && registered && box.getValue() == traversed)
+                originals.converted(traversed, value);
             converted = children(box, path, filter, false, originals, false);
         }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {
+            // A codec can return the same numeric view for different inputs. Keep
+            // provenance per occurrence without changing the connector's shared box.
+            if (tap instanceof TapNumberValue number && originals.wasConverted(tap)
+                    && originals.original(tap, value) != value) {
+                var occurrence = new TapNumberValue();
+                occurrence.setNumberValue(number.numberValue());
+                occurrence.setOriginType(number.getOriginType());
+                occurrence.setTapType(number.getTapType());
+                occurrence.setOriginValue(number.getOriginValue());
+                originals.converted(occurrence, value);
+                return occurrence;
+            }
             originals.converted(tap, value);
         }
         return converted == null ? traversed : converted;
@@ -95,9 +115,10 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if (value instanceof TapValue<?, ?> raw) {
             var factory = PdkValueConversions.containerFactory(raw);
             if (factory == null) return raw;
-            Object payload = originals == null ? raw.getValue() : originals.current(raw.getValue());
+            Object payload = originals == null ? raw.getValue() : originals.revisit(raw.getValue());
             var converted = switch (payload) {
-                case TapValue<?, ?> inner -> children(inner, path, filter, false, originals, sourceBox);
+                case TapValue<?, ?> inner -> sourceBox ? to(inner, path, true, filter, originals)
+                        : children(inner, path, filter, false, originals, false);
                 case Object[] array -> PdkContainerValues.array(array, child);
                 case Map<?, ?> map -> PdkContainerValues.map(map, child);
                 case Collection<?> items -> PdkContainerValues.collection(items, child);

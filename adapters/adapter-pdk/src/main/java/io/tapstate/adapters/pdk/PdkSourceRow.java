@@ -1,11 +1,11 @@
 package io.tapstate.adapters.pdk;
 
 import io.tapdata.entity.schema.value.TapValue;
-import java.util.IdentityHashMap;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.List;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -16,7 +16,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     private static final long serialVersionUID = 1L;
     private transient Map<Object, Object> originals;
     private transient Map<Object, Object> payloads;
-    private transient Map<Object, Object> copies;
+    private transient Map<Object, Copy> copies;
     private transient List<Runnable> restorations;
 
     PdkSourceRow(Map<String, Object> row) {
@@ -37,19 +37,69 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
                 && payloads.get(tap) != tap.getValue();
     }
 
-    // The same mutable payload can be visible through boxes in several columns.
+    // Traversing a box's children does not run a codec for the payload itself.
     void container(Object payload, Object result) {
-        if (payload == result) {
-            if (!wasConverted(payload)) converted(payload, payload);
-            return;
-        }
+        if (payload == result) return;
         converted(result, original(payload, payload));
         if (copies == null) copies = new IdentityHashMap<>();
-        copies.put(payload, result);
+        copies.put(payload, new Copy(payload, result));
+    }
+
+    private record Copy(List<?> keys, List<?> values, Object result) {
+        Copy(Object source, Object result) {
+            this(source instanceof Map<?, ?> map ? new ArrayList<>(map.keySet()) : List.of(),
+                    members(source), result);
+        }
+
+        boolean unchanged(Object source) {
+            if (source instanceof Map<?, ?> map) {
+                return identical(keys, map.keySet()) && identical(values, map.values());
+            }
+            if (source instanceof Collection<?> items) return identical(values, items);
+            return identical(values, java.util.Arrays.asList((Object[]) source));
+        }
+
+        private static boolean identical(List<?> before, Collection<?> current) {
+            if (before.size() != current.size()) return false;
+            int index = 0;
+            for (Object item : current) if (item != before.get(index++)) return false;
+            return true;
+        }
+    }
+
+    private static List<?> members(Object value) {
+        if (value instanceof Map<?, ?> map) return new ArrayList<>(map.values());
+        if (value instanceof Collection<?> items) return new ArrayList<>(items);
+        return java.util.Arrays.asList(((Object[]) value).clone());
+    }
+
+    // A later codec can edit either the original container or the converted copy.
+    // Revisit edits to the original without re-running codecs on retained members.
+    Object revisit(Object payload) {
+        var copy = copies == null ? null : copies.get(payload);
+        if (copy == null) return payload;
+        var latest = current(payload);
+        if (copy.unchanged(payload)) return latest;
+        var retained = new IdentityHashMap<Object, Object>();
+        for (Object item : members(latest)) retained.put(original(item, item), item);
+        Object refreshed;
+        if (payload instanceof Map<?, ?> map) {
+            var result = new LinkedHashMap<>();
+            map.forEach((key, value) -> result.put(key, retained.getOrDefault(value, value)));
+            refreshed = result;
+        } else {
+            var now = members(payload);
+            var result = new ArrayList<>(now.size());
+            for (var value : now) result.add(retained.getOrDefault(value, value));
+            refreshed = payload instanceof Object[] ? result.toArray() : result;
+        }
+        container(latest, refreshed);
+        copies.put(payload, new Copy(payload, refreshed));
+        return refreshed;
     }
 
     Object current(Object value) {
-        while (copies != null && copies.containsKey(value)) value = copies.get(value);
+        while (copies != null && copies.containsKey(value)) value = copies.get(value).result();
         return value;
     }
 

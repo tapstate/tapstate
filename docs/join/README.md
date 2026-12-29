@@ -108,8 +108,9 @@ Limits:
 - Read the joined table through qualified columns, such as `l.name`. `SELECT *`, `SELECT l.*`
   and a later join whose `ON` names the `OR`-joined table are refused, and an unqualified column
   that only the joined table has is refused as ambiguous.
-- An output column read from the `OR`-joined table is computed, so it carries the SQL type
-  rather than the source column's own type metadata.
+- A direct selection such as `l.amount AS total` preserves the source type metadata
+  when the value and type are unchanged. Expressions such as `l.amount + 1` and casts
+  carry the SQL result type.
 
 ## Publish the output key
 

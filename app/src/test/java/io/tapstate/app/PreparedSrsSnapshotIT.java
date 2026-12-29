@@ -177,8 +177,9 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"NO_INSERT_IMAGE", "NO_UPDATE_IMAGE", "NO_DELETE_IMAGE"})
-    void anAbsentRequiredImageStopsTheLiveAndInterruptedDimension(JoinScenario scenario) throws Exception {
+    @EnumSource(value = JoinScenario.class, names = {"NO_INSERT_IMAGE", "NO_UPDATE_IMAGE", "NO_DELETE_IMAGE",
+            "EXTRA_INSERT_IMAGE", "EXTRA_DELETE_IMAGE"})
+    void anInvalidImageStopsTheLiveAndInterruptedDimension(JoinScenario scenario) throws Exception {
         replicaJoin(scenario);
     }
 
@@ -532,13 +533,14 @@ class PreparedSrsSnapshotIT {
         EXCESS_COUNT, WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR,
         OLD_DIMENSION, SAMPLED_DIMENSION,
         EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK,
-        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, NO_INSERT_IMAGE, NO_UPDATE_IMAGE, NO_DELETE_IMAGE, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
+        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, NO_INSERT_IMAGE, NO_UPDATE_IMAGE, NO_DELETE_IMAGE, EXTRA_INSERT_IMAGE, EXTRA_DELETE_IMAGE, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
         COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ, UNAUTHORIZED_ROLLBACK, RECEIPT_ROLLBACK, TARGET_REFUSAL, TARGET_LOOKUP,
         ARRAY_INTEGER, ARRAY_DECIMAL, BOX_INTEGER, BOX_DECIMAL;
 
-        boolean missingImage() {
-            return this == NO_INSERT_IMAGE || this == NO_UPDATE_IMAGE || this == NO_DELETE_IMAGE;
+        boolean invalidImage() {
+            return this == NO_INSERT_IMAGE || this == NO_UPDATE_IMAGE || this == NO_DELETE_IMAGE
+                    || this == EXTRA_INSERT_IMAGE || this == EXTRA_DELETE_IMAGE;
         }
 
         List<Number> numericPair() {
@@ -1970,21 +1972,23 @@ class PreparedSrsSnapshotIT {
                 load.close();
                 return;
             }
-            if (scenario.missingImage()) {
+            if (scenario.invalidImage()) {
                 results.finishScan(scan);
                 var ring = SrsRingbuffer.ringName(f.chain(), "t2");
                 var prior = Map.<String, Object>of("id", 41L, "code", 7L);
                 // Inject an invalid final record. A present empty update and an absent delete after-image are legal.
                 var op = switch (scenario) {
-                    case NO_INSERT_IMAGE -> Op.INSERT;
-                    case NO_DELETE_IMAGE -> Op.DELETE;
+                    case NO_INSERT_IMAGE, EXTRA_INSERT_IMAGE -> Op.INSERT;
+                    case NO_DELETE_IMAGE, EXTRA_DELETE_IMAGE -> Op.DELETE;
                     default -> Op.UPDATE;
                 };
-                var requiredBefore = op == Op.UPDATE ? prior : null;
+                boolean both = scenario == JoinScenario.EXTRA_INSERT_IMAGE || scenario == JoinScenario.EXTRA_DELETE_IMAGE;
+                var invalidBefore = both || op == Op.UPDATE ? prior : null;
+                var after = both ? prior : null;
                 f.stores.log().storeAll(ring, 0, List.of(
                         new SrsLogRecord("empty", Op.UPDATE, 1L, prior, Map.of(), 0, f.capture, 1),
                         new SrsLogRecord("delete", Op.DELETE, 2L, prior, null, 0, f.capture, 1),
-                        new SrsLogRecord("private-row", op, 3L, requiredBefore, null, 0, f.capture, 1)));
+                        new SrsLogRecord("private-row", op, 3L, invalidBefore, after, 0, f.capture, 1)));
                 var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
                         row -> row.get("id").toString(), () -> {});
                 for (long sequence = 0; sequence < 2; sequence++) {
@@ -2000,7 +2004,7 @@ class PreparedSrsSnapshotIT {
                 var applying = ready.beginWrite(ready.writer(), through);
                 assertThat(controls.replace(ready, applying)).isTrue();
                 assertThat(controls.replace(applying, applying.confirmWrite(ready.writer(), through))).isTrue();
-                var invalid = new Envelope(op, 3L, "t2", requiredBefore, null, null).withOrder(new SourceOrder(1, 2));
+                var invalid = new Envelope(op, 3L, "t2", invalidBefore, after, null).withOrder(new SourceOrder(1, 2));
                 var previousCheckpoint = results.checkpoint();
                 var live = catchThrowable(() -> changes.accept(invalid));
                 var started = results.openEvent();
@@ -2639,12 +2643,12 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsOnly(Map.entry("connector", "demo"),
                         Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
                 assertThat(terminal.toString()).doesNotContain("private-target-record", "private-password");
-            } else if (scenario.damaged() || scenario.damagedIntent() || scenario.missingImage()) {
+            } else if (scenario.damaged() || scenario.damagedIntent() || scenario.invalidImage()) {
                 assertThat(terminal.toString()).doesNotContain("private-row", "private-count", "private-flag");
                 assertThat(terminal.getString("code")).isEqualTo("TS0480004");
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field",
-                                scenario == JoinScenario.OPEN_INVALID_INPUT || scenario.missingImage()
+                                scenario == JoinScenario.OPEN_INVALID_INPUT || scenario.invalidImage()
                                         ? "join-recovery-input" : "join-results"));
             } else if (scenario == JoinScenario.OVERSIZED) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_TOO_LARGE.code());

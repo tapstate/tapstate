@@ -91,6 +91,197 @@ class CopySourceValueWriterTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void sharedNumericResultRetainsEachSourceOccurrence(boolean reverse, @TempDir Path directory) throws Exception {
+        long low = 9007199254740992L;
+        var shared = new TapNumberValue((double) low);
+        var calls = new ArrayList<Object>();
+        var source = new TapCodecsRegistry().registerToTapValue(Long.class, (raw, field) -> {
+            calls.add(raw);
+            return shared;
+        });
+        var row = new java.util.LinkedHashMap<String, Object>();
+        long first = reverse ? low + 1 : low;
+        long second = reverse ? low : low + 1;
+        row.put("first", first);
+        row.put("second", second);
+        row.put("nested", List.of(second, first));
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                calls.clear();
+                var input = TapInsertRecordEvent.create().table("orders").after(row);
+                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter()).isEqualTo(row);
+                assertThat(calls).containsExactly(first, second, second, first);
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void traversingABoxedPayloadDoesNotClaimItsArrayCodec(boolean first, @TempDir Path directory) throws Exception {
+        var calls = new ArrayList<Object>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber[].class, (raw, field) -> {
+            calls.add(raw);
+            return TapNumberValue.ofNumber(42L);
+        });
+        var array = new DriverNumber[0];
+        var values = new java.util.LinkedHashMap<String, Object>();
+        if (first) values.put("boxed", new TapRawValue(array));
+        values.put("direct", array);
+        if (!first) values.put("boxed", new TapRawValue(array));
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                calls.clear();
+                var input = TapInsertRecordEvent.create().table("orders").after(values);
+                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                var result = ((TapInsertRecordEvent) writes.getLast()).getAfter();
+                assertThat(result).containsEntry("direct", 42L);
+                assertThat((Object[]) result.get("boxed")).isEmpty();
+                assertThat(calls).containsExactly((Object) array);
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void convertedChildrenFollowTheEffectivePayload(boolean first, boolean invalid, @TempDir Path directory) throws Exception {
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                var number = invalid ? BigInteger.TEN.pow(34).add(BigInteger.ONE) : BigInteger.TEN.pow(38);
+                var list = new ArrayList<Object>();
+                list.add(new DriverNumber(1L));
+                var box = new TapRawValue(list);
+                var parent = new DriverMap();
+                var values = new java.util.LinkedHashMap<String, Object>();
+                if (first) values.put("shared", box);
+                values.put("parent", parent);
+                if (!first) values.put("shared", box);
+                var calls = new ArrayList<Object>();
+                var source = new TapCodecsRegistry().registerToTapValue(DriverMap.class, (raw, field) -> {
+                    list.add(new DriverNumber(number));
+                    return new TapRawValue(list);
+                }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+                    var n = ((DriverNumber) raw).value();
+                    calls.add(n);
+                    return TapNumberValue.ofNumber(n);
+                });
+                var input = TapInsertRecordEvent.create().table("orders").after(values);
+                java.util.function.Supplier<Envelope> read = () -> snapshot
+                        ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                if (invalid) {
+                    assertThatThrownBy(read::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
+                        assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
+                    });
+                } else {
+                    writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                    var expected = List.of(1L, new BigDecimal(number));
+                    assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                            .containsEntry("shared", expected).containsEntry("parent", expected);
+                }
+                assertThat(calls).containsExactly(1L, number);
+                assertThat(list).containsExactly(new DriverNumber(1L), new DriverNumber(number));
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void registeredMembersOfAnOriginFallbackAreConvertedOnce(boolean invalid, boolean nested,
+            @TempDir Path directory) throws Exception {
+        var calls = new ArrayList<Object>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) -> {
+            calls.add(raw);
+            return TapNumberValue.ofNumber(((DriverNumber) raw).value());
+        });
+        var number = invalid ? BigInteger.TEN.pow(34).add(BigInteger.ONE) : BigInteger.TEN.pow(38);
+        var member = new DriverNumber(number);
+        var box = new TapRawValue();
+        box.setOriginValue(List.of(member));
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                calls.clear();
+                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", nested ? new TapRawValue(box) : box));
+                java.util.function.Supplier<Envelope> read = () -> snapshot
+                        ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                if (invalid) {
+                    assertThatThrownBy(read::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
+                        assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
+                    });
+                } else {
+                    writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                    assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                            .containsEntry("data", List.of(new BigDecimal(number)));
+                }
+                assertThat(calls).containsExactly(member);
+                assertThat(box.getValue()).isNull();
+                assertThat(box.getOriginValue()).isEqualTo(List.of(member));
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"map,false", "map,true", "list,false", "list,true", "array,false", "array,true",
+            "rename,false", "rename,true"})
+    @SuppressWarnings("unchecked")
+    void updatesToTheSourceOrItsConvertedPayloadAreDelivered(String kind, boolean editCopy,
+            @TempDir Path directory) throws Exception {
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                var a = new DriverNumber(1L);
+                var b = new DriverNumber(2L);
+                Object payload = switch (kind) {
+                    case "map", "rename" -> new java.util.LinkedHashMap<>(Map.of("a", a));
+                    case "array" -> new Object[] {a, null};
+                    default -> new ArrayList<>(List.of(a));
+                };
+                var parent = new DriverMap();
+                parent.put("child", new TapRawValue(payload));
+                var calls = new ArrayList<Object>();
+                var source = new TapCodecsRegistry().registerToTapValue(DriverMap.class, (raw, field) -> {
+                    var copy = ((TapRawValue) ((DriverMap) raw).get("child")).getValue();
+                    var toChange = editCopy ? copy : payload;
+                    switch (kind) {
+                        case "map" -> ((Map<String, Object>) toChange).put("b", b);
+                        case "rename" -> {
+                            var map = (Map<String, Object>) toChange;
+                            map.put("b", map.remove("a"));
+                        }
+                        case "array" -> ((Object[]) toChange)[1] = b;
+                        default -> ((List<Object>) toChange).add(b);
+                    }
+                    return new TapRawValue(toChange);
+                }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+                    calls.add(raw);
+                    return TapNumberValue.ofNumber(((DriverNumber) raw).value());
+                });
+                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("v", parent));
+                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                Object output = ((TapInsertRecordEvent) writes.getLast()).getAfter().get("v");
+                if (kind.equals("rename")) {
+                    assertThat(output).isEqualTo(Map.of("b", 1L));
+                    assertThat(calls).containsExactly(a);
+                    continue;
+                }
+                if (kind.equals("array")) assertThat((Object[]) output).containsExactly(1L, 2L);
+                else assertThat(output).isEqualTo(kind.equals("map") ? Map.of("a", 1L, "b", 2L) : List.of(1L, 2L));
+                assertThat(calls).containsExactly(a, b);
+                assertThat(((TapRawValue) parent.get("child")).getValue()).isSameAs(payload);
+            }
+        }
+    }
+
     @Test
     void aDirectDoubleViewCannotRoundTheOriginalNumber(@TempDir Path directory) throws Exception {
         var source = new TapCodecsRegistry();

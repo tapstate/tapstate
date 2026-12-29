@@ -1182,6 +1182,23 @@ class JoinReplicaMatchesTest {
         verify(store, never()).finishEvent(any());
 
         clearInvocations(load);
+        when(prepared.pipeline()).thenReturn("orders-copy");
+        var incomplete = new SrsLogRecord(null, io.tapstate.core.event.Op.INSERT, 9, null,
+                null, 1, run.originalClaim(), 2);
+        doReturn(new io.tapstate.spi.store.SrsLogBatch(bounds, Map.of(1L, incomplete)))
+                .when(log).readBatch(anyString(), eq(1L), anyInt());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsOnly(Map.entry("id", "orders-copy"),
+                            Map.entry("field", "join-recovery-input"));
+                });
+        verify(load).requireSelectedFact(deletion.before());
+        verifyNoMoreInteractions(load);
+        verify(store, never()).finishEvent(any());
+        assertThat(state.fact("42")).isEqualTo(current);
+
+        clearInvocations(load);
         doReturn(new io.tapstate.spi.store.SrsLogBatch(bounds, Map.of()))
                 .when(log).readBatch(anyString(), eq(1L), anyInt());
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion))

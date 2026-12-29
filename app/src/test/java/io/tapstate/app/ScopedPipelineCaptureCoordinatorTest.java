@@ -839,7 +839,8 @@ class ScopedPipelineCaptureCoordinatorTest {
                     assertThat(committed).hasValue(1);
                     assertThat(delivered.get()).singleElement().satisfies(row -> {
                         assertThat(row.src()).isEqualTo("orders");
-                        assertThat(row.after()).containsEntry("id", 1L);
+                        assertThat(row.after()).containsEntry("id",
+                                new io.tapstate.core.event.ConvertedValue(1L, null, "Int32", null, null));
                         assertThat(row.position().token()).isNotBlank().isEqualTo(batch.getValue().boundary().token());
                         assertThat(batch.getValue().targets()).containsExactlyEntriesOf(Map.of("orders", row.position().order().seq()));
                     });
