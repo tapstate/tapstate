@@ -45,6 +45,14 @@ on:
         description: Build the on-prem release artifacts only, using this exact Web commit
         type: string
         default: ''
+      candidate-op-runtime-sha:
+        description: Diagnostic candidate only. Exact supported historical Runtime commit.
+        type: string
+        default: ''
+      candidate-op-verifier-sha:
+        description: Diagnostic candidate only. Exact trusted Web verifier commit without release acceptance.
+        type: string
+        default: ''
       connector-inputs:
         description: Connector input policy
         type: choice
@@ -70,6 +78,7 @@ jobs:
         env:
           NIGHTLY_LANE: feature
           NIGHTLY_BATCH_SOURCE: ${{ inputs.batch-source }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/nightly-source.py
       - name: Retain this attempt's actual tested source
         if: steps.pin.outputs.eligible == 'true'
@@ -81,13 +90,14 @@ jobs:
           retention-days: 30
 
   maven-inputs:
-    if: ${{ needs.source.outputs.eligible == 'true' && !inputs.candidate-op-web-sha }}
+    if: ${{ needs.source.outputs.eligible == 'true' && (!inputs.candidate-op-web-sha || inputs.candidate-op-runtime-sha != '') }}
     needs: source
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/nightly-maven.yml
     with:
+      image-only: ${{ inputs.candidate-op-runtime-sha != '' }}
       artifact-lane: ${{ (inputs.batch-source || inputs.connector-only) && 'feature' || '' }}
       source-sha: ${{ needs.source.outputs.sha }}
       existing-artifact-id: ${{ inputs.batch-maven-input-id }}
@@ -113,6 +123,7 @@ jobs:
     outputs:
       source-sha: ${{ needs.source.outputs.sha }}
       web-sha: ${{ steps.inputs.outputs.web-sha }}
+      web-verifier-sha: ${{ steps.inputs.outputs.web-verifier-sha }}
       version: ${{ steps.inputs.outputs.version }}
     steps:
       - name: Require the default branch for the Cloud build environment
@@ -129,18 +140,25 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
           CANDIDATE_OP_WEB_SHA: ${{ inputs.candidate-op-web-sha }}
+          CANDIDATE_OP_VERIFIER_SHA: ${{ inputs.candidate-op-verifier-sha }}
         run: |
           set -euo pipefail
           web_sha="$CANDIDATE_OP_WEB_SHA"
-          if [[ -z "$web_sha" ]]; then
-            web_branch="$(gh api repos/tapstate/tapstate-web --jq .default_branch)"
-            web_sha="$(gh api "repos/tapstate/tapstate-web/git/ref/heads/$web_branch" --jq .object.sha)"
+          web_branch="$(gh api repos/tapstate/tapstate-web --jq .default_branch)"
+          verifier_sha="$(gh api "repos/tapstate/tapstate-web/git/ref/heads/$web_branch" --jq .object.sha)"
+          if [[ -n "$CANDIDATE_OP_VERIFIER_SHA" ]]; then
+            test -n "$CANDIDATE_OP_WEB_SHA" || { echo '::error::A verifier override requires an explicit diagnostic candidate.'; exit 1; }
+            [[ "$CANDIDATE_OP_VERIFIER_SHA" =~ ^[0-9a-f]{40}$ ]]
+            verifier_sha="$(gh api "repos/tapstate/tapstate-web/commits/$CANDIDATE_OP_VERIFIER_SHA" --jq .sha)"
+            test "$verifier_sha" = "$CANDIDATE_OP_VERIFIER_SHA"
           fi
-          [[ "$web_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ -z "$web_sha" ]]; then web_sha="$verifier_sha"; fi
+          [[ "$web_sha" =~ ^[0-9a-f]{40}$ && "$verifier_sha" =~ ^[0-9a-f]{40}$ ]]
           version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           {
             echo "web-sha=$web_sha"
+            echo "web-verifier-sha=$verifier_sha"
             echo "version=$version"
           } >> "$GITHUB_OUTPUT"
 
@@ -189,13 +207,17 @@ jobs:
       release-version: ${{ needs.prepare.outputs.version }}
 
   release-images:
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (inputs.candidate-op-web-sha != '' || needs.maven-inputs.result == 'success') }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (inputs.candidate-op-web-sha != '' || needs.maven-inputs.result == 'success') && (inputs.candidate-op-runtime-sha == '' || needs.maven-inputs.result == 'success') }}
     needs: [prepare, maven-inputs]
     permissions:
       contents: read
       actions: write
     uses: ./.github/workflows/release-images.yml
     with:
+      web-verification-suite: nightly
+      web-verification-mode: ${{ inputs.candidate-op-web-sha != '' && 'verify-only' || 'formal' }}
+      diagnostic-candidate: ${{ inputs.candidate-op-web-sha != '' }}
+      web-verifier-sha: ${{ needs.prepare.outputs.web-verifier-sha }}
       maven-input-id: ${{ needs.maven-inputs.outputs.artifact-id }}
       source-sha: ${{ needs.prepare.outputs.source-sha }}
       web-sha: ${{ needs.prepare.outputs.web-sha }}

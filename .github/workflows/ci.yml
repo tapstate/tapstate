@@ -1235,6 +1235,13 @@ jobs:
       # Not a script's cases -- the release workflow's own shape. The three acts that cannot be
       # taken back are all downstream of the approval, and every one of them is one line from
       # moving; a rejected release is otherwise the only thing that would find out.
+      - name: Packaged Web browser artifact and completion cases
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: |
+          python3 -B .github/scripts/web-artifact-verification-test.py
+          python3 -B .github/scripts/web-source-verification-test.py
+          python3 -B .github/scripts/nightly-candidate-source-test.py
+
       - name: The release workflow still puts every irreversible act after the approval
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/release-shape-smoke.sh

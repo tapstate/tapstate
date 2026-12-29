@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "contracts": {
+    "op-current-v1": {
+      "activated": false,
+      "runtimeCapability": {
+        "path": "control/rest-api/src/main/java/io/tapstate/control/restapi/ValidationConfigurationController.java",
+        "marker": "@Verb(\"validation.list\")"
+      },
+      "evidence": []
+    },
+    "op-0.9-v1": {
+      "activated": false,
+      "releaseFamily": "0.9",
+      "runtimeBaseline": "87c545cf0211e1d60764cde7d3fde2da9728cd66",
+      "webBaseline": "eb2e1bfc8fb8881f90973f2c6947c8961581fcb3",
+      "evidence": []
+    },
+    "op-0.10-v1": {
+      "activated": false,
+      "releaseFamily": "0.10",
+      "runtimeBaseline": "b5d6b1f1947d62e7b644e65bd9ce2fa6652841f5",
+      "webBaseline": "92793c2068350b9c6e53ad5f014a640dd24c7ae5",
+      "evidence": []
+    }
+  }
+}
