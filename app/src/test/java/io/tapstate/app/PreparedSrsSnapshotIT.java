@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import com.hazelcast.jet.core.JobStatus;
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.schema.type.TapNumber;
@@ -21,6 +22,8 @@ import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.adapters.pdk.SyntheticSinkJars.JoinFault;
 import io.tapstate.adapters.pdk.TapEventCodec;
 import io.tapstate.app.fixture.PreparedPinnedSnapshotSource;
+import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.ConvertedValue;
@@ -40,6 +43,7 @@ import io.tapstate.runtime.engine.nest.NestTopology;
 import io.tapstate.runtime.engine.nest.NestTable;
 import io.tapstate.runtime.engine.nest.RootAssembly;
 import io.tapstate.runtime.engine.nest.ElementRef;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.assertj.core.util.Throwables;
 import org.bson.Document;
 import io.tapstate.core.event.SourceOrder;
@@ -77,6 +81,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import org.bson.types.Binary;
@@ -224,6 +229,10 @@ class PreparedSrsSnapshotIT {
     @EnumSource(value = JoinScenario.class, names = {"AFTER_OPEN", "AFTER_WITHDRAWAL"})
     void aStoppedOpenChangeNeedsProofAndSignedRetirementBeforeClearing(JoinScenario scenario) throws Exception {
         replicaJoin(scenario);
+    }
+
+    @Test void aKeyedOpenEventNeedsCompleteEvidenceBeforeSignedRetirement() throws Exception {
+        replicaJoin(JoinScenario.KEYED_RETIREMENT);
     }
 
     @Test void selectedInputIsCheckedBeforeTheInterruptedEffect() throws Exception {
@@ -586,7 +595,7 @@ class PreparedSrsSnapshotIT {
         MISSING_KEY, NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE,
         EXCESS_COUNT, WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR,
         OLD_DIMENSION, SAMPLED_DIMENSION,
-        EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK,
+        EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, KEYED_RETIREMENT,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, REFUSED_INPUT, REFUSED_DIMENSION, AFTER_OPEN, AFTER_WITHDRAWAL, RETAINED, NO_INSERT_IMAGE, NO_UPDATE_IMAGE, NO_DELETE_IMAGE, EXTRA_INSERT_IMAGE, EXTRA_DELETE_IMAGE, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
         COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ, UNAUTHORIZED_ROLLBACK, RECEIPT_ROLLBACK, TARGET_REFUSAL, TARGET_LOOKUP,
@@ -721,6 +730,7 @@ class PreparedSrsSnapshotIT {
         boolean rollback = scenario.name().endsWith("_ROLLBACK") || scenario == JoinScenario.VARIANT_READ;
         boolean refusal = rollback || scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
+        boolean keyedRetirement = scenario == JoinScenario.KEYED_RETIREMENT;
         boolean mixed = scenario == JoinScenario.MIXED;
         boolean unsigned = scenario == JoinScenario.UNSIGNED;
         boolean collision = scenario == JoinScenario.COLLISION || scenario.damaged();
@@ -815,7 +825,8 @@ class PreparedSrsSnapshotIT {
             org.mockito.Mockito.when(settings.get(identity)).thenReturn(
                     Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
             var left = new Document("_id", 1).append("code", 7);
-            var right = new Document("_id", 2).append("code", keyed || wideKey || order || delivery || scenario.openOnly() ? 8 : 7);
+            var right = new Document("_id", 2).append("code",
+                    keyed || keyedRetirement || wideKey || order || delivery || scenario.openOnly() ? 8 : 7);
             var min = new BigDecimal("9223372036854775808");
             var max = new BigDecimal("18446744073709551615");
             if (association) {
@@ -934,7 +945,8 @@ class PreparedSrsSnapshotIT {
                     new TargetField("code", "integer", true),
                     new TargetField("amount", delivery ? "json" : "decimal", false)) : List.of(
                     keyed ? new TargetField("stamp", "datetime", true)
-                            : new TargetField("code", "integer", selectedInput || wideKey || refusal || scenario.damagedIntent())));
+                            : new TargetField("code", "integer",
+                                    selectedInput || keyedRetirement || wideKey || refusal || scenario.damagedIntent())));
             var config = new io.tapstate.spi.sink.SinkConfig("test", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
                     io.tapstate.spi.sink.DdlPolicy.IGNORE, table);
             var destination = new JoinReplicaPreparation.Target(config, table, "binding");
@@ -1946,7 +1958,8 @@ class PreparedSrsSnapshotIT {
                 load.close();
                 return;
             }
-            if (scenario == JoinScenario.AFTER_OPEN || scenario == JoinScenario.AFTER_WITHDRAWAL) {
+            if (keyedRetirement || scenario == JoinScenario.AFTER_OPEN || scenario == JoinScenario.AFTER_WITHDRAWAL) {
+                assertThat(table.writeKey()).isEqualTo(keyedRetirement ? List.of("code") : List.of());
                 boolean move = scenario == JoinScenario.AFTER_WITHDRAWAL;
                 var old = Map.<String, Object>of("id", 41L, "code", 7L);
                 if (move) {
@@ -1998,7 +2011,7 @@ class PreparedSrsSnapshotIT {
                 assertThat(controls.replace(degraded, degraded.release("job"))).isTrue();
                 var expectedCalls = List.copyOf(calls);
                 var expectedTotals = List.copyOf(totals);
-                retireStoppedEvent(f, retire, purpose, expires, issuer, lost, pinned);
+                retireStoppedEvent(f, retire, purpose, expires, issuer, lost, pinned, keyedRetirement);
                 assertThat(calls).isEqualTo(expectedCalls);
                 assertThat(totals).isEqualTo(expectedTotals);
                 assertThat(controls.load(id).orElseThrow().numericVersion()).isZero();
@@ -2638,7 +2651,7 @@ class PreparedSrsSnapshotIT {
     }
 
     private static void retireStoppedEvent(Fixture f, MongoJoinResultStore retire,
-            String purpose, long expires, KeyPair issuer, Throwable lost, SrsConsumerProgress pinned)
+            String purpose, long expires, KeyPair issuer, Throwable lost, SrsConsumerProgress pinned, boolean keyed)
             throws Exception {
         var run = f.run;
         var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
@@ -2680,16 +2693,24 @@ class PreparedSrsSnapshotIT {
         // Counterexamples below are deliberate changes to isolated fixture records.
         var summary = checkpoints.find().first().get("terminalFailure", Document.class);
         assertThat(summary).doesNotContainKey("diagnostic").containsEntry("epoch", stoppedAt.epoch());
+        ThrowingCallable prepare = () -> retire.prepare(purpose, "allocation", expires);
+        if (keyed) assertIncompleteEventCannotRetire(progress, saved, prepare);
         var checkpointId = new Document("_id", pipeline);
         for (var conflict : List.of(new Document("epoch", stoppedAt.epoch() - 1),
                 new Document("executionGeneration", run.executionGeneration() + 1),
                 new Document("claimGeneration", run.claimGeneration() + 1),
                 new Document("code", IoError.JOIN_TARGET_UNPROVEN.code()),
+                new Document("params", new Document("source", "source")),
                 new Document("params", new Document("source", "source").append("table", "t1")))) {
             var wrong = new Document(summary);
             wrong.putAll(conflict);
             checkpoints.updateOne(checkpointId, new Document("$set", new Document("terminalFailure", wrong)));
-            assertRetirementBlocked(() -> retire.prepare(purpose, "allocation", expires));
+            assertRetirementBlocked(prepare);
+        }
+        checkpoints.updateOne(checkpointId, new Document("$set", new Document("terminalFailure", summary)));
+        for (var source : List.of("", "source...", "source\u2026", "[diagnostic unavailable]", "other")) {
+            checkpoints.updateOne(checkpointId, new Document("$set", new Document("terminalFailure.params.source", source)));
+            assertRetirementBlocked(prepare, "source proof");
         }
         checkpoints.updateOne(checkpointId, new Document("$set", new Document("terminalFailure", summary)));
         var replicas = SystemCollections.SRS_REPLICA_CONTROL.on(f.database);
@@ -2755,11 +2776,49 @@ class PreparedSrsSnapshotIT {
         assertThat(intents.load(pipeline).orElseThrow().desired().targetState()).isEqualTo(PipelineState.STOPPED);
     }
 
-    private static void assertRetirementBlocked(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
-        assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class, failure -> {
-            assertThat(failure.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN);
-            assertThat(failure.args()).containsOnly(Map.entry("pipeline", "pipeline"));
-        });
+    private static void assertIncompleteEventCannotRetire(MongoCollection<Document> progress,
+            Document saved, ThrowingCallable prepare) {
+        var id = new Document("_id", saved.get("_id"));
+        BiConsumer<String, Object> reject = (field, value) -> {
+            var change = value == null ? new Document("$unset", new Document(field, 1))
+                    : new Document("$set", new Document(field, value));
+            assertThat(progress.updateOne(id, change).getModifiedCount()).as(field).isOne();
+            assertRetirementBlocked(prepare, field);
+            progress.replaceOne(id, saved);
+        };
+        // Absence of a pending effect is not proof of an undispatched fact.
+        for (var field : List.of("contract", "complete", "prefix", "event", "fact", "attempt",
+                "input", "input.origin", "input.image", "anchors")) {
+            reject.accept(field, null);
+        }
+        reject.accept("contract", "obsolete");
+        reject.accept("fragment", 1L);
+        reject.accept("event.sequence", saved.get("event", Document.class).getLong("sequence") + 1);
+        reject.accept("input.fact", "another");
+        reject.accept("attempt", "invalid");
+        reject.accept("input.image", new Binary(new byte[0]));
+        reject.accept("input.size", 1L);
+        reject.accept("bytes", 0L);
+
+        var anchor = saved.getList("anchors", Document.class).stream()
+                .filter(a -> "c".equals(a.getString("source"))).findFirst().orElseThrow();
+        var pin = (List<?>) JsonReader.parseUnique(anchor.getString("position"));
+        reject.accept("anchors", List.of(new Document("position", "[")));
+        reject.accept("anchors", List.of(new Document("position", JsonWriter.write(pin.subList(0, 11)))));
+        var different = new ArrayList<Object>(pin);
+        different.set(5, "other-chain");
+        var other = new Document("position", JsonWriter.write(different));
+        reject.accept("anchors", List.of(other));
+        reject.accept("anchors", List.of(anchor, other));
+        assertThat(progress.find(id).first()).isEqualTo(saved);
+    }
+
+    private static void assertRetirementBlocked(ThrowingCallable action, String... fields) {
+        assertThatThrownBy(action).as("retirement %s", Arrays.toString(fields))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN);
+                    assertThat(failure.args()).containsOnly(Map.entry("pipeline", "pipeline"));
+                });
     }
 
     private static void verifyTerminal(Fixture f, io.tapstate.core.sql.JoinPlan plan,
