@@ -2316,6 +2316,45 @@ class PipelineOutputNamesTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"src.orders", "unrelated"})
+    void anUnresolvedAliasAlsoWithholdsLagForItsPossibleSibling(String discovered) {
+        var store = mixedSourceStore("[orders, items]");
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: unknown\nconnector: mongodb\ntables: ['/src[.]orders|unrelated/']\n"));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, unknown]
+                view: {id: managed, from: unknown, primary_key: id}
+                serve:
+                  from: [src.orders, src.items]
+                  sync: [{id: sink, source: target, rename: {prefix: live_, map: {src.orders: archive, items: live_orders}}}]
+                """));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of("orders", "items").stream().map(name ->
+                        new io.tapstate.spi.store.SourceTable(name, List.of(new io.tapstate.spi.store.SourceField("id", "INT")),
+                                List.of("id"), List.of())).toList())));
+        lag(store, Map.of("src.items", 2L, "orders", 7L));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        assertThat(query.catalog().items()).filteredOn(row -> row.location().collection().equals("live_orders"))
+                .singleElement().satisfies(row -> assertThat(row.status().reason()).isEqualTo("measurement-unavailable"));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable(discovered,
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        var recovered = query.catalog();
+        if ("unrelated".equals(discovered)) {
+            assertThat(recovered.unresolved()).isEmpty();
+            assertThat(recovered.items()).filteredOn(row -> row.location().collection().equals("live_orders"))
+                    .singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(3));
+        } else {
+            assertThat(recovered.items()).extracting(row -> row.location().collection()).doesNotContain("live_orders");
+            assertThat(recovered.unresolved()).anySatisfy(problem ->
+                    assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"direct,matching", "direct,disjoint", "direct,missing", "filtered,matching", "filtered,disjoint", "filtered,missing"})
     void displayedDagUsesResolvedPhysicalReservations(String route, String discovery) {
         var store = sources();

@@ -6917,6 +6917,7 @@ final class StoreBackedDagSource implements DagSource {
         private final List<PipelineOutputNames.Unresolved> unresolved;
         private TapstateException firstFailure;
         private final Map<String, List<TapstateException>> failures = new LinkedHashMap<>();
+        private final Map<String, Set<String>> withheldDestinations = new HashMap<>();
         private final Map<String, Optional<SourceResource>> failedDefinitions = new LinkedHashMap<>();
         private final Map<String, SourceVertex> vertices;
         private final Map<String, String> keys;
@@ -7087,6 +7088,7 @@ final class StoreBackedDagSource implements DagSource {
 
         /** A known target stays independent only when undiscovered tables cannot be renamed into it. */
         private boolean unresolvedTargetPossible(SyncElement sync, String target) {
+            if (withheldDestinations.getOrDefault(sync.source(), Set.of()).contains(target)) return true;
             Set<String> unavailableSources = unresolvedSyncSources();
             if (unavailableSources.isEmpty()) return false;
             var rename = sync.rename();
@@ -7303,14 +7305,28 @@ final class StoreBackedDagSource implements DagSource {
                 try {
                     String table = names.get(stream).name();
                     String key = TargetModelResolver.mappingKey(stream, table, sync.rename(), owners);
-                    if (!key.equals(table) && !java.util.Objects.equals(io.tapstate.core.model.TableRename.apply(key, sync.rename()),
-                            io.tapstate.core.model.TableRename.apply(table, sync.rename()))) requireUnambiguousUnavailableSources(key);
+                    if (!key.equals(table)) checkCatalogAlias(sync, key, table);
                     result.put(stream, TargetModelResolver.renameForStream(stream, names.get(stream), sync.rename(), owners));
                 } catch (TapstateException invalid) {
                     record(invalid);
                 }
             }
             return result;
+        }
+
+        private void checkCatalogAlias(SyncElement sync, String key, String table) {
+            String mapped = io.tapstate.core.model.TableRename.apply(key, sync.rename());
+            String fallback = io.tapstate.core.model.TableRename.apply(table, sync.rename());
+            if (java.util.Objects.equals(mapped, fallback)) return;
+            try {
+                requireUnambiguousUnavailableSources(key);
+            } catch (TapstateException unavailable) {
+                // Discovery may reserve the spelling even if the pending input only feeds a view.
+                var pending = withheldDestinations.computeIfAbsent(sync.source(), ignored -> new HashSet<>());
+                pending.add(mapped);
+                pending.add(fallback);
+                throw unavailable;
+            }
         }
 
         private void record(TapstateException error) {

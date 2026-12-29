@@ -378,33 +378,32 @@ public final class RenameRules {
 
     private static PublishedTable aggregateOutput(String name, String assembly, Step step, Set<String> bindings,
             Set<Upstream> declared, Map<String, Step> steps, Map<String, List<TableRef>> selectors) {
+        var unresolved = new PublishedTable(null, name, assembly, null);
+        if (!(step.from() instanceof FromClause.Flow flow)) return unresolved;
         Set<String> seen = new LinkedHashSet<>();
-        while (step != null && seen.add(step.id()) && step.from() instanceof FromClause.Flow flow) {
-            if (flow.refs().size() == 1 && flow.refs().getFirst() instanceof FromRef.Literal ref
-                    && steps.containsKey(ref.ref())) {
-                step = steps.get(ref.ref());
+        var pending = new java.util.ArrayDeque<>(flow.refs());
+        var inputs = new LinkedHashSet<Upstream>();
+        while (!pending.isEmpty()) {
+            var ref = pending.removeFirst();
+            if (ref instanceof FromRef.Regex regex) {
+                selectMatching(regex.pattern(), declared, inputs, steps.keySet(), pending);
                 continue;
             }
-            var inputs = new LinkedHashSet<Upstream>();
-            for (var ref : flow.refs()) {
-                if (ref instanceof FromRef.Regex regex) {
-                    var matchedSteps = new java.util.ArrayDeque<FromRef>();
-                    selectMatching(regex.pattern(), declared, inputs, steps.keySet(), matchedSteps);
-                    if (!matchedSteps.isEmpty()) return new PublishedTable(null, name, assembly, null);
-                } else {
-                    String token = ((FromRef.Literal) ref).ref();
-                    if (steps.containsKey(token)) return new PublishedTable(null, name, assembly, null);
-                    selectLiteral(token, bindings, declared, inputs, selectors);
-                }
+            String token = ((FromRef.Literal) ref).ref();
+            Step branch = steps.get(token);
+            if (branch == null) {
+                selectLiteral(token, bindings, declared, inputs, selectors);
+            } else if (seen.add(token)) {
+                if (!(branch instanceof Step.Inline inline)
+                        || !(preservesTable(inline) || inline.body() instanceof TransformBody.Union)) return unresolved;
+                pending.addAll(publishedInputs(branch));
             }
-            // The writer assigns no binding to an aggregate fed by distinct streams.
-            if (inputs.size() > 1 && inputs.stream().allMatch(input -> input.source() != null))
-                return new PublishedTable(null, name, assembly, null, Qualification.UNOWNED);
-            if (inputs.size() == 1 && flow.refs().size() == 1)
-                return new PublishedTable(inputs.getFirst().source(), name, assembly, null);
-            break;
         }
-        return new PublishedTable(null, name, assembly, null);
+        // Ownership follows distinct arriving streams, including branches behind maps and filters.
+        if (inputs.size() > 1 && inputs.stream().allMatch(input -> input.source() != null))
+            return new PublishedTable(null, name, assembly, null, Qualification.UNOWNED);
+        if (inputs.size() == 1) return new PublishedTable(inputs.getFirst().source(), name, assembly, null);
+        return unresolved;
     }
 
     private enum Qualification { DEFAULT, DYNAMIC, UNOWNED }
