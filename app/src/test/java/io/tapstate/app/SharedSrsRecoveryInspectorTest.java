@@ -111,6 +111,31 @@ class SharedSrsRecoveryInspectorTest {
         verifyNoInteractionsExceptRead();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selected", "direct", "unused", "snapshot"})
+    void onlySelectedSharedInputsMustBeAbleToResubscribeAfterPipelineClear(String mode) {
+        var second = new SourceResource("second", null, input.connector(), Map.of("host", "second.invalid"),
+                input.mode(), List.of(TableRef.literal(mode.equals("unused") ? "quiet" : "orders")), null, null);
+        var node = new SourceRef.Spec("second", !mode.equals("direct"), Map.of("preImage", false));
+        var reader = new PipelineResource("a", null, List.of(pipeline("a").sources().getFirst(), node),
+                null, pipeline("a").view(), null, mode.equals("snapshot")
+                        ? new Settings(null, null, null, null, ReadMode.SNAPSHOT_ONLY, null) : null, null);
+        store.artifacts().saveAll(List.of(second, reader));
+        when(cache.schemas(eq(BUSINESS), any())).thenReturn(mock(SchemaStore.class));
+        if (mode.equals("selected")) {
+            assertThatThrownBy(() -> inspector.inspect(selection)).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                assertThat(error.args()).containsEntry("source", "second").containsEntry("pipelines", "a");
+            });
+        } else {
+            var manifest = inspector.inspect(selection);
+            clearInvocations(cache, connectors);
+            inspector.requireConfiguration(manifest);
+            verifyNoInteractions(cache, connectors);
+        }
+        verifyNoInteractionsExceptRead();
+    }
+
     @Test void configurationGuardDoesNotReadAnyCacheBusinessFacet() {
         var manifest=inspector.inspect(selection);clearInvocations(cache,consumers,states.get("a"),states.get("b"));
         inspector.requireConfiguration(manifest);verifyNoInteractions(cache,consumers,states.get("a"),states.get("b"));

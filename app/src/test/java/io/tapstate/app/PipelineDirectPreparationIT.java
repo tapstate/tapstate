@@ -113,7 +113,7 @@ class PipelineDirectPreparationIT {
     void sharedRecoveryRejectsAnotherActiveArtifactBeforeRetiringOffsets(String mode) {
         nativeSharedRecoveryCase(mode);
     }
-    @ParameterizedTest @ValueSource(strings={"omitted-plan","omitted-run","legacy-plan"})
+    @ParameterizedTest @ValueSource(strings={"omitted-plan","omitted-run","legacy-plan","second-plan","second-run"})
     void sharedRecoveryChecksTheSubscriptionAfterClearingState(String mode) {
         nativeSharedRecoveryCase(mode);
     }
@@ -132,8 +132,22 @@ class PipelineDirectPreparationIT {
                 f.configuration.artifacts().save(new SourceResource(source.id(), source.metadata(), source.connector(),
                         settings, source.mode(), source.tables(), source.srs(), source.execution(), source.experimental()));
             }
-            var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
-            f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());
+            boolean multiple = mode.startsWith("second-");
+            var sources = new LinkedHashMap<String, SourceResource>();
+            sources.put("input", f.source());
+            if (multiple) {
+                var other = source("second", "second", null);
+                var settings = new LinkedHashMap<>(other.config());
+                settings.put("preImage", true);
+                var second = new SourceResource(other.id(), null, other.connector(), settings, other.mode(), other.tables(),
+                        new Srs("second-key", null, null, null, true), null);
+                sources.put("second", second);
+                f.configuration.artifacts().saveAll(List.of(second, new PipelineResource("flow", null,
+                        List.of(f.pipeline().sourceReference("input"), new SourceRef.Spec("second", true, Map.of())),
+                        null, null, null, f.pipeline().settings(), null)));
+            }
+            var models=SourceModelSnapshot.capture("flow",sources.values(),f.cache.schemas(f.business(),ACTIVE));
+            f.preparer(f.configuration,f.cache).prepare(f.scope,models.preparationInputs(f.scope,f.pipeline(),f.pipeline(),sources));
             var claims=f.cache.workloadClaims(f.business());
             var fence=WorkloadClaimFence.from(claims.advanceExecution(claims.readPipeline(f.scope).orElseThrow().claim(),1,Set.of(OWNER.nodeId())).orElseThrow());
             var stores=f.cache.srs(f.business(),ACTIVE);var member=sharedMember(stores.log(),true);var ports=new CopyOnWriteArrayList<NativeSharedPort>();
@@ -153,9 +167,12 @@ class PipelineDirectPreparationIT {
                 var bindings=io.tapstate.runtime.engine.OperatorMapBindings.bindTo(member,(ignored,guard) -> {throw new AssertionError("no operator maps in this fixture");})) {
                 HazelcastOperatorReadiness.bindRetirement(member,coordinator,ACTIVE);
                 var run=coordinator.forRun(f.scope,fence,new ExecutionFence(f.scope,fence));
-                run.startCapture("flow",ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),models);awaitLoadedCounts(run);
+                run.startCapture("flow",ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),models);
+                if (!multiple) awaitLoadedCounts(run);
                 var chain=run.captureBindings().logged().get("input").run().miningChainId();
-                var stream=ports.stream().filter(port -> port.stream!=null).findFirst().orElseThrow();
+                var secondChain = multiple ? run.captureBindings().logged().get("second").run().miningChainId() : null;
+                var stream=ports.stream().filter(port -> port.stream != null
+                        && (!multiple || !port.config.settings().containsKey("preImage"))).findFirst().orElseThrow();
                 stream.listener.get().onBatch(List.of(Envelope.insert(1,"orders",Map.of("id",2),null)),Optional.of(new SourcePosition("before-loss")));
                 if(mode.equals("ring-reopen"))stream.listener.get().onBatch(List.of(Envelope.insert(2,"orders",Map.of("id",3),null),
                         Envelope.insert(3,"orders",Map.of("id",4),null)),Optional.of(new SourcePosition("retained-old-high-watermark")));
@@ -190,7 +207,7 @@ class PipelineDirectPreparationIT {
                             var next = fixtureProvisioner("d".repeat(64)).resolve("mongodb");
                             when(catalog.resolve("mongodb")).thenReturn(next);
                         }
-                        if (mode.startsWith("omitted-")) {
+                        if (mode.startsWith("omitted-") || multiple) {
                             // Model an older origin without inherited node values, including an already confirmed plan.
                             var hash = catalog.resolve("mongodb").contentHash();
                             var declared = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "not.loaded", "2.0.8", null,
@@ -205,6 +222,11 @@ class PipelineDirectPreparationIT {
                             var before = f.cacheDatabase.getCollection(name).find().into(new ArrayList<>());
                             assertThat(before).isNotEmpty();
                             rows.put(name, before);
+                        }
+                        if (multiple) {
+                            for (var name : List.of("srs_consumers", "srs_consumer_offsets"))
+                                assertThat(rows.get(name)).extracting(row -> row.get("_id", Document.class).getString("chain"))
+                                        .contains(chain, secondChain);
                         }
                         var plan = confirmedPlan;
                         if (plan == null) {
