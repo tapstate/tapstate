@@ -100,12 +100,18 @@ class ThreeLayerObservationTest {
         verify(f.cache, only()).pipelineNodeMetrics(eq(f.scope), isNull(), any());
     }
 
-    @Test void historyPropagatesAWorkloadFenceOnTheSameGeneration() {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void historyPropagatesAWorkloadFenceUnlessReplacementIsConfirmed(boolean recheckFails) {
         var f = new Fixture();
         var history = mock(MongoCacheNodeMetricsStore.class);
         when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
         var refusal = ThreeLayerStorePort.refused();
-        when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenThrow(refusal);
+        when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenAnswer(call -> {
+            if (recheckFails) {
+                when(f.mappings.read("pipeline")).thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null));
+            }
+            throw refusal;
+        });
         var query = new NativeNodeHistoryQuery(new ArtifactQueryService(f.artifacts), f.port,
                 Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
         assertThatThrownBy(() -> query.read("pipeline", Instant.EPOCH.minusSeconds(60), Instant.EPOCH, null, List.of()))

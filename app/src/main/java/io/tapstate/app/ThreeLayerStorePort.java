@@ -1199,7 +1199,17 @@ final class ThreeLayerStorePort implements StorePort {
         } catch (TapstateException failure) {
             boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
                     || failure.code() == IoError.CACHE_BUSINESS_FENCED;
-            if (!retiredScope || mapping.equals(currentMapping(pipeline))) throw failure;
+            if (!retiredScope) throw failure;
+            PipelineStateMapping latest;
+            try {
+                latest = currentMapping(pipeline);
+            } catch (TapstateException recheck) {
+                // An unreadable mapping cannot establish that the workload fence was stale.
+                if (failure.code() != IoError.WORKLOAD_CLAIM_FENCED) throw recheck;
+                if (failure != recheck) failure.addSuppressed(recheck);
+                throw failure;
+            }
+            if (mapping.equals(latest)) throw failure;
             return Optional.empty();
         }
     }
