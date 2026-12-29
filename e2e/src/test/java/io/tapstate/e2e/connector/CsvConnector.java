@@ -507,7 +507,15 @@ public class CsvConnector implements TapConnector {
                 }
                 if (!fresh.isEmpty()) {
                     noteRead(context, "tail", table, fresh.size());
-                    consumer.accept(fresh, resumeOffsets ? new LinkedHashMap<>(delivered) : null);
+                    try {
+                        consumer.accept(fresh, resumeOffsets ? new LinkedHashMap<>(delivered) : null);
+                    } catch (RuntimeException failure) {
+                        Path holds = configuredDirectory(context, HOLD);
+                        if (holds != null) {
+                            waitWhileHeld(holds.resolve("tail-failure"), holds.resolve("held-tail-failure"));
+                        }
+                        throw failure;
+                    }
                 }
             }
             if (!pausedBetweenPolls(POLL_MILLIS)) {
