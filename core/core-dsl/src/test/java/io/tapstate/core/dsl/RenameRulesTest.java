@@ -81,6 +81,22 @@ class RenameRulesTest {
     }
 
     @Test
+    void unselectedPhysicalSiblingDoesNotReserveAQualifiedMapping() {
+        for (boolean literal : List.of(false, true)) {
+            var rule = new RenameSpec(Map.of("src.orders", "customers"), null, null, null, null,
+                    literal ? List.of("src.orders") : null);
+            var sink = new SyncElement("a", "tgt", null, rule, null);
+            var resources = batch(List.of("orders", "src.orders", "customers"), List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                    new ServeBlock.Inline(null, FromClause.list(FromRef.literal("orders"), FromRef.literal("customers")),
+                            List.of(sink), null, null), null, null));
+            if (literal) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOf(DslException.class);
+        }
+    }
+
+    @Test
     void qualifiedMappingOnlyAppliesWhenNoPhysicalSiblingOwnsTheName() {
         var rule = new RenameSpec(Map.of("src.old_", "archive"), null, null, null, new RenameSpec.Replacement("old_", ""));
         var sink = new SyncElement("a", "tgt", null, rule, null);

@@ -78,6 +78,8 @@ final class PipelineDagProjection {
                     var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
+                    if (names.isEmpty() && missing.stream().anyMatch(java.util.Objects::nonNull))
+                        declared.stream().filter(table -> table.startsWith("/") && table.endsWith("/")).forEach(names::add);
                     names.addAll(unavailable);
                 }
             }

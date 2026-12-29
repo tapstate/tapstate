@@ -1348,6 +1348,29 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void discoveredKeyBelongsOnlyToItsOwnSource() {
+        var tables = Map.<String,Object>of("tables", List.of(Map.of("table", "/.*/", "tableKind", "regex")));
+        var mapping = Map.of("sourceTable", "mysql.orders", "targetTable", "archive");
+        var draft = dagDraft(new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("a", "source", "mysql", "/.*/", tables, Map.of()),
+                new PipelineDraft.Node("b", "source", "other", "/.*/", tables, Map.of()),
+                new PipelineDraft.Node("t", "target", "mongo", "archive",
+                        Map.of("rename", Map.of("prefix", "live_"), "tableMappings", List.of(mapping),
+                                "matchFieldsByTable", Map.of("archive", List.of("id"))),
+                        Map.of("retainedTableNames", List.of(Map.of("sourceTable", "mysql.orders",
+                                "targetTable", "archive", "ownerSourceId", "mysql"))))),
+                List.of(new PipelineDraft.Edge("at", "a", "t"), new PipelineDraft.Edge("bt", "b", "t")),
+                new PipelineDraft.Viewport(0, 0, 1)));
+        for (boolean present : List.of(false, true)) {
+            var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null,
+                    id -> java.util.Optional.of(java.util.Set.of(id.equals("mysql") == present ? "orders" : "items")));
+            var keys = ((ServeBlock.Inline) resolved.serve()).sync().getFirst().matchFieldsByTable();
+            if (present) assertThat(keys).containsEntry("archive", List.of("id"));
+            else assertThat(keys).isNull();
+        }
+    }
+
+    @Test
     void graphRulesKeepKeysAndDottedExceptionsForTablesCoveredByAPattern() {
         var fields = Map.of("live_orders", List.of("order_id"), "special", List.of("external_id"),
                 "removed", List.of("removed_id"));

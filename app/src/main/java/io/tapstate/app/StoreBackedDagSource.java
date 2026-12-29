@@ -6711,7 +6711,8 @@ final class StoreBackedDagSource implements DagSource {
         List<PipelineOutputNames.Output> outputs = new ArrayList<>();
         Map<SyncElement, Map<String, TargetTable>> resolved = new java.util.IdentityHashMap<>();
         for (SyncElement sync : serve.sync()) resolved.put(sync, partial.catalogTargets(names, streams, sync, owners));
-        var conflicts = TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), streams, names, owners,
+        var landed = landing(pipeline.id(), streams, new LinkedHashMap<>(names), partial.forwardedStreams);
+        var conflicts = TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), landed, names, owners,
                 (sync, stream) -> resolved.get(sync).get(stream), partial::record);
         for (SyncElement sync : serve.sync()) {
             // A legacy map can name a qualified join fact as an existing collection. Keep

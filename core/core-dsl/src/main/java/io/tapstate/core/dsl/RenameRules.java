@@ -161,7 +161,6 @@ public final class RenameRules {
                 && (source.tables() == null || source.tables().isEmpty()
                 || source.tables().stream().anyMatch(TableRef.Regex.class::isInstance)));
         var physical = new LinkedHashSet<String>();
-        declared.forEach(input -> physical.add(input.table()));
         selected.forEach(input -> physical.add(input.table()));
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
         for (int i = 0; i < sync.size(); i++) {
@@ -184,6 +183,7 @@ public final class RenameRules {
         int dot = name.indexOf('.');
         if (dot > 0 && bindings.contains(name.substring(0, dot))) {
             selected.add(new Upstream(name.substring(0, dot), name.substring(dot + 1)));
+            declared.stream().filter(input -> name.equals(input.table())).forEach(selected::add);
         } else if (bindings.contains(name)) {
             declared.stream().filter(input -> name.equals(input.source())).forEach(selected::add);
         } else {

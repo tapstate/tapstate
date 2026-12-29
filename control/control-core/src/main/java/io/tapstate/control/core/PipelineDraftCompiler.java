@@ -1801,7 +1801,7 @@ public final class PipelineDraftCompiler {
             rename = new RenameSpec(rename.map(), rename.caseMode(), rename.prefix(), rename.suffix(), rename.replace(),
                     physical.stream().distinct().sorted().toList());
         }
-        return new GraphTargetNames(rename, detachedTargets(retained, active, rename, graph));
+        return new GraphTargetNames(rename, detachedTargets(retained, active, rename, graph, Map.of()));
     }
 
     /** Intersect dynamic copy keys with the same discovery snapshot used by validation. */
@@ -1816,6 +1816,7 @@ public final class PipelineDraftCompiler {
                 || !(target.metadata().get("retainedTableNames") instanceof List<?> retained) || retained.isEmpty()) return candidate;
         var graph = graphInputs(draft, true, previous);
         var active = new LinkedHashSet<String>();
+        var discoveredByNode = new HashMap<String, Set<String>>();
         boolean dynamic = false;
         for (var node : graph.inputs().getOrDefault(target.id(), List.of())) {
             var input = graphInputBinding(graph.nodes().get(node));
@@ -1824,11 +1825,12 @@ public final class PipelineDraftCompiler {
             dynamic = true;
             var scope = discovered.apply(input.source());
             if (scope.isEmpty()) return candidate;
+            discoveredByNode.put(node, scope.get());
             scope.get().stream().filter(input::selectsTable).forEach(active::add);
         }
         if (!dynamic) return candidate;
         var sync = serve.sync().getFirst();
-        var detached = detachedTargets(retained, active, sync.rename(), graph);
+        var detached = detachedTargets(retained, active, sync.rename(), graph, discoveredByNode);
         var selected = syncTarget(target.id(), sync.source(), sync.writeMode(), sync.rename(), target.config(), detached);
         return withSelectedSync(candidate, serve, selected);
     }
@@ -1864,7 +1866,8 @@ public final class PipelineDraftCompiler {
     }
 
     /** Keep inactive overrides in the editable draft. Unmarked unknown fields still require validation. */
-    private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename, GraphInputs graph) {
+    private static Set<String> detachedTargets(Object retained, Set<String> active, RenameSpec rename,
+            GraphInputs graph, Map<String, Set<String>> discoveredByNode) {
         if (!(retained instanceof List<?> entries)) return Set.of();
         Set<String> detached = new HashSet<>();
         for (Object entry : entries) {
@@ -1880,6 +1883,7 @@ public final class PipelineDraftCompiler {
             var input = graph.bindings().size() == 1 ? null : graphInputBinding(graph.nodes().get(node));
             for (String table : active) {
                 if (input != null && !input.selectsTable(table)) continue;
+                if (!discoveredByNode.getOrDefault(node, active).contains(table)) continue;
                 String key = TableRename.mappingKey(table, ref.binding(), rename, active);
                 detached.remove(TableRename.apply(key, rename));
             }

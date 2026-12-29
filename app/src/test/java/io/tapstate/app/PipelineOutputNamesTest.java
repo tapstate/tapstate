@@ -813,6 +813,20 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void regexTargetStaysWiredUntilDiscovery() {
+        var store = mixedSourceStore("['/ord.*/']");
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\n"
+                + "serve: {from: '/ord.*/', sync: [{id: sink, source: target, rename: {prefix: out_}}]}\n"));
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.label()).isEqualTo("/ord.*/"));
+            assertThat(view.dag().edges()).isNotEmpty();
+        }
+    }
+
+    @Test
     void unionAndUnwindKeepTheResolvableBranchAndDoNotInventTheMissingOne() {
         var store = sources();
         var pipeline = partialPipeline(store, """
