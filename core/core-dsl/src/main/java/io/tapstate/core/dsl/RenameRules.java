@@ -241,6 +241,8 @@ public final class RenameRules {
 
     private static List<String> possibleOwners(PublishedTable input, PipelineResource pipeline,
             Map<String, Resource> byId) {
+        if (input.qualification() == Qualification.OPEN_AGGREGATE)
+            return java.util.Arrays.asList(input.source(), null);
         if (input.source() != null) return List.of(input.source());
         if (input.qualification() == Qualification.UNOWNED) return java.util.Collections.singletonList(null);
         var bindings = new java.util.ArrayList<String>();
@@ -383,15 +385,18 @@ public final class RenameRules {
         Set<String> seen = new LinkedHashSet<>();
         var pending = new java.util.ArrayDeque<>(flow.refs());
         var inputs = new LinkedHashSet<Upstream>();
+        boolean open = false;
         while (!pending.isEmpty()) {
             var ref = pending.removeFirst();
             if (ref instanceof FromRef.Regex regex) {
+                open |= bindings.stream().anyMatch(binding -> openBinding(binding, selectors));
                 selectMatching(regex.pattern(), declared, inputs, steps.keySet(), pending);
                 continue;
             }
             String token = ((FromRef.Literal) ref).ref();
             Step branch = steps.get(token);
             if (branch == null) {
+                open |= bindings.contains(token) && openBinding(token, selectors);
                 selectLiteral(token, bindings, declared, inputs, selectors);
             } else if (seen.add(token)) {
                 if (!(branch instanceof Step.Inline inline)
@@ -402,11 +407,18 @@ public final class RenameRules {
         // Ownership follows distinct arriving streams, including branches behind maps and filters.
         if (inputs.size() > 1 && inputs.stream().allMatch(input -> input.source() != null))
             return new PublishedTable(null, name, assembly, null, Qualification.UNOWNED);
-        if (inputs.size() == 1) return new PublishedTable(inputs.getFirst().source(), name, assembly, null);
+        if (inputs.size() == 1 && inputs.getFirst().source() != null)
+            return new PublishedTable(inputs.getFirst().source(), name, assembly, null,
+                    open ? Qualification.OPEN_AGGREGATE : Qualification.DEFAULT);
         return unresolved;
     }
 
-    private enum Qualification { DEFAULT, DYNAMIC, UNOWNED }
+    private static boolean openBinding(String binding, Map<String, List<TableRef>> selectors) {
+        var tables = selectors.get(binding);
+        return tables == null || tables.isEmpty() || tables.stream().anyMatch(TableRef.Regex.class::isInstance);
+    }
+
+    private enum Qualification { DEFAULT, DYNAMIC, UNOWNED, OPEN_AGGREGATE }
 
     private record PublishedTable(String source, String table, String assembly, String physical,
             Qualification qualification) {

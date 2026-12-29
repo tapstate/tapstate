@@ -6718,6 +6718,9 @@ final class StoreBackedDagSource implements DagSource {
                     physicalTables.addAll(partial.dottedMeasurements);
                     for (var vertex : partial.vertices.values()) {
                         physicalTables.add(vertex.table());
+                        String alias = vertex.sourceId() + "." + vertex.table();
+                        if (partial.failures.keySet().stream().anyMatch(source -> partial.maySelect(source, alias)))
+                            physicalTables.add(alias);
                     }
                     PipelinePhysicalTables.forEachExplicitTable(pipeline, physicalTables::add);
                     nestMeasurements = nestMeasurements(pipeline, partial, inputs, outputs, outputStreams);
@@ -7024,7 +7027,8 @@ final class StoreBackedDagSource implements DagSource {
                 Set<String> roots = new LinkedHashSet<>();
                 collect(root, roots, visiting);
                 boolean passthrough = passthroughNestRoot(step) != null;
-                if (roots.isEmpty() || !passthrough && roots.size() != 1) return;
+                boolean aggregate = step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate;
+                if (roots.isEmpty() || !passthrough && !aggregate && roots.size() != 1) return;
                 requireStableAssemblyName(step, roots);
                 assemblies.add(step.id());
                 if (passthrough) {
