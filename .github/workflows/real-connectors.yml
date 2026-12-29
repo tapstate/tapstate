@@ -147,6 +147,7 @@ jobs:
           echo "$maven_home/bin" >> "$GITHUB_PATH"
           echo "MAVEN_HOME=$maven_home" >> "$GITHUB_ENV"
           python3 -B .github/scripts/nightly-maven-releases.py configure "$maven_home/conf/settings.xml" "$maven_home/conf/settings.xml"
+          bash .github/scripts/maven-central/install.sh "$maven_home"
           "$maven_home/bin/mvn" --version
       - uses: actions/checkout@v4
         with:
@@ -162,6 +163,7 @@ jobs:
           sparse-checkout: |
             /.github/scripts/connector-branch.py
             /.github/scripts/nightly-maven-releases.py
+            /.github/scripts/maven-central/public-paths.txt
             /.github/scripts/maven_repository_sources.py
       - name: Select connector branch for the tested engine
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
@@ -484,14 +486,96 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source-sha }}
+      - name: Require a published connector plan
+        if: >-
+          needs.connector-plan.result != 'success' ||
+          (inputs.artifact-lane != '' && needs.connector-plan.outputs.artifact-prefix == '')
+        env:
+          PLAN_RESULT: ${{ needs.connector-plan.result }}
+        run: |
+          echo "::error::Connector shard plan unavailable (connector-plan: $PLAN_RESULT)."
+          exit 1
+      - uses: actions/download-artifact@v4
+        id: connector-plan-download
+        with:
+          name: ${{ needs.connector-plan.outputs.artifact-prefix }}connector-shard-plan
+          path: ${{ runner.temp }}
+      - name: Read the collector tools from the active workflow
+        id: connector-tools
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .nightly-artifact-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/nightly-artifact-results.py
+            /.github/scripts/_ci-shards.py
+      - name: Report blocked connector witnesses
+        if: >-
+          !cancelled() && steps.connector-plan-download.outcome == 'success' &&
+          (needs.connector-jars.result != 'success' ||
+          (inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == ''))
+        shell: bash
+        env:
+          TOOLS_OUTCOME: ${{ steps.connector-tools.outcome }}
+          JARS_RESULT: ${{ needs.connector-jars.result }}
+          MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}
+        run: |
+          if [[ "$MISSING_IDENTITY_PREFIX" == true ]]; then
+            reason="Connector input identity unavailable: missing artifact prefix (connector-jars: $JARS_RESULT)."
+          else
+            reason="Connector JAR producer did not succeed (connector-jars: $JARS_RESULT)."
+          fi
+          echo "::error::$reason"
+          {
+            printf '## Blocked connector witnesses\n%s\n' "$reason"
+            if [[ "$TOOLS_OUTCOME" != success ]]; then
+              echo "Connector shard plan validation tools unavailable." >&2
+              exit 1
+            fi
+            jq -sec --arg source "$SOURCE_SHA" --arg lane "$NIGHTLY_LANE" --arg mode "$CONNECTOR_INPUT_MODE" '
+              def field: type == "string" and length > 0 and (test("[\\r\\n]") | not);
+              def invalid: error("Invalid connector shard plan");
+              def populated: type == "array" and length > 0;
+              def distinct: length == (unique | length);
+              def optional_field($name; $legacy):
+                if has($name) then (.[$name] | field or ($legacy and . == null)) else true end;
+              def identity($legacy):
+                if type == "object" and (.module | field) and (.class | field)
+                   and optional_field("example"; $legacy) and optional_field("method"; $legacy)
+                then [.module, .kind, .class, .example, .method] else invalid end;
+              # Only legacy unscoped selector lists lack assignment metadata.
+              def legacy: $lane == "" and (has("shards") or has("schema") or has("selection") or has("cohort_hash") | not);
+              def consistent:
+                legacy as $legacy |
+                (.expected | map(identity($legacy))) as $expected |
+                ($expected | distinct) and
+                (if $legacy
+                 then true
+                 else (.shards | populated) and all(.shards[];
+                        type == "object" and (.id | field) and (.tests | populated))
+                   and (.shards | map(.id) | distinct)
+                   and all(.expected[]; .kind | field)
+                   and ($expected | sort) == ([.shards[].tests[] | identity(false)] | sort)
+                 end);
+              if length != 1 or (.[0] | type) != "object" then invalid else .[0] end |
+              (if has("connector_input_mode") then .connector_input_mode else "upstream" end) as $plan_mode |
+              if .source_sha != $source or .nightly_lane != (if $lane == "" then null else $lane end) or $plan_mode != $mode
+              then error("Connector shard plan does not match the tested source, lane and input mode")
+              elif (.expected | populated) and consistent then
+                {legacy: legacy, plan: ., summary: (.expected | map("- Not covered: " + .module + "/" +
+                  ([.class, .example, .method] | map(select(. != null)) | join("#"))) | join("\n"))}
+              else invalid
+              end
+            ' "$RUNNER_TEMP/connector-shards.json" |
+              python3 -B "$GITHUB_WORKSPACE/.nightly-artifact-tools/.github/scripts/_ci-shards.py" blocked-summary
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
       - uses: actions/download-artifact@v4
         with:
           name: ${{ needs.connector-jars.outputs.artifact-prefix }}connector-input-identity
           path: ${{ runner.temp }}/connector-input-identity
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.connector-plan.outputs.artifact-prefix }}connector-shard-plan
-          path: ${{ runner.temp }}
       - name: Inventory the run's connector artifacts
         id: connector-inventory
         if: inputs.artifact-lane != ''
@@ -514,14 +598,6 @@ jobs:
           pattern: ${{ inputs.artifact-lane == '' && 'connector-results-*' || '' }}
           artifact-ids: ${{ steps.connector-inventory.outputs.result-ids }}
           path: ${{ runner.temp }}/retained-connector-results
-      - name: Read the retained artifact selector from the active workflow
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .nightly-artifact-tools
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: /.github/scripts/nightly-artifact-results.py
       - name: Select each shard's actual producing attempt
         shell: bash
         env:

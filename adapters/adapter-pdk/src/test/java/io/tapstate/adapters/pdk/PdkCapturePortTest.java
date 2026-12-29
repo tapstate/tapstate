@@ -17,6 +17,7 @@ import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.capture.Subscription;
 import io.tapstate.spi.capture.SnapshotSession;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
@@ -51,6 +52,146 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * deterministically without any real connector jar.
  */
 class PdkCapturePortTest {
+    @Test void shutdownDuringReaderRegistrationCannotMissTheFirstBatch() throws Exception {
+        var host = org.mockito.Mockito.spy(new PdkCapturePort.HostShutdown());
+        var first = new CountDownLatch(1);
+        var registered = new AtomicBoolean();
+        var prepared = new AtomicBoolean();
+        org.mockito.Mockito.doAnswer(call -> {
+            // Hold the opener after metadata preparation while the CDC worker can run independently.
+            assertThat(prepared).isTrue();
+            boolean deliveredBeforeRegistration = first.await(500, TimeUnit.MILLISECONDS);
+            host.drain().get(2, TimeUnit.SECONDS);
+            registered.set(!deliveredBeforeRegistration);
+            return call.callRealMethod();
+        }).when(host).register(org.mockito.Mockito.any(), org.mockito.Mockito.any());
+        try (var port = startBoundaryPort().withStreamPreparation(tables -> prepared.set(true))) {
+            host.bind(port);
+            var subscription = port.cdc(config("t1"), CaptureStart.present(), (events, position) -> first.countDown());
+            subscription.close();
+            assertThat(registered).as("registered before delivery").isTrue();
+            assertThat(first.getCount()).as("no delivery before registration or after shutdown").isOne();
+        }
+    }
+
+    @Test void hostDrainRejectsCallbacksBeforeTheSweepReachesTheSecondReader() throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var first = org.mockito.Mockito.spy(new PdkCapturePort.CdcDelivery());
+        var second = new PdkCapturePort.CdcDelivery();
+        host.register(first, first::cancel);
+        host.register(second, second::cancel);
+        var writes = new AtomicInteger();
+        var refused = new AtomicReference<CancellationException>();
+        org.mockito.Mockito.doAnswer(call -> {
+            // The host has closed admission, but has not visited the second reader yet.
+            try {
+                second.accept(writes::incrementAndGet);
+            } catch (CancellationException failure) {
+                refused.set(failure);
+            }
+            return call.callRealMethod();
+        }).when(first).drain();
+
+        host.drain().get(5, TimeUnit.SECONDS);
+        assertThat(writes).hasValue(0);
+        assertThat(refused.get()).isNotNull();
+        assertThat(second.refusedByHost(refused.get())).isTrue();
+        assertThat(first.refusedByHost(refused.get())).isFalse();
+        assertThat(second.refusedByHost(new CancellationException(refused.get().getMessage()))).isFalse();
+    }
+
+    @Test void wrappedHostDrainRefusalDoesNotFailTheReader(@TempDir Path dir) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var reader = new LinkedBlockingQueue<Thread>();
+        var failures = new CopyOnWriteArrayList<FailureFact>();
+        var batches = new AtomicInteger();
+        var listener = new CaptureListener() {
+            @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
+                batches.incrementAndGet();
+            }
+
+            @Override public void onFailure(FailureFact failure) { failures.add(failure); }
+        };
+        var jar = Synthetic.wrappingStreamSource(dir);
+        try (var port = new PdkCapturePort(provisioner(jar, "synthetic.WrappingStream", null))) {
+            host.bind(port);
+            try (var subscription = port.cdc(config("t1"), CaptureStart.present(), listener, probe -> {
+                host.drain();
+                reader.add(Thread.currentThread());
+            })) {
+                var worker = reader.poll(5, TimeUnit.SECONDS);
+                assertThat(worker).isNotNull();
+                worker.join(3000);
+                assertThat(worker.isAlive()).isFalse();
+                assertThat(batches).hasValue(0);
+                assertThat(failures).isEmpty();
+            }
+        }
+    }
+
+    @Test void onlyTheOriginalDeliveryRecognizesItsWrappedDrainRefusal() {
+        var delivery = new PdkCapturePort.CdcDelivery();
+        var other = new PdkCapturePort.CdcDelivery();
+        delivery.drain();
+        other.drain();
+        var refused = org.junit.jupiter.api.Assertions.assertThrows(CancellationException.class,
+                () -> delivery.accept(() -> {}));
+        assertThat(delivery.refusedByHost(refused)).isTrue();
+        var wrapped = new RuntimeException("the reader stopped", refused);
+        assertThat(delivery.refusedByHost(wrapped)).isTrue();
+        assertThat(other.refusedByHost(wrapped)).isFalse();
+        wrapped.addSuppressed(new IllegalStateException("independent failure"));
+        assertThat(delivery.refusedByHost(wrapped)).isFalse();
+        assertThat(delivery.refusedByHost(new RuntimeException(new CancellationException(refused.getMessage())))).isFalse();
+        assertThat(delivery.refusedByHost(new IllegalStateException("source failure", refused))).isFalse();
+        assertThat(delivery.refusedByHost(new OutOfMemoryError().initCause(refused))).isFalse();
+        refused.addSuppressed(new IllegalStateException("resource close failed"));
+        assertThat(delivery.refusedByHost(refused)).isFalse();
+        assertThat(delivery.refusedByHost(new RuntimeException(refused))).isFalse();
+    }
+
+    @Test void hostDrainRejectsLaterCallbacksBeforePositionAndPreservesTheActiveBatch() throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var delivery = new PdkCapturePort.CdcDelivery();
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var saved = new AtomicBoolean();
+        var stopped = new AtomicBoolean();
+        host.register(delivery, () -> {
+            assertThat(saved).isTrue();
+            stopped.set(delivery.cancel());
+        });
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var batch = executor.submit(() -> delivery.accept(() -> {
+                entered.countDown();
+                try {
+                    assertThat(resume.await(5, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            }));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var drain = host.drain();
+                assertThat(drain.isDone()).isFalse();
+                assertThatThrownBy(() -> delivery.accept(() -> { throw new AssertionError("late position"); }))
+                        .isInstanceOf(CancellationException.class)
+                        .satisfies(failure -> {
+                            assertThat(delivery.refusedByHost(failure)).isTrue();
+                            assertThat(delivery.refusedByHost(new CancellationException(failure.getMessage()))).isFalse();
+                        });
+                resume.countDown();
+                batch.get(5, TimeUnit.SECONDS);
+                drain.get(5, TimeUnit.SECONDS);
+                assertThat(stopped).isFalse();
+                saved.set(true);
+                host.stop(System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
+                assertThat(stopped).isTrue();
+            } finally {
+                resume.countDown();
+            }
+        }
+    }
 
     /** A provisioner that hands back one fixed connector ref, whatever id is asked for. */
     private static ConnectorProvisioner provisioner(Path jar, String className, String requiredLevel) {
@@ -1181,6 +1322,84 @@ class PdkCapturePortTest {
         assertThatCode(sub::close).doesNotThrowAnyException();
     }
 
+    @Test void hostExitWaitKeepsTheOriginalReaderThroughInterruptAndTimeout() throws Exception {
+        var type = io.tapstate.adapters.pdk.fixture.StopFailureSource.class;
+        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var opens = new AtomicInteger();
+        var stops = new AtomicInteger();
+        java.util.function.Supplier<Runnable> acquire = () -> {
+            opens.incrementAndGet();
+            return stops::incrementAndGet;
+        };
+        var source = new CaptureConfig("demo", Map.of("acquire", acquire), List.of("t1"));
+        var entered = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var host = new PdkCapturePort.HostShutdown();
+        try (var port = new PdkCapturePort(id -> ref)) {
+            host.bind(port);
+            var original = port.cdc(source, CaptureStart.present(), (events, position) -> {
+                entered.countDown();
+                long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                while (release.getCount() != 0) {
+                    try {
+                        if (!release.await(limit - System.nanoTime(), TimeUnit.NANOSECONDS))
+                            throw new AssertionError("callback was never released");
+                    } catch (InterruptedException stopping) {
+                        cancelled.countDown();
+                    }
+                }
+            });
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var drain = host.drain();
+                assertThat(drain).isNotDone();
+                var waiter = new java.util.concurrent.FutureTask<Boolean>(() -> {
+                    assertThatThrownBy(original::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                        assertThat(failure.getCause()).isInstanceOf(InterruptedException.class);
+                        assertThat(failure.args()).containsOnlyKeys("connector", "detail")
+                                .containsEntry("connector", "demo")
+                                .containsEntry("detail", "waiting for the original capture to stop was interrupted");
+                    });
+                    return Thread.currentThread().isInterrupted();
+                });
+                var thread = new Thread(waiter);
+                thread.start();
+                try {
+                    assertThat(cancelled.await(3, TimeUnit.SECONDS)).isTrue();
+                    thread.interrupt();
+                    assertThat(waiter.get(3, TimeUnit.SECONDS)).isTrue();
+                } finally {
+                    thread.interrupt();
+                    thread.join(3000);
+                }
+                assertThat(thread.isAlive()).isFalse();
+                host.stop(System.nanoTime());
+                assertThatThrownBy(original::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    assertThat(failure.getCause()).isInstanceOf(java.util.concurrent.TimeoutException.class);
+                    assertThat(failure.args()).containsOnlyKeys("connector", "detail")
+                            .containsEntry("connector", "demo")
+                            .containsEntry("detail", "the original capture is still ending; retry its stop");
+                });
+                assertThat(drain).isNotDone();
+                assertThatThrownBy(() -> port.cdc(source, CaptureStart.present(), (events, position) -> {}))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED));
+                assertThat(opens).hasValue(1);
+            } finally {
+                release.countDown();
+                host.stop(System.nanoTime() + TimeUnit.SECONDS.toNanos(7));
+                original.close();
+            }
+            original.close();
+            assertThat(opens).hasValue(1);
+            assertThat(stops).hasValue(1);
+        }
+    }
+
     @Test
     void cdcSubscriptionCloseIsIdempotent(@TempDir Path dir) throws Exception {
         // The Subscription contract promises idempotent close; a second close must be a no-op, not a
@@ -1584,7 +1803,7 @@ class PdkCapturePortTest {
         String channel="preflight-stop-retry-"+java.util.UUID.randomUUID();
         var stops=new java.util.concurrent.atomic.AtomicInteger();var provisions=new java.util.concurrent.atomic.AtomicInteger();
         System.getProperties().put(channel,stops);
-        var ref=new ConnectorRef(List.of(Synthetic.retryingStopSource(dir,channel)),"synthetic.RetryingStopSource","2.0.8",null);
+        var ref=VerifiedStopFixture.retryingPreflight(Synthetic.retryingStopSource(dir,channel));
         var port=new PdkCapturePort(id -> {provisions.incrementAndGet();return ref;}).withStreamPreparation(actual -> {
             throw new TapstateException(io.tapstate.spi.store.IoError.SRS_MODEL_UNAVAILABLE,Map.of("chain","original","table","t1","version","0"),null);
         });
@@ -1602,6 +1821,41 @@ class PdkCapturePortTest {
         } finally {
             try {((AutoCloseable)(Object)port).close();}catch(TapstateException expectedOnDefectiveVersion) { }
             System.getProperties().remove(channel);
+        }
+    }
+
+    @ExtendWith(VerifiedStopFixture.RetainedModels.class)
+    @Test void unverifiedPreflightStopRetainsTheOpeningFailureAndBlocksReplacement(@TempDir Path dir) throws Exception {
+        String channel = "unverified-preflight-" + java.util.UUID.randomUUID();
+        var stops = new AtomicInteger();
+        var provisions = new AtomicInteger();
+        var ref = new ConnectorRef(List.of(Synthetic.retryingStopSource(dir, channel)),
+                "synthetic.RetryingStopSource", "2.0.8", null);
+        var original = new TapstateException(io.tapstate.spi.store.IoError.SRS_MODEL_UNAVAILABLE,
+                Map.of("chain", "original", "table", "t1", "version", "0"), null);
+        var port = new PdkCapturePort(id -> {
+            provisions.incrementAndGet();
+            return ref;
+        }).withStreamPreparation(actual -> { throw original; });
+        System.getProperties().put(channel, stops);
+        try {
+            Runnable open = () -> port.cdc(config("t1"), CaptureStart.present(), (events, position) -> {});
+            assertThatThrownBy(open::run).isSameAs(original);
+            assertThat(original.getSuppressed()).singleElement().isInstanceOfSatisfying(TapstateException.class,
+                    cleanup -> assertThat(cleanup.code()).isEqualTo(ConnectorError.CAPTURE_FAILED));
+            var cause = original.getSuppressed()[0].getCause();
+            assertThat(cause).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(open::run).isInstanceOfSatisfying(TapstateException.class, blocked -> {
+                assertThat(blocked.getCause()).isSameAs(cause);
+                assertThat(blocked.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                assertThat(blocked.getMessage()).doesNotContain("synthetic transient stop failure");
+            });
+            assertThatThrownBy(port::close).isInstanceOfSatisfying(TapstateException.class,
+                    cleanup -> assertThat(cleanup.code()).isEqualTo(ConnectorError.CAPTURE_FAILED));
+            assertThat(stops).hasValue(1);
+            assertThat(provisions).hasValue(1);
+        } finally {
+            System.getProperties().remove(channel, stops);
         }
     }
 
@@ -1627,7 +1881,7 @@ class PdkCapturePortTest {
             assertThat(entered.await(5,TimeUnit.SECONDS)).isTrue();
             // Arrange the exact race state after a timed-out caller cancels a just-admitted callback.
             delivery.cancel();
-            assertThatThrownBy(() -> port.abortPreflight(connector,worker,delivery))
+            assertThatThrownBy(() -> port.abortPreflight(config("t1"),connector,worker,delivery))
                     .isInstanceOfSatisfying(TapstateException.class,failure -> assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED));
             assertThat(exited.getCount()).isOne();
             assertThatThrownBy(() -> port.snapshotSession(config("t1")))
