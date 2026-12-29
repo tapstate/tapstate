@@ -426,11 +426,13 @@ final class NativeSrsManagement implements SrsManagementViews {
         var attached = stores.consumers().attachedWithChain(preparation.chainId(), stores.chains());
         if (!id.binding().equals(attached.chain().captureId()) || !scope().equals(attached.topology().scope())
                 || !preparation.chainId().equals(attached.chain().miningChainId())) return Optional.empty();
-        for (var member : attached.topology().consumers()) {
-            String reader = member.context().key().pipelineId();
-            if (member.tables().contains(id.table()) && !readers.contains(reader)
-                    && !independentOfReplica(member, id, resources)) readers.add(reader);
-        }
+        var peers = attached.topology().consumers().stream()
+                .filter(member -> member.tables().contains(id.table()))
+                .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().pipelineId()));
+        peers.forEach((reader, members) -> {
+            if (!readers.contains(reader) && (!(resources.get(reader) instanceof PipelineResource pipeline)
+                    || !independentOfReplica(pipeline, members, id, resources))) readers.add(reader);
+        });
         // A stopped capture cannot reconcile a requested rebuild or key change.
         // Disable only the current settings, leaving the old rows and progress intact.
         boolean pendingChange = control.keyVersion() == expectedVersion - 1
@@ -452,23 +454,26 @@ final class NativeSrsManagement implements SrsManagementViews {
 
     // Membership proves log access only. Exclude a peer only when its retained inputs still
     // identify the published definition, source node and table.
-    private boolean independentOfReplica(SrsConsumerMembership member, SrsReplicaSettingsStore.Identity id,
-            Map<String, Resource> resources) {
-        var key = member.context().key();
-        if (!(resources.get(key.pipelineId()) instanceof PipelineResource pipeline)) return false;
-        var node = pipeline.sources().stream().filter(ref -> ref.binding().equals(key.sourceId())).findFirst().orElse(null);
-        if (node == null || !(resources.get(node.id()) instanceof SourceResource source)) return false;
+    private boolean independentOfReplica(PipelineResource pipeline, List<SrsConsumerMembership> members,
+            SrsReplicaSettingsStore.Identity id, Map<String, Resource> resources) {
         var original = port.scope(pipeline.id());
-        if (original.stateGeneration() != member.context().stateGeneration()) return false;
+        if (members.stream().anyMatch(member -> original.stateGeneration() != member.context().stateGeneration())) return false;
         var inputs = bound.cache().retainedSourceRoutes(original, active);
-        if (!inputs.pipelineHash().equals(CanonicalHash.of(pipeline))
-                || !CanonicalHash.of(source).equals(inputs.sourceHashes().get(node.binding()))
-                || !inputs.selectedTables().getOrDefault(node.binding(), Set.of()).contains(id.table())) return false;
-        if (!source.id().equals(id.sourceId())) return true;
-        // A referenced transform can change independently of the Pipeline hash.
-        if (pipeline.transforms() != null && pipeline.transforms().stream().anyMatch(Step.Use.class::isInstance)) return false;
-        return SharedReplicaInputs.resolve(pipeline, resources).stream().noneMatch(input ->
-                input.node().equals(node.binding()) && (input.table() == null || id.table().equals(input.table())));
+        if (!inputs.pipelineHash().equals(CanonicalHash.of(pipeline))) return false;
+        var dependencies = SharedReplicaInputs.resolve(pipeline, resources);
+        for (var member : members) {
+            String alias = member.context().key().sourceId();
+            var node = pipeline.sources().stream().filter(ref -> ref.binding().equals(alias)).findFirst().orElse(null);
+            if (node == null || !(resources.get(node.id()) instanceof SourceResource source)
+                    || !CanonicalHash.of(source).equals(inputs.sourceHashes().get(alias))
+                    || !inputs.selectedTables().getOrDefault(alias, Set.of()).contains(id.table())) return false;
+            if (!source.id().equals(id.sourceId())) continue;
+            // A referenced transform can change independently of the Pipeline hash.
+            if (pipeline.transforms() != null && pipeline.transforms().stream().anyMatch(Step.Use.class::isInstance)) return false;
+            if (dependencies.stream().anyMatch(input -> input.node().equals(alias)
+                    && (input.table() == null || id.table().equals(input.table())))) return false;
+        }
+        return true;
     }
 
     @Override public Optional<Replica> rebuild(String source, String capture, String table, long expectedKeyVersion,

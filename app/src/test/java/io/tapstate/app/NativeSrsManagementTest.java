@@ -332,21 +332,25 @@ class NativeSrsManagementTest {
             boolean other = scenario.equals("attached-other");
             var inputSource = other ? saved("secondary", true) : source;
             var alias = new SourceRef.Spec(inputSource.id(), true, ref.nodeConfig(), "history");
-            var peer = new PipelineResource("peer", null, List.of(alias), other ? List.of(step) : null, null, null, null, null);
+            var second = new SourceRef.Spec(inputSource.id(), true, ref.nodeConfig(), "second");
+            var peer = new PipelineResource("peer", null, List.of(alias, second), other ? List.of(step) : null, null, null, null, null);
             var original = new PipelineIntentScope("cluster", 1, "cache", peer.id(), 1);
             var peerKey = new SrsConsumerKey(chain, peer.id(), alias.binding());
             var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
                     peer.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
             var attached = new SrsConsumerMembership(new SrsConsumerContext(peerKey, 1), 1, false, Set.of(TABLE), fence);
-            var withPeer = new SrsConsumerTopology(CACHE.businessScope(), chain, 2, List.of(attached));
+            var secondKey = new SrsConsumerKey(chain, peer.id(), second.binding());
+            var another = new SrsConsumerMembership(new SrsConsumerContext(secondKey, 1), 1, false, Set.of(TABLE), fence);
+            var withPeer = new SrsConsumerTopology(CACHE.businessScope(), chain, 2, List.of(attached, another));
             when(f.consumers.attachedWithChain(chain, f.chains)).thenReturn(new SrsConsumerStore.AttachedChain(withPeer, root));
             if (!scenario.equals("attached-missing")) {
                 when(f.artifacts.list()).thenReturn(other ? List.of(source, pipeline, inputSource, peer) : List.of(source, pipeline, peer));
                 when(f.port.scope(peer.id())).thenReturn(original);
                 var savedPeer = scenario.equals("attached-changed")
-                        ? new PipelineResource(peer.id(), null, List.of(alias), List.of(step), null, null, null, null) : peer;
+                        ? new PipelineResource(peer.id(), null, peer.sources(), List.of(step), null, null, null, null) : peer;
                 when(f.cache.retainedSourceRoutes(eq(original), any())).thenReturn(PipelinePreparationInputs.of(
-                        original, savedPeer, Map.of(inputSource.id(), inputSource), Map.of(alias.binding(), Set.of(TABLE))));
+                        original, savedPeer, Map.of(inputSource.id(), inputSource),
+                        Map.of(alias.binding(), Set.of(TABLE), second.binding(), Set.of(TABLE))));
             }
             var running = mock(io.tapstate.core.lifecycle.CheckpointDoc.class);
             when(running.stateJson()).thenReturn("RUNNING");
@@ -370,6 +374,7 @@ class NativeSrsManagementTest {
                 assertThat(view.rebuildOnEnable()).isEqualTo(pendingChange);
                 assertThat(view.dependents()).isOne();
             });
+            if (scenario.startsWith("attached-")) verify(f.cache).retainedSourceRoutes(any(), any());
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
