@@ -59,6 +59,7 @@ final class SharedSrsRecoveryInspector {
         var token=configuration.requiredNotes().guardedBy(active).open(new RequiredNoteOwner(business.bindingVersion(),
                 "pdk.chain."+selection.canonicalChain(),RequiredNoteOwner.Kind.CHAIN,selection.canonicalChain(),0));
         var origin=configuration.requiredNotes().guardedBy(active).origin(token);ConnectorNoteOrigin.requireReadable(origin);
+        String activeHash = null;
         for(var consumer:observed.consumers()) {
             var key=consumer.context().key();
             var pipeline=StoredArtifacts.requirePipeline(artifacts,key.pipelineId());
@@ -76,13 +77,20 @@ final class SharedSrsRecoveryInspector {
                     && !authored.equals(selection.canonicalChain()))
                     || !SourceCaptureIdentity.physical(source.connector(),settings).equals(observed.previous().sourceIdentityHash())
                     || !ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),settings,selected.nodeConfig()))throw fenced();
-            if (verifyArtifact && selected != ref) {
+            if (!verifyArtifact) continue;
+            // After recovery clears the old binding, a shared reader selects the current catalog artifact.
+            boolean returning = current instanceof SourceRef.Spec spec && Boolean.TRUE.equals(spec.srs())
+                    && (pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.SNAPSHOT_ONLY)
+                    && selection.canonicalChain().equals(PipelineSourceConfig.chain(SourceRef.bare(source.id()), source));
+            if (returning && activeHash == null) activeHash = connectors.resolve(source.connector()).contentHash();
+            boolean conflict = returning && !origin.artifactHash().equals(activeHash);
+            if (!conflict && selected != ref) {
                 var artifact = connectors.resolve(source.connector(), origin.artifactHash());
-                if (!ConnectorNoteOrigin.inheritsNodeSettings(source.connector(), artifact, settings, ref.nodeConfig())
-                        || !ConnectorNoteOrigin.sourcePreImageMatches(origin, artifact, settings, ref.nodeConfig()))
-                    throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT,
-                            Map.of("source", source.id(), "capture", observed.previous().captureId(), "pipelines", key.pipelineId()), null);
+                conflict = !ConnectorNoteOrigin.inheritsNodeSettings(source.connector(), artifact, settings, ref.nodeConfig())
+                        || !ConnectorNoteOrigin.sourcePreImageMatches(origin, artifact, settings, ref.nodeConfig());
             }
+            if (conflict) throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT,
+                    Map.of("source", source.id(), "capture", observed.previous().captureId(), "pipelines", key.pipelineId()), null);
         }
         for(var resource:artifacts.list())if(resource instanceof SourceResource source) {
             String key = source.srs() == null ? null : source.srs().key();

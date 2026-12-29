@@ -1172,12 +1172,18 @@ final class PipelineConnectorExecutions {
             return ConnectorNoteOrigin.capturePipeline(candidate.connectorId(),
                     connectors.resolve(candidate.connectorId(), candidate.sha256()), node.settings(), node.nodeConfig());
         }
-        if (!ConnectorNoteOrigin.matches(retained, candidate.connectorId(),
-                old == null ? candidate.sha256() : old.sha256(), node.settings(), node.nodeConfig())
-                && (node.directSource() == null || old != null && !old.equals(candidate)
-                        || retainedDirectOptions(scope, candidate, node.settings(),
-                        node.nodeConfig(), retained, guard) == null)) throw fenced();
-        return new RequiredNoteOrigin(retained.connectorId(), candidate.sha256(), retained.settings());
+        var next = new RequiredNoteOrigin(retained.connectorId(), candidate.sha256(), retained.settings());
+        var previous = old == null ? candidate : old;
+        if (!ConnectorNoteOrigin.matches(retained, candidate.connectorId(), previous.sha256(), node.settings(), node.nodeConfig())) {
+            if (node.directSource() == null || !candidate.connectorId().equals(previous.connectorId())
+                    || retainedDirectOptions(scope, previous, node.settings(), node.nodeConfig(), retained, guard) == null)
+                throw fenced();
+            // An ordinary direct upgrade must reproduce the private settings with both artifacts.
+            if (!previous.equals(candidate) && (!directSources.apply(scope, guard).contains(node.id())
+                    || inheritedOptions(candidate.connectorId(), node.settings(), node.nodeConfig(),
+                            connectors.resolve(candidate.connectorId(), candidate.sha256()), next) == null)) throw fenced();
+        }
+        return next;
     }
 
     private Binding binding(Node node, String sha256, RequiredNoteScope token, String capture, String chain) {

@@ -109,6 +109,10 @@ class PipelineDirectPreparationIT {
     @Test void sharedRecoveryRefusesAnOriginWithoutTheRequiredPreImageBeforeRetiringOffsets() {
         nativeSharedRecoveryCase("incompatible");
     }
+    @ParameterizedTest @ValueSource(strings={"catalog-plan","catalog-run"})
+    void sharedRecoveryRejectsAnotherActiveArtifactBeforeRetiringOffsets(String mode) {
+        nativeSharedRecoveryCase(mode);
+    }
     private void nativeSharedRecoveryCase(String mode) {
         withFixture(true, f -> {
             f.enableSharedSource();
@@ -156,13 +160,28 @@ class PipelineDirectPreparationIT {
                 assertThat(bodies).hasSize(2);for(var body:bodies)f.cacheDatabase.getCollection("srs_models").deleteOne(new Document("_id",body.get("_id")));
                 var auth=f.configuration.bindings().cachePreparation().orElseThrow().authScope();
                 var selection=new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.SHARED_SRS,Set.of(),chain,chain);
+                var catalog = fixtureProvisioner();
                 try(var recovery=new NativeSharedSrsRecovery(configuration,f.cache,auth,ownership,() -> f.node,ACTIVE,engine,actuator,
-                        new HazelcastOperatorReadiness(member,Duration.ofSeconds(10)),mock(HazelcastExecutionPlans.class),coordinator,member,fixtureProvisioner())) {
+                        new HazelcastOperatorReadiness(member,Duration.ofSeconds(10)),mock(HazelcastExecutionPlans.class),coordinator,member,catalog)) {
                     if (mode.equals("incompatible")) {
                         var reader = new PipelineResource("flow", null,
                                 List.of(new SourceRef.Spec("input", true, Map.of("preImage", true))),
                                 null, null, null, f.pipeline().settings(), null);
                         f.configuration.artifacts().save(reader);
+                    }
+                    if (mode.equals("incompatible") || mode.startsWith("catalog-")) {
+                        StorageRecoveryCommands.Plan confirmedPlan = null;
+                        if (mode.equals("catalog-run")) {
+                            var initial = recovery.inspect(selection);
+                            var planned = f.configuration.recoveryCommands().guardedBy(() -> recovery.requirePlanningCurrent(initial))
+                                    .plan(auth, initial, null, null);
+                            var ready = recovery.prepared(planned, ACTIVE);
+                            confirmedPlan = f.configuration.recoveryCommands().guardedBy(() -> recovery.requireFinalized(ready.manifest())).confirm(ready);
+                        }
+                        if (mode.startsWith("catalog-")) {
+                            var next = fixtureProvisioner("d".repeat(64)).resolve("mongodb");
+                            when(catalog.resolve("mongodb")).thenReturn(next);
+                        }
                         // A normal cursor read would require the model bodies removed by this fixture.
                         var retained = List.of("srs_consumers", "srs_consumer_offsets", "srs_events", "srs_chains");
                         var rows = new LinkedHashMap<String, List<Document>>();
@@ -171,8 +190,14 @@ class PipelineDirectPreparationIT {
                             assertThat(before).isNotEmpty();
                             rows.put(name, before);
                         }
-                        assertCode(() -> recovery.inspect(selection), IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
-                        assertThat(configuration.recoveryCommands().current(auth)).isEmpty();
+                        var plan = confirmedPlan;
+                        if (plan == null) {
+                            assertCode(() -> recovery.inspect(selection), IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                            assertThat(configuration.recoveryCommands().current(auth)).isEmpty();
+                        } else {
+                            assertCode(() -> recovery.run(plan), IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                            assertThat(configuration.recoveryCommands().current(auth)).contains(plan);
+                        }
                         rows.forEach((name, before) -> assertThat(f.cacheDatabase.getCollection(name).find()
                                 .into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(before));
                         return;

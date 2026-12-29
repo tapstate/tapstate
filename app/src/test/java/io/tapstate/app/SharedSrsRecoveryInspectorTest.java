@@ -144,6 +144,7 @@ class SharedSrsRecoveryInspectorTest {
         when(captures.read(BUSINESS, prepared.captureId())).thenReturn(Optional.of(prepared));
         when(consumers.inspectSharedRecovery(prepared)).thenReturn(observed);
         when(connectors.resolve(saved.connector(), ref.contentHash())).thenReturn(ref);
+        when(connectors.resolve(saved.connector())).thenReturn(ref);
         if (switchedToDirect) {
             var old = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "fixture.Connector", "1.0", null,
                     ref.spec().replace("boolean", "string"), ref.contentHash(), false);
@@ -162,6 +163,7 @@ class SharedSrsRecoveryInspectorTest {
         if (switchedToDirect) {
             inspector.requireConfiguration(manifest, true);
             verify(connectors, atLeastOnce()).resolve(saved.connector(), ref.contentHash());
+            verify(connectors).resolve(saved.connector());
         }
         assertThat(manifest.affectedPipelineIds()).containsExactly("a", "b");
         assertThat(manifest.definitionHashes()).containsEntry("input", CanonicalHash.of(saved));

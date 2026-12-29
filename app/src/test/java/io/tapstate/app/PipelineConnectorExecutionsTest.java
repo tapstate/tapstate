@@ -1407,6 +1407,37 @@ class PipelineConnectorExecutionsTest {
                 new Handoff(4, Phase.PREPARED, call.getArgument(1), List.of())));
         f.executions.prepare(retry, List.of(reopened), CLAIM, ACTIVE);
         verify(f.bindings).prepare(retry, List.of(privateReader));
+        var upgraded = new ConnectorRef(List.of(), "unused", "3.0", null, artifact.spec(), OLD_HASH, false);
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(upgraded);
+        when(f.connectors.artifactVersion(CONNECTOR, OLD_HASH)).thenReturn(Optional.of("3.0"));
+        var token = new RequiredNoteScope(RequiredNoteOwner.forArtifact(1, new PipelineNode("flow", reopened.id()),
+                reopened.purpose(), SCOPE.stateGeneration(), OLD_HASH, 5), 1);
+        var advanced = new Binding(reopened.id(), reopened.purpose(), CONNECTOR, "3.0", OLD_HASH, token, null, null);
+        var carried = ConnectorNoteOrigin.capturePipeline(CONNECTOR, upgraded, settings, direct.nodeConfig());
+        when(f.notes.prepareArtifactBinding(token.owner(), carried, privateReader.notes())).thenReturn(token);
+        var upgrade = intent(SCOPE, 5, PipelineState.RUNNING);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(4, List.of(privateReader),
+                new Handoff(5, Phase.REQUESTED, List.of(), List.of()))));
+        when(f.bindings.prepare(eq(upgrade), any())).thenAnswer(call -> state(4, List.of(privateReader),
+                new Handoff(5, Phase.PREPARED, call.getArgument(1), List.of())));
+        Runnable attempt = () -> f.executions.prepare(upgrade, List.of(reopened), CLAIM, ACTIVE);
+        when(f.connectors.resolve(CONNECTOR, OLD_HASH)).thenReturn(upgraded);
+        assertThatThrownBy(attempt::run).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        f.directSources = Set.of(reopened.id());
+        var unsupported = new ConnectorRef(List.of(), "unused", "3.0", null,
+                artifact.spec().replace("boolean", "string"), OLD_HASH, false);
+        when(f.connectors.resolve(CONNECTOR, OLD_HASH)).thenReturn(unsupported);
+        assertThatThrownBy(attempt::run).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        verify(f.notes, never()).prepareArtifactBinding(any(), any(), any());
+        when(f.connectors.resolve(CONNECTOR, OLD_HASH)).thenReturn(upgraded);
+        attempt.run();
+        verify(f.notes).prepareArtifactBinding(token.owner(), carried, privateReader.notes());
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(carried));
+        var resumed = f.executions.directOpening(SCOPE, advanced, privateResolution, ACTIVE);
+        assertThat(resumed.config().directCoordinate()).isEqualTo(config.directCoordinate());
+        assertThat(resumed.config().nodeConfig()).isEqualTo(direct.nodeConfig());
         verify(f.consumers, never()).detach(any(), anyLong(), any());
     }
 
