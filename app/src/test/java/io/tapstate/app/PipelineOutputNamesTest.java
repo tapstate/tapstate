@@ -770,6 +770,22 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void reusableSyncKeepsItsOutputWhenTheViewHasTheSameId() {
+        var store = sources();
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: serve\nid: publish\n"
+                + "sync: [{id: orders_view, source: target, rename: {prefix: out_}}]"));
+        pipeline(store, "view: {id: orders_view, from: src.orders, primary_key: id}\nserve: {use: publish, from: '/^orders$/'}");
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.outputTargets().outputs()).extracting(PipelineOutputNames.Output::element)
+                    .containsExactly("orders_view", "orders_view");
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target"))
+                    .extracting(node -> node.label()).containsExactly("out_orders");
+        }
+    }
+
+    @Test
     void pendingRegexDoesNotConsumeADottedPhysicalName() {
         var store = mixedSourceStore("[src.orders, '/^orders$/']");
         pipeline(store, "serve: {from: [src.src.orders, '/^orders$/'], sync: [{id: sink, source: target}]}");

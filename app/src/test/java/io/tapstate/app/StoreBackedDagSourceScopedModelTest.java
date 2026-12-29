@@ -1027,6 +1027,32 @@ class StoreBackedDagSourceScopedModelTest {
                         assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
     }
 
+    @Test void scopedCopyBindsOnlyTheTwoQualifiedOutputs() {
+        var f = fixture(false);
+        var parser = new io.tapstate.core.dsl.DslParser();
+        for (var name : List.of("other", "third")) {
+            var table = name.equals("other") ? "orders" : "src.orders";
+            f.store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + name
+                    + "\nconnector: mysql\nconfig: {host: " + name + "}\nmode: cdc\ntables: [" + table + "]"));
+            f.store.schemas().save(new DiscoveredSourceModel(name, "mysql", 0, new SourceModel(List.of(
+                    new SourceTable(table, List.of(new SourceField("id", "INT")), List.of("id"), List.of())))));
+            OpenRingGenerations.forSources(f.store, name);
+        }
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, other, third]
+                serve:
+                  from: [src.orders, other.orders]
+                  sync: [{id: sink, source: dest, rename: {map: {other.orders: sibling}, prefix: live_}}]
+                """);
+        f.store.artifacts().save(pipeline);
+        prepareNativeRoster(f, pipeline, mock(RequiredNoteStore.class));
+        assertThat(f.views.targetRosters).singleElement().satisfies(roster ->
+                assertThat(roster).extracting(input -> input.key().target()).containsExactlyInAnyOrder("live_orders", "sibling"));
+    }
+
     @Test void actualNativeDagFreezesAllTerminalModelsOnceUnderTheOriginalPass() {
         var f=fixture(false);
         var pipeline=(PipelineResource)new io.tapstate.core.dsl.DslParser().parse("""

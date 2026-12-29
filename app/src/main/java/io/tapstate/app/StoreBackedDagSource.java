@@ -2538,7 +2538,11 @@ final class StoreBackedDagSource implements DagSource {
                     partial.selectorFailures.put(ref, failure);
                 }
             }
-            vertices.keySet().retainAll(selected);
+            // Keep the complete capture roster for the execution fence. An unselected
+            // dotted table must not shadow the stream chosen by a qualified reference.
+            vertices.replaceAll((key, vertex) -> selected.contains(key) ? vertex
+                    : new SourceVertex(vertex.pipelineId(), vertex.sourceId(), vertex.artifactId(), vertex.table(),
+                            vertex.resolution(), vertex.sourceId() + "." + vertex.table()));
         }
         return vertices;
     }

@@ -65,7 +65,8 @@ final class PipelineDagProjection {
             var from = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.from()
                     : ((ServeBlock.Use) pipeline.serve()).from();
             if (resolved != null) for (var output : resolved.outputs()) {
-                if (pipeline.view() != null && output.element().equals(viewId(pipeline.view()))) continue;
+                if (pipeline.view() != null && output.element().equals(viewId(pipeline.view()))
+                        && output.element().equals(output.identity())) continue;
                 destinations.computeIfAbsent(new Sink(output.element(), output.connection()), ignored -> new LinkedHashSet<>())
                         .add(output.table());
             }
