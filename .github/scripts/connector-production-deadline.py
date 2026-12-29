@@ -8,13 +8,8 @@ import sys
 import time
 
 
-class Interrupted(Exception):
-    def __init__(self, signo):
-        self.signo = signo
-
-
-def interrupt(signo, _frame):
-    raise Interrupted(signo)
+# Bound cancellation detection without throwing from a signal handler.
+WAIT_POLL_SECONDS = 0.1
 
 
 def signal_group(process, signo):
@@ -57,52 +52,57 @@ def main():
     elif args.budget != 'job':
         parser.error('key and seal require the job budget')
 
-    # Install handlers before creating the process group but deliver any signal
-    # received during spawn only after we know the group ID for cleanup.
-    process = None
     received = None
 
-    def handle(signo, frame):
+    def handle(signo, _frame):
         nonlocal received
-        if received is not None:
-            return
-        received = signo
-        if process is not None:
-            interrupt(signo, frame)
+        if received is None:
+            received = signo
 
     for signo in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signo, handle)
 
+    process = None
+    launch_error = None
     try:
-        try:
-            process = subprocess.Popen(args.command, start_new_session=True)
-        except OSError as error:
-            if received is not None:
-                raise Interrupted(received)
-            reason = error.strerror or 'operating system error'
-            print(f'Connector producer could not start during {args.phase}: {reason}.', file=sys.stderr)
-            return 127 if isinstance(error, FileNotFoundError) else 126
-        if received is not None:
-            raise Interrupted(received)
-        timeout = None
-        if deadline_ns is not None:
-            remaining = max(0, deadline_ns - time.clock_gettime_ns(time.CLOCK_MONOTONIC))
-            timeout = remaining / 1_000_000_000
-        status = process.wait(timeout=timeout)
-        # wait(0) can report a process that already exited during spawn.
-        if status == 0 and deadline_ns is not None and time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= deadline_ns:
-            raise subprocess.TimeoutExpired(args.command, 0)
-        return status if status >= 0 else 128 - status
-    except subprocess.TimeoutExpired:
-        received = signal.SIGTERM
-        stop_group(process)
-        print(f'Connector producer deadline reached during {args.phase}.', file=sys.stderr)
-        return 124
-    except Interrupted as error:
+        process = subprocess.Popen(args.command, start_new_session=True)
+    except OSError as error:
+        launch_error = error
+
+    status = None
+    if process is not None:
+        while received is None:
+            timeout = WAIT_POLL_SECONDS
+            if deadline_ns is not None:
+                remaining = max(0, deadline_ns - time.clock_gettime_ns(time.CLOCK_MONOTONIC))
+                timeout = min(timeout, remaining / 1_000_000_000)
+            try:
+                status = process.wait(timeout=timeout)
+                break
+            except subprocess.TimeoutExpired:
+                if deadline_ns is not None and time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= deadline_ns:
+                    break
+
+    # A successful child can already have exited when a slow launch crosses the cutoff.
+    expired = status is None or (
+        status == 0 and deadline_ns is not None and time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= deadline_ns
+    )
+    # Select the result before cleanup. Further signals cannot interrupt it or change the result.
+    signo = received
+    if signo is not None:
         if process is not None:
             stop_group(process)
         print(f'Connector producer interrupted during {args.phase}.', file=sys.stderr)
-        return 128 + error.signo
+        return 128 + signo
+    if launch_error is not None:
+        reason = launch_error.strerror or 'operating system error'
+        print(f'Connector producer could not start during {args.phase}: {reason}.', file=sys.stderr)
+        return 127 if isinstance(launch_error, FileNotFoundError) else 126
+    if expired:
+        stop_group(process)
+        print(f'Connector producer deadline reached during {args.phase}.', file=sys.stderr)
+        return 124
+    return status if status >= 0 else 128 - status
 
 
 if __name__ == '__main__':
