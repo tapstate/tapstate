@@ -1370,6 +1370,43 @@ class PipelineConnectorExecutionsTest {
         f.directSources = Set.of(direct.id());
         f.executions.prepare(START, List.of(shared), CLAIM, ACTIVE);
         verify(f.bindings).prepare(START, List.of(original));
+
+        if (!returning) {
+            var joined = f.member(original.chainId());
+            when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(joined));
+        }
+        var back = new SourceRef.Spec(source.id(), false, reference.nodeConfig());
+        var privateResolution = SourceCaptureResolution.forSelectedTables(pipeline, back, source, List.of("orders")).orElseThrow();
+        var reopened = StoreBackedDagSource.captureConnectorNode(pipeline, back, source, privateResolution, false);
+        when(f.notes.originIfPresent(privateReader.notes())).thenReturn(Optional.of(directOrigin));
+        var next = intent(SCOPE, 3, PipelineState.RUNNING);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(2, List.of(original),
+                new Handoff(3, Phase.REQUESTED, List.of(), List.of()))));
+        when(f.bindings.prepare(eq(next), any())).thenAnswer(call -> state(2, List.of(original),
+                new Handoff(3, Phase.PREPARED, call.getArgument(1), List.of())));
+        f.directSources = Set.of();
+        f.executions.prepare(next, List.of(reopened), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(next, List.of(privateReader));
+        verify(f.notes, times(returning ? 2 : 1)).prepareOrigin(privateReader.notes(), directOrigin);
+        var opening = f.executions.directOpening(SCOPE, privateReader, privateResolution, ACTIVE);
+        assertThat(opening.chainId()).isEqualTo(privateResolution.chainId());
+        assertThat(opening.config().directCoordinate()).isEqualTo(privateResolution.config().directCoordinate());
+        var config = opening.config().at(new PipelineNode(SCOPE.pipelineId(), source.id()));
+        var fixed = ConfiguredCaptureRun.prepareBound(new ExecutionFence(SCOPE, CLAIM), config, f.notes,
+                f.connectors, ACTIVE, privateReader, null, false);
+        assertThat(fixed.primary()).isEqualTo(privateReader.notes());
+        assertThat(fixed.artifactHash()).isEqualTo(NEW_HASH);
+        assertThat(ConnectorNoteOrigin.matches(directOrigin, config.connectorId(), fixed.artifactHash(),
+                config.settings(), config.nodeConfig())).isTrue();
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(3, List.of(privateReader), null)));
+        f.executions.stopped(new ExecutionFence(SCOPE, CLAIM), List.of(reopened), Map.of(), ACTIVE);
+        var retry = intent(SCOPE, 4, PipelineState.RUNNING);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(3, List.of(privateReader),
+                new Handoff(4, Phase.REQUESTED, List.of(), List.of()))));
+        when(f.bindings.prepare(eq(retry), any())).thenAnswer(call -> state(3, List.of(privateReader),
+                new Handoff(4, Phase.PREPARED, call.getArgument(1), List.of())));
+        f.executions.prepare(retry, List.of(reopened), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(retry, List.of(privateReader));
         verify(f.consumers, never()).detach(any(), anyLong(), any());
     }
 
@@ -1397,6 +1434,37 @@ class PipelineConnectorExecutionsTest {
                         assertThat(failure.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
         verify(f.bindings, never()).prepare(any(), any());
         verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"absent", "version", "extra"})
+    void aPrivateOpeningRequiresTheOriginalNoteAndSharedReader(String change) {
+        var f = new Fixture();
+        var settings = Map.<String, Object>of("preImage", true);
+        var source = new SourceResource(SOURCE.id(), null, CONNECTOR, settings, SourceMode.CDC,
+                List.of(TableRef.literal("orders")), new Srs("orders", null, null, null, true), null);
+        var ref = new SourceRef.Spec(source.id(), false, Map.of());
+        var pipeline = new PipelineResource("flow", null, List.of(ref), null, null, null, null, null);
+        var selected = SourceCaptureResolution.forSelectedTables(pipeline, ref, source, List.of("orders")).orElseThrow();
+        var node = StoreBackedDagSource.captureConnectorNode(pipeline, ref, source, selected, false);
+        var binding = privateBinding(node, NEW_HASH);
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, change.equals("version") ? ref(OLD_HASH) : preImageRef(),
+                settings, change.equals("extra") ? Map.of("preImage", true, "other", true) : settings);
+        if (!change.equals("absent")) {
+            var member = f.member(CHAIN);
+            when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
+        }
+        when(f.notes.originIfPresent(binding.notes())).thenReturn(Optional.of(origin));
+        when(f.connectors.resolve(CONNECTOR, NEW_HASH)).thenReturn(preImageRef());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(binding),
+                new Handoff(2, Phase.REQUESTED, List.of(), List.of()))));
+        prepareEmptySelection(f);
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        assertThat(f.executions.directOpening(SCOPE, binding, selected, ACTIVE)).isSameAs(selected);
+        verify(f.notes, never()).prepareOrigin(any(), any());
     }
 
     @Test

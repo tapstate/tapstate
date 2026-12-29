@@ -320,7 +320,9 @@ final class PipelineConnectorExecutions {
                     LegacySharedCapture.requireBase(scope, member, node.canonicalSharedChain(), hash, () -> sourceIdentity.apply(resource));
                 } else node = node.subscription();
             }
-            if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), hash, node.settings(), node.nodeConfig())) {
+            if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), hash, node.settings(), node.nodeConfig())
+                    && (node.directSource() == null || retainedDirectOptions(scope, binding, node.settings(),
+                            node.nodeConfig(), origin, guard) == null)) {
                 throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
             }
             if (!hash.equals(ref.contentHash()) || (capture ? sources : targets).put(node.id(), ref) != null) throw fenced();
@@ -616,15 +618,15 @@ final class PipelineConnectorExecutions {
             var selected = selectCandidates(intent, nodes, state.effective(), retained, fixedNotes, claim, guard, attached);
             state = bindings.prepare(intent, selected);
         }
-        stagePrivateCandidates(nodes, state, fixedNotes);
+        stagePrivateCandidates(nodes, state, fixedNotes, guard);
     }
 
-    private void stagePrivateCandidates(List<Node> nodes, ConnectorRunBindings state, RequiredNoteStore fixed) {
+    private void stagePrivateCandidates(List<Node> nodes, ConnectorRunBindings state, RequiredNoteStore fixed, Runnable guard) {
         for (var node : nodes) {
             var candidate = find(state.handoff().candidates(), node.id(), node.purpose());
             if (candidate != null && candidate.chainId() == null) {
                 var old = find(state.effective(), node.id(), node.purpose());
-                stagePrivate(candidate, old != null && old.chainId() != null ? null : old, node, fixed);
+                stagePrivate(candidate, old != null && old.chainId() != null ? null : old, node, fixed, state.scope(), guard);
             }
         }
     }
@@ -982,7 +984,7 @@ final class PipelineConnectorExecutions {
             if (returning == null && node != authored && !inherited) throw settingsConflict(scope, authored);
             if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), authored.nodeConfig())) {
                 boolean equivalent = old.chainId() == null
-                        ? matchesInheritedDirectOrigin(authored, ref, origin)
+                        ? inheritedDirectOptions(authored.connectorId(), authored.settings(), authored.nodeConfig(), ref, origin) != null
                         : inherited && ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), Map.of());
                 if (!equivalent) throw rebuildRequired(scope);
             }
@@ -1008,14 +1010,42 @@ final class PipelineConnectorExecutions {
         return selectArtifactBinding(scope, revision, node, old, hash, fixed, guard);
     }
 
-    private static boolean matchesInheritedDirectOrigin(Node requested, ConnectorRef artifact, RequiredNoteOrigin origin) {
-        if (requested.nodeConfig() == null || !(requested.settings().get("preImage") instanceof Boolean value)) return false;
+    private static Map<String, Object> inheritedDirectOptions(String connectorId, Map<String, Object> settings,
+            Map<String, Object> requested, ConnectorRef artifact, RequiredNoteOrigin origin) {
+        if (requested == null || !(settings.get("preImage") instanceof Boolean value)) return null;
         var explicit = Map.<String, Object>of("preImage", value);
-        if (!requested.nodeConfig().isEmpty() && !requested.nodeConfig().equals(explicit)) return false;
-        // The retained direct note must prove the opposite spelling and the exact effective connector settings.
-        return ConnectorNoteOrigin.inheritsNodeSettings(requested.connectorId(), artifact, requested.settings(), explicit)
-                && origin.equals(ConnectorNoteOrigin.capturePipeline(requested.connectorId(), artifact, requested.settings(),
-                        requested.nodeConfig().isEmpty() ? explicit : Map.of()));
+        if (!requested.isEmpty() && !requested.equals(explicit)) return null;
+        // Prove the original spelling and the full effective configuration before reusing the private scope.
+        var alternate = requested.isEmpty() ? explicit : Map.<String, Object>of();
+        return ConnectorNoteOrigin.inheritsNodeSettings(connectorId, artifact, settings, explicit)
+                && origin.equals(ConnectorNoteOrigin.capturePipeline(connectorId, artifact, settings, alternate))
+                ? alternate : null;
+    }
+
+    private Map<String, Object> retainedDirectOptions(PipelineIntentScope scope, Binding binding, Map<String, Object> settings,
+            Map<String, Object> requested, RequiredNoteOrigin origin, Runnable guard) {
+        if (binding == null || binding.chainId() != null || !binding.sha256().equals(origin.artifactHash())
+                || !binding.connectorId().equals(origin.connectorId())) return null;
+        var artifact = connectors.resolve(binding.connectorId(), binding.sha256());
+        var options = inheritedDirectOptions(binding.connectorId(), settings, requested, artifact, origin);
+        return options != null && LegacySharedCapture.published(scope, binding.nodeId(),
+                srs.srs(business(scope), guard).consumers()).isPresent() ? options : null;
+    }
+
+    SourceCaptureResolution directOpening(PipelineIntentScope scope, Binding binding, SourceCaptureResolution selected,
+            Runnable guard) {
+        var config = selected.config();
+        if (!(config.settings().get("preImage") instanceof Boolean)
+                || !binding.connectorId().equals(config.connectorId())) return selected;
+        var origin = notes.guardedBy(guard).originIfPresent(binding.notes()).orElse(null);
+        if (origin == null || ConnectorNoteOrigin.matches(origin, config.connectorId(), binding.sha256(),
+                config.settings(), config.nodeConfig())) return selected;
+        var options = retainedDirectOptions(scope, binding, config.settings(), config.nodeConfig(), origin, guard);
+        if (options == null) return selected;
+        var retained = new io.tapstate.spi.capture.CaptureConfig(config.connectorId(), config.settings(), config.streams(),
+                config.node(), config.sharedNotes(), options, config.directCoordinate());
+        return new SourceCaptureResolution(selected.sourceId(), retained, selected.tables(), selected.srsKey(),
+                selected.chainId(), selected.priorAuthoredChain());
     }
 
     private ConnectorRef newSubscription(PipelineIntentScope scope, Node authored, RequiredNoteStore fixed, Runnable guard) {
@@ -1120,10 +1150,11 @@ final class PipelineConnectorExecutions {
         return new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED, Map.of("pipeline", scope.pipelineId()), null);
     }
 
-    private void stagePrivate(Binding candidate, Binding old, Node node, RequiredNoteStore fixed) {
+    private void stagePrivate(Binding candidate, Binding old, Node node, RequiredNoteStore fixed,
+            PipelineIntentScope scope, Runnable guard) {
         var origin = node.nodeConfig() == null
                 ? ConnectorNoteOrigin.capture(candidate.connectorId(), candidate.sha256(), node.settings())
-                : privateCaptureOrigin(candidate, old, node, fixed);
+                : privateCaptureOrigin(candidate, old, node, fixed, scope, guard);
         if (old == null || old.notes().equals(candidate.notes())) {
             if (!fixed.prepareOrigin(candidate.notes(), origin).equals(origin)) throw fenced();
             connectors.markBound(fixed, candidate.notes(), origin);
@@ -1133,7 +1164,8 @@ final class PipelineConnectorExecutions {
         }
     }
 
-    private RequiredNoteOrigin privateCaptureOrigin(Binding candidate, Binding old, Node node, RequiredNoteStore fixed) {
+    private RequiredNoteOrigin privateCaptureOrigin(Binding candidate, Binding old, Node node, RequiredNoteStore fixed,
+            PipelineIntentScope scope, Runnable guard) {
         var retained = old == null || old.notes().equals(candidate.notes())
                 ? fixed.originIfPresent(candidate.notes()).orElse(null) : fixed.origin(old.notes());
         if (retained == null) {
@@ -1141,7 +1173,10 @@ final class PipelineConnectorExecutions {
                     connectors.resolve(candidate.connectorId(), candidate.sha256()), node.settings(), node.nodeConfig());
         }
         if (!ConnectorNoteOrigin.matches(retained, candidate.connectorId(),
-                old == null ? candidate.sha256() : old.sha256(), node.settings(), node.nodeConfig())) throw fenced();
+                old == null ? candidate.sha256() : old.sha256(), node.settings(), node.nodeConfig())
+                && (node.directSource() == null || old != null && !old.equals(candidate)
+                        || retainedDirectOptions(scope, candidate, node.settings(),
+                        node.nodeConfig(), retained, guard) == null)) throw fenced();
         return new RequiredNoteOrigin(retained.connectorId(), candidate.sha256(), retained.settings());
     }
 

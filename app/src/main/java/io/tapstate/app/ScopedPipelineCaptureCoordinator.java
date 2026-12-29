@@ -1134,6 +1134,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                         selected.orElseThrow().chainId().value(),
                                         prepared.preparation().chainId())
                         : selected.orElseThrow();
+        if (!shared && !session.bounded && binding != null && connectorExecutions != null)
+            resolution = connectorExecutions.directOpening(session.original.scope(), binding, resolution, () -> requireSession(session));
         var source = new Source(reference.binding(), resolution, shared, frozenModel, reference.id());
         source.canonicalChain = resolutionBeforePreparation.chainId().value();
         source.artifact = binding;
