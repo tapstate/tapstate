@@ -78,8 +78,8 @@ final class PipelineDagProjection {
                 var pendingSteps = new LinkedHashSet<String>();
                 // Keep the original declaration behind a step until that branch resolves.
                 if (projection != null && from instanceof FromClause.Flow flow)
-                    for (var ref : flow.refs()) if (projection.unmatchedSelectors().contains(ref)) {
-                        if (ref instanceof FromRef.Literal literal && stepsById.containsKey(literal.ref()))
+                    for (var ref : projection.unmatchedSelectors()) {
+                        if (!flow.refs().contains(ref) || ref instanceof FromRef.Literal literal && stepsById.containsKey(literal.ref()))
                             collectTablesForRef(ref, stepsById, new LinkedHashSet<>(), pendingSteps);
                         else pending.add(referenceLabel(ref));
                     }

@@ -1000,8 +1000,9 @@ class PipelineOutputNamesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void pendingDirectInputStaysBesideAFilterUntilDiscovery(boolean filtered) {
+    @CsvSource({"src.orders, 'f, other.customers', other.customers",
+            "other.customers, 'src.orders, f', customers", "'[src.orders, other.customers]', f, customers"})
+    void pendingDirectInputStaysBesideAFilterUntilDiscovery(String inputs, String terminals, String pending) {
         var store = sources();
         var parser = new DslParser();
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\nmode: cdc\ntables: ['/cust.*/']"));
@@ -1012,11 +1013,11 @@ class PipelineOutputNamesTest {
                 source: [src, other]
                 transforms: [{id: f, type: filter, from: %s, expr: 'true'}]
                 serve: {from: [%s], sync: [{source: target}]}
-                """.formatted(filtered ? "other.customers" : "src.orders", filtered ? "src.orders, f" : "f, other.customers")));
+                """.formatted(inputs, terminals)));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
         for (boolean discovered : List.of(false, true)) {
-            String expected = discovered || filtered ? "customers" : "other.customers";
+            String expected = discovered ? "customers" : pending;
             for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
                 assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
                         .satisfies(node -> assertThat(node.tableRefs()).containsExactly("orders", expected));

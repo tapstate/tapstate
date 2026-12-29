@@ -57,7 +57,7 @@ public interface PipelineOutputNames {
             qualifiedTables = Set.copyOf(qualifiedTables);
             nestMeasurements = Map.copyOf(nestMeasurements);
             physicalTables = Set.copyOf(physicalTables);
-            unmatchedSelectors = Set.copyOf(unmatchedSelectors);
+            unmatchedSelectors = java.util.Collections.unmodifiableSet(new java.util.LinkedHashSet<>(unmatchedSelectors));
         }
     }
 

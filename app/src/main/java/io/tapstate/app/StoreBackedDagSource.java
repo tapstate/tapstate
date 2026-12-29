@@ -6645,7 +6645,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, PipelineOutputNames.NestMeasurement> nestMeasurements = Map.of();
         Set<String> qualifiedTables = Set.of();
         Set<String> physicalTables = new HashSet<>();
-        Set<FromRef> unmatchedSelectors = new HashSet<>();
+        Set<FromRef> unmatchedSelectors = new LinkedHashSet<>();
         try {
             if (pipeline.view() instanceof ViewBlock.Inline view) {
                 ViewTargetResolver.ViewTarget target = ViewTargetResolver.resolve(view, viewStoreId());
@@ -6795,7 +6795,7 @@ final class StoreBackedDagSource implements DagSource {
         for (FromRef ref : refsOf(serve.from())) {
             Set<String> matched = new LinkedHashSet<>();
             partial.collect(ref, matched, new HashSet<>());
-            if (matched.isEmpty() && inlineViewNamed(pipeline, ref) == null) unmatchedSelectors.add(ref);
+            partial.recordPending(ref, matched, unmatchedSelectors);
             streams.addAll(matched);
         }
         if (directCopy) rejectDuplicateStreams(vertices, streams, partial::record);
@@ -6850,6 +6850,14 @@ final class StoreBackedDagSource implements DagSource {
         private final Set<String> assemblies = new HashSet<>();
         private final Map<String, Set<String>> forwardedStreams = new HashMap<>();
         private final Map<String, List<String>> resolvedSteps = new LinkedHashMap<>();
+        private final Map<String, Set<FromRef>> pendingByStep = new HashMap<>();
+
+        private void recordPending(FromRef ref, Set<String> matched, Set<FromRef> pending) {
+            if (inlineViewNamed(pipeline, ref) != null) return;
+            if (matched.isEmpty()) pending.add(ref);
+            else if (ref instanceof FromRef.Literal literal)
+                pending.addAll(pendingByStep.getOrDefault(literal.ref(), Set.of()));
+        }
 
         private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved) {
             this(pipeline, unresolved, null);
@@ -6928,7 +6936,15 @@ final class StoreBackedDagSource implements DagSource {
                 }
                 streams.add(step.id());
             } else {
-                for (FromRef upstream : refsOf(step.from())) collect(upstream, streams, visiting);
+                // A forwarding step can have both resolved streams and pending inputs.
+                Set<FromRef> pending = new LinkedHashSet<>();
+                for (FromRef upstream : refsOf(step.from())) {
+                    Set<String> matched = new LinkedHashSet<>();
+                    collect(upstream, matched, visiting);
+                    recordPending(upstream, matched, pending);
+                    streams.addAll(matched);
+                }
+                if (!pending.isEmpty()) pendingByStep.put(step.id(), pending);
             }
         }
 
