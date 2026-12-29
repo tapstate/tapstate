@@ -186,7 +186,7 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"AFTER_OPEN", "AFTER_WITHDRAWAL"})
-    void losingProofDuringAnOpenChangeKeepsRetirementFenced(JoinScenario scenario) throws Exception {
+    void aStoppedOpenChangeNeedsProofAndSignedRetirementBeforeClearing(JoinScenario scenario) throws Exception {
         replicaJoin(scenario);
     }
 
@@ -2030,8 +2030,11 @@ class PreparedSrsSnapshotIT {
                             applyLegacyDimension(controls, id, key, f.stores.models().require(keys.get("t2")).table(), event);
                         });
                 var checkpoint = results.checkpoint();
-                assertThatThrownBy(() -> changes.accept(fact)).isInstanceOfSatisfying(TapstateException.class,
-                        e -> assertThat(e.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
+                var lost = catchThrowable(() -> changes.accept(fact));
+                assertThat(lost).isInstanceOfSatisfying(TapstateException.class, e -> {
+                    assertThat(e.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED);
+                    assertThat(e.args()).containsOnly(Map.entry("source", "source"), Map.entry("table", "t2"));
+                });
                 assertThat(results.pending()).isEmpty();
                 assertThat(results.openEvent()).isPresent();
                 assertThat(results.checkpoint().prefix()).isEqualTo(checkpoint.prefix() + (move ? 1 : 0));
@@ -2049,6 +2052,14 @@ class PreparedSrsSnapshotIT {
                         TapstateException.class, e -> assertThat(e.code().code()).isEqualTo("TS0480071"));
                 assertThatThrownBy(() -> f.domain.requireJoinRetirement(run.scope(), () -> {})).isInstanceOfSatisfying(
                         TapstateException.class, e -> assertThat(e.code().code()).isEqualTo("TS0480071"));
+                var degraded = controls.load(id).orElseThrow();
+                assertThat(controls.replace(degraded, degraded.release("job"))).isTrue();
+                var expectedCalls = List.copyOf(calls);
+                var expectedTotals = List.copyOf(totals);
+                retireStoppedEvent(f, retire, purpose, expires, issuer, lost, pinned);
+                assertThat(calls).isEqualTo(expectedCalls);
+                assertThat(totals).isEqualTo(expectedTotals);
+                assertThat(controls.load(id).orElseThrow().numericVersion()).isZero();
                 return;
             }
             if (scenario == JoinScenario.REFUSED_INPUT || scenario == JoinScenario.REFUSED_DIMENSION) {
@@ -2661,6 +2672,131 @@ class PreparedSrsSnapshotIT {
                 verifyReplayedFactChanges(restart.prepared(), resumed, privateState, totals, id,
                         f.database.getCollection(reserved.collection()));
             }
+        });
+    }
+
+    private static void retireStoppedEvent(Fixture f, io.tapstate.adapters.mongostore.MongoJoinResultStore retire,
+            String purpose, long expires, java.security.KeyPair issuer, Throwable lost, SrsConsumerProgress pinned)
+            throws Exception {
+        var run = f.run;
+        var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+        var saved = progress.find().first();
+        var owners = SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(f.database);
+        var owner = owners.find().first();
+        var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(f.database);
+        String pipeline = run.scope().pipelineId();
+        var states = f.domain.pipelineStates(run.scope(), run.originalClaim(), () -> {});
+        var stops = (StateStore.StopReservations) states;
+        states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(),
+                PipelineFailures.of(pipeline, lost, Map.of("truncated", true)));
+        var failed = stops.readStop(pipeline);
+        assertRetirementBlocked(() -> retire.prepare(purpose, "allocation", expires));
+        assertThat(f.domain.pipelineTerminalFailureCode(run.scope(), failed.checkpoint(), () -> {}))
+                .contains(IoError.JOIN_REPLICA_REBUILD_REQUIRED.code());
+        var observations = f.domain.pipelineObservations(run.scope(), run.originalClaim(), () -> {});
+        assertThat(observations.read(pipeline).orElseThrow().failure().params())
+                .containsOnly(Map.entry("source", "source"), Map.entry("table", "t2"));
+        var intents = f.configuration.intents();
+        var running = intents.load(pipeline).orElseThrow();
+        assertThat(intents.compareAndSet(run.scope(), running.intentRevision(),
+                new DesiredState(pipeline, PipelineState.STOPPED, running.desired().revision(), false))).isTrue();
+        var stopped = intents.load(pipeline).orElseThrow();
+        var permit = new StopReservation.StopPermit(stopped.intentRevision(), failed.checkpoint().epoch() + 1, UUID.randomUUID());
+        var subject = new StopReservation.Subject(null, run.scope(), run.originalClaim());
+        var reservation = new StopReservation(permit, subject, null, false);
+        stops.reserveStop(pipeline, failed, reservation);
+        assertThat(intents.acquireStopCompletion(stopped, permit)).isTrue();
+        stops.completeStop(pipeline, permit, Instant.now());
+        intents.releaseStopCompletion(stopped, permit);
+        assertRetirementBlocked(() -> retire.prepare(purpose, "allocation", expires));
+        assertThat(stops.retireStop(pipeline, new StopReservation(permit, subject, null, true))).isTrue();
+        var stoppedAt = states.read(pipeline).orElseThrow();
+        assertThat(stoppedAt.stateJson()).isEqualTo("STOPPED");
+        assertThat(stoppedAt.epoch()).isEqualTo(permit.checkpointEpoch() + 1);
+        assertThat(f.domain.pipelineTerminalFailureCode(run.scope(), stoppedAt, () -> {})).isEmpty();
+        assertThat(observations.read(pipeline).map(io.tapstate.core.lifecycle.Observation::failure)).isEmpty();
+        // Counterexamples below are deliberate changes to isolated fixture records.
+        var summary = checkpoints.find().first().get("terminalFailure", Document.class);
+        assertThat(summary).doesNotContainKey("diagnostic").containsEntry("epoch", stoppedAt.epoch());
+        var checkpointId = new Document("_id", pipeline);
+        for (var conflict : List.of(new Document("epoch", stoppedAt.epoch() - 1),
+                new Document("executionGeneration", run.executionGeneration() + 1),
+                new Document("claimGeneration", run.claimGeneration() + 1),
+                new Document("code", IoError.JOIN_TARGET_UNPROVEN.code()),
+                new Document("params", new Document("source", "source").append("table", "t1")))) {
+            var wrong = new Document(summary);
+            wrong.putAll(conflict);
+            checkpoints.updateOne(checkpointId, new Document("$set", new Document("terminalFailure", wrong)));
+            assertRetirementBlocked(() -> retire.prepare(purpose, "allocation", expires));
+        }
+        checkpoints.updateOne(checkpointId, new Document("$set", new Document("terminalFailure", summary)));
+        var replicas = SystemCollections.SRS_REPLICA_CONTROL.on(f.database);
+        var replica = replicas.find().first();
+        var replicaId = new Document("_id", replica.get("_id"));
+        replicas.updateOne(replicaId, new Document("$unset", new Document("numericVersion", 1)));
+        assertRetirementBlocked(() -> retire.prepare(purpose, "allocation", expires));
+        replicas.replaceOne(replicaId, replica);
+        var replay = SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
+        var later = new Document("_id", UUID.randomUUID().toString()).append("run", owner.get("run"))
+                .append("batch", saved.getLong("prefix") + 1).append("fragment", 1L);
+        replay.insertOne(later);
+        assertRetirementBlocked(() -> retire.prepare(purpose, "allocation", expires));
+        replay.deleteOne(later);
+        assertThat(owners.find().first()).isEqualTo(owner);
+
+        var signer = java.security.Signature.getInstance("Ed25519");
+        assertRetirementBlocked(() -> retire.prepare(purpose, "allocation", Instant.now().getEpochSecond() - 1));
+        var request = retire.prepare(purpose, "allocation", expires);
+        assertThat(retire.prepare(purpose, "allocation", expires)).isEqualTo(request);
+        signer.initSign(issuer.getPrivate());
+        signer.update(request);
+        var signature = signer.sign();
+        assertRetirementBlocked(() -> retire.submit(purpose, new byte[64]));
+        assertRetirementBlocked(() -> f.domain.requireJoinRetirement(run.scope(), () -> {}));
+
+        // Simulate conflicting evidence only in these isolated records. Neither a
+        // valid signature nor a cached application can substitute for a second read.
+        progress.updateOne(new Document("_id", saved.get("_id")), new Document("$set", new Document("pending", "effect")));
+        assertRetirementBlocked(() -> retire.submit(purpose, signature));
+        progress.replaceOne(new Document("_id", saved.get("_id")), saved);
+        retire.submit(purpose, signature);
+        var original = checkpoints.find().first();
+        checkpoints.updateOne(new Document("_id", pipeline), new Document("$set", new Document("terminalFailure", null)));
+        assertRetirementBlocked(() -> f.domain.requireJoinRetirement(run.scope(), () -> {}));
+        checkpoints.replaceOne(new Document("_id", pipeline), original);
+        f.domain.requireJoinRetirement(run.scope(), () -> {});
+        assertThat(progress.find().first()).isEqualTo(saved);
+        assertThat(owners.find().first()).containsEntry("revision", owner.get("revision"));
+        assertThat(f.stores.consumers().progress(run.context())).contains(pinned);
+        assertThat(states.read(pipeline)).contains(stoppedAt);
+
+        var clear = new DesiredState(pipeline, PipelineState.STOPPED, running.desired().revision(), true);
+        assertThat(intents.compareAndSetClearingStop(run.scope(), stopped.intentRevision(), clear))
+                .isEqualTo(PipelineIntentStore.ClearingStopWrite.SAVED);
+        var next = new PipelinePreparationInputs(clear.revision(), Map.of("source", CanonicalHash.of(f.source)),
+                Map.of("source", Set.of("t1", "t2")), List.of());
+        var reset = f.configuration.rebuilds().begin(new PipelineRebuildRequest("manual-clear",
+                intents.load(pipeline).orElseThrow(), run.originalClaim(), stoppedAt.epoch(), next));
+        var consumers = f.stores.consumers();
+        var attached = consumers.findMembership(run.context().key()).orElseThrow();
+        assertThat(consumers.detachForRebuild(reset, attached, f.node)).isPresent();
+        var rebuilds = f.domain.pipelineRebuilds(run.cacheScope(), () -> {});
+        replicas.updateOne(replicaId, new Document("$inc", new Document("generation", 1L)));
+        assertRetirementBlocked(() -> rebuilds.prepare(reset, f.node, Duration.ofMinutes(2), Instant.now()));
+        assertThat(owners.countDocuments()).isOne();
+        assertThat(progress.find().first()).isEqualTo(saved);
+        replicas.replaceOne(replicaId, replica);
+        var receipt = rebuilds.prepare(reset, f.node, Duration.ofMinutes(2), Instant.now());
+        assertThat(f.configuration.rebuilds().complete(receipt).stateGeneration()).isEqualTo(run.scope().stateGeneration() + 1);
+        assertThat(owners.countDocuments()).isZero();
+        assertThat(checkpoints.find().first().get("terminalFailure")).isNull();
+        assertThat(intents.load(pipeline).orElseThrow().desired().targetState()).isEqualTo(PipelineState.STOPPED);
+    }
+
+    private static void assertRetirementBlocked(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
+        assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(failure.args()).containsOnly(Map.entry("pipeline", "pipeline"));
         });
     }
 

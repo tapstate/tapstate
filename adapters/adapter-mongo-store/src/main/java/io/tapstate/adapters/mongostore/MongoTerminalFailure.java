@@ -1,6 +1,7 @@
 package io.tapstate.adapters.mongostore;
 
 import io.tapstate.core.lifecycle.ObservationFailure;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import org.bson.Document;
 
@@ -36,6 +37,20 @@ final class MongoTerminalFailure {
             if (size(value) > MAX_RECORD_BYTES) value.remove(DIAGNOSTIC);
         }
         return value;
+    }
+
+    static boolean replicaLoss(Document state) {
+        return state.get(FIELD) instanceof Document value
+                && IoError.JOIN_REPLICA_REBUILD_REQUIRED.code().equals(value.get("code"));
+    }
+
+    static Document stoppedSummary(Document state, long epoch) {
+        var value = state.get(FIELD, Document.class);
+        if (!Long.valueOf(epoch).equals(value.get("epoch")) || !(value.get(PARAMS) instanceof Document params)
+                || !params.keySet().equals(java.util.Set.of("source", "table"))) return null;
+        var summary = new Document(value);
+        summary.remove(DIAGNOSTIC);
+        return summary.append("epoch", epoch + 1);
     }
 
     static ObservationFailure read(Document state, Document claim, long epoch) {

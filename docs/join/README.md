@@ -189,12 +189,30 @@ example when a strict model declares only text or dates. A document sample
 cannot exclude numbers in other rows. Sampled models, numeric keys and keys
 whose type cannot rule out numbers require a verified generation.
 
-If you see `TS0480074`, check whether a signed Join has an open change
-or an unfinished fact. If the dimension lost its precision proof during that
-work, a target withdrawal may already have succeeded even when no write is
-pending. Retirement and **CLEAR** remain blocked. Preserve the state and
-contact support before rebuilding the replica. A new generation cannot
-resume an open change pinned to the old one.
+If you see `TS0480074`, stop **all** linked pipelines. Check for a signed
+Join with an open event **before rebuilding the shared replica**. A withdrawal
+may have succeeded even when there is no pending write. Restarting cannot
+restore lost precision or resume the event against a different generation.
+
+If replay invalidated numeric proof after a change opened, and the current
+fact has not dispatched a write, an administrator can retire the stopped
+allocation as follows.
+
+1. Use **STOP** without clearing and wait for **STOPPED**. Verify that all
+   writers have exited and all previously issued writes have settled.
+2. Obtain and submit a signed retirement for each destination as described
+   below. Use **CLEAR** and wait for the new stopped generation before
+   rebuilding the shared replica. The saved failure, the original degraded
+   replica and the absence of outstanding writes are checked again. Neither
+   retirement nor clearing completes the event or changes the target rows.
+3. Check the target for incomplete changes, including withdrawals. Manually
+   rebuild the replica, wait for **READY**, prepare the target and start a
+   full load. No automatic target repair or restart takes place.
+
+If any check fails, keep the state and contact support. In particular, an
+older Stop may have discarded the required failure evidence. A pending
+transaction, a different failure or a replaced replica cannot be resolved
+by signing this retirement. Do not delete internal records.
 
 For a settled Join, take these steps.
 

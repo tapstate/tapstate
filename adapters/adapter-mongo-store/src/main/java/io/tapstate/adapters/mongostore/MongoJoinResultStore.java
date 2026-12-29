@@ -2,6 +2,15 @@ package io.tapstate.adapters.mongostore;
 
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.SrsReplicaId;
+import io.tapstate.spi.store.WorkloadClaimKey;
+import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
 import org.bson.Document;
@@ -172,7 +181,7 @@ public final class MongoJoinResultStore {
             var owner = owner(session);
             var current = challenge(owner);
             if (contract.startsWith("retire/") && (owner == null || current.pending() != null
-                    || !settled(session, access.database, owner))) throw refused();
+                    || !retirable(session, access.database, owner, access.scope, true))) throw refused();
             if ((expected != null && !expected.equals(current)) || expiresAt <= java.time.Instant.now().getEpochSecond()
                     || allocation.isBlank() || contract.isBlank() || writer != null) throw refused();
             var pending = application(owner);
@@ -211,7 +220,7 @@ public final class MongoJoinResultStore {
             var values = new Document("application.signature", new Binary(signature));
             if (contract.startsWith("retire/")) {
                 long accepted = java.time.Instant.now().getEpochSecond();
-                if (accepted >= receipt.expiresAt() || !settled(session, access.database, owner)) throw refused();
+                if (accepted >= receipt.expiresAt() || !retirable(session, access.database, owner, access.scope, true)) throw refused();
                 // The old writer is permanently withdrawn at submission. A delayed rebuild
                 // must still verify that same receipt, even after its submission window closes.
                 values.put("application.withdrawnAt", accepted);
@@ -595,7 +604,11 @@ public final class MongoJoinResultStore {
     }
 
     private int encodedSize(Document row) {
-        return new RawBsonDocument(row, access.database.getCodecRegistry().get(Document.class))
+        return encodedSize(row, access.database);
+    }
+
+    private static int encodedSize(Document row, MongoDatabase database) {
+        return new RawBsonDocument(row, database.getCodecRegistry().get(Document.class))
                 .getByteBuffer().remaining();
     }
 
@@ -1433,18 +1446,106 @@ public final class MongoJoinResultStore {
                 state.getBoolean("complete"));
     }
 
-    private static boolean settled(ClientSession session, com.mongodb.client.MongoDatabase database, Document owner) {
+    private static boolean retirable(ClientSession session, MongoDatabase database, Document owner,
+            PipelineIntentScope scope, boolean clearing) {
         if (owner.containsKey("pending")) return false;
         var state = CACHE_JOIN_PROGRESS.on(database).find(session, new Document("_id", owner.get("run"))).first();
         if (state == null) return !owner.containsKey("writer") && owner.getLong("revision") == 0;
-        return Integer.valueOf(1).equals(state.get("version")) && !state.containsKey("pending")
-                && !state.containsKey("event") && !state.containsKey("fact");
+        if (!Integer.valueOf(1).equals(state.get("version")) || state.containsKey("pending")) return false;
+        if (!state.containsKey("event") && !state.containsKey("fact")) return true;
+        // A lost dimension proof can strand an open fact before its first dispatch.
+        // Earlier facts (including the old side of a key move) stay settled and untouched.
+        if (!clearing || !(owner.get("writer") instanceof String writer) || writer.isBlank()
+                || !(owner.get("revision") instanceof Long revision) || revision < 1
+                || !(owner.get("allocation") instanceof String allocation) || allocation.isBlank()
+                || !undispatchedFact(database, state)) return false;
+        var later = new Document("run", owner.get("run")).append("batch", new Document("$gt", state.get("prefix")));
+        if (CACHE_JOIN_REPLAY.on(database).find(session, later).projection(new Document("_id", 1)).first() != null)
+            return false;
+        return stoppedForReplica(session, database, scope, state);
+    }
+
+    private static boolean undispatchedFact(MongoDatabase database, Document state) {
+        if (!(state.get("contract") instanceof String contract)
+                || !(contract.startsWith(KEYED_CONTRACT) || contract.startsWith(COUNTED_CONTRACT))
+                || !Boolean.TRUE.equals(state.get("complete")) || !Long.valueOf(0).equals(state.get("fragment"))
+                || !(state.get("prefix") instanceof Long prefix) || prefix < 0
+                || !(state.get("scan") instanceof Long scan) || scan <= 0
+                || !(state.get("event") instanceof Document event)
+                || !(event.get("stream") instanceof String stream) || stream.isBlank()
+                || !(event.get("epoch") instanceof Long epoch) || epoch < 1
+                || !(event.get("sequence") instanceof Long sequence) || sequence < 0
+                || !(state.get("fact") instanceof String fact) || fact.isBlank()
+                || !(state.get("attempt") instanceof String attempt)
+                || !(state.get("input") instanceof Document input) || !fact.equals(input.get("fact"))
+                || !event.equals(input.get("origin")) || !(input.get("image") instanceof Binary image)
+                || image.length() == 0 || !(input.get("size") instanceof Long size) || size > PAGE_BYTES
+                || !(state.get("items") instanceof Long items) || items < 1
+                || !(state.get("bytes") instanceof Long bytes) || bytes < size) return false;
+        try {
+            return UUID.fromString(attempt).toString().equals(attempt) && size == encodedSize(input, database);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean stoppedForReplica(ClientSession session, MongoDatabase database,
+            PipelineIntentScope scope, Document state) {
+        var physical = MongoPipelinePreparationFacts.scope(scope);
+        var stopped = CACHE_PIPELINE_STATE.on(database).find(session, new Document("_id", scope.pipelineId())
+                .append("scope", physical).append("stateJson", StateJson.of(PipelineState.STOPPED))
+                .append(MongoStopReservation.RESERVATION, new Document("$exists", false))).first();
+        if (stopped == null || !(stopped.get("epoch") instanceof Long epoch) || epoch < 1
+                || !(state.get("anchors") instanceof java.util.List<?> anchors)) return false;
+        var key = new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
+        var claim = CACHE_WORKLOAD_CLAIMS.on(database).find(session, new Document("_id", MongoWorkloadClaimStore.id(key))
+                .append("pipelineScope", physical).append("pipelinePreparation.phase", "PREPARED"))
+                .projection(new Document("executionGeneration", 1).append("claimGeneration", 1)).first();
+        if (claim == null || !(claim.get("executionGeneration") instanceof Long execution) || execution < 1
+                || !(claim.get("claimGeneration") instanceof Long)) return false;
+        var failure = MongoTerminalFailure.read(stopped, claim, epoch);
+        if (failure == null || !IoError.JOIN_REPLICA_REBUILD_REQUIRED.code().equals(failure.code())
+                || !failure.params().keySet().equals(java.util.Set.of("source", "table"))
+                || failure.params().values().stream().anyMatch(s -> s.isBlank() || s.endsWith("...")
+                        || s.endsWith("\u2026") || s.equals("[diagnostic unavailable]")))
+            return false;
+        var cache = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+        try {
+            java.util.List<?> selected = null;
+            for (var entry : anchors) {
+                if (!(entry instanceof Document anchor) || !(anchor.get("position") instanceof String position)
+                        || !(JsonReader.parseUnique(position) instanceof java.util.List<?> pin) || pin.size() != 13)
+                    return false;
+                if (!failure.params().get("source").equals(pin.get(0)) || !failure.params().get("table").equals(pin.get(4))
+                        || Long.valueOf(0).equals(pin.get(11))) continue;
+                if (selected != null && !selected.equals(pin)) return false;
+                selected = pin;
+            }
+            if (selected == null || !(selected.get(1) instanceof String binding)
+                    || !(selected.get(2) instanceof String db) || !(selected.get(3) instanceof String schema)
+                    || !(selected.get(10) instanceof Long floor) || !(selected.get(11) instanceof Long generation)
+                    || !(selected.get(12) instanceof Long keyVersion)) return false;
+            var id = new SrsReplicaId(cache, failure.params().get("source"), binding, db, schema, failure.params().get("table"));
+            var control = MongoSrsReplicaControlStore.load(session, SRS_REPLICA_CONTROL.on(database), id);
+            return control != null && control.numericVersion() == 0 && control.pendingWrite() == null
+                    && control.canRead(generation, keyVersion, floor)
+                    && control.replayAnchor().model().miningChainId().equals(selected.get(5))
+                    && control.replayAnchor().model().table().equals(id.table());
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    static void retirement(ClientSession session, MongoDatabase database, PipelineIntentScope scope,
+            Function<String, java.security.PublicKey> trust, boolean release) {
+        // The read-only check precedes CLEAR. A direct release here is a deletion,
+        // which still requires every event to have finished normally.
+        retirement(session, database, scope, trust, release, !release);
     }
 
     /** Called inside the same CACHE transaction that fences this generation. */
-    static void retirement(ClientSession session, com.mongodb.client.MongoDatabase database,
-            io.tapstate.spi.store.PipelineIntentScope scope, Function<String, java.security.PublicKey> trust,
-            boolean release) {
+    static void retirement(ClientSession session, MongoDatabase database, PipelineIntentScope scope,
+            Function<String, java.security.PublicKey> trust, boolean release, boolean clearing) {
         var owners = CACHE_JOIN_TARGET_OWNERS.on(database);
         var filter = new Document("run.scope", MongoPipelinePreparationFacts.scope(scope));
         var id = scope.pipelineId();
@@ -1456,7 +1557,7 @@ public final class MongoJoinResultStore {
                         || !(app.get("signature") instanceof Binary signature)
                         || !(app.get("contract") instanceof String contract) || !contract.startsWith("retire/")
                         || !(app.get("principal") instanceof String principal) || trust == null
-                        || !Integer.valueOf(1).equals(owner.get("version")) || !settled(session, database, owner))
+                        || !Integer.valueOf(1).equals(owner.get("version")) || !retirable(session, database, owner, scope, clearing))
                     throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", id), null);
                 var run = owner.get("run", Document.class);
                 var challenge = new Challenge(owner.getString("_id"), app.getString("writer"),

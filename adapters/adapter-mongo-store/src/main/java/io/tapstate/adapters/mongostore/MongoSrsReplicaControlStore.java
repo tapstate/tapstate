@@ -521,6 +521,10 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     }
 
     private SrsReplicaControl load(ClientSession session, SrsReplicaId replica) {
+        return load(session, controls, replica);
+    }
+
+    static SrsReplicaControl load(ClientSession session, MongoCollection<Document> controls, SrsReplicaId replica) {
         Document key = id(replica);
         Document row = controls.find(session, new Document(ID, key)).first();
         return row == null ? null : decode(replica, key, row);

@@ -237,7 +237,8 @@ class ApiExceptionHandlerTest {
         assertThat(response.getBody().code()).isEqualTo("TS0480074");
         assertThat(response.getBody().message()).contains("inventory", "parts", "numeric key precision");
         assertThat(response.getBody().solution()).containsSubsequence("Stop all linked pipelines",
-                "Manually rebuild the shared replica", "ready", "STOP", "CLEAR", "full load");
+                "STOPPED", "signed retirement", "CLEAR", "keep the state",
+                "Manually rebuild the shared replica", "ready", "STOP", "CLEAR", "target rows", "full load");
     }
 
     @Test void joinUpgradeExplainsTheExplicitRecoveryWithoutChangingTheTarget() {

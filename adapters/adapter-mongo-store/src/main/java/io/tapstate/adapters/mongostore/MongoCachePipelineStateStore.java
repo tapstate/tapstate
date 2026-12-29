@@ -252,7 +252,16 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             var next = StateJson.of(PipelineState.STOPPED);
             var values = new Document(STATE_JSON, next).append(TOUCH_MILLIS, at.toEpochMilli())
                     .append(MongoStopReservation.RESERVATION, MongoStopReservation.encode(closed));
-            if (row.get(MongoTerminalFailure.FIELD) != null) values.append(MongoTerminalFailure.FIELD, null);
+            if (row.get(MongoTerminalFailure.FIELD) != null) {
+                // Keep only the stopped epoch's evidence for explicit Join retirement. The
+                // original execution must still match when the signed request is consumed.
+                Document proof = null;
+                if (StateJson.of(PipelineState.FAILED).equals(current.checkpoint().stateJson())
+                        && MongoTerminalFailure.replicaLoss(row)) {
+                    proof = MongoTerminalFailure.stoppedSummary(row, permit.checkpointEpoch());
+                }
+                values.append(MongoTerminalFailure.FIELD, proof);
+            }
             if (current.checkpoint().leaseRecovery() != null) values.append(LEASE_RECOVERY, null);
             access.updateState(session, row, values, true);
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, next, permit.checkpointEpoch() + 1,
@@ -279,6 +288,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             if (!expected.equals(current.reservation())) return new CasOutcome.Fenced(current.checkpoint().epoch());
             var next = StateJson.of(PipelineState.RUNNING);
             var values = new Document(STATE_JSON, next).append(TOUCH_MILLIS, at.toEpochMilli());
+            if (MongoTerminalFailure.replicaLoss(row)) values.append(MongoTerminalFailure.FIELD, null);
             MongoResumeMetrics.keepOnlyRevision(row, values, expected.permit().intentRevision());
             access.retireStopReservation(session, row, values, true);
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, next, current.checkpoint().epoch() + 1,
