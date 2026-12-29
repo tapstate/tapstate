@@ -291,9 +291,8 @@ final class MongoSrsReadFacts {
             if (facts.lastPointModel != null && key.equals(facts.lastPointModel.getKey()))
                 return facts.lastPointModel.getValue().decode(codec);
             var raw = models.find(session, filter, RawBsonDocument.class).first();
-            if (raw == null) return null;
-            var row = raw.decode(codec);
-            if (key.equals(facts.lookup(table, new Document("_id", row.get("_id")), false)))
+            var row = raw == null ? null : raw.decode(codec);
+            if (row != null && key.equals(facts.lookup(table, new Document("_id", row.get("_id")), false)))
                 facts.lastPointModel = Map.entry(key, raw);
             return row;
         }
