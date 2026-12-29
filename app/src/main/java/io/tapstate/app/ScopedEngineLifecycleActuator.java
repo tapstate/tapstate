@@ -449,6 +449,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         if (pass.state().read(id()).filter(checkpoint -> DurableClusterRebuildAdmission.acceptedStampedStart(pass, checkpoint))
                 .isEmpty()) return true;
         if (unsubmitted) {
+            boundCapture(new ExecutionFence(pass.scope(), command)).stopCaptureIfPresent(id(), false);
             stoppedForStampedStart = true;
             return true;
         }
@@ -460,8 +461,10 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private void rememberUnsubmittedStart() {
         var intent = pass.intent().desired();
         if (intent.rebuiltAtStateEpoch() != null && intent.reassemble() && !intent.purgeState()
-                && ports.recovery() != null && pass.recovery() == null && activeResume == null)
+                && ports.recovery() != null && pass.recovery() == null && activeResume == null) {
             submissions.deferStart(pass.intent(), command);
+            stoppedForStampedStart = false;
+        }
     }
 
     @Override public synchronized boolean continueStampedStart(io.tapstate.core.lifecycle.CheckpointDoc accepted) {

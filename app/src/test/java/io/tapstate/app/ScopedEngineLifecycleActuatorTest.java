@@ -370,6 +370,81 @@ class ScopedEngineLifecycleActuatorTest {
                 ConnectorReadiness.NONE, Clock.systemUTC(), withRecovery, submissions);
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aDeferredStampedStartRetiresItsExactCaptureBeforeAnotherExecution(boolean cleanupFails) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        var retained = mock(PipelineCaptureCoordinator.class);
+        when(retained.stopCaptureIfPresent("p", false)).thenCallRealMethod();
+        var cleanup = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "retained capture close unavailable"), null);
+        if (cleanupFails) doThrow(cleanup).when(retained).stopCapture("p", false);
+        doReturn(retained).when(captures).forRun(eq(SCOPE), eq(claim(2)), eq(new ExecutionFence(SCOPE, claim(2))));
+        var current = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        var actor = stampedStartActuator(current, queue, capacity, bindings);
+        if (cleanupFails) {
+            assertThatThrownBy(() -> actor.start("p")).isSameAs(cleanup);
+            assertThat(held.get()).isEqualTo(claim(2));
+            verify(ownership, never()).beginExecution(SCOPE, claim(2));
+        } else {
+            actor.start("p");
+            var order = inOrder(retained, ownership);
+            order.verify(retained).stopCaptureIfPresent("p", false);
+            order.verify(ownership).beginExecution(SCOPE, claim(2));
+        }
+    }
+
+    @Test void theSameActuatorRetiresEachNewDeferredCaptureBeforeAdvancingAgain() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"))).doNothing()
+                .when(bindings).prepare(eq(intent), anyList(), any(), any());
+        var current = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        var actor = stampedStartActuator(current, queue, capacity, bindings);
+        doAnswer(call -> Optional.of(call.getArgument(1))).when(ownership).alignStartClaim(eq(SCOPE), any());
+        actor.start("p");
+        assertThat(held.get()).isEqualTo(claim(3));
+        clearInvocations(captures, fixedCapture, ownership);
+        actor.start("p");
+        var order = inOrder(captures, fixedCapture, ownership);
+        order.verify(captures).forRun(SCOPE, claim(3), new ExecutionFence(SCOPE, claim(3)));
+        order.verify(fixedCapture).stopCaptureIfPresent("p", false);
+        order.verify(ownership).beginExecution(SCOPE, claim(3));
+        assertThat(held.get()).isEqualTo(claim(4));
+    }
+
+    @Test void failedRetirementOfADeferredCapturePublishesItsSafeCauseWithoutAdvancing() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        var retained = mock(PipelineCaptureCoordinator.class);
+        when(retained.stopCaptureIfPresent("p", false)).thenCallRealMethod();
+        var cause = new java.io.IOException("close failed at mongodb://operator:retirement-secret@db.test/state");
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", cause.getMessage()), cause);
+        doThrow(failure).when(retained).stopCapture("p", false);
+        doReturn(retained).when(captures).forRun(eq(SCOPE), eq(claim(2)), eq(new ExecutionFence(SCOPE, claim(2))));
+        try (var consumer = new StampedStartConsumer(intent, queue, capacity, bindings)) {
+            consumer.driver.reconcile();
+            consumer.assertFailed(IoError.STORE_UNAVAILABLE.code(), failure);
+            assertThat(failure.getCause()).isSameAs(cause);
+            var published = consumer.observations.read("p").orElseThrow().failure();
+            assertThat(published.params().get("detail")).doesNotContain("retirement-secret");
+            assertThat(held.get()).isEqualTo(claim(2));
+            assertThat(submissions.canRetryStart(intent, claim(2))).isFalse();
+            consumer.driver.reconcile();
+            assertThat(consumer.passes).hasSize(2);
+            assertThat(consumer.observations.read("p").orElseThrow().failure()).isEqualTo(published);
+            assertThat(consumer.committed).hasSize(1);
+            verify(ownership, never()).beginExecution(SCOPE, claim(2));
+            verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+        }
+    }
+
     @Test void anUnsubmittedStampedStartKeepsItsProofWhilePlanningAndCapacityArePending() {
         var queue = mock(ClusterRecoveryStore.class);
         var capacity = mock(ClusterCapacityStore.class);
