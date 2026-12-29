@@ -49,6 +49,10 @@ jobs:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-22.04
     outputs:
+      independent-prewarm: >-
+        ${{ github.event_name == 'workflow_dispatch' &&
+            github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+            github.workflow_ref == format('{0}/.github/workflows/nightly-maven-prewarm.yml@{1}', github.repository, github.ref) }}
       sha: ${{ steps.source.outputs.sha }}
       head: ${{ steps.state.outputs.head }}
       progress-sha: ${{ steps.pilot.outputs.progress-sha || steps.source.outputs.sha }}
@@ -151,14 +155,23 @@ jobs:
   connector-releases:
     if: inputs.mode != 'rollback'
     needs: source
+    outputs:
+      prewarm-cache-key: ${{ steps.cache-window.outputs.key }}
     runs-on: ubuntu-22.04
     timeout-minutes: >-
       ${{ github.event_name == 'workflow_dispatch' &&
           github.workflow_ref == format('{0}/.github/workflows/nightly-maven-prewarm.yml@{1}', github.repository, github.ref) &&
           90 || 30 }}
     env:
+      SAVE_PREWARM_CONNECTOR_JARS: ${{ needs.source.outputs.independent-prewarm }}
       CONNECTOR_MODULES: mysql=connectors/mysql-connector,mongodb=connectors/mongodb-connector,postgres=connectors/postgres-connector,oracle=connectors/oracle-connector,sqlserver=connectors/mssql-connector,mongodb-atlas=connectors/mongodb-atlas-connector,aws-rds-mysql=connectors/aws-rds-mysql-connector
     steps:
+      - name: Reserve time for the prewarm cache check
+        if: env.SAVE_PREWARM_CONNECTOR_JARS == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          python3 -c 'import time; print("PREWARM_CACHE_START_BY_NS=" + str(time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 4500 * 10**9))' >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.source.outputs.sha }}
@@ -224,14 +237,104 @@ jobs:
           python3 -B .github/scripts/nightly-maven-releases.py inventory "$repo" "$RUNNER_TEMP/connector-releases.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-releases
+          name: ${{ needs.source.outputs.independent-prewarm == 'true' && format('connector-releases-{0}', github.run_attempt) || 'connector-releases' }}
           overwrite: true
           path: ${{ runner.temp }}/connector-releases.json
           if-no-files-found: error
           retention-days: 7
+      - name: Open the bounded prewarm cache check
+        if: env.SAVE_PREWARM_CONNECTOR_JARS == 'true'
+        id: cache-window
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          # Leave time for lookup, save, readback and verification within this job.
+          if [[ -z "${PREWARM_CACHE_START_BY_NS:-}" ]] ||
+             ! python3 -c 'import sys, time; sys.exit(time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= int(sys.argv[1]))' "$PREWARM_CACHE_START_BY_NS"; then
+            echo "::warning::Insufficient time for the verified connector cache readback."
+            exit 1
+          fi
+          key=$(.github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json")
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+      - name: Look up the exact prewarm connector key
+        if: steps.cache-window.outputs.available == 'true'
+        id: prewarm-jars
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@v4
+        with:
+          lookup-only: true
+          path: ${{ runner.temp }}/connectors
+          key: ${{ steps.cache-window.outputs.key }}
+      - name: Save verified prewarm connector jars
+        if: steps.cache-window.outputs.available == 'true' && steps.prewarm-jars.outcome == 'success' && steps.prewarm-jars.outputs.cache-hit != 'true'
+        id: prewarm-save
+        continue-on-error: true
+        timeout-minutes: 4
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/connectors
+          key: ${{ steps.cache-window.outputs.key }}
+
+  prewarm-cache-status:
+    needs: [source, connector-releases]
+    if: always() && !cancelled() && needs.source.result == 'success' && needs.source.outputs.independent-prewarm == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      actions: read
+    env:
+      KEY: ${{ needs.connector-releases.outputs.prewarm-cache-key }}
+    steps:
+      - name: Require an exact verified producer key
+        run: |
+          if [[ ! "$KEY" =~ ^real-connectors-v2-[0-9a-f]{64}$ ]]; then
+            echo "::error::Prewarm finished without a verified connector producer key."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/connector-cache.sh
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Read back the exact prewarm connector key
+        id: prewarm-readback
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/connectors
+          key: ${{ env.KEY }}
+          fail-on-cache-miss: true
+      - name: Verify the exact prewarm cache contents
+        env:
+          HIT: ${{ steps.prewarm-readback.outputs.cache-hit }}
+        run: |
+          test "$HIT" = true
+          manifest="$RUNNER_TEMP/connector-inputs.json"
+          python3 -B - "$RUNNER_TEMP/connectors/connector-cache-manifest.json" "$manifest" <<'PYCODE'
+          import json
+          import sys
+          from pathlib import Path
+          record = json.loads(Path(sys.argv[1]).read_text())
+          Path(sys.argv[2]).write_text(json.dumps(record['provenance']))
+          PYCODE
+          test "$(.github/scripts/connector-cache.sh key --manifest "$manifest")" = "$KEY"
+          .github/scripts/connector-cache.sh verify --manifest "$manifest" --jars "$RUNNER_TEMP/connectors"
 
   assemble:
     needs: [source, prepare, connector-releases]
+    # A published receipt remains independently verifiable after a prewarm cache failure.
+    if: >-
+      always() && !cancelled() && needs.source.result == 'success' && needs.prepare.result == 'success' &&
+      (needs.connector-releases.result == 'success' ||
+        (needs.source.outputs.independent-prewarm == 'true' && inputs.mode != 'rollback' &&
+          (needs.connector-releases.result == 'failure' || needs.connector-releases.result == 'cancelled')))
     runs-on: ubuntu-22.04
     outputs:
       key: ${{ steps.candidate.outputs.key }}
@@ -252,7 +355,7 @@ jobs:
           token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
-          name: connector-releases
+          name: ${{ needs.source.outputs.independent-prewarm == 'true' && format('connector-releases-{0}', github.run_attempt) || 'connector-releases' }}
           path: ${{ runner.temp }}/release-receipt
       - name: Verify connector release digests independently against the public repository
         env:
@@ -317,7 +420,10 @@ jobs:
 
   publish:
     needs: [source, assemble]
-    if: always() && needs.source.result == 'success' && (needs.assemble.result == 'success' || inputs.mode == 'rollback')
+    if: >-
+      always() && needs.source.result == 'success' &&
+      (needs.source.outputs.independent-prewarm != 'true' || !cancelled()) &&
+      (needs.assemble.result == 'success' || inputs.mode == 'rollback')
     permissions:
       contents: write
       actions: read
