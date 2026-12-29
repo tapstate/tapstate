@@ -516,19 +516,37 @@ public final class MongoJoinResultStore {
         return update((session, state) -> {
             if (!change.fact().equals(state.get("fact")) || state.containsKey("pending") || change.count() < 1)
                 throw refused();
-            var key = new Document("_id", stagedId(change.fact(), change.identity()));
-            var previous = results.find(session, key).first();
+            var staged = stagedId(change.fact(), change.identity());
+            var key = new Document("_id", staged);
+            var live = new Document("run", run).append("fact", change.fact()).append("value", change.identity());
+            Document previous = null;
+            Document settled = null;
+            if (!change.keyed() && fragment(state) > 0) {
+                // Only earlier fragments can own part of this attempt's count. Read both
+                // exact ids together so an append cannot conceal a lost occurrence.
+                var ids = new Document("$in", java.util.List.of(staged, live));
+                for (var item : results.find(session, new Document("_id", ids))) {
+                    if (staged.equals(item.get("_id"))) previous = item;
+                    else if (state.get("attempt").equals(item.get("attempt"))) settled = checkedOwner(item, state);
+                }
+            } else {
+                previous = results.find(session, key).first();
+                if (previous == null) {
+                    var owner = results.find(session, new Document("_id", live).append("attempt", state.get("attempt"))).first();
+                    if (owner != null) settled = checkedOwner(owner, state);
+                }
+            }
             var row = new Binary(change.row());
             if (previous != null) {
-                long count = combinedCount(change, row, checkedCandidate(previous, state));
+                checkedCandidate(previous, state);
+                if (settled != null) requireCountIncrease(state, settled, previous.getLong("count"));
+                long count = combinedCount(change, row, previous);
                 results.updateOne(session, key, new Document("$set", new Document("count", count)));
                 return Stage.ACCEPTED;
             }
             // A projection can recur on a later page. Only this attempt contributes to its
             // replacement count. Older attempts are the previous image, never an increment.
-            var live = new Document("run", run).append("fact", change.fact()).append("value", change.identity());
-            var settled = results.find(session, new Document("_id", live).append("attempt", state.get("attempt"))).first();
-            long count = settled == null ? change.count() : combinedCount(change, row, checkedOwner(settled, state));
+            long count = settled == null ? change.count() : combinedCount(change, row, settled);
             var next = key.append("run", run).append("version", 1).append("fact", change.fact())
                     .append("value", change.identity()).append("active", false).append("keyed", change.keyed())
                     .append("row", row).append("count", count).append("revision", state.getLong("prefix") + 1);
@@ -586,6 +604,8 @@ public final class MongoJoinResultStore {
         if (!state.containsKey("fact")) throw refused();
         var row = results.find(session, new Document("run", run).append("fact", state.get("fact"))
                 .append("active", false)).first();
+        if (row == null && (state.containsKey("candidateItems") || state.containsKey("candidateBytes")))
+            throw access.unreadable("join-results");
         return row == null ? null : checkedCandidate(row, state);
     }
 

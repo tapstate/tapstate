@@ -524,8 +524,9 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
                 && row.before() != null && row.before().containsKey(DOCUMENT_ID)
                 && update.getAfter().containsKey(DOCUMENT_ID)) {
             // Non-unique upserts omit the before image. Convert only its identifier for validation.
-            var fields = models.write().getNameFieldMap();
+            Map<String, io.tapdata.entity.schema.TapField> fields = models.write().getNameFieldMap();
             var id = java.util.Collections.singletonMap(DOCUMENT_ID, row.before().get(DOCUMENT_ID));
+            if (models.deferredDecimal()) fields = PdkDeferredDecimal.fields(target, fields, id);
             requireNativeDocumentId(target, TapEventCodec.mutable(id, connector.conversions(), fields), update.getAfter());
         }
         verifyDocumentKeys(identity, normalized, encoded);

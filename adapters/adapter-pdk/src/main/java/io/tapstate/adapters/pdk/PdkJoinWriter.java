@@ -174,11 +174,6 @@ public final class PdkJoinWriter implements AutoCloseable {
                     try { functions.getTransactionRollbackFunction().rollback(connector.context()); }
                     catch (Throwable rollback) {
                         failure.addSuppressed(rollback);
-                        // Identify a failed transactional fence independently of its domain code.
-                        // Connector failures are projected by report() below.
-                        if (failureObserver != null && failure instanceof TapstateException coded
-                                && !(coded.code() instanceof ConnectorError))
-                            failureObserver.accept(new FailureFact(coded));
                     }
                     throw failure;
                 }
@@ -233,6 +228,9 @@ public final class PdkJoinWriter implements AutoCloseable {
                 visible = reported.withoutCause(reported.args());
             var fact = connector.failureFact(visible);
             failureObserver.accept(new FailureFact(reported, fact.diagnostic(), fact.publicFailure()));
+        } else if (failureObserver != null) {
+            // Reads and commit fences can fail even when rollback is unnecessary or succeeds.
+            failureObserver.accept(new FailureFact(reported));
         }
         return reported;
     }

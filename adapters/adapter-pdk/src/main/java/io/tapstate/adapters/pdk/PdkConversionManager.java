@@ -36,8 +36,12 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         // A parent codec can mutate a retained child. Visit its current contents without
         // invoking the child's codec again or replacing its original source provenance.
         if (originals != null && originals.wasConverted(value)) {
-            var result = children(value, path, filter, false, originals, false);
-            if (result != value) originals.converted(result, originals.original(value, value));
+            Object current = originals.current(value);
+            var result = children(current, path, filter, false, originals, originals.replacedPayload(current));
+            if (result != current) {
+                if (current instanceof TapValue<?, ?>) originals.converted(result, originals.original(current, current));
+                else originals.container(current, result);
+            }
             return result;
         }
         if (value instanceof Number) checkPrecision(value);
@@ -91,7 +95,8 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if (value instanceof TapValue<?, ?> raw) {
             var factory = PdkValueConversions.containerFactory(raw);
             if (factory == null) return raw;
-            var converted = switch (raw.getValue()) {
+            Object payload = originals == null ? raw.getValue() : originals.current(raw.getValue());
+            var converted = switch (payload) {
                 case TapValue<?, ?> inner -> children(inner, path, filter, false, originals, sourceBox);
                 case Object[] array -> PdkContainerValues.array(array, child);
                 case Map<?, ?> map -> PdkContainerValues.map(map, child);
@@ -100,12 +105,12 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                 // scalar output is final, even if it uses that same driver class.
                 case Object item when sourceBox && codecsRegistry.getCustomToTapValueCodec(item.getClass()) != null ->
                         to(item, path, true, filter, originals);
-                case null, default -> raw.getValue();
+                case null, default -> payload;
             };
-            if (converted == raw.getValue()) return raw;
             // A parent may reuse the converted payload without its PDK wrapper.
             if (originals != null && (converted instanceof Object[] || converted instanceof Map<?, ?>
-                    || converted instanceof Collection<?>)) originals.converted(converted, raw.getValue());
+                    || converted instanceof Collection<?>)) originals.container(payload, converted);
+            if (converted == raw.getValue()) return raw;
             return copyContainer(raw, factory.get(), converted);
         }
         if (value instanceof Map<?, ?> map) {

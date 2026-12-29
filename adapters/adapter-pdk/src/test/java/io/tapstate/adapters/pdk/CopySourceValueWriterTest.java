@@ -442,7 +442,80 @@ class CopySourceValueWriterTest {
     }
 
     @Test
-    void parentCodecMayAppendToAnAlreadyConvertedChild(@TempDir Path directory) throws Exception {
+    void parentCanReuseAConvertedListWithoutRerunningItsCodec(@TempDir Path directory) throws Exception {
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                var calls = new ArrayList<Object>();
+                var source = new TapCodecsRegistry().registerToTapValue(DriverList.class, (raw, field) -> {
+                    calls.add("list");
+                    java.util.Collections.reverse((DriverList) raw);
+                    return new TapRawValue(raw);
+                }).registerToTapValue(DriverMap.class, (raw, field) -> {
+                    calls.add("parent");
+                    var child = (TapRawValue) ((DriverMap) raw).get("child");
+                    return new TapMapValue(Map.of("child", child.getValue()));
+                }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+                    calls.add(((DriverNumber) raw).value());
+                    return TapNumberValue.ofNumber(((DriverNumber) raw).value());
+                });
+                var list = new DriverList();
+                list.add(new DriverNumber(1L));
+                list.add(new DriverNumber(2L));
+                var map = new DriverMap();
+                map.put("child", list);
+                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("v", map));
+                var row = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertThat(calls).containsExactly(1L, 2L, "list", "parent");
+                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                        .containsEntry("v", Map.of("child", List.of(2L, 1L)));
+                assertThat(list).containsExactly(new DriverNumber(2L), new DriverNumber(1L));
+                assertThat(map.get("child")).isSameAs(list);
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void sharedPayloadHasOneConvertedImageAcrossColumns(boolean first, boolean wrapped, @TempDir Path directory) throws Exception {
+        var exact = BigInteger.TEN.pow(38);
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                var list = new ArrayList<Object>();
+                var box = new TapRawValue(list);
+                var map = new DriverMap();
+                map.put("child", wrapped ? box : list);
+                var values = new java.util.LinkedHashMap<String, Object>();
+                if (first) values.put("shared", box);
+                values.put("parent", map);
+                if (!first) values.put("shared", box);
+                var calls = new ArrayList<Object>();
+                var source = new TapCodecsRegistry().registerToTapValue(DriverMap.class, (raw, field) -> {
+                    calls.add("parent");
+                    list.add(new DriverNumber(exact));
+                    return new TapMapValue((DriverMap) raw);
+                }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+                    calls.add(((DriverNumber) raw).value());
+                    return TapNumberValue.ofNumber(((DriverNumber) raw).value());
+                });
+                var input = TapInsertRecordEvent.create().table("orders").after(values);
+                var row = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                var expected = List.of(new BigDecimal(exact));
+                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                        .containsEntry("shared", expected).containsEntry("parent", Map.of("child", expected));
+                assertThat(calls).containsExactly("parent", exact);
+                assertThat(box.getValue()).isSameAs(list);
+                assertThat(list).containsExactly(new DriverNumber(exact));
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void parentCodecMayEditAnAlreadyConvertedChild(boolean replace, @TempDir Path directory) throws Exception {
         var bad = BigInteger.TEN.pow(34).add(BigInteger.ONE);
         var exact = BigInteger.TEN.pow(38);
         try (var writer = writer(directory)) {
@@ -456,7 +529,8 @@ class CopySourceValueWriterTest {
                     }).registerToTapValue(DriverMap.class, (raw, field) -> {
                         calls.add("parent");
                         assertThat(((TapRawValue) ((DriverMap) raw).get("child")).getValue()).isSameAs(children);
-                        children.add(new DriverNumber(number));
+                        if (replace) ((TapRawValue) ((DriverMap) raw).get("child")).setValue(new DriverNumber(number));
+                        else children.add(new DriverNumber(number));
                         return new TapMapValue((DriverMap) raw);
                     }).registerToTapValue(DriverNumber.class, (raw, field) -> {
                         calls.add(((DriverNumber) raw).value());
@@ -471,7 +545,7 @@ class CopySourceValueWriterTest {
                     if (number.equals(exact)) {
                         writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
                         assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
-                                .containsEntry("v", Map.of("child", List.of(new BigDecimal(exact))));
+                                .containsEntry("v", Map.of("child", replace ? new BigDecimal(exact) : List.of(new BigDecimal(exact))));
                     } else {
                         assertThatThrownBy(read::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
                             assertThat(failure.code()).isEqualTo(number instanceof BigInteger
@@ -480,7 +554,8 @@ class CopySourceValueWriterTest {
                         });
                     }
                     assertThat(calls).containsExactly("group", "parent", number);
-                    assertThat(children).containsExactly(new DriverNumber(number));
+                    if (replace) assertThat(children).isEmpty();
+                    else assertThat(children).containsExactly(new DriverNumber(number));
                 }
             }
         }

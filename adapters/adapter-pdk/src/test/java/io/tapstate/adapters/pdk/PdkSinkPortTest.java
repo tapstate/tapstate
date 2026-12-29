@@ -3076,17 +3076,23 @@ class PdkSinkPortTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void selectedDocumentIdentityUsesOneModelWithinAnUpdate(boolean unique, @TempDir Path dir) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true"})
+    void selectedDocumentIdentityUsesOneModelWithinAnUpdate(boolean unique, boolean deferred, @TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var decimal = new io.tapdata.entity.schema.type.TapNumber().fixed(true).precision(18).scale(4)
+                .minValue(new java.math.BigDecimal("-99999999999999.9999"))
+                .maxValue(new java.math.BigDecimal("99999999999999.9999"));
         var target = new TargetTable("orders", List.of(new TargetField("number", "int", true),
-                new TargetField("_id", "varchar", false)), List.of(), null, List.of("number"), null, unique, false);
+                deferred ? TargetField.deferredDecimal("_id", PdkTypeMapping.numericType(decimal))
+                        : new TargetField("_id", "varchar", false)), List.of(), null, List.of("number"), null, unique, false);
         var run = new PdkSinkPreparations.RunModels();
         var config = new SinkConfig("mongodb-atlas", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, target,
                 new io.tapstate.core.model.PipelineNode("pipeline", "sink"));
         var store = org.mockito.Mockito.mock(io.tapstate.spi.store.SinkPreparationStore.class);
         var ready = org.mockito.Mockito.mock(io.tapstate.spi.store.SinkPreparationStore.Snapshot.class);
         org.mockito.Mockito.when(ready.phase()).thenReturn(io.tapstate.spi.store.SinkPreparationStore.Phase.READY);
+        var resultState = org.mockito.Mockito.mock(io.tapstate.spi.store.SinkPreparationStore.Result.class);
+        org.mockito.Mockito.when(ready.result()).thenReturn(resultState);
         org.mockito.Mockito.when(store.load(org.mockito.Mockito.any())).thenReturn(ready);
         var receipts = new PdkSinkPreparations(store,
                 new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "pipeline", 7),
@@ -3104,6 +3110,11 @@ class PdkSinkPortTest {
             if (fields.size() == 1) run.cache.invalidate();
             return field == fields.getFirst() ? "initial" : "changed";
         });
+        connection.codecs().registerFromTapValueV2(io.tapdata.entity.schema.value.TapNumberValue.class, (raw, field) -> {
+            fields.add(field);
+            return field != null && field.getTapType() instanceof io.tapdata.entity.schema.type.TapNumber
+                    ? "initial" : "changed";
+        });
         var rows = new java.util.ArrayList<Object>();
         try (run; var writer = new PdkSinkWriter(connection, (context, events, table, result) -> {
             for (var event : events) {
@@ -3114,14 +3125,16 @@ class PdkSinkPortTest {
             result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, (long) events.size(), 0L));
         }, config, Map.of("orders", target), null, true, null,
                 io.tapstate.core.model.PipelineNode.Purpose.SYNC, receipts)) {
-            var id = new io.tapdata.entity.schema.value.TapRawValue(25);
+            var id = deferred ? io.tapdata.entity.schema.value.TapNumberValue.ofNumber(new java.math.BigDecimal("25.0000"))
+                    : new io.tapdata.entity.schema.value.TapRawValue(25);
+            if (id instanceof io.tapdata.entity.schema.value.TapNumberValue number) number.setTapType(decimal);
             var input = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create().table("orders")
                     .before(Map.of("number", unique ? 1L : 2L, "_id", id)).after(Map.of("number", 2L, "_id", id));
             var change = TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of());
             await(writer, List.of(change));
             assertThat(rows).containsExactlyElementsOf(unique ? List.of("initial", "initial") : List.of("initial"));
             assertThat(fields).hasSize(unique ? 4 : 2).doesNotContainNull();
-            assertThat(fields).allSatisfy(field -> assertThat(field).isSameAs(fields.getFirst()));
+            if (!deferred) assertThat(fields).allSatisfy(field -> assertThat(field).isSameAs(fields.getFirst()));
         }
     }
 }

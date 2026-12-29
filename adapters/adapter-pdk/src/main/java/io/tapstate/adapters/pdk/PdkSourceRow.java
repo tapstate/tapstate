@@ -1,5 +1,6 @@
 package io.tapstate.adapters.pdk;
 
+import io.tapdata.entity.schema.value.TapValue;
 import java.util.IdentityHashMap;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -14,6 +15,8 @@ import java.util.Map;
 final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCloseable {
     private static final long serialVersionUID = 1L;
     private transient Map<Object, Object> originals;
+    private transient Map<Object, Object> payloads;
+    private transient Map<Object, Object> copies;
     private transient List<Runnable> restorations;
 
     PdkSourceRow(Map<String, Object> row) {
@@ -23,6 +26,31 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     void converted(Object value, Object original) {
         if (originals == null) originals = new IdentityHashMap<>();
         originals.put(value, original);
+        if (value instanceof TapValue<?, ?> tap && PdkValueConversions.containerFactory(tap) != null) {
+            if (payloads == null) payloads = new IdentityHashMap<>();
+            payloads.put(tap, tap.getValue());
+        }
+    }
+
+    boolean replacedPayload(Object value) {
+        return value instanceof TapValue<?, ?> tap && payloads != null && payloads.containsKey(tap)
+                && payloads.get(tap) != tap.getValue();
+    }
+
+    // The same mutable payload can be visible through boxes in several columns.
+    void container(Object payload, Object result) {
+        if (payload == result) {
+            if (!wasConverted(payload)) converted(payload, payload);
+            return;
+        }
+        converted(result, original(payload, payload));
+        if (copies == null) copies = new IdentityHashMap<>();
+        copies.put(payload, result);
+    }
+
+    Object current(Object value) {
+        while (copies != null && copies.containsKey(value)) value = copies.get(value);
+        return value;
     }
 
     boolean wasConverted(Object value) {
@@ -77,6 +105,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
             }
         }
         originals = null;
+        payloads = null;
+        copies = null;
         restorations = null;
         if (failure != null) throw failure;
     }
