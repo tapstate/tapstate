@@ -140,6 +140,7 @@ with TemporaryDirectory() as directory:
 print("connector Maven input smoke: timestamp coexistence, repository provenance, model drift and missing dependency passed")
 PY
 python3 -B - "$here/connector-maven-inputs.sh" <<'PY'
+import json
 import os
 from pathlib import Path
 import shutil
@@ -172,6 +173,34 @@ printf '%s\n' "$*" >> "$TEST_LOG"
 case "$*" in
   *" -o "*) exit 0 ;;
 esac
+if [ "$MODE" = metadata ]; then
+  if [ -f "$RUNNER_TEMP/current-origins" ]; then
+    current="$RUNNER_TEMP/connector-maven/resolve/org/example/demo/1-SNAPSHOT"
+    cp "$RUNNER_TEMP/current-origins" "$current/_remote.repositories" || exit 1
+    if [ -f "$RUNNER_TEMP/replace-selected" ]; then
+      echo replaced > "$current/demo-1-20261221.011203-1.jar"
+      echo replaced > "$current/demo-1-SNAPSHOT.jar"
+    fi
+    if [ -f "$RUNNER_TEMP/changed" ]; then
+      echo changed > "$current/demo-1-20261220.011203-1.jar"
+    fi
+  fi
+  if [ "$RETRY_PREFIX" = true ]; then
+    if [ "$(wc -l < "$TEST_LOG" | tr -d ' ')" = 1 ]; then
+      echo "$WARNING"
+      echo '[ERROR] Could not transfer artifact from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429'
+      exit 1
+    fi
+  else
+    echo "$WARNING"
+  fi
+  if [ "$FAIL_BUILD" = true ]; then
+    echo '[ERROR] Non-resolvable import POM'
+    exit 1
+  fi
+  echo '[INFO] BUILD SUCCESS'
+  exit 0
+fi
 case "$MODE" in
   persistent)
     echo '[ERROR] Could not transfer artifact from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429'
@@ -250,6 +279,130 @@ fi
         result = subprocess.run(["bash", sys.argv[1], "prepare"], cwd=checkout, env=env,
                                 text=True, capture_output=True)
         return run, env, result
+
+    apache = ("[WARNING] Could not transfer metadata /.meta/prefixes.txt from/to "
+              "apache.snapshots (https://repository.apache.org/snapshots): HTTP Status: 503")
+    ow2 = ("[WARNING] Could not transfer metadata /.meta/prefixes.txt from/to ow2-snapshot "
+           "(https://repository.ow2.org/nexus/content/repositories/snapshots): HTTP Status: 403")
+    required = apache.replace("/.meta/prefixes.txt", "org.example:demo:1-SNAPSHOT/maven-metadata.xml")
+    timeout = apache.replace("HTTP Status: 503", "Connect to repository.apache.org:443 "
+                             "[repository.apache.org/37.27.138.133] failed: Connect timed out")
+    required_timeout = timeout.replace("/.meta/prefixes.txt", "org.example:demo:1-SNAPSHOT/maven-metadata.xml")
+    for name, warning in (("apache-timeout", timeout), ("timeout-missing", timeout), ("timeout-build", timeout),
+                          ("reject-required", required_timeout), ("reject-mixed", timeout + "\n" + required_timeout),
+                          ("reject-host", timeout.replace("repository.apache.org", "other.example")),
+                          ("reject-id", timeout.replace("apache.snapshots", "other")),
+                          ("reject-reason", timeout.replace("Connect timed out", "Read timed out")),
+                          ("reject-path", timeout.replace("prefixes.txt", "prefixes.txt.bak")),
+                          ("apache", apache), ("ow2", ow2), ("ow2-503", ow2.replace("403", "503")),
+                          ("mixed", apache + "\n" + required), ("cached", ow2 + "\n[WARNING] metadata "
+                           "org.example:demo:1-SNAPSHOT/maven-metadata.xml failed to transfer"),
+                          ("similar", apache.replace("prefixes.txt", "prefixes.txt.bak")),
+                          ("build", ow2), ("missing", apache), ("stale", apache), ("origin", ow2),
+                          ("conflict", apache), ("bytes", ow2), ("absent", apache), ("untracked", ow2),
+                          ("history", apache), ("changed-seed", apache), ("fresh-unlocked", ow2),
+                          ("selected-seed", apache), ("pinned-seed", ow2),
+                          ("selected-drift", apache), ("pinned-drift", ow2),
+                          ("maven", apache), ("maven-untracked", ow2),
+                          ("retry-missing", apache), ("retry-valid", ow2)):
+        run = root / name
+        work = run / "connector-maven"
+        artifact = "maven" if name.startswith("maven") else "demo"
+        snapshot = work / f"resolve/org/example/{artifact}/1-SNAPSHOT"
+        snapshot.mkdir(parents=True)
+        version = "1-20261221.011203-1"
+        jar = f"{artifact}-{version}.jar"
+        (snapshot / jar).write_bytes(b"resolved")
+        (snapshot / f"{artifact}-1-SNAPSHOT.jar").write_bytes(b"resolved")
+        origin = "unknown" if name == "origin" else "nexus-snapshots"
+        (snapshot / "_remote.repositories").write_text(
+            f"{jar}>{origin}=\n{artifact}-1-SNAPSHOT.jar>{origin}=\n")
+        if name not in ("missing", "retry-missing", "timeout-missing"):
+            selected = version.replace("1221", "1220") if name == "stale" else version
+            (snapshot / "maven-metadata-nexus-snapshots.xml").write_text(
+                f"<metadata><groupId>org.example</groupId><artifactId>{artifact}</artifactId>"
+                "<versioning><snapshotVersions><snapshotVersion><extension>jar</extension>"
+                f"<value>{selected}</value></snapshotVersion></snapshotVersions></versioning></metadata>")
+        if name in ("history", "changed-seed", "fresh-unlocked"):
+            old = "demo-1-20261220.011203-1.jar"
+            (snapshot / old).write_bytes(b"older")
+            with (snapshot / "_remote.repositories").open("a") as record:
+                record.write(f"{old}>nexus-snapshots=\n")
+            if name == "changed-seed":
+                (run / "changed").touch()
+            if name != "fresh-unlocked":
+                shutil.copyfile(snapshot / "_remote.repositories", run / "current-origins")
+                seed = run / "shared-maven-cache/repository/org/example/demo/1-SNAPSHOT"
+                seed.mkdir(parents=True)
+                (seed / old).write_bytes(b"older")
+                (seed / "_remote.repositories").write_text(f"{old}>nexus-snapshots=\n")
+        if name.startswith(("pinned-", "selected-")):
+            seed = run / "shared-maven-cache/repository/org/example/demo/1-SNAPSHOT"
+            seed.mkdir(parents=True)
+            shutil.copyfile(snapshot / jar, seed / jar)
+            (seed / "_remote.repositories").write_text(f"{jar}>nexus-snapshots=\n")
+            shutil.copyfile(snapshot / "_remote.repositories", run / "current-origins")
+            if name.startswith("pinned-"):
+                (snapshot / "maven-metadata-nexus-snapshots.xml").unlink()
+                (work / "resolve/pin.pom").write_text(
+                    "<project><dependencies><dependency><groupId>org.example</groupId>"
+                    f"<artifactId>demo</artifactId><version>{version}</version>"
+                    "</dependency></dependencies></project>")
+            if name.endswith("-drift"):
+                (run / "replace-selected").touch()
+        if name in ("untracked", "maven-untracked"):
+            (snapshot / "_remote.repositories").unlink()
+            release = work / "resolve/org/example/other/1"
+            release.mkdir(parents=True)
+            (release / "other-1.jar").write_bytes(b"other")
+            (release / "_remote.repositories").write_text("other-1.jar>central=\n")
+        if name == "bytes":
+            (snapshot / "demo-1-SNAPSHOT.jar").write_bytes(b"different")
+        if name == "absent":
+            (snapshot / jar).unlink()
+        if name == "conflict":
+            shutil.copyfile(snapshot / "maven-metadata-nexus-snapshots.xml",
+                            snapshot / "maven-metadata-central.xml")
+            with (snapshot / "_remote.repositories").open("a") as record:
+                record.write(f"{jar}>central=\n")
+        env = dict(os.environ, RUNNER_TEMP=str(run), CONNECTOR_MAVEN_PUBLIC_INPUTS="true",
+                   GITHUB_RUN_ID=name, SOURCE_SHA="candidate", TEST_LOG=str(run / "calls"),
+                   PATH=f"{bin_dir}:{os.environ['PATH']}", MODE="metadata", WARNING=warning,
+                   RETRY_PREFIX=str(name.startswith("retry-")).lower(), FAIL_BUILD=str(name in ("build", "timeout-build")).lower())
+        result = subprocess.run(["bash", sys.argv[1], "prepare-ci"], cwd=checkout, env=env,
+                                text=True, capture_output=True)
+        log = result.stdout + result.stderr
+        assert warning in log, log
+        if name.startswith("retry-"):
+            assert "Transient Central transfer failure" in log and log.count(warning) == 1, log
+            assert len((run / "calls").read_text().splitlines()) == 3
+        if name in ("apache", "apache-timeout", "ow2", "ow2-503", "history", "selected-seed",
+                    "pinned-seed", "maven", "retry-valid"):
+            assert result.returncode == 0, log
+            assert len((run / "calls").read_text().splitlines()) == (3 if name == "retry-valid" else 2)
+            lock = json.loads((work / "run/snapshots.json").read_text())
+            if name == "pinned-seed":
+                assert lock == {}
+                assert (work / "stable/org/example/demo/1-SNAPSHOT" / jar).read_bytes() == b"resolved"
+            else:
+                assert lock[f"org.example:{artifact}:1-SNAPSHOT:jar:"]["version"] == version
+            subprocess.run(["bash", sys.argv[1], "verify"], cwd=checkout, env=env, check=True)
+        else:
+            assert result.returncode != 0 and not list(run.rglob("*.tar.gz")), (name, log)
+            if name in ("build", "timeout-build"):
+                assert "Non-resolvable import POM" in log
+            elif name == "changed-seed":
+                assert f"Changed Maven SNAPSHOT seed: {old}" in log, log
+            elif name.endswith("-drift"):
+                assert f"Changed Maven SNAPSHOT seed: {jar}" in log, log
+            elif name in ("mixed", "cached", "similar") or name.startswith("reject-"):
+                assert "Could not establish current Maven SNAPSHOT metadata" in log
+            else:
+                diagnostic = {"maven-untracked": "Untracked Maven SNAPSHOT input: maven-1-",
+                              "untracked": "Untracked Maven SNAPSHOT input",
+                              "conflict": "Conflicting Maven SNAPSHOT sources",
+                              "absent": "Missing Maven SNAPSHOT file"}.get(name, "Unverified Maven SNAPSHOT input")
+                assert diagnostic in log, log
 
     for mode, expected_calls, expected_status in [
         ("persistent", 3, 1), ("unrelated", 1, 1), ("stalled", 1, 124), ("killed", 1, 137),

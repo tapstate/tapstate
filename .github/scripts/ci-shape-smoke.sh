@@ -34,6 +34,9 @@ MAVEN_ARGS = ('          MAVEN_ARGS: >-\n'
               '            -Dtapstate.it.jvmArgs=-Djava.io.tmpdir=${{ runner.temp }}/test-tmp')
 
 
+JDK_CHECKSUM = r"""        printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum -c -"""
+
+
 def check(workflows, contexts, inputs):
     assert not re.search(r'^(?: {2}| {6})MAVEN_ARGS:', workflows['ci.yml'], re.M), \
         'Docker API configuration must not enter unrelated job or connector environments'
@@ -68,6 +71,9 @@ def check(workflows, contexts, inputs):
     version = next(iter(versions))
     assert f'{version}/X64)' in java_action and f'{version}/ARM64)' in java_action, \
         'the pinned Java version must be supported by the verified archive action'
+    assert 0 <= java_action.find('curl -fsSL') < java_action.find('\n' + JDK_CHECKSUM + '\n') < min(
+        java_action.find('uses: actions/cache/save@'), java_action.find('uses: actions/setup-java@')
+    ), 'verify the downloaded JDK before caching or installing it'
     maven_setup = 'run: bash .github/scripts/setup-ci-maven.sh'
     first_maven_steps = {
         'snapshot-lock': 'name: Resolve and seal this run',
@@ -416,6 +422,7 @@ except AssertionError:
 else:
     raise AssertionError('renaming the Cloud context integration test escaped CI-shape validation')
 for original, replacement in [
+    (JDK_CHECKSUM, '        true'),
     ('21.0.13+9.0.LTS/X64)', '21.0.12+8.0.LTS/X64)'),
     ('21.0.13+9.0.LTS/ARM64)', '21.0.12+8.0.LTS/ARM64)'),
 ]:
@@ -426,7 +433,7 @@ for original, replacement in [
     except AssertionError:
         mutations += 1
         continue
-    raise AssertionError(f'unsupported Java archive mapping escaped: {replacement}')
+    raise AssertionError(f'unsafe Java archive mutation escaped: {replacement}')
 for original, replacement in [
     ('&& github.ref_type == \'branch\'', ''),
     ('  workflow_call:', '  unused_call:'),

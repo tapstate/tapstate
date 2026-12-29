@@ -95,12 +95,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21.0.13+9.0.LTS'
-      - name: Set up the pinned reactor Maven
-        run: bash .github/scripts/setup-ci-maven.sh
       - name: Use the Maven input reader from the active workflow
         uses: actions/checkout@v4
         with:
@@ -113,6 +107,12 @@ jobs:
             /.github/scripts/connector-maven-inputs.py
             /.github/scripts/maven_repository_sources.py
             /.github/scripts/nightly-test-entry.py
+            /.github/actions/setup-ci-java/action.yml
+      - uses: ./.nightly-maven-tools/.github/actions/setup-ci-java
+        with:
+          java-version: '21.0.13+9.0.LTS'
+      - name: Set up the pinned reactor Maven
+        run: bash .github/scripts/setup-ci-maven.sh
       - uses: actions/download-artifact@v4
         with:
           name: ${{ needs.plan.outputs.artifact-prefix }}reactor-regression-plan

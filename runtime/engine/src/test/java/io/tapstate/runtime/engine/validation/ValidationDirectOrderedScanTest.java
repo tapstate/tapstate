@@ -25,11 +25,15 @@ class ValidationDirectOrderedScanTest {
                         assertThat(rows.sourceSample().orElseThrow().readId()).isEqualTo(rows.sourceRead().readId());
                     });
                 });
+        var totals = new ArrayList<ValidationAggregate>();
         var scan=new ValidationFullScan(f.identity,f.spec,List.of(mapping),()->{},result->{
             borrowed.get().state();published.incrementAndGet();
             if(result.counts().containsKey(Kind.TARGET_EXTRA))extras.incrementAndGet();
-        });
-        scan.run();assertThat(scan.complete()).isTrue();assertThat(opens).hasValue(2);
+        }, new ValidationFullScan.Completion((id, failure) -> { throw failure; },
+                () -> assertThat(source.closed && target.closed).isTrue(), totals::add));
+        scan.run();
+        assertThat(totals).containsExactly(new ValidationAggregate("mapping", "out", 25001, 25001, 25001, 1, 0, 0, 0, 0, 0));
+        assertThat(scan.complete()).isTrue();assertThat(opens).hasValue(2);
         assertThat(content).hasValue(25001);assertThat(published).hasValue(25002);assertThat(extras).hasValue(1);
         assertThat(source.nextCalls).isEqualTo(25002);assertThat(target.nextCalls).isEqualTo(25003);
         assertThat(source.rowsClosed).isEqualTo(25001);assertThat(target.rowsClosed).isEqualTo(25002);
@@ -44,7 +48,13 @@ class ValidationDirectOrderedScanTest {
             var mapping=ValidationFullScan.Mapping.paired("mapping",guard->new ValidationOrderedMerge(groups(source,"source"),groups(target,"target")),
                     (observation,pair,guard)->ValidationRootReader.readOrderedDirect(observation,method,pair,RESULT,guard,
                             (rows,result)->{throw new AssertionError("duplicated source must never choose content");}));
-            var scan=new ValidationFullScan(f.identity,f.spec,List.of(mapping),()->{},results::add);scan.run();
+            var totals = new ArrayList<ValidationAggregate>();
+            var scan=new ValidationFullScan(f.identity,f.spec,List.of(mapping),()->{},results::add,
+                    new ValidationFullScan.Completion((id, failure) -> { throw failure; }, () -> {}, totals::add));
+            scan.run();
+            if (method == ValidationMethod.UNIQUE_KEY) assertThat(totals).isEmpty();
+            else assertThat(totals).containsExactly(new ValidationAggregate("mapping", "out", 1, targetCount == 0 ? 0 : 1,
+                    0, 0, targetCount > 1 ? 1 : 0, 0, 1, targetCount == 0 ? 0 : 1, 0));
             assertThat(scan.complete()).isTrue();assertThat(source.delivered).isEqualTo(30000);assertThat(target.delivered).isEqualTo(targetCount);
             assertThat(source.rowsClosed).isEqualTo(30000);assertThat(target.rowsClosed).isEqualTo(targetCount);
             assertThat(results).singleElement().satisfies(result->{
@@ -61,6 +71,150 @@ class ValidationDirectOrderedScanTest {
                 });
             });
         }
+    }
+
+    @Test void lateFailureOrLostAuthorityAtEofCannotSignAnAggregate() {
+        for (boolean lost : List.of(true, false)) {
+            var f = new Fixture();
+            var active = new AtomicBoolean(true);
+            var failure = new TapstateException(ValidationError.READ_FAILED, Map.of("table", "source"), null);
+            var mapping = ValidationFullScan.Mapping.paired("mapping", guard -> merge(new Rows(1), new Rows(1)),
+                    (observation, pair, guard) -> ValidationRootReader.readOrderedDirect(observation,
+                            ValidationMethod.FULL_COLUMN, pair, RESULT, guard, (rows, root) -> {}));
+            var rejected = new ArrayList<String>();
+            var scan = new ValidationFullScan(f.identity, f.spec, List.of(mapping), () -> {
+                if (!active.get()) throw failure;
+            }, check -> {}, new ValidationFullScan.Completion((id, diagnosis) -> rejected.add(id), () -> {
+                if (lost) active.set(false);
+                else throw new ValidationPairException(ValidationTableFailure.Side.SOURCE, failure);
+            }, value -> fail("A failed mapping must not publish totals")));
+            if (lost) assertThat(catchThrowable(scan::run)).isSameAs(failure);
+            else {
+                scan.run();
+                assertThat(rejected).containsExactly("mapping");
+            }
+        }
+    }
+
+    @Test void aggregatesRequireFullColumnDirectSyncMappings() {
+        var f = new Fixture();
+        var mapping = f.spec.task().mappings().getFirst();
+        assertThat(ValidationAggregate.supports(f.spec, mapping)).isTrue();
+        assertThat(ValidationAggregate.supports(new ValidationRunSpec(f.spec.task(), ValidationMode.INCREMENTAL,
+                ValidationMethod.FULL_COLUMN), mapping)).isFalse();
+        assertThat(ValidationAggregate.supports(new ValidationRunSpec(f.spec.task(), ValidationMode.FULL,
+                ValidationMethod.UNIQUE_KEY), mapping)).isFalse();
+        var view = new ValidationTaskSpec.Mapping(mapping.mappingId(), ValidationTaskSpec.OutputKind.VIEW,
+                mapping.outputId(), mapping.source(), mapping.target(), mapping.keys());
+        assertThat(ValidationAggregate.supports(f.spec, view)).isFalse();
+        var hash = "a".repeat(64);
+        var side = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,
+                mapping.keys().source(), hash, hash);
+        var component = new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD,
+                null, side.physicalKey().getFirst());
+        var operator = new ValidationOperatorBinding(side, side, List.of(component), List.of(),
+                List.of(new ValidationOperatorBinding.Rule("filter", "filter", "v1", hash)));
+        var transformed = new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                mapping.source(), mapping.target(), null, operator);
+        assertThat(ValidationAggregate.supports(f.spec, transformed)).isFalse();
+    }
+
+    @Test void emptyDirectScanPublishesOneCleanAggregateAfterClosingBothReaders() {
+        var f = new Fixture();
+        var source = new Rows(0);
+        var target = new Rows(0);
+        var totals = new ArrayList<ValidationAggregate>();
+        var finished = new AtomicBoolean();
+        var mapping = ValidationFullScan.Mapping.paired("mapping", guard -> merge(source, target),
+                (observation, pair, guard) -> { throw new AssertionError("an empty scan has no root"); });
+        var scan = new ValidationFullScan(f.identity, f.spec, List.of(mapping), () -> {},
+                root -> fail("an empty scan cannot publish a root"), new ValidationFullScan.Completion(
+                        (id, failure) -> { throw failure; }, () -> {
+                            assertThat(source.closed).isTrue();
+                            assertThat(target.closed).isTrue();
+                            finished.set(true);
+                        }, aggregate -> {
+                            assertThat(finished).isTrue();
+                            totals.add(aggregate);
+                        }));
+        scan.run();
+        assertThat(totals).containsExactly(new ValidationAggregate("mapping", "out", 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        assertThat(totals.getFirst().clean()).isTrue();
+        assertThat(scan.complete()).isTrue();
+        assertThat(scan.completedMappings()).isOne();
+        assertThat(scan.readingMapping()).isNull();
+    }
+
+    @Test void protocolFailureIsPublishedAsAPairFailureAfterReaderCleanup() {
+        var f = new Fixture();
+        var source = new Rows(0);
+        var target = new Rows(0);
+        var diagnosis = new TapstateException(ValidationError.READ_PROTOCOL_VIOLATION, Map.of("table", "source"), null);
+        ValidationRowCursor invalid = new ValidationRowCursor() {
+            public Optional<Row> next() { throw diagnosis; }
+            public void close() { source.close(); }
+        };
+        var failures = new ArrayList<ValidationPairException>();
+        var finished = new AtomicBoolean();
+        var mapping = ValidationFullScan.Mapping.paired("mapping", guard ->
+                new ValidationOrderedMerge(groups(invalid, "source"), groups(target, "target")),
+                (observation, pair, guard) -> { throw new AssertionError("no complete pair"); });
+        var scan = new ValidationFullScan(f.identity, f.spec, List.of(mapping), () -> {},
+                root -> fail("a protocol failure has no root"), new ValidationFullScan.Completion((id, failure) -> {
+                    assertThat(id).isEqualTo("mapping");
+                    assertThat(source.closed).isTrue();
+                    assertThat(target.closed).isTrue();
+                    assertThat(finished).isTrue();
+                    failures.add(failure);
+                }, () -> finished.set(true), aggregate -> fail("a failed scan has no aggregate")));
+        scan.run();
+        assertThat(failures).singleElement().satisfies(failure -> {
+            assertThat(failure.side()).isEqualTo(ValidationTableFailure.Side.PAIR);
+            assertThat(failure.diagnosis()).isSameAs(diagnosis);
+        });
+        assertThat(scan.complete()).isTrue();
+        assertThat(scan.completedMappings()).isOne();
+    }
+
+    @Test void firstPairFailureKeepsItsDiagnosisWhenFinishingAlsoFails() {
+        var f = new Fixture();
+        var first = new ValidationPairException(ValidationTableFailure.Side.SOURCE,
+                new TapstateException(ValidationError.READ_FAILED, Map.of("table", "source"), null));
+        var late = new ValidationPairException(ValidationTableFailure.Side.TARGET,
+                new TapstateException(ValidationError.READ_FAILED, Map.of("table", "target"), null));
+        var source = new Rows(1);
+        var target = new Rows(1);
+        var failures = new ArrayList<ValidationPairException>();
+        var mapping = ValidationFullScan.Mapping.paired("mapping", guard -> merge(source, target),
+                (observation, pair, guard) -> { throw first; });
+        var scan = new ValidationFullScan(f.identity, f.spec, List.of(mapping), () -> {},
+                root -> fail("a failed check has no result"), new ValidationFullScan.Completion(
+                        (id, failure) -> failures.add(failure), () -> {
+                            assertThat(source.closed).isTrue();
+                            assertThat(target.closed).isTrue();
+                            throw late;
+                        }, aggregate -> fail("a failed check has no aggregate")));
+        scan.run();
+        assertThat(failures).containsExactly(first);
+        assertThat(scan.complete()).isTrue();
+    }
+
+    @Test void failedAggregatePublicationCannotCompleteAnOtherwiseCleanMapping() {
+        var f = new Fixture();
+        var failure = new TapstateException(ValidationError.READ_FAILED, Map.of("table", "aggregate"), null);
+        var published = new ArrayList<ValidationAggregate>();
+        var mapping = ValidationFullScan.Mapping.paired("mapping", guard -> merge(new Rows(0), new Rows(0)),
+                (observation, pair, guard) -> { throw new AssertionError("no root"); });
+        var scan = new ValidationFullScan(f.identity, f.spec, List.of(mapping), () -> {}, root -> {},
+                new ValidationFullScan.Completion((id, failed) -> { throw failed; }, () -> {}, aggregate -> {
+                    published.add(aggregate);
+                    throw failure;
+                }));
+        assertThat(catchThrowable(scan::run)).isSameAs(failure);
+        assertThat(published).singleElement().satisfies(aggregate -> assertThat(aggregate.clean()).isTrue());
+        assertThat(scan.complete()).isFalse();
+        assertThat(scan.completedMappings()).isZero();
+        assertThat(scan.readingMapping()).isEqualTo("mapping");
     }
 
     @Test void cancellationBeforePublicationClosesThePairAndCannotPublishLate(){

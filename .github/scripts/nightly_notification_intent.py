@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+from contextlib import suppress
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -25,6 +26,23 @@ BASIC_WEBHOOK_RECEIPTS = 'nightly-control/basic-webhook-accepted'
 TRANSPORT_CLAIM_PROTOCOL = 'claim-before-post'
 FEISHU_RATE_LIMIT_CODES = {11232, 99991400}
 MAX_WEBHOOK_REPLY_BYTES = 32 * 1024
+
+
+def bounded_rejection_code(code):
+    return type(code) is int and code != 0 and -99999999 <= code <= 99999999
+
+
+class GroupWebhookFailure(ValueError):
+    """Keep only bounded webhook response evidence for the operator diagnostic."""
+
+    def __init__(self, message, *, kind='GroupWebhookFailure', status=None, code=None):
+        super().__init__(message)
+        hints = []
+        if type(status) is int and 100 <= status <= 599:
+            hints.append(f'HTTP {status}')
+        if bounded_rejection_code(code):
+            hints.append(f'Feishu code {code}')
+        self.diagnostic = f"{kind} ({', '.join(hints)})" if hints else kind
 
 
 def result(lane, run, batch_id, sha, conclusion):
@@ -64,7 +82,7 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_
         if slot != inputs['daily-slot'] or terminal['tested_sha'] != tested_sha:
             raise ValueError('Notification does not match the admitted daily source')
         named = batch.record(repo, batch.plan_name(slot, inputs['generation']))
-        if named is None or named[1] != tested_sha:
+        if named is None or named[1] != tested_sha or not batch.valid_dispatch_plan(named[0]):
             raise ValueError('Notification has no matching dispatch intent')
         context = daily_context(repo, slot, tested_sha, named[0]['health_run'])
         conclusion = terminal['suite_conclusion'] or 'unknown'
@@ -121,9 +139,16 @@ def reserved_group_message(message, saved, *, repo=None):
         return None
     reservation, source = saved
     result = message['results']['basic']
+    if not isinstance(reservation, dict):
+        raise ValueError('Basic report reservation is not an object')
     card = reservation.get('card')
+    if card is not None and not isinstance(card, dict):
+        raise ValueError('Basic report reservation has an invalid card')
     if card is not None:
-        replay = with_group_card(message, card)
+        try:
+            replay = with_group_card(message, card)
+        except (KeyError, IndexError, TypeError, RecursionError) as error:
+            raise ValueError('Basic report reservation has an invalid card') from error
     elif 'card' in message:
         if repo is None:
             return None
@@ -133,26 +158,34 @@ def reserved_group_message(message, saved, *, repo=None):
         replay['text_sha256'] = delivery.digest(replay['text'])
     else:
         replay = message
-    if (source != result['tested_sha'] or reservation['run_id'] != result['run_id']
-            or reservation['text_sha256'] != replay['text_sha256']):
+    if (source != result['tested_sha'] or reservation.get('run_id') != result['run_id']
+            or reservation.get('text_sha256') != replay['text_sha256']):
         raise ValueError('Basic report reservation does not match the admitted attempt')
     return replay
 
 
 def exhausted_group_message(repo, slot, destinations, *, readback_run=None, expected_sha=None):
     saved = batch.record(repo, f'{batch.EXHAUSTED}/{slot}')
-    if saved is None or 'basic_report_run' not in saved[0]:
+    if saved is None:
         return None
     exhausted, sha = saved
+    if not isinstance(exhausted, dict):
+        raise ValueError('Basic report exhaustion record is not an object')
+    if 'basic_report_run' not in exhausted:
+        return None
     run_id = exhausted['basic_report_run']
+    unexecuted = exhausted.get('unexecuted')
+    aggregates = exhausted.get('aggregates')
+    if type(run_id) is not int or run_id < 1 or not isinstance(unexecuted, list) or not isinstance(aggregates, dict):
+        raise ValueError('Basic report exhaustion record has invalid fields')
     if readback_run is not None and (run_id != readback_run or expected_sha not in (None, sha)):
         return None
-    generation = exhausted['last_generation']
-    if (generation != batch.MAX_BATCH_GENERATIONS or 'basic' not in exhausted['unexecuted']
-            or 'basic' in exhausted['aggregates']):
+    generation = exhausted.get('last_generation')
+    if (type(generation) is not int or generation != batch.MAX_BATCH_GENERATIONS
+            or 'basic' not in unexecuted or 'basic' in aggregates):
         raise ValueError('Basic failure report requires verified exhaustion without Basic test entry')
     plan = batch.record(repo, batch.plan_name(slot, generation))
-    if plan is None or plan[1] != sha or plan[0]['scope'] not in ('both', 'basic'):
+    if plan is None or plan[1] != sha or not batch.valid_dispatch_plan(plan[0], scopes=('both', 'basic')):
         raise ValueError('Basic failure report does not match the admitted daily source')
     context = daily_context(repo, slot, sha, plan[0]['health_run'])
     outcome = result('basic', run_id, slot, sha, 'failure')
@@ -227,33 +260,51 @@ def prepare_group(repo, message, terminal, scope, *, counts_path=None, reconcile
     return with_group_card(message, basic_card.card(repo, result, terminal, counts, gaps))
 
 
-def webhook_code(response):
+def read_webhook_code(response, status):
     # A bounded HTTPResponse.read can return an early EOF without raising IncompleteRead.
     remaining = getattr(response, 'length', None)
-    raw = response.read(MAX_WEBHOOK_REPLY_BYTES + 1)
+    try:
+        raw = response.read(MAX_WEBHOOK_REPLY_BYTES + 1)
+    except (HTTPException, OSError, ValueError) as error:
+        raise GroupWebhookFailure('The scheduled Basic group webhook response could not be read',
+                                  kind=type(error).__name__, status=status) from error
     if len(raw) > MAX_WEBHOOK_REPLY_BYTES:
-        raise ValueError('The scheduled Basic group webhook response exceeds the reply limit')
+        raise GroupWebhookFailure('The scheduled Basic group webhook response exceeds the reply limit',
+                                  kind='ReplyTooLarge', status=status)
     if remaining is not None and len(raw) != remaining:
-        raise ValueError('The scheduled Basic group webhook returned an incomplete response')
-    acknowledgement = json.loads(raw)
+        raise GroupWebhookFailure('The scheduled Basic group webhook returned an incomplete response',
+                                  kind='IncompleteReply', status=status)
+    try:
+        acknowledgement = json.loads(raw)
+    except (ValueError, RecursionError) as error:
+        raise GroupWebhookFailure('The scheduled Basic group webhook response is not valid JSON',
+                                  kind=type(error).__name__, status=status) from error
     code = acknowledgement.get('code') if isinstance(acknowledgement, dict) else None
     if type(code) is not int:
-        raise ValueError('The scheduled Basic group webhook returned an ambiguous response')
+        raise GroupWebhookFailure('The scheduled Basic group webhook returned an ambiguous response',
+                                  kind='AmbiguousReply', status=status)
     return code
 
 
 def post_group(request):
     try:
-        with urlopen(request, timeout=20) as response:
-            return webhook_code(response)
+        response = urlopen(request, timeout=20)
     except HTTPError as error:
-        with error:
-            if error.code != 429:
-                raise
-            code = webhook_code(error)
-            if code not in FEISHU_RATE_LIMIT_CODES:
-                raise
-            return code
+        response = error
+    try:
+        if isinstance(response, HTTPError):
+            status = response.code
+            code = read_webhook_code(response, status) if status == 429 else None
+            if code in FEISHU_RATE_LIMIT_CODES:
+                return code, status
+            raise GroupWebhookFailure('The scheduled Basic group webhook returned an HTTP error',
+                                      kind='HTTPError', status=status, code=code) from response
+        status = getattr(response, 'status', None)
+        return read_webhook_code(response, status), status
+    finally:
+        # Cleanup must not replace the bounded response evidence.
+        with suppress(OSError, HTTPException, ValueError):
+            response.close()
 
 
 def claim_transport(repo, key, digest, sha):
@@ -293,10 +344,14 @@ def send_group(repo, message, sha, webhook):
                 break
             # Legacy reservations and claimed sends may already have reached the webhook.
             raise ValueError('Basic group delivery is unresolved; confirm the recipient inbox before retry')
-        if rejected[1] != sha or rejected[0]['text_sha256'] != digest:
+        receipt, rejection_source = rejected
+        if (not isinstance(receipt, dict) or rejection_source != sha
+                or receipt.get('text_sha256') != digest
+                or not bounded_rejection_code(receipt.get('code'))):
             raise ValueError('Basic report rejection does not match its reservation')
     else:
-        raise ValueError('The scheduled Basic group webhook rejected three verified delivery attempts')
+        raise GroupWebhookFailure('The scheduled Basic group webhook rejected three verified delivery attempts',
+                                  kind='GroupWebhookAttemptsExhausted', code=receipt['code'])
 
     if not webhook:
         raise ValueError('The scheduled Basic group webhook is not configured')
@@ -315,10 +370,14 @@ def send_group(repo, message, sha, webhook):
         return canonical
     if not claim_transport(repo, key, digest, sha):
         return canonical
-    code = post_group(request)
+    code, http_status = post_group(request)
     if code != 0:
+        if not bounded_rejection_code(code):
+            raise GroupWebhookFailure('The scheduled Basic group webhook returned an out-of-range code',
+                                      kind='AmbiguousReply', status=http_status)
         batch.publish(repo, key + '-rejected', {'text_sha256': digest, 'code': code}, sha)
-        raise ValueError(f'Feishu rejected the scheduled Basic group webhook: {code}')
+        raise GroupWebhookFailure(f'Feishu rejected the scheduled Basic group webhook: {code}',
+                                  kind='GroupWebhookRejected', status=http_status, code=code)
     # A webhook response has no message identifier; confirm delivery from the group's inbox.
     batch.publish(repo, key + '-accepted', {'text_sha256': digest}, sha)
     batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
@@ -418,7 +477,8 @@ def reconcile_group(repo, event, webhook, destinations, now):
                 send_group(repo, message, message['results']['basic']['tested_sha'], webhook)
         except (HTTPException, OSError, ValueError, subprocess.SubprocessError) as error:
             run_id = message['results']['basic']['run_id'] if message is not None else None
-            failures.append((slot, run_id, type(error).__name__))
+            diagnostic = error.diagnostic if isinstance(error, GroupWebhookFailure) else type(error).__name__
+            failures.append((slot, run_id, diagnostic))
     if failures:
         report_group_failures(repo, failures)
         raise ValueError('Basic group reconciliation requires attention for ' + ', '.join(slot for slot, _, _ in failures))
@@ -484,6 +544,8 @@ def main():
     for message in messages:
         try:
             send_group(repo, message, source, os.environ.get('NIGHTLY_FEISHU_WEBHOOK'))
+        except GroupWebhookFailure as error:
+            raise SystemExit(f'Basic group delivery failed: {error.diagnostic}') from None
         finally:
             reserved = reserved_group_message(message, group_reservation(repo, message), repo=repo)
             if reserved is not None:

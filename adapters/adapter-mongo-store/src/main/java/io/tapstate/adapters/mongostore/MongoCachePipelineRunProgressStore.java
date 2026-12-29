@@ -1,5 +1,7 @@
 package io.tapstate.adapters.mongostore;
 
+import static io.tapstate.adapters.mongostore.MongoPipelineRunAttempt.START_PROOF;
+
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
 import com.mongodb.client.ClientSession;
@@ -7,6 +9,9 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.PipelineRunStage;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import java.time.Instant;
@@ -19,6 +24,8 @@ import org.bson.Document;
 public final class MongoCachePipelineRunProgressStore {
     public enum Execution { KEEP, BIND, REQUIRE_BOUND }
     public record Snapshot(long startRevision, PipelineRunProgress progress) {}
+    private static final String SCOPE = "scope";
+    private static final String START_REVISION = "startRevision";
     private static final SystemCollections TABLE = SystemCollections.CACHE_PIPELINE_RUN_PROGRESS;
     private final MongoCachePipelineAccess access;
     private final WorkloadClaimFence claim;
@@ -32,42 +39,89 @@ public final class MongoCachePipelineRunProgressStore {
         return access.pointRead(() -> {
             var row = rows().withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.MAJORITY)
                     .find(filter(access.scope)).first();
-            return Optional.ofNullable(row).map(saved -> new Snapshot(saved.getLong("startRevision"), decode(saved)));
+            return Optional.ofNullable(row).map(saved -> new Snapshot(saved.getLong(START_REVISION), decode(saved)));
         });
     }
 
     /** The original claim touch and the projection change commit together. A no-op does not touch the claim. */
     public boolean update(long startRevision, PipelineRunProgress seed, Execution execution,
             UnaryOperator<PipelineRunProgress> change) {
+        return confirmStartup(startRevision, seed, execution, change, null, null).accepted();
+    }
+
+    public record Update(boolean accepted, Instant confirmed) {
+        private static final Update ACCEPTED = new Update(true, null);
+        private static final Update REFUSED = new Update(false, null);
+    }
+
+    public Update confirmStartup(long startRevision, PipelineRunProgress seed, Execution execution,
+            UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {
+        return access.transaction(session -> apply(session, startRevision, seed, execution, change, attempt, observedAt));
+    }
+
+    private Update apply(ClientSession session, long startRevision, PipelineRunProgress seed, Execution execution,
+            UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {
         var writer = java.util.Objects.requireNonNull(claim, "writer claim");
         var authority = new Document("generation", writer.executionGeneration())
                 .append("claim", writer.claimGeneration()).append("topology", writer.topologyRevision())
                 .append("node", writer.owner().nodeId()).append("boot", writer.owner().bootId());
-        return access.transaction(session -> {
-            var id = key(access.scope);
-            var preparation = MongoPipelinePreparationFacts.scope(access.scope);
-            var saved = rows().find(session, new Document("_id", id)).first();
-            if (saved != null && preparation.equals(saved.get("scope"))
-                    && startRevision < saved.getLong("startRevision")) return false;
-            boolean same = saved != null && preparation.equals(saved.get("scope"))
-                    && Long.valueOf(startRevision).equals(saved.get("startRevision"));
-            var bound = same ? saved.get("execution", Document.class) : null;
-            if (execution == Execution.REQUIRE_BOUND && !authority.equals(bound)) return false;
-            if (execution == Execution.BIND && writer.executionGeneration() == 0) throw MongoCachePipelineAccess.claimFenced();
-            var nextBinding = execution == Execution.BIND ? authority : bound;
-            var previous = same ? decode(saved) : seed;
-            if (!previous.runId().equals(seed.runId())) throw access.unreadable("runId");
-            var next = change.apply(previous);
-            if (same && next.equals(previous) && java.util.Objects.equals(nextBinding, bound)) return true;
-            access.state(session, true);
-            access.proveClaim(session, true);
-            var replacement = encode(next).append("_id", id).append("scope", preparation)
-                    .append("startRevision", startRevision).append("execution", nextBinding);
-            if (saved == null) rows().insertOne(session, replacement);
-            else if (rows().replaceOne(session, new Document("_id", id), replacement).getMatchedCount() != 1)
-                throw MongoCachePipelineAccess.claimFenced();
-            return true;
-        });
+        var id = key(access.scope);
+        var preparation = MongoPipelinePreparationFacts.scope(access.scope);
+        var saved = rows().find(session, new Document("_id", id)).first();
+        boolean sameScope = saved != null && preparation.equals(saved.get(SCOPE));
+        if (sameScope && startRevision < saved.getLong(START_REVISION)) return Update.REFUSED;
+        var prior = sameScope && Long.valueOf(startRevision).equals(saved.get(START_REVISION)) ? saved : null;
+        var bound = prior == null ? null : prior.get("execution", Document.class);
+        if (execution == Execution.REQUIRE_BOUND && !authority.equals(bound)) return Update.REFUSED;
+        if (execution == Execution.BIND && writer.executionGeneration() == 0) throw MongoCachePipelineAccess.claimFenced();
+        var nextBinding = execution == Execution.BIND ? authority : bound;
+        var previous = prior == null ? seed : decode(prior);
+        if (!previous.runId().equals(seed.runId())) throw access.unreadable("runId");
+        var next = change.apply(previous);
+        if (prior != null && next.equals(previous) && java.util.Objects.equals(nextBinding, bound)) {
+            return repeated(session, prior, attempt, observedAt);
+        }
+        var replacement = encode(next).append("_id", id).append(SCOPE, preparation)
+                .append(START_REVISION, startRevision).append("execution", nextBinding);
+        return save(session, prior, saved == null, replacement, attempt, observedAt);
+    }
+
+    private Update repeated(ClientSession session, Document prior, PipelineRunAttempt attempt, Instant at) {
+        if (attempt == null) return Update.ACCEPTED;
+        var checkpoint = access.state(session, access.verifyOriginalClaim(session, true));
+        if (!StateJson.of(PipelineState.RUNNING).equals(checkpoint.get("stateJson"))) return Update.ACCEPTED;
+        var first = MongoPipelineRunAttempt.confirmedAt(prior, attempt);
+        return new Update(true, first == null ? at : first);
+    }
+
+    private Update save(ClientSession session, Document previous, boolean insert, Document replacement,
+            PipelineRunAttempt attempt, Instant observedAt) {
+        var checkpoint = access.state(session, true);
+        boolean running = attempt != null && StateJson.of(PipelineState.RUNNING).equals(checkpoint.get("stateJson"));
+        var first = running ? MongoPipelineRunAttempt.confirmedAt(previous, attempt) : null;
+        access.proveClaim(session, true);
+        if (running && first == null) {
+            first = Instant.ofEpochMilli(observedAt.toEpochMilli());
+            replacement.append(START_PROOF, new Document("attemptId", attempt.attemptId().toString())
+                    .append("observedMillis", first.toEpochMilli()));
+        } else if (previous != null && previous.get(START_PROOF) instanceof Document proof) {
+            replacement.append(START_PROOF, proof);
+        }
+        if (insert) rows().insertOne(session, replacement);
+        else if (rows().replaceOne(session, new Document("_id", replacement.get("_id")), replacement).getMatchedCount() != 1)
+            throw MongoCachePipelineAccess.claimFenced();
+        return first == null ? Update.ACCEPTED : new Update(true, first);
+    }
+
+    // A terminal writer without a local timestamp joins only the scoped confirmation.
+    static Document startupLookup(PipelineIntentScope scope) {
+        return MongoCaptureStartupRows.lookup(TABLE, START_PROOF, key(scope), java.util.List.of(
+                new Document("$match", filter(scope)), new Document("$project", new Document(START_PROOF, 1))));
+    }
+
+    static void recoverStartup(ClientSession session, MongoDatabase database, PipelineIntentScope scope, Document state) {
+        var row = TABLE.on(database).find(session, filter(scope)).projection(new Document(START_PROOF, 1)).first();
+        if (row != null && row.get(START_PROOF) instanceof Document proof) state.put(START_PROOF, proof);
     }
 
     static long deleteOriginal(MongoDatabase database, ClientSession session, PipelineIntentScope scope) {
@@ -81,7 +135,7 @@ public final class MongoCachePipelineRunProgressStore {
     }
 
     private static Document filter(PipelineIntentScope scope) {
-        return new Document("_id", key(scope)).append("scope", MongoPipelinePreparationFacts.scope(scope));
+        return new Document("_id", key(scope)).append(SCOPE, MongoPipelinePreparationFacts.scope(scope));
     }
 
     private static Document encode(PipelineRunProgress progress) {

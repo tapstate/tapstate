@@ -220,6 +220,9 @@ class AControlStoreOutageFailsEveryMemberClosedIT {
                             () -> files.count(targetAddress, TABLE)
                                     >= SEEDED_ROWS + LIVENESS_ROW + ROWS_ADDED_DURING_THE_OUTAGE,
                             () -> seeding(back, files.count(targetAddress, TABLE)));
+                    assertThat(Files.readAllLines(target.resolve(TABLE + ".csv")))
+                            .as("both changes made during the outage arrived exactly once")
+                            .containsOnlyOnce("5,5", "6,6");
                     assertThat(back.captureOwnersOf(PIPELINE).values().stream().distinct().toList())
                             .describedAs("the run came back under one owner: a member that had acted "
                                     + "while it could not prove its claim would be a second one here")

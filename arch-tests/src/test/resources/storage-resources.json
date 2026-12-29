@@ -1151,7 +1151,7 @@
       "prerequisites": [
         "The original CACHE scope, complete target roster, preparation operation and Pipeline claim remain authoritative. Check the complete ordered explicit key and origin digest before capture and again in the roster transaction. Legacy inferred keys omit both facts. Never infer missing historical origins from a changed definition. Input keys, original modelHash, policy, fullLoad, phase, revisions and result are unchanged.",
         "A strict row formatVersion 2 additionally retains targetModel exactly {formatVersion:1, canonical: BSON Binary subtype 0}. Canonical bytes are the unchanged ordered UTF-16 modelHash preimage; decode and exact re-encoding, name/key and SHA-256 checks bind it to both the row input and original claim manifest. No PDK objects, credentials, connection settings or row values are retained.",
-        "First publication freezes every input and original model body in the same actual CACHE client/session transaction competing on the original Pipeline claim. Complete BSON rows are at most 1048576 bytes and the canonical bodies for one PipelineIntentScope total at most 8388608 bytes; all limits are checked before any publication or backfill.",
+        "First publication freezes every input and original model body in the same actual CACHE client/session transaction competing on the original Pipeline claim. Complete BSON rows are at most 16777216 bytes and the canonical bodies for one PipelineIntentScope total at most 8388608 bytes; all limits are checked before any publication or backfill.",
         "An existing formatVersion 1 row may gain a body only from a candidate whose complete canonical hash exactly equals the original input and manifest hash. The same fenced CACHE transaction preserves original operation, input, revision, phase, claim and result; an unknown PREPARING attempt never becomes READY or grants another destructive target call.",
         "Changed observations may consume an existing v2 body only under the same captured authoring pipeline/source inputs and verified sampling-source origin. The original complete target roster, target key, policy and mode still match; original hash/receipt proofs are not replaced by observation compatibility.",
         "Known missing or corrupt rows/bodies, unknown formats, unmatched legacy candidates, broken closure, changed authoring or lost fences refuse. No latest-model guess, automatic full, state clearing, target widening or replacement source model is authorized. Runtime expression, conversion, key and connector-write/error/settlement rules remain.",
@@ -2277,14 +2277,14 @@
   {
     "id": "mongo.cache.pipeline_run_progress",
     "resourceVersion": 1,
-    "proposalVersion": 1,
+    "proposalVersion": 2,
     "kind": "COLLECTION",
     "layer": "CACHE",
     "database": "CACHE",
     "physicalNames": [
       "pipeline_run_progress"
     ],
-    "responsibility": "User-visible startup activity and confirmed runtime milestones for the current or most recent explicit Pipeline run.",
+    "responsibility": "User-visible startup activity and confirmed runtime milestones for the current or most recent explicit Pipeline run. The original fenced progress write includes an optional analyticsEngineRunning facet for terminal reporting after owner replacement.",
     "writers": [
       "io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore"
     ],
@@ -2293,9 +2293,10 @@
     ],
     "recovery": "cache-pipeline-run-progress-v1",
     "consistency": "cache-pipeline-run-progress-v1",
-    "growth": "One row per Pipeline. Fixed stage set with at most one activity and one first time per stage, plus aggregate table counts. No per-table, per-row or per-attempt history. Events are published on background stage boundaries. Zero additional synchronous MongoDB commands for Start.",
+    "growth": "One row per Pipeline. Fixed stage set with at most one activity and one first time per stage, plus aggregate table counts. One optional engine confirmation holds an attempt UUID and millisecond timestamp. No per-table, per-row or per-attempt history. Events are published on background stage boundaries. Zero additional synchronous MongoDB commands for Start.",
     "evidence": [
       "app/src/test/java/io/tapstate/app/PipelineFirstStatePreparerIT.java",
+      "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineStoresIT.java",
       "core/core-lifecycle/src/test/java/io/tapstate/core/lifecycle/PipelineRunProgressTest.java"
     ]
   },
@@ -3275,14 +3276,14 @@
     {
       "id": "mongo.config.operator_generations",
       "resourceVersion": 6,
-      "proposalVersion": 13,
+      "proposalVersion": 14,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "operator_generations"
       ],
-      "responsibility": "Stable Pipeline state generations, preparation and bounded previous/target recovery scopes. A separate validationPreparation field records only independent validation first-birth/closure authority for this Pipeline; it does not issue production preparation, store production models, or provide a validation oracle. A single optional validationCountOwner v1 annex binds manual COUNT write authority to the current validation preparation and owner tenure. An optional connectorBindings version 1 field holds the effective binding and at most one unfinished handoff for this Pipeline state generation. Each binding identifies the original start intent revision and node purpose, the exact connector ID, release version, SHA-256, note scope, and shared capture and chain IDs where applicable. The handoff tracks candidate preparation, publication and cleanup. An optional version-1 first clearing Stop result records the original scope and Stop intent revision, exact current intent revision, and CLEARED or UNPROVEN. A current enabled CONFIG transaction fences the original mapping and intent. Its success consumes the clearing intent in the same generation after a read-only CACHE absence proof and CONFIG revalidation; an unproven result retains the original Stop and authority. A later intent or scope cannot reuse this result. Ordinary clearing retains its authoring protection across the active and rebuilding phases. The registered operation still verifies the original scope, claim, checkpoint and input closure. An exact CACHE receipt is verified separately before the CONFIG completion transaction publishes one successor and consumes its clearing intent. Completion is durable even if a carried Start is refused when its expected definition moves afterward. The recorded target scope and result intent revision identify that carried Start without rereading a superseded definition as cleanup authority. An optional fixed-size runAnalytics facet stores current Start correlation, up to three bounded source, connector and Pipeline type categories, an optional 24-hex consented Cloud analyticsActorId for product analytics attribution, and confirmed failed-stop or rejected-preparation facts. The original CONFIG intent fence and state generation bind it to the matching command. The facet does not participate in operational authorization. Older readers ignore this field and older writers cannot transfer it to a later intent revision. An exact keeping Stop that has closed its original execution may rebind the existing PREPARED handoff to its own intent revision, retaining only the verified same-generation pinned shared bindings. Published bindings and their effective revision stay intact. A direct successor Start carries this retained handoff, proves its exact artifact and notes and prepares a complete startup roster before publication. Superseded commands cannot rewrite the handoff. Existing version 1 document fields and enum values, storage bounds and indexes are unchanged. Earlier binaries may refuse this retained handoff and cannot use it to discard the protected CACHE snapshot. An optional sharedCdcStartV1 digest is written at completion of a clearing Stop for shared CDC-only inputs. It binds the exact completed rebuild, successor and original input closure to the pipeline and dependencies excluding only shared start points. Only the immediate first start can use it for a new shared capture. Missing or mismatched proof grants no exception. Existing records are never backfilled.",
+      "responsibility": "Stable Pipeline state generations, preparation and bounded previous/target recovery scopes. A separate validationPreparation field records only independent validation first-birth/closure authority for this Pipeline; it does not issue production preparation, store production models, or provide a validation oracle. A single optional validationCountOwner v1 annex binds manual COUNT write authority to the current validation preparation and owner tenure. An optional connectorBindings version 1 field holds the effective binding and at most one unfinished handoff for this Pipeline state generation. Each binding identifies the original start intent revision and node purpose, the exact connector ID, release version, SHA-256, note scope, and shared capture and chain IDs where applicable. The handoff tracks candidate preparation, publication and cleanup. An optional version-1 first clearing Stop result records the original scope and Stop intent revision, exact current intent revision, and CLEARED or UNPROVEN. A current enabled CONFIG transaction fences the original mapping and intent. Its success consumes the clearing intent in the same generation after a read-only CACHE absence proof and CONFIG revalidation; an unproven result retains the original Stop and authority. A later intent or scope cannot reuse this result. Ordinary clearing retains its authoring protection across the active and rebuilding phases. The registered operation still verifies the original scope, claim, checkpoint and input closure. An exact CACHE receipt is verified separately before the CONFIG completion transaction publishes one successor and consumes its clearing intent. Completion is durable even if a carried Start is refused when its expected definition moves afterward. The recorded target scope and result intent revision identify that carried Start without rereading a superseded definition as cleanup authority. An optional fixed-size runAnalytics facet stores current Start correlation, up to three bounded source, connector and Pipeline type categories, an optional 24-hex consented Cloud analyticsActorId for product analytics attribution, and confirmed failed-stop or rejected-preparation facts. The original CONFIG intent fence and state generation bind it to the matching command. The facet does not participate in operational authorization. Older readers ignore this field and older writers cannot transfer it to a later intent revision. An exact keeping Stop that has closed its original execution may rebind the existing PREPARED handoff to its own intent revision, retaining only the verified same-generation pinned shared bindings. Published bindings and their effective revision stay intact. A direct successor Start carries this retained handoff, proves its exact artifact and notes and prepares a complete startup roster before publication. Superseded commands cannot rewrite the handoff. Existing version 1 document fields and enum values, storage bounds and indexes are unchanged. Earlier binaries may refuse this retained handoff and cannot use it to discard the protected CACHE snapshot. An optional sharedCdcStartV1 digest is written at completion of a clearing Stop for shared CDC-only inputs. It binds the exact completed rebuild, successor and original input closure to the pipeline and dependencies excluding only shared start points. Only the immediate first start can use it for a new shared capture. Missing or mismatched proof grants no exception. Existing records are never backfilled. The optional runAnalytics.tracksStartup boolean identifies attempts that track independent startup outcomes. Earlier attempts without it remain unmarked.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineIntentStore",
         "io.tapstate.adapters.mongostore.MongoPipelineStateMappings",
@@ -3300,7 +3301,7 @@
       ],
       "recovery": "connector-bindings",
       "consistency": "connector-bindings",
-      "growth": "One bounded stateRebuild annex per Pipeline; the strict version 2 variant adds one 64-character hexadecimal inputClosureHash. It replaces no prior scopes or confirmation facts, stores no schema bodies, secrets or unbounded history, and never backfills proof for version 1. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. The independent validation preparation field adds at most 8 KiB per Pipeline, with one current state and at most one flat closed predecessor, not a request history. The optional validationCountOwner is at most 1 KiB BSON per Pipeline, with no retained epochs. One effective binding set and at most one handoff per Pipeline state generation; size grows with the Pipeline nodes. No credential or note payload, source token or execution history is duplicated in this record. One bounded first clearing Stop result per Pipeline, retained with CONFIG, independent of event count and without a new index, audit history or CACHE resource. CACHE proof is a separate read with no cross-domain transaction. One fixed-size run analytics facet per generation mapping, including at most one optional 24-character hexadecimal analyticsActorId (at most 40 bytes BSON), without attempt history. One optional 64-character digest per mapping, replaced or removed on the next clear.",
+      "growth": "One bounded stateRebuild annex per Pipeline; the strict version 2 variant adds one 64-character hexadecimal inputClosureHash. It replaces no prior scopes or confirmation facts, stores no schema bodies, secrets or unbounded history, and never backfills proof for version 1. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. The independent validation preparation field adds at most 8 KiB per Pipeline, with one current state and at most one flat closed predecessor, not a request history. The optional validationCountOwner is at most 1 KiB BSON per Pipeline, with no retained epochs. One effective binding set and at most one handoff per Pipeline state generation; size grows with the Pipeline nodes. No credential or note payload, source token or execution history is duplicated in this record. One bounded first clearing Stop result per Pipeline, retained with CONFIG, independent of event count and without a new index, audit history or CACHE resource. CACHE proof is a separate read with no cross-domain transaction. One fixed-size run analytics facet per generation mapping, including at most one optional 24-character hexadecimal analyticsActorId (at most 40 bytes BSON), without attempt history. One optional 64-character digest per mapping, replaced or removed on the next clear. At most one tracksStartup boolean per current attempt.",
       "evidence": [
         "e2e/src/test/java/io/tapstate/e2e/FirstClearingStopIT.java",
         "e2e/src/test/java/io/tapstate/e2e/KeepingStopAfterPartialSharedSnapshotIT.java",
@@ -3310,7 +3311,8 @@
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationIndependentPreparationIT.java",
         "e2e/src/test/java/io/tapstate/e2e/ThreeLayerSharedCaptureIT.java",
-        "app/src/test/java/io/tapstate/app/PipelineFirstStatePreparerIT.java"
+        "app/src/test/java/io/tapstate/app/PipelineFirstStatePreparerIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineRunAttemptTest.java"
       ]
     },
     {
@@ -4082,7 +4084,7 @@
     {
       "id": "mongo.cache.srs_chains",
       "resourceVersion": 4,
-      "proposalVersion": 9,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4100,7 +4102,7 @@
       ],
       "recovery": "srs-chain-retention",
       "consistency": "srs-chain-retention",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity. One policy version and authority mode per current physical chain, and one current effective day count per relevant table under that chain. No policy history or per-run rows.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage scales with retained table versions and epochs under the existing pin and trim rules. Each body must fit a MongoDB document and no aggregate chain byte limit applies. Only one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity. One policy version and authority mode per current physical chain, and one current effective day count per relevant table under that chain. No policy history or per-run rows.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
@@ -4113,7 +4115,7 @@
     {
       "id": "mongo.cache.srs_models",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4129,7 +4131,7 @@
       ],
       "recovery": "shared-srs-replacement-srs_models",
       "consistency": "shared-srs-cache",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage scales with retained table versions and epochs under the existing pin and trim rules. Each body must fit a MongoDB document and no aggregate chain byte limit applies. Only one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -4163,7 +4165,7 @@
     {
       "id": "mongo.cache.srs_model_contexts",
       "resourceVersion": 1,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4179,7 +4181,7 @@
       ],
       "recovery": "shared-srs-replacement-srs_model_contexts",
       "consistency": "shared-srs-cache",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage scales with retained table versions and epochs under the existing pin and trim rules. Each body must fit a MongoDB document and no aggregate chain byte limit applies. Only one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java"
@@ -4235,7 +4237,7 @@
       ],
       "recovery": "versioned-srs-offsets",
       "consistency": "versioned-srs-offsets",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing bounded per-consumer and per-table progress records. One candidate progress record per switching source; no cumulative handoff history. Keep the existing BSON variants, one progress record per existing consumer context and current coverage; retain prior route evidence without growing a token history.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage scales with retained table versions and epochs under the existing pin and trim rules. Each body must fit a MongoDB document and no aggregate chain byte limit applies. Only one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing bounded per-consumer and per-table progress records. One candidate progress record per switching source; no cumulative handoff history. Keep the existing BSON variants, one progress record per existing consumer context and current coverage; retain prior route evidence without growing a token history.",
       "evidence": [
         "e2e/src/test/java/io/tapstate/e2e/KeepingStopAfterPartialSharedSnapshotIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -4296,32 +4298,34 @@
     {
       "id": "mongo.cache.pipeline_state",
       "resourceVersion": 4,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "pipeline_state"
       ],
-      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. Atomically commit FAILED and the optional terminalFailure with the existing epoch compare-and-set and full execution claim proof in the same CACHE client and session. Recovery reads the original failure code, safe named parameters and optional redacted technical detail from the already-read checkpoint without reporting a new failure. List reads omit the technical detail. The existing private resume metric handoff still follows the pipeline-resume-metric-continuation profile: freeze at PAUSE, bind at the rebuilding RESUME and update the successor in the existing allocator transaction. A qualifying PAUSE adds at most one find by full observation key. Jet termination, capture admission and Job submission stay outside those transactions. An optional terminal analytics facet captures the accepted run attempt (including its optional 24-hex consented Cloud analyticsActorId) under the terminal checkpoint and original execution claim, so owner replay cannot attach a later run to the old failure or completion. Older readers ignore this optional field. An explicit Stop or a replacement that must close its predecessor reserves work through the checkpoint epoch fence while preserving the preceding actual state and its attached evidence. The reservation binds the original physical scope, Jet job and execution identity, intent revision, rebuild stamp and completion token. A false terminal wait retains the reservation. After the original job and applicable capture subscription have closed, completion checks scope, checkpoint epoch, token and live execution claim in one CACHE client and session transaction. The matching CONFIG permit orders completion with intent replacement. Restart or takeover reads the original reservation to settle the old execution under current authority, retaining any owed rebuild and existing metric continuation rules. Superseded work may only clean up its original execution. Keeping Stop retains the position and clearing Stop uses the existing generation replacement path. The data version gate excludes older binaries before reservation writes.",
+      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. Atomically commit FAILED and the optional terminalFailure with the existing epoch compare-and-set and full execution claim proof in the same CACHE client and session. Recovery reads the original failure code, safe named parameters and optional redacted technical detail from the already-read checkpoint without reporting a new failure. List reads omit the technical detail. The existing private resume metric handoff still follows the pipeline-resume-metric-continuation profile: freeze at PAUSE, bind at the rebuilding RESUME and update the successor in the existing allocator transaction. A qualifying PAUSE adds at most one find by full observation key. Jet termination, capture admission and Job submission stay outside those transactions. An optional terminal analytics facet captures the accepted run attempt (including its optional 24-hex consented Cloud analyticsActorId) under the terminal checkpoint and original execution claim, so owner replay cannot attach a later run to the old failure or completion. Older readers ignore this optional field. An explicit Stop or a replacement that must close its predecessor reserves work through the checkpoint epoch fence while preserving the preceding actual state and its attached evidence. The reservation binds the original physical scope, Jet job and execution identity, intent revision, rebuild stamp and completion token. A false terminal wait retains the reservation. After the original job and applicable capture subscription have closed, completion checks scope, checkpoint epoch, token and live execution claim in one CACHE client and session transaction. The matching CONFIG permit orders completion with intent replacement. Restart or takeover reads the original reservation to settle the old execution under current authority, retaining any owed rebuild and existing metric continuation rules. Superseded work may only clean up its original execution. Keeping Stop retains the position and clearing Stop uses the existing generation replacement path. The data version gate excludes older binaries before reservation writes. The terminal writer copies only matching engine evidence into terminalRunAnalytics. It records failurePhase and optional startedRunningMillis for replay. Missing legacy proof never establishes a startup failure.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineStateStore",
         "io.tapstate.adapters.mongostore.MongoCacheWorkloadClaimStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore",
         "io.tapstate.adapters.mongostore.MongoCachePipelineStateStore",
         "io.tapstate.adapters.mongostore.MongoCachePipelineObservationStore",
         "io.tapstate.adapters.mongostore.MongoCacheDomain"
       ],
       "recovery": "pipeline-terminal-failure",
       "consistency": "cache",
-      "growth": "At most one terminal failure per existing Pipeline checkpoint, at most 256 KiB complete BSON including identity and optional technical detail, with at most 8 KiB for the summary and identity. Drop optional detail first and bound safe parameter values while retaining the primary error code and committing the state. Preserve the independent one MiB combined BSON limit and metric cardinality bounds for one resume metric baseline and pause candidate. Clear obsolete terminal failure on the next lifecycle transition. No new collection, index, attempt history or cleanup task. One optional fixed-size pair of UUIDs, retry count, acceptance time, up to three bounded type categories and an optional 24-character hexadecimal analyticsActorId (at most 40 bytes BSON) per terminal checkpoint, with its epoch and claim generations. At most one Stop reservation per checkpoint, limited to 4096 bytes of encoded BSON. No new collection, index or attempt history.",
+      "growth": "At most one terminal failure per existing Pipeline checkpoint, at most 256 KiB complete BSON including identity and optional technical detail, with at most 8 KiB for the summary and identity. Drop optional detail first and bound safe parameter values while retaining the primary error code and committing the state. Preserve the independent one MiB combined BSON limit and metric cardinality bounds for one resume metric baseline and pause candidate. Clear obsolete terminal failure on the next lifecycle transition. No new collection, index, attempt history or cleanup task. One optional fixed-size pair of UUIDs, retry count, acceptance time, up to three bounded type categories and an optional 24-character hexadecimal analyticsActorId (at most 40 bytes BSON) per terminal checkpoint, with its epoch and claim generations. At most one Stop reservation per checkpoint, limited to 4096 bytes of encoded BSON. No new collection, index or attempt history. The terminal facet adds a tracksStartup boolean, one bounded phase and at most one millisecond timestamp.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
         "app/src/test/java/io/tapstate/app/ScopedResumeMetricsTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineStoresIT.java",
         "e2e/src/test/java/io/tapstate/e2e/AnIndependentFailureStaysFailedAfterItsDriverLeavesIT.java",
-        "e2e/src/test/java/io/tapstate/e2e/NativeStopCompletionIT.java"
+        "e2e/src/test/java/io/tapstate/e2e/NativeStopCompletionIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineRunAttemptTest.java"
       ]
     },
     {
@@ -4955,7 +4959,7 @@
     {
       "id": "mongo.cache.sink_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4971,7 +4975,7 @@
       ],
       "recovery": "original-target-model-v2",
       "consistency": "cache",
-      "growth": "One original canonical target preparation body per scope/purpose/node/target; include a 64-hex digest per explicit selection in the original input and claim roster; complete BSON row at most 1 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain. The layout is held once in the claim. Switching updates only existing receipt inputs.",
+      "growth": "One original canonical target preparation body per scope/purpose/node/target; include a 64-hex digest per explicit selection in the original input and claim roster; complete BSON row at most 16 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain. The layout is held once in the claim. Switching updates only existing receipt inputs.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkPreparationStoreIT.java"
@@ -5868,14 +5872,14 @@
     {
       "id": "mongo.config.validation_reports",
       "resourceVersion": 3,
-      "proposalVersion": 19,
+      "proposalVersion": 20,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_reports"
       ],
-      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Report snapshots read comparison formats 1 through 3 with their original fingerprints. The original report snapshot supplies the scope and version for interpreting roots even after the authored definition changes. No new snapshot is admitted for writing during the compatibility phase. Report snapshots retain the independently bound relation physical key when it differs from the embedded member key. An optional list of up to 64 additional union sources pins each physical table, key, artifact and read strategy. Only nonempty lists extend the fingerprint within the original byte limits. Versioned Nest rules may bind multiple physical inputs to one array path within the existing 64-relation bound. Each relation pins its own table, physical key and model. The ordered rule digests bind the projection to the original definition. Single-source records retain their original interpretation and fingerprint. The optional terminal stopReason mirrors only the original retired run. Only an isolated installation with compatible history writers may add it on the first mirror. A previously absent reason stays unknown on replay. Explicitly conflicting reasons are rejected. Absent legacy causes remain unknown. Stopped FULL observations are visible only after a confirmed problem limit. Atomic FULL admission and report birth include the handoff reservation in the same CONFIG transaction when prepared. Comparison format 3 can pin a complete batch read for a COUNT side without an ordering requirement. Readers must understand BATCH_SCAN before isolated writes can enable it. Existing strategies and fingerprints are unchanged. A terminal mirror may retain generatedRootIdsV1, an optional bitmap over the original FULL_COLUMN mapping order recording actual use of the target-generated root _id value exemption. Only isolated deployments with compatible readers may add it. If history mirrors the status first, the original execution may supply the evidence with its reading window for the same sealed terminal. A retry preserves existing evidence. Absence is unknown and never inferred from current models. For a sealed STOPPED or FAILED FULL report only, the original execution may append terminalMetadata.drainedAt after processor exit, reader release and successful allocation release. The field is an optional ISO-8601 instant bound to the exact admission. It is never inferred from the terminal state or an observation window. Direct completed full-column comparisons may retain a stable-window receipt or a distinct monitorWindowV1 for an unchanged live CDC execution with zero observed differences. The latter stores the observation interval, checked roots, job, execution and unchanged cumulative source and target counters. It does not establish a common snapshot. Only the original reader supplies the evidence with its window on the exact sealed report. A replay preserves it. Absence means unknown.",
+      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Report snapshots read comparison formats 1 through 3 with their original fingerprints. The original report snapshot supplies the scope and version for interpreting roots even after the authored definition changes. No new snapshot is admitted for writing during the compatibility phase. Report snapshots retain the independently bound relation physical key when it differs from the embedded member key. An optional list of up to 64 additional union sources pins each physical table, key, artifact and read strategy. Only nonempty lists extend the fingerprint within the original byte limits. Versioned Nest rules may bind multiple physical inputs to one array path within the existing 64-relation bound. Each relation pins its own table, physical key and model. The ordered rule digests bind the projection to the original definition. Single-source records retain their original interpretation and fingerprint. The optional terminal stopReason mirrors only the original retired run. Only an isolated installation with compatible history writers may add it on the first mirror. A previously absent reason stays unknown on replay. Explicitly conflicting reasons are rejected. Absent legacy causes remain unknown. Stopped FULL observations are visible only after a confirmed problem limit. Atomic FULL admission and report birth include the handoff reservation in the same CONFIG transaction when prepared. Comparison format 3 can pin a complete batch read for a COUNT side without an ordering requirement. Readers must understand BATCH_SCAN before isolated writes can enable it. Existing strategies and fingerprints are unchanged. A terminal mirror may retain generatedRootIdsV1, an optional bitmap over the original FULL_COLUMN mapping order recording actual use of the target-generated root _id value exemption. Only isolated deployments with compatible readers may add it. If history mirrors the status first, the original execution may supply the evidence with its reading window for the same sealed terminal. A retry preserves existing evidence. Absence is unknown and never inferred from current models. For a sealed STOPPED or FAILED FULL report only, the original execution may append terminalMetadata.drainedAt after processor exit, reader release and successful allocation release. The field is an optional ISO-8601 instant bound to the exact admission. It is never inferred from the terminal state or an observation window. Direct completed full-column comparisons may retain a stable-window receipt or a distinct monitorWindowV1 for an unchanged live CDC execution with zero observed differences. The latter stores the observation interval, checked roots, job, execution and unchanged cumulative source and target counters. It does not establish a common snapshot. Only the original reader supplies the evidence with its window on the exact sealed report. A replay preserves it. Absence means unknown. An optional aggregateSummaries array stores version 1 exact root counts per direct FULL_COLUMN mapping. Only the original open publication epoch may append the result after the mapping finishes, mutually exclusive with a table failure. Identical retries preserve a single entry. Only a sealed, completed report with its read window may supply measurements. Absent entries are unknown and never reconstructed from retained findings.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationResultStore",
         "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
@@ -5886,7 +5890,7 @@
       ],
       "recovery": "validation-report-product-codes",
       "consistency": "validation-config-r3",
-      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps. The initial report row is limited to 512 KiB, the retained header to 2 MiB and each complete report to 64 MiB, including root results. The optional validation alert floor is one positive Int64 on the exact original run report, written once under the original admission identity and retained until the existing report retention removes that run. A replay never creates the report. Reports without this optional fact remain readable. The additional fact is bounded inside the existing report header and total size limits. Generated identifier evidence is at most 128 bytes for 1024 original mappings within the existing 80 KiB terminal metadata budget. The single optional drain instant is included in that same budget. Within the configured limit, reserve a place for the current open task's exact STOPPED or FAILED FULL report, including a pending terminal mirror, until superseded or closed. Other entries retain their end-time and run-ID ordering. At most one receipt of at most 512 bytes inside the existing terminal budget.",
+      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps. The initial report row is limited to 512 KiB, the retained header to 2 MiB and each complete report to 64 MiB, including root results. The optional validation alert floor is one positive Int64 on the exact original run report, written once under the original admission identity and retained until the existing report retention removes that run. A replay never creates the report. Reports without this optional fact remain readable. The additional fact is bounded inside the existing report header and total size limits. Generated identifier evidence is at most 128 bytes for 1024 original mappings within the existing 80 KiB terminal metadata budget. The single optional drain instant is included in that same budget. Within the configured limit, reserve a place for the current open task's exact STOPPED or FAILED FULL report, including a pending terminal mirror, until superseded or closed. Other entries retain their end-time and run-ID ordering. At most one receipt of at most 512 bytes inside the existing terminal budget. At most one fixed set of Int64 counters per mapping ordinal, up to 1024 entries. Actual encoded aggregate bytes count toward the existing 2 MiB header and 64 MiB report limits. Open writes reserve capacity for the terminal mirror including conservative accounting by older writers that treat the optional aggregate as external result bytes.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/NativeValidationCommandsIT.java",
         "app/src/test/java/io/tapstate/app/NativeValidationOwnerReservationsIT.java",
@@ -6101,6 +6105,59 @@
       "growth": "At most one small document per original CONFIG cluster. One optional record per registered operation, each with at most three scalar overrides. No attempt history, active timers or execution state.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationArtifactStoreIT.java"
+      ]
+    },
+    {
+      "id": "temporary.connector-model-cache",
+      "resourceVersion": 1,
+      "proposalVersion": 2,
+      "kind": "TEMPORARY_FILES",
+      "layer": "TEMPORARY",
+      "database": "LOCAL",
+      "physicalNames": [
+        "${java.io.tmpdir}/tapstate-pdk-models-*/"
+      ],
+      "responsibility": "Private source observations, row decoding schemas and run-scoped logical and physical target models. Mutable target descriptors remain writer-specific. Only the original connector discovery and execution-scoped plan or verified original target receipt may refill a miss. Never a checkpoint or receipt proof.",
+      "writers": [
+        "io.tapstate.adapters.pdk.PdkRuntimeModels"
+      ],
+      "readers": [
+        "io.tapstate.adapters.pdk.PdkRuntimeModels"
+      ],
+      "recovery": "temporary-files",
+      "consistency": "file-cache",
+      "growth": "One process pool. Cache 32 small entries up to 64 KiB each and one larger entry through 8 MiB by encoded size. The nonpersistent body tier has 64 MiB. Compressed original observations without a durable equivalent can spill into at most 256 MiB of disposable private session storage shared across opens. Never reopen a directory. Retire writer descriptors on close. Retain verified sync models across suspension until the original job terminates. Remove the pool after the last user.",
+      "evidence": [
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkRuntimeModelsTest.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkCapturePortTest.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/MongoSampledStringWidthRestartIT.java"
+      ]
+    },
+    {
+      "id": "temporary.srs-model-cache",
+      "resourceVersion": 1,
+      "proposalVersion": 2,
+      "kind": "TEMPORARY_FILES",
+      "layer": "TEMPORARY",
+      "database": "LOCAL",
+      "physicalNames": [
+        "${java.io.tmpdir}/tapstate-srs-models-*/"
+      ],
+      "responsibility": "Disposable copies of immutable models owned by active captures and readers. Cold reads use the exact original MongoDB model. Never a checkpoint or history proof.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoSrsModelCache"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoSrsModelCache"
+      ],
+      "recovery": "temporary-files",
+      "consistency": "file-cache",
+      "growth": "One process pool for immutable content. Heap holds 32 small models at most 64 KiB each and one larger model up to 2 MiB by encoded BSON size. Two tiers and a disk-only tier for models above 2 MiB through 8 MiB each have 32 MiB nonpersistent disk capacity. Up to 8192 live bindings share the pool. Drop content on last owner release. No directory is reopened after restart.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelCacheTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsCaptureWriterTest.java"
       ]
     }
   ]

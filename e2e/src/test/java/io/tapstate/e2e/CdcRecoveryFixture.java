@@ -9,6 +9,7 @@ import io.tapdata.pdk.apis.annotations.TapConnectorClass;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
 import io.tapdata.pdk.apis.context.TapConnectionContext;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+import io.tapstate.core.logging.PipelineAttribution;
 import io.tapstate.e2e.connector.CsvConnector;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -29,6 +30,7 @@ import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
+import org.slf4j.MDC;
 
 /** An offset-aware source journal, packaged as a normal PDK connector for recovery witnesses. */
 public final class CdcRecoveryFixture {
@@ -225,7 +227,11 @@ public final class CdcRecoveryFixture {
             long delivered = number.longValue();
             Path source = directory(context);
             Path witness = source.resolve("stream-" + ProcessHandle.current().pid() + "-" + UUID.randomUUID());
-            note(witness, "START " + delivered + " " + String.join("|", tables));
+            // Publish attribution with START in one rename. Keep the first line usable by offset checks.
+            String generation = MDC.get(PipelineAttribution.STATE_GENERATION_MDC_KEY);
+            String owner = MDC.get(PipelineAttribution.MDC_KEY) + (generation == null ? "" : "@" + generation);
+            note(witness, "START " + delivered + " " + String.join("|", tables)
+                    + "\nOWNER " + owner + "\nTHREAD " + Thread.currentThread().threadId() + " " + Instant.now());
             consumer.streamReadStarted();
             try {
                 while (!stopped && !Thread.currentThread().isInterrupted()

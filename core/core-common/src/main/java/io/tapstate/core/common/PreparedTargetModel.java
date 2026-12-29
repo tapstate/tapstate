@@ -49,7 +49,7 @@ public record PreparedTargetModel(String name,List<Field> fields,List<Index> ind
         catch(NoSuchAlgorithmException impossible){throw new IllegalStateException(impossible);}
     }
     public static PreparedTargetModel decode(byte[] canonical) {
-        if(canonical.length>1048576)throw new IllegalArgumentException("prepared model exceeds decode bound");
+        if(canonical.length > 8 * 1024 * 1024)throw new IllegalArgumentException("prepared model exceeds decode bound");
         try(var in=new DataInputStream(new ByteArrayInputStream(canonical))) {
             if(in.readInt()!=1)throw new IllegalArgumentException("unknown prepared model encoding");
             String name = text(in);

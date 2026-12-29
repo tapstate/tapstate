@@ -1,15 +1,19 @@
 package io.tapstate.control.core;
 
+import io.tapstate.core.validation.ValidationAggregate;
 import io.tapstate.core.validation.ValidationMethod;
 import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.spi.store.ValidationReports;
 import io.tapstate.spi.store.ValidationTaskStore;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 
 /** One output, one task generation, at most twelve retained full checks. No data-plane accesses. */
 public final class ViewHealth {
     private ViewHealth() {}
+    private static final Duration CURRENT_WINDOW = Duration.ofDays(7);
 
     public record Result(String state, String task, List<String> choices, boolean truncated,
                          String attempt, List<Run> history, List<Delivery> cdcDelivery) {}
@@ -19,10 +23,23 @@ public final class ViewHealth {
 
     public record MonitorWindow(String from, String through, String checkedRoots, String sourceReads, String targetWrites) {}
 
+    /** Decimal strings preserve every Int64 count, including in JavaScript consumers. */
+    public record Aggregates(String expectedRoots, String presentExpectedRoots, String matchedExpectedRoots,
+                             String missingRoots, String extraRoots, String duplicateTargetRoots, String contentMismatchedRoots,
+                             String sourceProblemRoots, String uncomparedRoots, String unsettledRoots) {
+        private Aggregates(ValidationAggregate a) {
+            this(Long.toString(a.expectedRoots()), Long.toString(a.presentExpectedRoots()), Long.toString(a.matchedExpectedRoots()),
+                    Long.toString(a.missingRoots()), Long.toString(a.extraRoots()), Long.toString(a.duplicateTargetRoots()),
+                    Long.toString(a.contentMismatchedRoots()), Long.toString(a.sourceProblemRoots()),
+                    Long.toString(a.uncomparedRoots()), Long.toString(a.unsettledRoots()));
+        }
+    }
+
     public record Run(ValidationReportService.Reference reference, String method, String revision,
                       String terminal, String stopReason, ValidationReportService.Window window,
                       String scope, String mapping, String sourceCount, String targetCount,
-                      String retainedObservations, Confirmation confirmation, MonitorWindow monitorWindow) {}
+                      String retainedObservations, Confirmation confirmation, MonitorWindow monitorWindow,
+                      Aggregates aggregates, String measurementReason, boolean stale) {}
 
     static Result read(ViewCatalogService.HealthTarget target, ValidationTaskStore tasks,
                        ValidationReports reports, String selected) {
@@ -89,23 +106,76 @@ public final class ViewHealth {
                        ValidationReports.Snapshot row) {
         var spec = row.specification();
         if (!covers(target, spec.task())) return null;
-        var binding = ViewHealthReportScope.resolve(target.view(), target.element(), task.task(), task.comparison(), row);
+        // Older checks describe their own frozen mapping. Keep the current task identity and
+        // destination checks, and let latestState reject the old start revision for the summary.
+        var comparison = row.admission().configurationRevision() < task.revision() ? spec.task() : task.comparison();
+        var binding = ViewHealthReportScope.resolve(target.view(), target.element(), task.task(), comparison, row);
         if (binding.state() == ViewHealthReportScope.State.UNRELATED) return null;
         var mapping = binding.mappingId();
         var count = row.counts().stream().filter(c -> c.mappingId().equals(mapping)
                 && c.outputId().equals(target.element())).findFirst().orElse(null);
         // A retained count is an observation index size, never a confirmed discrepancy count.
         boolean scoped = mapping != null && spec.method() != ValidationMethod.COUNT && spec.task().mappings().size() == 1;
-        var proof = binding.state() == ViewHealthReportScope.State.OBSERVATIONS ? row.confirmation() : null;
-        var observed = binding.state() == ViewHealthReportScope.State.OBSERVATIONS ? row.monitorWindow() : null;
+        var totals = aggregateFor(binding, row, target.element());
         return new Run(ValidationReportService.reference(row.reference()), spec.method().name(),
                 Long.toString(spec.task().mappingRevision()), row.terminal() == null ? null : row.terminal().name(),
                 row.stopReason() == null ? null : row.stopReason().name(), ValidationReportService.window(row.window()),
                 binding.state().name(), mapping, count == null ? null : Long.toString(count.sourceCount()),
                 count == null ? null : Long.toString(count.targetCount()), scoped ? Long.toString(row.rootCount()) : null,
-                proof == null ? null : new Confirmation(proof.from().toString(), proof.through().toString(),
-                        Long.toString(proof.checkedRoots()), Long.toString(proof.differentRoots())),
-                observed == null ? null : new MonitorWindow(observed.from().toString(), observed.through().toString(),
-                        Long.toString(observed.checkedRoots()), Long.toString(observed.sourceReads()), Long.toString(observed.targetWrites())));
+                confirmation(binding, row, totals), monitorWindow(binding, row, totals),
+                totals == null ? null : new Aggregates(totals), measurementReason(binding, row, totals),
+                stale(row, target.evaluatedAt()));
+    }
+
+    private static ValidationAggregate aggregateFor(ViewHealthReportScope.Binding binding,
+            ValidationReports.Snapshot row, String element) {
+        if (binding.state() != ViewHealthReportScope.State.OBSERVATIONS
+                || row.specification().method() != ValidationMethod.FULL_COLUMN) return null;
+        return row.aggregates().stream()
+                .filter(a -> a.mappingId().equals(binding.mappingId()) && a.outputId().equals(element))
+                .findFirst().orElse(null);
+    }
+
+    private static Confirmation confirmation(ViewHealthReportScope.Binding binding,
+            ValidationReports.Snapshot row, ValidationAggregate totals) {
+        var proof = row.confirmation();
+        if (binding.state() != ViewHealthReportScope.State.OBSERVATIONS || proof == null) return null;
+        if (totals != null && (totals.checkedRoots() != proof.checkedRoots()
+                || proof.differentRoots() != totals.checkedRoots() - totals.matchedExpectedRoots())) return null;
+        return new Confirmation(proof.from().toString(), proof.through().toString(),
+                Long.toString(proof.checkedRoots()), Long.toString(proof.differentRoots()));
+    }
+
+    private static MonitorWindow monitorWindow(ViewHealthReportScope.Binding binding,
+            ValidationReports.Snapshot row, ValidationAggregate totals) {
+        var observed = row.monitorWindow();
+        if (binding.state() != ViewHealthReportScope.State.OBSERVATIONS || observed == null) return null;
+        if (totals != null && (!totals.clean() || totals.checkedRoots() != observed.checkedRoots())) return null;
+        return new MonitorWindow(observed.from().toString(), observed.through().toString(),
+                Long.toString(observed.checkedRoots()), Long.toString(observed.sourceReads()),
+                Long.toString(observed.targetWrites()));
+    }
+
+    private static boolean stale(ValidationReports.Snapshot row, Instant now) {
+        if (row.window() == null || row.window().finishedAt() == null) return false;
+        var end = row.window().finishedAt();
+        return end.isAfter(now) || Duration.between(end, now).compareTo(CURRENT_WINDOW) > 0;
+    }
+
+    private static String measurementReason(ViewHealthReportScope.Binding binding, ValidationReports.Snapshot row,
+                                            ValidationAggregate totals) {
+        if (binding.state() != ViewHealthReportScope.State.OBSERVATIONS) {
+            if (row.stopReason() == io.tapstate.spi.store.ValidationControlStore.StopReason.PROBLEM_LIMIT)
+                return "PROBLEM_LIMIT_REACHED";
+            return binding.state().name();
+        }
+        if (row.specification().method() == ValidationMethod.COUNT) return "METHOD_COUNT_ONLY";
+        if (row.specification().method() == ValidationMethod.UNIQUE_KEY) return "METHOD_KEY_ONLY";
+        if (row.window() == null || row.window().finishedAt() == null) return "WINDOW_UNAVAILABLE";
+        if (totals == null) return "AGGREGATE_ABSENT";
+        if (totals.unsettledRoots() > 0 || totals.sourceProblemRoots() > 0
+                || totals.uncomparedRoots() > 0 || totals.duplicateTargetRoots() > 0)
+            return "INCOMPLETE_COMPARISON";
+        return totals.expectedRoots() == 0 ? "EMPTY_SCOPE" : null;
     }
 }

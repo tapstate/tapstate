@@ -42,7 +42,11 @@ def record(repo, name):
     tag = chain.api(repo, f"git/tags/{ref['object']['sha']}")
     if tag['tag'] != name or tag['object']['type'] != 'commit':
         raise ValueError(f'Unexpected Nightly tag target {name}')
-    return json.loads(tag['message']), tag['object']['sha']
+    try:
+        message = json.loads(tag['message'])
+    except RecursionError as error:
+        raise ValueError(f'Nightly tag {name} message is too deeply nested') from error
+    return message, tag['object']['sha']
 
 
 def publish(repo, name, value, sha):
@@ -70,6 +74,13 @@ def publish(repo, name, value, sha):
 
 def plan_name(slot, generation):
     return f'nightly-control/plans/{slot}/{generation}'
+
+
+def valid_dispatch_plan(plan, *, scopes=None):
+    if not isinstance(plan, dict):
+        return False
+    run = plan.get('health_run')
+    return type(run) is int and run > 0 and (scopes is None or plan.get('scope') in scopes)
 
 
 def owner_name(slot, generation):
@@ -447,14 +458,17 @@ def basic_terminal(repo, repository, run_id):
 def track_batch(repo, repository, slot, *, retain_basic_jobs=False):
     generation = 1
     last = None
-    while (plan := record(repo, plan_name(slot, generation))) is not None:
+    while (saved := record(repo, plan_name(slot, generation))) is not None:
+        plan, sha = saved
+        if not valid_dispatch_plan(plan, scopes=('both', *LANES)):
+            raise ValueError(f'Nightly dispatch plan for {slot}/{generation} has invalid fields')
         owner = record(repo, owner_name(slot, generation))
         if owner is None:
-            owner = record(repo, f"nightly-control/requests/{slot}/{generation}/{plan[0]['health_run']}")
+            owner = record(repo, f"nightly-control/requests/{slot}/{generation}/{plan['health_run']}")
         if owner is not None and owner[0]['run']:
             run_id = owner[0]['run']
             run = chain.api(repo, f'actions/runs/{run_id}/attempts/1')
-            if run_matches(run, repository, title(slot, generation, plan[0]['scope'], plan[1])):
+            if run_matches(run, repository, title(slot, generation, plan['scope'], sha)):
                 basic = (suite_terminal(repo, repository, run_id, 'basic', retain_jobs=True)
                          if retain_basic_jobs else basic_terminal(repo, repository, run_id))
                 if basic is not None:

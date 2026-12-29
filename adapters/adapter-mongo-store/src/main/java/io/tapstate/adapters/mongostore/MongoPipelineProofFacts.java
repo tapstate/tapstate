@@ -126,9 +126,18 @@ record MongoPipelineProofFacts(Document schema, Document checkpoint, Document cl
         return new PipelineAuthority(facts, node);
     }
 
-    static Authority readAuthority(ClientSession session, MongoDatabase database, PipelineIntentScope scope, WorkloadClaimKey key) {
+    static Authority readAuthority(ClientSession session, MongoDatabase database, PipelineIntentScope scope,
+            WorkloadClaimKey key, boolean recoverStartup) {
         var stages = authorityStages(scope, key);
-        return authority(SystemCollections.CACHE_IDENTITY.on(database).aggregate(session, stages).collation(SIMPLE).first());
+        if (recoverStartup) stages.add(MongoCachePipelineRunProgressStore.startupLookup(scope));
+        var row = SystemCollections.CACHE_IDENTITY.on(database).aggregate(session, stages).collation(SIMPLE).first();
+        var facts = authority(row);
+        if (recoverStartup && facts != null) {
+            var field = MongoPipelineRunAttempt.START_PROOF;
+            var saved = MongoCaptureStartupRows.get(row, field);
+            if (saved != null && saved.get(field) instanceof Document proof) facts.checkpoint().put(field, proof);
+        }
+        return facts;
     }
 
     record CaptureBirth(Authority authority, java.util.Set<SystemCollections> populated, boolean hasReceipts) {}
