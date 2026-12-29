@@ -138,6 +138,16 @@ class AMovedMultiSinkPositionCanRestartAfterItsLoadIT {
                                 && lines.stream().anyMatch(line -> line.startsWith("BATCH 1 2 "));
                     }), () -> "state=" + control.state(PIPELINE) + ", streams=" + CdcRecoveryFixture.streams(source).stream()
                             .collect(java.util.stream.Collectors.toMap(Path::toString, CdcRecoveryFixture::lines)));
+            CdcRecoveryFixture.change(source, 3, TABLE, "3", "", "fresh");
+            Await.until("both sinks to consume the change after the restart", () ->
+                    files.countRows(firstAddress, TABLE) == 3 && files.countRows(secondAddress, TABLE) == 3,
+                    () -> "state=" + control.state(PIPELINE) + ", failure=" + control.failureCode(PIPELINE)
+                            + ", first=" + files.countRows(firstAddress, TABLE)
+                            + ", second=" + files.countRows(secondAddress, TABLE));
+            for (Path target : List.of(firstTarget, secondTarget)) {
+                assertThat(Files.readAllLines(target.resolve(TABLE + ".csv")))
+                        .containsExactlyInAnyOrder("id,priority", "1,Low", "2,later", "3,fresh");
+            }
         }
     }
 
