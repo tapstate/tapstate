@@ -9,6 +9,9 @@ import org.bson.Document;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 final class HandoffSourceLogWitness {
     private HandoffSourceLogWitness() {}
@@ -41,17 +44,51 @@ final class HandoffSourceLogWitness {
         if (saved.statusCode() != 200) {
             throw new AssertionError("read Source before disabling its log: " + saved.statusCode() + " " + saved.body());
         }
-        var stopped = control.sourceResponse("PUT", path, Map.of(
-                "id", sourceId, "connector", "mongodb", "mode", "cdc", "config", Map.of("uri", sourceUri),
-                "tables", List.of(Map.of("type", "literal", "name", table)), "srs", Map.of("enabled", false)),
-                saved.headers().firstValue("ETag").orElseThrow());
-        if (stopped.statusCode() != 200) {
-            throw new AssertionError("disable Source log: " + stopped.statusCode() + " " + stopped.body());
-        }
-        Await.until("the physical log to retire and its original capture claim to be retained but released", bound,
-                () -> claims.read(capture).filter(reading -> retired(documents.chain(chain), live, reading)).isPresent(),
+        awaitRetirementWithin(bound, System::nanoTime, () -> {
+            var stopped = control.sourceResponse("PUT", path, Map.of(
+                    "id", sourceId, "connector", "mongodb", "mode", "cdc", "config", Map.of("uri", sourceUri),
+                    "tables", List.of(Map.of("type", "literal", "name", table)), "srs", Map.of("enabled", false)),
+                    saved.headers().firstValue("ETag").orElseThrow());
+            if (stopped.statusCode() != 200) {
+                throw new AssertionError("disable Source log: " + stopped.statusCode() + " " + stopped.body());
+            }
+        }, () -> claims.read(capture).filter(reading -> retired(documents.chain(chain), live, reading)).isPresent(),
                 () -> "source=" + control.srsDetails(sourceId, "") + ", chain=" + documents.chain(chain)
                         + ", capture=" + claims.read(capture));
+    }
+
+    static void awaitRetirementWithin(Duration bound, LongSupplier clock, Runnable closeSource,
+            BooleanSupplier retired, Supplier<String> lastReading) {
+        long started = clock.getAsLong();
+        closeSource.run();
+        Duration requestElapsed = Duration.ofNanos(clock.getAsLong() - started);
+        Duration remaining = bound.minus(requestElapsed);
+        if (remaining.isNegative()) {
+            throw timeout("Source close request exceeded total bound " + bound + " after " + requestElapsed, lastReading);
+        }
+        Await.until("the physical log to retire and its original capture claim to be retained but released", remaining,
+                () -> {
+                    boolean observed = retired.getAsBoolean();
+                    Duration elapsed = Duration.ofNanos(clock.getAsLong() - started);
+                    if (elapsed.compareTo(bound) > 0) {
+                        throw timeout("Source retirement exceeded total bound " + bound + " after " + elapsed, lastReading);
+                    }
+                    return observed;
+                }, () -> {
+                    // Await can reach its own deadline between the condition and its clock check.
+                    throw timeout("Source retirement exceeded total bound " + bound + " after "
+                            + Duration.ofNanos(clock.getAsLong() - started), lastReading);
+                });
+    }
+
+    private static AssertionError timeout(String message, Supplier<String> lastReading) {
+        try {
+            return new AssertionError(message + "; last read " + lastReading.get());
+        } catch (RuntimeException | AssertionError readFailure) {
+            var timeout = new AssertionError(message + "; diagnostic read failed");
+            timeout.addSuppressed(readFailure);
+            return timeout;
+        }
     }
 
     static boolean retired(Document chain, WorkloadClaim live, WorkloadClaimReading reading) {
