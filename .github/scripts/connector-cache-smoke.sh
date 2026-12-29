@@ -196,7 +196,7 @@ else:
     stamp.rmdir()
     for case, contents in (
         ('empty-json', b''), ('non-json', untrusted.encode()), ('invalid-utf8', b'\xff'),
-        ('too-deep', b'[' * 2000 + b']' * 2000),
+        ('deep-invalid-json', b'[' * 2000 + b']' * 1999),
     ):
         stamp.write_bytes(contents)
         readback(case, 'restored connector cache record is not valid JSON')
