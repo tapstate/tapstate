@@ -855,7 +855,7 @@ class PipelineOutputNamesTest {
                     assertThat(node.tableRefs()).containsExactly("out_orders", mode.equals("qualifiedRegex") ? "/^broken[.]orders$/" : "broken");
                 } else {
                     assertThat(node.label()).isEqualTo("broken");
-                    assertThat(node.id()).isEqualTo("target:target:broken");
+                    assertThat(node.id()).isEqualTo("target:target:out_broken");
                 }
             });
         }
@@ -1002,6 +1002,8 @@ class PipelineOutputNamesTest {
     @ParameterizedTest
     @CsvSource({"src.orders, 'f, other.customers', other.customers",
             "other.customers, 'src.orders, f', customers", "'[src.orders, other.customers]', f, customers",
+            "'[src.orders, other.customers]', /^f$/, customers",
+            "src.orders, 'other.customers, src.orders', other.customers",
             "other.customers, 'src.orders, managed', managed"})
     void pendingInputStaysVisibleAlongsideResolvedTables(String inputs, String terminals, String pending) {
         var store = sources();
@@ -1018,11 +1020,17 @@ class PipelineOutputNamesTest {
                         : "transforms: [{id: f, type: filter, from: " + inputs + ", expr: 'true'}]", terminals)));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
+        var initial = service.get("p").dag();
         for (boolean discovered : List.of(false, true)) {
             String expected = discovered ? "customers" : pending;
-            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+                var names = discovered && terminals.startsWith("other.") ? List.of(expected, "orders") : List.of("orders", expected);
                 assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
-                        .satisfies(node -> assertThat(node.tableRefs()).containsExactly("orders", expected));
+                        .satisfies(node -> assertThat(node.tableRefs()).containsExactlyElementsOf(names));
+                assertThat(view.dag().nodes()).extracting("id").containsExactlyElementsOf(
+                        initial.nodes().stream().map(node -> node.id()).toList());
+                assertThat(view.dag().edges()).isEqualTo(initial.edges());
+            }
             if (discovered) break;
             store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("other", "mongodb", 0L,
                     new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customers",

@@ -6794,8 +6794,7 @@ final class StoreBackedDagSource implements DagSource {
         Set<String> streams = new LinkedHashSet<>();
         for (FromRef ref : refsOf(serve.from())) {
             Set<String> matched = new LinkedHashSet<>();
-            partial.collect(ref, matched, new HashSet<>());
-            partial.recordPending(ref, matched, unmatchedSelectors);
+            partial.collect(ref, matched, new HashSet<>(), unmatchedSelectors);
             streams.addAll(matched);
         }
         if (directCopy) rejectDuplicateStreams(vertices, streams, partial::record);
@@ -6852,12 +6851,6 @@ final class StoreBackedDagSource implements DagSource {
         private final Map<String, List<String>> resolvedSteps = new LinkedHashMap<>();
         private final Map<String, Set<FromRef>> pendingByStep = new HashMap<>();
 
-        private void recordPending(FromRef ref, Set<String> matched, Set<FromRef> pending) {
-            if (matched.isEmpty()) pending.add(ref);
-            else if (ref instanceof FromRef.Literal literal)
-                pending.addAll(pendingByStep.getOrDefault(literal.ref(), Set.of()));
-        }
-
         private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved) {
             this(pipeline, unresolved, null);
         }
@@ -6875,15 +6868,20 @@ final class StoreBackedDagSource implements DagSource {
         }
 
         private void collect(FromRef ref, Set<String> streams, Set<String> visiting) {
+            collect(ref, streams, visiting, null);
+        }
+
+        private void collect(FromRef ref, Set<String> streams, Set<String> visiting, Set<FromRef> pending) {
             try {
-                collectAvailable(ref, streams, visiting);
+                collectAvailable(ref, streams, visiting, pending);
             } catch (TapstateException unavailable) {
                 // An empty match against an incomplete universe is not evidence that the selector is empty.
                 if (unavailable.code() != ActuationError.FROM_REGEX_EMPTY || failures.isEmpty()) record(unavailable);
             }
+            if (pending != null && streams.isEmpty()) pending.add(ref);
         }
 
-        private void collectAvailable(FromRef ref, Set<String> streams, Set<String> visiting) {
+        private void collectAvailable(FromRef ref, Set<String> streams, Set<String> visiting, Set<FromRef> pending) {
             ViewBlock.Inline view = inlineViewNamed(pipeline, ref);
             if (view != null) {
                 collect(view.from(), streams, visiting);
@@ -6897,6 +6895,7 @@ final class StoreBackedDagSource implements DagSource {
                     streams.add(source.stream());
                 } else {
                     collectStep(key, streams, visiting);
+                    if (pending != null) pending.addAll(pendingByStep.getOrDefault(key, Set.of()));
                 }
             }
         }
@@ -6939,8 +6938,7 @@ final class StoreBackedDagSource implements DagSource {
                 Set<FromRef> pending = new LinkedHashSet<>();
                 for (FromRef upstream : refsOf(step.from())) {
                     Set<String> matched = new LinkedHashSet<>();
-                    collect(upstream, matched, visiting);
-                    recordPending(upstream, matched, pending);
+                    collect(upstream, matched, visiting, pending);
                     streams.addAll(matched);
                 }
                 if (!pending.isEmpty()) pendingByStep.put(step.id(), pending);

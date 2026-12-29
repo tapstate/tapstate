@@ -64,16 +64,23 @@ final class PipelineDagProjection {
             var destinations = new LinkedHashMap<Sink, Set<String>>();
             var from = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.from()
                     : ((ServeBlock.Use) pipeline.serve()).from();
+            var syncs = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.sync()
+                    : shared == null ? null : shared.sync();
+            var declared = tablesForTerminal(from, stepsById);
+            // Use declaration order and names for identity even when discovery finishes out of order.
+            var identities = new LinkedHashMap<Sink, String>();
+            if (syncs != null) for (var sync : syncs) {
+                var sink = new Sink(io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync), sync.source());
+                destinations.putIfAbsent(sink, new LinkedHashSet<>());
+                identities.put(sink, TableRename.apply(declared.getFirst(), sync.rename()));
+            }
             if (resolved != null) for (var output : resolved.outputs()) {
                 if (pipeline.view() != null && output.element().equals(viewId(pipeline.view()))
                         && output.element().equals(output.identity())) continue;
                 destinations.computeIfAbsent(new Sink(output.element(), output.connection()), ignored -> new LinkedHashSet<>())
                         .add(output.table());
             }
-            var syncs = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.sync()
-                    : shared == null ? null : shared.sync();
             if (syncs != null) {
-                var declared = tablesForTerminal(from, stepsById);
                 var pending = new LinkedHashSet<String>();
                 var pendingSteps = new LinkedHashSet<String>();
                 // Keep the original declaration behind a step until that branch resolves.
@@ -85,7 +92,7 @@ final class PipelineDagProjection {
                     }
                 for (SyncElement sync : syncs) {
                     String key = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
-                    var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());
+                    var names = destinations.get(new Sink(key, sync.source()));
                     names.addAll(pending);
                     pendingSteps.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
@@ -96,7 +103,7 @@ final class PipelineDagProjection {
             destinations.forEach((sink, names) -> {
                 if (names.isEmpty()) return;
                 String label = names.iterator().next();
-                String id = targetNodeId(sink.connection(), label);
+                String id = targetNodeId(sink.connection(), identities.getOrDefault(sink, sink.id()));
                 // Distinct writers can show the same pending selector before any names are known.
                 while (targetNodes.containsKey(id)) id += ":sync:" + sink.id();
                 targetNodes.putIfAbsent(id, new PipelineDagNode(id, "target", label, sink.connection(),
