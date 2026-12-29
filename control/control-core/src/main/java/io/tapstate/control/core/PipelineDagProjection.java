@@ -319,43 +319,41 @@ final class PipelineDagProjection {
     }
 
     private static void collectTablesForClause(FromClause from, Map<String, Step> stepsById,
-            Set<String> visiting, Set<String> tables) {
+            Set<String> visited, Set<String> tables) {
         List<FromRef> refs = switch (from) {
             case FromClause.Flow flow -> flow.refs();
             case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
         };
         for (FromRef reference : refs) {
-            collectTablesForRef(reference, stepsById, visiting, tables);
+            collectTablesForRef(reference, stepsById, visited, tables);
         }
     }
 
     private static void collectTablesForRef(FromRef reference, Map<String, Step> stepsById,
-            Set<String> visiting, Set<String> tables) {
+            Set<String> visited, Set<String> tables) {
         if (!(reference instanceof FromRef.Literal literal)) {
             tables.add(tableForTerminal(reference));
             return;
         }
         String name = literal.ref();
         Step step = stepsById.get(name);
-        if (!(step instanceof Step.Inline inline) || !visiting.add(name)) {
+        if (!(step instanceof Step.Inline inline)) {
             tables.add(tableForTerminal(reference));
             return;
         }
-        try {
-            switch (inline.body()) {
-                case TransformBody.Aggregate ignored -> tables.add(name);
-                case TransformBody.Nest nest -> {
-                    FromRef root = aliasRef(inline.from(), nest.root().from());
-                    tables.add(root == null ? name : nestRootTable(root, stepsById));
-                }
-                case TransformBody.Join join -> {
-                    FromRef fact = joinFactRef(inline.from(), join.sql());
-                    tables.add(fact == null ? name : tableForTerminal(fact));
-                }
-                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables);
+        // The result is a set. Shared predecessors contribute only once per traversal.
+        if (!visited.add(name)) return;
+        switch (inline.body()) {
+            case TransformBody.Aggregate ignored -> tables.add(name);
+            case TransformBody.Nest nest -> {
+                FromRef root = aliasRef(inline.from(), nest.root().from());
+                tables.add(root == null ? name : nestRootTable(root, stepsById));
             }
-        } finally {
-            visiting.remove(name);
+            case TransformBody.Join join -> {
+                FromRef fact = joinFactRef(inline.from(), join.sql());
+                tables.add(fact == null ? name : tableForTerminal(fact));
+            }
+            default -> collectTablesForClause(inline.from(), stepsById, visited, tables);
         }
     }
 

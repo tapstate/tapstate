@@ -1167,6 +1167,14 @@ class PipelineOutputNamesTest {
             var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
             assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders");
             assertThat(result.unresolved()).isEmpty();
+            store.artifacts().save(new DslParser().parse(
+                    "version: tapstate/v1\nkind: serve\nid: publish\nsync: [{id: sink, source: target, rename: {prefix: out_}}]"));
+            pipeline(store, body.substring(0, body.indexOf("serve:")) + "serve: {from: s45, use: publish}");
+            var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                    new StoreBackedPipelineOutputNames(store, false));
+            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+                assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                        .satisfies(node -> assertThat(node.label()).isEqualTo("out_orders"));
         });
     }
 
