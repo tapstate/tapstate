@@ -756,7 +756,7 @@ class PipelineOutputNamesTest {
     @ValueSource(booleans = {true, false})
     void targetRemainsWiredWhileTablesLoad(boolean reusable) {
         var store = mixedSourceStore("['/old_.*/']");
-        String sync = "sync: [{id: sink, source: target, rename: {prefix: live_}}]";
+        String sync = "sync: [{id: sink, source: target, rename: {prefix: live_}}, {id: backup, source: target, rename: {prefix: archive_}}]";
         if (reusable) store.artifacts().save(new DslParser().parse(
                 "version: tapstate/v1\nkind: serve\nid: publish\n" + sync + "\n"));
         pipeline(store, "serve: {from: src, " + (reusable ? "use: publish" : sync) + "}");
@@ -764,8 +764,20 @@ class PipelineOutputNamesTest {
                 new StoreBackedPipelineOutputNames(store, false));
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.outputTargets().outputs()).isEmpty();
-            assertThat(view.dag().nodes()).filteredOn(n -> n.type().equals("target")).hasSize(1);
-            assertThat(view.dag().edges()).hasSize(1);
+            assertThat(view.dag().nodes()).filteredOn(n -> n.type().equals("target")).hasSize(2);
+            assertThat(view.dag().edges()).extracting(edge -> edge.target()).hasSize(2).doesNotHaveDuplicates();
+        }
+    }
+
+    @Test
+    void pendingRegexDoesNotConsumeADottedPhysicalName() {
+        var store = mixedSourceStore("[src.orders, '/^orders$/']");
+        pipeline(store, "serve: {from: [src.src.orders, '/^orders$/'], sync: [{id: sink, source: target}]}");
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly("src.orders", "/^orders$/"));
         }
     }
 

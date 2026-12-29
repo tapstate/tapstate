@@ -2524,14 +2524,15 @@ final class StoreBackedDagSource implements DagSource {
                 : vertex);
         // A qualified selector can also be a physical dotted name at another source.
         // Resolve duplicate labels by vertex key before indexing models by stream.
-        if (pipeline.view() == null && stepIds(pipeline).isEmpty()
-                && pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null
-                && serve.sync().stream().anyMatch(io.tapstate.core.dsl.RenameRules::renamesTables)
+        FromClause terminal = editTerminal;
+        if (terminal == null && pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null
+                && serve.sync().stream().anyMatch(io.tapstate.core.dsl.RenameRules::renamesTables)) terminal = serve.from();
+        if (terminal != null && pipeline.view() == null && stepIds(pipeline).isEmpty()
                 && vertices.values().stream().map(SourceVertex::stream).distinct().count() < vertices.size()) {
             var keys = sourceKeyByTable(vertices);
             var sources = sourceKeysById(vertices);
             var selected = new HashSet<String>();
-            for (var ref : refsOf(serve.from())) {
+            for (var ref : refsOf(terminal)) {
                 try {
                     selected.addAll(upstreams(ref, keys, sources, vertices, Set.of()));
                 } catch (TapstateException failure) {
@@ -6591,6 +6592,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, PipelineOutputNames.NestMeasurement> nestMeasurements = Map.of();
         Set<String> qualifiedTables = Set.of();
         Set<String> physicalTables = new HashSet<>();
+        Set<String> matchedPatterns = new HashSet<>();
         try {
             if (pipeline.view() instanceof ViewBlock.Inline view) {
                 ViewTargetResolver.ViewTarget target = ViewTargetResolver.resolve(view, viewStoreId());
@@ -6610,7 +6612,7 @@ final class StoreBackedDagSource implements DagSource {
                     if (view.from() instanceof FromRef.Literal && terminal.size() == 1)
                         inputs.put(view.id(), inputLineage(pipeline, partial, FromClause.list(view.from())));
                 }
-                if (sync) outputs.addAll(syncOutputNames(pipeline, partial, resources != null, inputs, outputStreams));
+                if (sync) outputs.addAll(syncOutputNames(pipeline, partial, resources != null, inputs, outputStreams, matchedPatterns));
                 if (resources != null) {
                     qualifiedTables = qualifiedTables(pipeline, partial);
                     // Even an invalid landing reserves its physical input measurement.
@@ -6623,7 +6625,7 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         return new PipelineOutputNames.Description(
-                new PipelineOutputNames.Result(outputs, unresolved), inputs, qualifiedTables, nestMeasurements, physicalTables);
+                new PipelineOutputNames.Result(outputs, unresolved), inputs, qualifiedTables, nestMeasurements, physicalTables, matchedPatterns);
     }
 
     private Map<String, PipelineOutputNames.NestMeasurement> nestMeasurements(PipelineResource pipeline, PartialOutputStreams partial,
@@ -6731,11 +6733,19 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private List<PipelineOutputNames.Output> syncOutputNames(PipelineResource pipeline, PartialOutputStreams partial,
-            boolean includeInputs, Map<String, Set<PipelineInputs.Input>> inputs, Map<String, Set<String>> outputStreams) {
+            boolean includeInputs, Map<String, Set<PipelineInputs.Input>> inputs, Map<String, Set<String>> outputStreams,
+            Set<String> matchedPatterns) {
         ServeBlock.Inline serve = (ServeBlock.Inline) pipeline.serve();
         Map<String, SourceVertex> vertices = partial.vertices;
         Set<String> streams = new LinkedHashSet<>();
-        for (FromRef ref : refsOf(serve.from())) partial.collect(ref, streams, new HashSet<>());
+        for (FromRef ref : refsOf(serve.from())) {
+            if (ref instanceof FromRef.Regex regex) {
+                Set<String> matched = new LinkedHashSet<>();
+                partial.collect(ref, matched, new HashSet<>());
+                if (!matched.isEmpty()) matchedPatterns.add(regex.pattern());
+                streams.addAll(matched);
+            } else partial.collect(ref, streams, new HashSet<>());
+        }
         boolean directCopy = pipeline.view() == null && stepIds(pipeline).isEmpty();
         if (directCopy && serve.sync().stream().anyMatch(io.tapstate.core.dsl.RenameRules::renamesTables))
             rejectDuplicateStreams(vertices, streams, partial::record);

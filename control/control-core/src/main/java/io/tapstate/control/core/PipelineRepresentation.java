@@ -76,7 +76,7 @@ public final class PipelineRepresentation {
     }
 
     PipelineView toView(PipelineResource pipeline, String contentHash, List<PipelineSourceSummary> sourceSummaries,
-            PipelineStatus status, PipelineOutputNames.Result resolved, ServeResource shared) {
+            PipelineStatus status, PipelineOutputNames.Description resolved, ServeResource shared) {
         Objects.requireNonNull(pipeline, "pipeline");
         Objects.requireNonNull(contentHash, "contentHash");
         Objects.requireNonNull(sourceSummaries, "sourceSummaries");

@@ -1927,6 +1927,32 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void editAndWriterSelectTheSamePhysicalInputs() {
+        var rename = new RenameSpec(Map.of("other.orders", "sibling"), null, "live_", null);
+        var sink = new SyncElement("sink", "orders_dest", null, rename, null, null, null, null,
+                Map.of("live_orders", List.of("id")));
+        var flow = new FromClause.Flow(List.of(FromRef.literal("orders_src.orders"), FromRef.literal("other.orders")));
+        var serve = new ServeBlock.Inline(null, flow, List.of(sink), null, null);
+        for (var tables : List.of(List.of("orders", "orders_src.orders"), List.of("orders_src.orders", "orders"))) {
+            var store = dottedSources(sink);
+            store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 0L, new SourceModel(tables.stream()
+                    .map(name -> new SourceTable(name, List.of(new SourceField("id", "INT")), List.of("id"), List.of())).toList())));
+            List<SourceRef> refs = List.of(SourceRef.bare("orders_src"), SourceRef.bare("other"));
+            var upstream = new PipelineResource("p", null, refs, List.of(), null, null, null, null);
+            store.artifacts().save(new PipelineResource("p", null, refs, null, null, serve, null, null));
+            var targets = new LinkedHashMap<String, TargetTable>();
+            var dag = new StoreBackedDagSource(store, capturingMapBinder(targets));
+            var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+            var branch = new PipelineDraftCompiler.ModelBranch(upstream, flow.refs(), rename);
+            assertThat(dag.forDraftModels(inputs).draftModelOutputs("sink", branch, inputs, null))
+                    .extracting(plan -> plan.output().table()).containsExactlyInAnyOrder("live_orders", "sibling");
+            dag.validateStart("p");
+            dag.dagFor("p");
+            assertThat(targets.values()).extracting(TargetTable::name).containsExactlyInAnyOrder("live_orders", "sibling");
+        }
+    }
+
+    @Test
     void unselectedLiteralCannotShadowTheQualifiedWriter() {
         var aliases = new RenameSpec(Map.of("orders_src.orders", "archive", "other.orders", "other_orders"), null, null, null);
         var selected = new ServeBlock.Inline(null, FromClause.list(FromRef.literal("other.orders"), FromRef.literal("orders_src.orders")),

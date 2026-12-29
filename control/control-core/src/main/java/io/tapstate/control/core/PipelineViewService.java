@@ -116,7 +116,7 @@ public final class PipelineViewService {
         return view(stored, status, sourceLookup(Map.of()), pointOutputResolver());
     }
 
-    private record OutputResolver(Function<PipelineResource, PipelineOutputNames.Result> names,
+    private record OutputResolver(Function<PipelineResource, PipelineOutputNames.Description> names,
                                   Map<String, ServeResource> serves) {}
 
     // Project the same reusable declaration the output resolver read, even before table discovery.
@@ -127,8 +127,7 @@ public final class PipelineViewService {
             if (resource.orElse(null) instanceof ServeResource serve) serves.put(id, serve);
             return resource;
         };
-        return new OutputResolver(sources == null ? outputNames.forArtifactPage(cached)
-                : outputNames.forArtifactPage(cached, sources), serves);
+        return new OutputResolver(outputNames.forProjection(cached, sources), serves);
     }
 
     private OutputResolver pointOutputResolver() {
@@ -157,7 +156,7 @@ public final class PipelineViewService {
         var shared = outputs != null && pipeline.serve() instanceof ServeBlock.Use use
                 ? outputs.serves().get(use.use()) : null;
         var view = representation.toView(pipeline, stored.contentHash(), summaries, status, resolved, shared);
-        return resolved == null ? view : view.withOutputTargets(resolved);
+        return resolved == null ? view : view.withOutputTargets(resolved.names());
     }
 
     private OutputResolver outputResolver(PrefetchedPage prefetched) {

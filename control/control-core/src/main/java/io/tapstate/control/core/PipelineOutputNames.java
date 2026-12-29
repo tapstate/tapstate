@@ -36,7 +36,11 @@ public interface PipelineOutputNames {
 
     /** Request-local lineage is kept separate from the output-name wire projection. */
     record Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
-            Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables) {
+            Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables, Set<String> matchedPatterns) {
+        public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
+                Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables) {
+            this(names, inputs, qualifiedTables, nestMeasurements, physicalTables, Set.of());
+        }
         public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
                 Map<String, NestMeasurement> nestMeasurements) {
             this(names, inputs, qualifiedTables, nestMeasurements, Set.of());
@@ -52,6 +56,7 @@ public interface PipelineOutputNames {
             qualifiedTables = Set.copyOf(qualifiedTables);
             nestMeasurements = Map.copyOf(nestMeasurements);
             physicalTables = Set.copyOf(physicalTables);
+            matchedPatterns = Set.copyOf(matchedPatterns);
         }
     }
 
@@ -78,6 +83,13 @@ public interface PipelineOutputNames {
             Function<String, Optional<Resource>> lookup,
             Set<String> referencedSourceIds) {
         return forArtifactPage(lookup);
+    }
+
+    /** Keep selector evidence local to the graph projection, outside the output name response. */
+    default Function<PipelineResource, Description> forProjection(Function<String, Optional<Resource>> lookup,
+            Set<String> sources) {
+        var page = sources == null ? forArtifactPage(lookup) : forArtifactPage(lookup, sources);
+        return pipeline -> new Description(page.apply(pipeline), Map.of());
     }
 
     default Result resolve(PipelineResource pipeline) {
