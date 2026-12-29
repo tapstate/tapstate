@@ -71,8 +71,16 @@ final class PipelineDagProjection {
                 var declared = tablesForTerminal(from, stepsById);
                 var missing = new LinkedHashSet<Object>();
                 if (resolved != null) resolved.unresolved().forEach(issue -> missing.add(issue.params().get("source")));
-                var unavailable = sourceSummaries.stream().filter(source -> missing.contains(source.id()))
-                        .map(PipelineSourceSummary::binding).filter(declared::contains).toList();
+                var unavailable = new LinkedHashSet<String>();
+                if (from instanceof FromClause.Flow flow && !missing.isEmpty()) {
+                    for (var source : sourceSummaries) {
+                        if (!missing.contains(source.id())) continue;
+                        String binding = source.binding();
+                        for (var ref : flow.refs()) if (ref instanceof FromRef.Literal literal
+                                && (literal.ref().equals(binding) || literal.ref().startsWith(binding + ".")))
+                            unavailable.add(literal.ref());
+                    }
+                }
                 for (SyncElement sync : serve.sync()) {
                     String key = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
                     var names = destinations.computeIfAbsent(new Sink(key, sync.source()), ignored -> new LinkedHashSet<>());

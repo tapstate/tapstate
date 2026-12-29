@@ -721,6 +721,17 @@ final class StoreBackedDagSource implements DagSource {
         checkDiscoveredRenames(pipeline, sourceVertices);
     }
 
+    private static void rejectDuplicateStreams(Map<String, SourceVertex> vertices, Set<String> streams,
+            java.util.function.Consumer<TapstateException> invalid) {
+        var seen = new HashSet<String>();
+        for (var vertex : vertices.values()) {
+            String stream = vertex.stream();
+            if (!seen.add(stream) && streams.remove(stream))
+                invalid.accept(new TapstateException(io.tapstate.core.dsl.DslError.COMPOSITION,
+                        Map.of("path", "serve.sync.rename", "detail", "Ambiguous source stream '" + stream + "'"), null));
+        }
+    }
+
     /** Check all affected destinations before recording schemas or binding the first writer. */
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
@@ -731,11 +742,11 @@ final class StoreBackedDagSource implements DagSource {
         var sources = sourceKeysById(vertices);
         var steps = stepIds(pipeline);
         var streams = streamsReaching(pipeline, serve.from(), keys, sources, vertices, steps);
+        rejectDuplicateStreams(vertices, streams, error -> { throw error; });
         var names = outputModelsWithoutColumns(pipeline, vertices, streams);
-        var landed = landing(pipeline.id(), streams, names,
-                passedOnStreams(pipeline, keys, sources, vertices, steps));
+
         var owners = sourceIdByTable(pipeline, vertices);
-        TargetModelResolver.checkDestinations(pipeline, serve.sync(), landed, names, owners,
+        TargetModelResolver.checkDestinations(pipeline, serve.sync(), streams, names, owners,
                 (sink, stream) -> TargetModelResolver.renameForStream(stream, names.get(stream), sink.rename(), owners));
     }
 
@@ -6705,6 +6716,8 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, SourceVertex> vertices = partial.vertices;
         Set<String> streams = new LinkedHashSet<>();
         for (FromRef ref : refsOf(serve.from())) partial.collect(ref, streams, new HashSet<>());
+        if (pipeline.view() == null && stepIds(pipeline).isEmpty() && serve.sync().stream().anyMatch(TargetModelResolver::renamesTables))
+            rejectDuplicateStreams(vertices, streams, partial::record);
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
         String kind = pipeline.transforms() == null || pipeline.transforms().isEmpty() ? "replica" : "view";

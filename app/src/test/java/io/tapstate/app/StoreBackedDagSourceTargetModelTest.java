@@ -1892,6 +1892,26 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void duplicateStreamLabelsNeverHideALiteralWriter() {
+        var rule = new RenameSpec(Map.of("orders_src.orders", "archive", "other.orders", "other_orders"),
+                null, "live_", null, null, List.of("orders_src.orders"));
+        var sink = new SyncElement("a", "orders_dest", null, rule, null);
+        var store = discoveredCopy(List.of("orders", "orders_src.orders"), sink);
+        store.artifacts().save(new SourceResource("other", null, "mysql", Map.of("host", "other"),
+                SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
+        store.schemas().save(discovered("other", "mysql", new SourceTable("orders",
+                List.of(new SourceField("id", "INT")), List.of("id"), List.of())));
+        OpenRingGenerations.forSources(store, "other");
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
+                null, null, new ServeBlock.Inline(null, FromRef.regex(".*"), List.of(sink), null, null), null, null);
+        store.artifacts().save(pipeline);
+        assertRefusedBeforeBinding(store, DslError.COMPOSITION);
+        var report = new StoreBackedPipelineOutputNames(store, false).resolve(pipeline);
+        assertThat(report.unresolved()).isNotEmpty();
+        assertThat(report.outputs()).noneMatch(output -> output.table().equals("archive"));
+    }
+
+    @Test
     void aLiteralDottedTableDoesNotAlsoRenameItsUnqualifiedSibling() {
         var sink = new SyncElement("warehouse", "orders_dest", null,
                 new RenameSpec(Map.of("orders_src.orders", "special"), null, "live_", null), null);

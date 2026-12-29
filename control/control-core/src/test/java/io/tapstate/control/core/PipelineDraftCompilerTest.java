@@ -1361,6 +1361,11 @@ class PipelineDraftCompilerTest {
                                 "targetTable", "archive", "ownerSourceId", "mysql"))))),
                 List.of(new PipelineDraft.Edge("at", "a", "t"), new PipelineDraft.Edge("bt", "b", "t")),
                 new PipelineDraft.Viewport(0, 0, 1)));
+        var disconnected = dagDraft(new PipelineDraft.Graph(draft.graph().nodes(),
+                List.of(draft.graph().edges().getLast()), draft.graph().viewport()));
+        var onlyOther = PipelineDraftCompiler.resolveRetainedKeys(disconnected, compiler.compile(disconnected), null,
+                id -> java.util.Optional.of(java.util.Set.of("orders")));
+        assertThat(((ServeBlock.Inline) onlyOther.serve()).sync().getFirst().matchFieldsByTable()).isNull();
         for (boolean present : List.of(false, true)) {
             var resolved = PipelineDraftCompiler.resolveRetainedKeys(draft, compiler.compile(draft), null,
                     id -> java.util.Optional.of(java.util.Set.of(id.equals("mysql") == present ? "orders" : "items")));

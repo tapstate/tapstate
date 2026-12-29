@@ -81,6 +81,32 @@ class RenameRulesTest {
     }
 
     @Test
+    void qualifiedSelectionDoesNotServeItsPhysicalSibling() {
+        var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("src.", ""));
+        var sink = new SyncElement("a", "tgt", null, rule, null);
+        var resources = batch(List.of("orders", "src.orders"), List.of(sink), List.of("tgt"));
+        assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOf(DslException.class);
+        resources.removeLast();
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                new ServeBlock.Inline(null, FromRef.literal("src.orders"), List.of(sink), null, null), null, null));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void identicalExplicitKeysKeepTheirOriginalGrouping() {
+        var sink = new SyncElement("a", "tgt", null, new RenameSpec(Map.of("orders", "combined"), null, null, null), null);
+        var resources = batch(List.of("orders"), List.of(sink), List.of("tgt"));
+        resources.removeLast();
+        resources.add(new SourceResource("other", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.literal("orders")), null, null));
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src"), SourceRef.bare("other")), null, null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("src.orders"), FromRef.literal("other.orders")),
+                        List.of(sink), null, null), null, null);
+        resources.add(new DslParser().parse(new CanonicalWriter().write(pipeline)));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
     void unselectedPhysicalSiblingDoesNotReserveAQualifiedMapping() {
         for (boolean literal : List.of(false, true)) {
             var rule = new RenameSpec(Map.of("src.orders", "customers"), null, null, null, null,

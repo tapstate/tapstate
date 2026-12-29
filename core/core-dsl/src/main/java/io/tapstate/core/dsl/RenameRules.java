@@ -161,7 +161,14 @@ public final class RenameRules {
                 && (source.tables() == null || source.tables().isEmpty()
                 || source.tables().stream().anyMatch(TableRef.Regex.class::isInstance)));
         var physical = new LinkedHashSet<String>();
-        selected.forEach(input -> physical.add(input.table()));
+        // A qualified selector reserves a same-spelled physical sibling during discovery,
+        // but the writer routes only the qualified stream unless both were requested.
+        for (var input : selected) {
+            physical.add(input.table());
+            String qualified = input.source() + "." + input.table();
+            if (from instanceof FromClause.Flow flow && flow.refs().contains(FromRef.literal(qualified))
+                    && declared.contains(new Upstream(input.source(), qualified))) physical.add(qualified);
+        }
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
         for (int i = 0; i < sync.size(); i++) {
             SyncElement element = sync.get(i);
@@ -171,7 +178,7 @@ public final class RenameRules {
                 String key = TableRename.mappingKey(input.table(), input.source(), element.rename(), physical);
                 String target = TableRename.apply(key, element.rename());
                 String previous = first.putIfAbsent(target, key);
-                if (previous != null && ((open || !physical.contains(previous) || !physical.contains(key))
+                if (previous != null && ((open || previous.equals(key) || !physical.contains(previous) || !physical.contains(key))
                                 && explicitSharedTable(element, target, previous, key)
                                 || element.rename() == null && previous.equals(key))) continue;
                 claim(target, input.table(), element, i, claimed);
@@ -183,7 +190,6 @@ public final class RenameRules {
         int dot = name.indexOf('.');
         if (dot > 0 && bindings.contains(name.substring(0, dot))) {
             selected.add(new Upstream(name.substring(0, dot), name.substring(dot + 1)));
-            declared.stream().filter(input -> name.equals(input.table())).forEach(selected::add);
         } else if (bindings.contains(name)) {
             declared.stream().filter(input -> name.equals(input.source())).forEach(selected::add);
         } else {
