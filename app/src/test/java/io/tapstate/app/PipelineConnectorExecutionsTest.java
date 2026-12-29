@@ -1295,6 +1295,33 @@ class PipelineConnectorExecutionsTest {
         verify(f.bindings, never()).prepare(any(), any());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void firstSharedJoinRequiresProofOfTheCommittedDirectArtifact(boolean requested) {
+        var f = new Fixture();
+        var node = preImageSource(Map.of());
+        retainPreFixCapture(f, node);
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(ref(OLD_HASH));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(privateBinding(TARGET, OLD_HASH)),
+                requested ? new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()) : null)));
+        prepareEmptySelection(f);
+        f.directSources = Set.of(node.id());
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    var failure = PipelineFailures.of(SCOPE.pipelineId(), error);
+                    assertThat(failure.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED.code());
+                    assertThat(failure.params()).containsExactlyEntriesOf(Map.of("pipeline", SCOPE.pipelineId()));
+                    var text = io.tapstate.messages.MessageCatalog.bundled().render(failure.code(), Map.copyOf(failure.params()));
+                    assertThat(text.message()).contains(SCOPE.pipelineId(), "checkpoint");
+                    assertThat(text.solution()).contains("original operation");
+                });
+        verify(f.connectors, never()).resolve(CONNECTOR);
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.bindings, never()).seed(any(), any());
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
     @Test
     void enteringSharedModeChecksTheEffectivePreImageOfTheRetainedLog() {
         var f = new Fixture();

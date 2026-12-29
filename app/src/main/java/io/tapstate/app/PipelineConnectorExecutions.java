@@ -848,13 +848,14 @@ final class PipelineConnectorExecutions {
             Runnable guard, boolean fromDirect) {
         var member = LegacySharedCapture.published(scope, requested.id(),
                 srs.srs(business(scope), guard).consumers()).orElse(null);
-        if (member == null) return null;
-        // After a committed switch the shared member cannot identify the direct connector's artifact.
-        if (!fromDirect && directSources.apply(scope, guard).contains(requested.id())) {
+        // A committed direct route needs its effective artifact even on the first shared join.
+        // An earlier private note may predate a direct upgrade.
+        if (!fromDirect && (member != null || requested.canonicalSharedChain() != null)
+                && directSources.apply(scope, guard).contains(requested.id())) {
             if (requested.canonicalSharedChain() == null) return null;
-            // An earlier private note may predate a direct upgrade. Only the effective binding proves its version.
             throw rebuildRequired(scope);
         }
+        if (member == null) return null;
         var node = requested.sharedCoordinates();
         if (node.canonicalSharedChain() == null) throw rebuildRequired(scope);
         var chain = member.context().key().miningChainId();
