@@ -16,6 +16,27 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class NativeSourcePositionEditsTest {
+    @Test void captureIsolationOutlivesRewriteAndEveryEditClaimRelease() {
+        var f = new Fixture();
+        f.edits.prepare("flow", f.current, f.moves).run();
+        var order = inOrder(f.coordinator, f.captures, f.writes, f.isolation);
+        order.verify(f.coordinator).isolatePositions(anyMap());
+        order.verify(f.captures, times(2)).acquire(any());
+        order.verify(f.writes).rewrite(any(), any(), any());
+        order.verify(f.captures).release(f.first);
+        order.verify(f.captures).release(f.second);
+        order.verify(f.isolation).close();
+    }
+
+    @Test void failedRetirementCannotAcquireAnEditClaimOrMutateThePosition() {
+        var f = new Fixture();
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "retirement"), null);
+        when(f.coordinator.isolatePositions(anyMap())).thenThrow(failure);
+        assertThatThrownBy(() -> f.edits.prepare("flow", f.current, f.moves).run()).isSameAs(failure);
+        verifyNoInteractions(f.captures, f.writes);
+        verify(f.control).close();
+    }
+
     @Test void failedMutationAttemptsEveryOriginalCaptureReleaseAndKeepsItsPrimaryFailure() {
         var f = new Fixture(); var original = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
         var cleanup = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
@@ -23,7 +44,7 @@ class NativeSourcePositionEditsTest {
         doThrow(original).when(f.writes).rewrite(any(), any(), any());
         doThrow(cleanup).when(f.captures).release(f.first);
         assertThatThrownBy(command::run).isSameAs(original).satisfies(error -> assertThat(error.getSuppressed()).contains(cleanup));
-        verify(f.captures).release(f.second); verify(f.control).close();
+        verify(f.captures).release(f.second); verify(f.control).close(); verify(f.isolation).close();
     }
     @Test void aCommandDelayedByAuditRefusesChangedConfigurationBeforeAcquiringAnyOwner() {
         var f = new Fixture(); var command = f.edits.prepare("flow", f.current, f.moves);
@@ -134,6 +155,8 @@ class NativeSourcePositionEditsTest {
         final WorkloadClaim first, second;
         final PipelinePosition current;
         final Map<String,String> moves;
+        final ScopedPipelineCaptureCoordinator coordinator = mock(ScopedPipelineCaptureCoordinator.class);
+        final ScopedPipelineCaptureCoordinator.PositionEdit isolation = mock(ScopedPipelineCaptureCoordinator.PositionEdit.class);
         final NativeSourcePositionEdits edits;
         Fixture() { this(false); }
         Fixture(boolean localOverride) {
@@ -173,7 +196,9 @@ class NativeSourcePositionEditsTest {
             when(cache.sourcePositions(any(), any(), any())).thenReturn(writes);
             var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"), new WorkloadOwner("node", "boot"), 1, 0, 1);
             edits = new NativeSourcePositionEdits(configuration, cache, business, port, reading, owners, captures, () -> node, () -> {},
-                    mock(Engine.class), mock(EngineLifecycleActuator.class), mock(HazelcastOperatorReadiness.class), mock(HazelcastExecutionPlans.class), Clock.systemUTC());
+                    mock(Engine.class), mock(EngineLifecycleActuator.class), mock(HazelcastOperatorReadiness.class), mock(HazelcastExecutionPlans.class), Clock.systemUTC(), coordinator);
+            when(coordinator.isolatePositions(anyMap())).thenReturn(isolation);
+            when(isolation.flushed(any())).thenAnswer(call -> call.getArgument(0));
         }
         private static WorkloadClaim capture(String id) { return new WorkloadClaim(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, id), new WorkloadOwner("node", "boot"), 1, 0, 1, Instant.now().plusSeconds(60)); }
     }

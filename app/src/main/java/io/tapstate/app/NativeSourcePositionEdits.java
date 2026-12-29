@@ -33,14 +33,15 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
     private final HazelcastOperatorReadiness operators;
     private final HazelcastExecutionPlans plans;
     private final Clock clock;
+    private final ScopedPipelineCaptureCoordinator coordinator;
 
     NativeSourcePositionEdits(MongoConfigurationDomain configuration, MongoCacheDomain cache, CacheBusinessScope business,
             ThreeLayerStorePort port, PipelinePositionService reader, PipelineActuationOwnership ownership, CaptureOwnership captureOwnership,
             Supplier<WorkloadClaimFence> node, Runnable active, Engine engine, EngineLifecycleActuator actuator,
-            HazelcastOperatorReadiness operators, HazelcastExecutionPlans plans, Clock clock) {
+            HazelcastOperatorReadiness operators, HazelcastExecutionPlans plans, Clock clock, ScopedPipelineCaptureCoordinator coordinator) {
         this.configuration=configuration; this.cache=cache; this.business=business; this.port=port; this.reader=reader;
         this.ownership=ownership; this.captureOwnership=captureOwnership; this.node=node; this.active=active;
-        this.engine=engine; this.actuator=actuator; this.operators=operators; this.plans=plans; this.clock=clock;
+        this.engine=engine; this.actuator=actuator; this.operators=operators; this.plans=plans; this.clock=clock; this.coordinator=coordinator;
     }
     private record Logged(SrsChainState state, Map<SrsConsumerContext,SrsConsumerProgress> consumers, String token) {}
     private record Direct(DirectChannelProgress state, String token) {}
@@ -124,6 +125,7 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                 requireRun(original);
             }
         };
+        ScopedPipelineCaptureCoordinator.PositionEdit isolation = null;
         Throwable primary = null;
         try {
             fixed.run();
@@ -151,6 +153,11 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                 }
                 operators.requireRetired(original.scope(),claim,fixed);
             }
+            if (!logged.isEmpty()) {
+                isolation = coordinator.isolatePositions(logged.stream().collect(java.util.stream.Collectors.toMap(
+                        item -> item.state().captureId(), Logged::state)));
+                fixed.run();
+            }
             for (String name:names) {
                 var permit=captureOwnership.acquire(new CaptureId(name));
                 if (!permit.acquired() || permit.claim()==null) throw fenced();
@@ -160,7 +167,7 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
             // Only after isolation and capture acquisition can no prior operator arm another interval.
             for (var original:readers) requireRecoverablePositions(original.scope().pipelineId(), names);
             var changes=new ArrayList<SourcePositionEdits.Move>();
-            logged.forEach(item -> changes.add(new SourcePositionEdits.Logged(item.state(),item.consumers(),item.token(),captures.get(item.state().captureId()).fence())));
+            for (var item : logged) changes.add(new SourcePositionEdits.Logged(isolation.flushed(item.state()),item.consumers(),item.token(),captures.get(item.state().captureId()).fence()));
             direct.forEach(item -> changes.add(new SourcePositionEdits.Direct(item.state(),item.token(),captures.get(item.state().context().captureId()).fence())));
             var claims=new LinkedHashMap<PipelineIntentScope,WorkloadClaimFence>();
             controls.forEach((original,control) -> { if (control.claim()!=null) claims.put(original.scope(),control.claim()); });
@@ -169,7 +176,8 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
             fixed.run();
         } catch (RuntimeException | Error failed) { primary = failed; throw failed; }
         finally {
-            releaseOwned(captures, controls, primary);
+            try { releaseOwned(captures, controls, primary); }
+            finally { if (isolation != null) isolation.close(); }
         }
     }
     private void releaseOwned(Map<String,CaptureOwnership.Permit> captures,

@@ -1264,11 +1264,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 PipelineChains chains, LivePipelines live, AuditGate audit, PipelineActuationOwnership ownership,
                 CaptureOwnership captures, NodeSessionLease node, Engine engine, EngineLifecycleActuator actuator,
                 HazelcastInstance member, HazelcastExecutionPlans plans, Clock clock,
-                ArtifactMutationService.PipelineDeletion retirement) {
+                ArtifactMutationService.PipelineDeletion retirement, PipelineCaptureCoordinator coordinator) {
+            if (!(coordinator instanceof ScopedPipelineCaptureCoordinator nativeCaptures)) throw ThreeLayerStorePort.refused();
             var reading = new PipelinePositionService(chains, owner.port.meta(), owner.port.artifacts(), live, audit);
             return new NativeSourcePositionEdits(owner.configuration, owner.original.cache(), owner.original.preparation().businessScope(),
                     owner.port, reading, ownership, captures, () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused),
-                    owner.memberStorage::requireNode, engine, actuator, new HazelcastOperatorReadiness(member, Duration.ofSeconds(30)), plans, clock);
+                    owner.memberStorage::requireNode, engine, actuator, new HazelcastOperatorReadiness(member, Duration.ofSeconds(30)), plans, clock, nativeCaptures);
         }
         @Bean RebuildAdmission rebuildAdmission(NativeBusinessContext owner, ClusterProperties cluster,
                 HazelcastProperties hazelcast, PipelineActuationOwnership ownership, Engine engine,

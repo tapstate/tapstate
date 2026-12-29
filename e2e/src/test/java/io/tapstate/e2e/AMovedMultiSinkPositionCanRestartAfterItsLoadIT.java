@@ -113,6 +113,7 @@ class AMovedMultiSinkPositionCanRestartAfterItsLoadIT {
             assertThat(currentConsumer(documents, chain).get("writerRun"))
                     .as("the stopped pipeline retained progress recorded separately for its writers")
                     .isInstanceOf(Document.class);
+            var priorStreams = java.util.Set.copyOf(CdcRecoveryFixture.streams(source));
             control.writeBackPosition(PIPELINE, chain, token);
             assertThat(control.resumePoint(PIPELINE)).containsEntry("token", token);
             Document moved = currentConsumer(documents, chain);
@@ -130,6 +131,13 @@ class AMovedMultiSinkPositionCanRestartAfterItsLoadIT {
                     .as("the explicit position move accepts the next start; failure=%s, consumer after move=%s",
                             control.failureCode(PIPELINE), moved)
                     .contains(PipelineState.RUNNING);
+            Await.until("the replacement stream to read and deliver the selected original position", () ->
+                    CdcRecoveryFixture.streams(source).stream().filter(path -> !priorStreams.contains(path)).anyMatch(path -> {
+                        var lines = CdcRecoveryFixture.lines(path);
+                        return !lines.isEmpty() && lines.getFirst().startsWith("START 1 ")
+                                && lines.stream().anyMatch(line -> line.startsWith("BATCH 1 2 "));
+                    }), () -> "state=" + control.state(PIPELINE) + ", streams=" + CdcRecoveryFixture.streams(source).stream()
+                            .collect(java.util.stream.Collectors.toMap(Path::toString, CdcRecoveryFixture::lines)));
         }
     }
 

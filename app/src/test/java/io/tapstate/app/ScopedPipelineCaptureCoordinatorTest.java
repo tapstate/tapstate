@@ -26,6 +26,237 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ScopedPipelineCaptureCoordinatorTest {
+    @Test
+    void positionEditingAcceptsOnlyItsOwnRetirementCheckpointFlush() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var expected = positionStates(f, held);
+            var original = expected.get(held.preparation().captureId());
+            var flushed = changedCheckpoint(original, "checkpoint");
+            var current = new AtomicReference<>(original);
+            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+            when(chains.load(held.chain())).thenAnswer(call -> Optional.of(current.get()));
+            doAnswer(call -> { current.set(flushed); return null; }).when(held.tail()).finishCheckpointing();
+            try (var edit = f.coordinator.isolatePositions(expected)) {
+                assertThat(edit.flushed(original)).isEqualTo(flushed);
+            }
+        }
+    }
+
+    @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings = {"revision", "epoch", "consumers", "tables", "override"})
+    void aCheckpointFlushCannotRefreshUnrelatedOrUnversionedChanges(String change) {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            var original = changedCheckpoint(positionStates(f, held).get(held.preparation().captureId()), "checkpoint");
+            assertThatThrownBy(() -> ScopedPipelineCaptureCoordinator.requireCheckpointFlush(original, changedCheckpoint(original, change)))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        }
+    }
+
+    @Test
+    void aCheckpointChangedBeforeRetirementCannotBecomeTheEditBaseline() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var expected = positionStates(f, held);
+            var original = expected.get(held.preparation().captureId());
+            when(f.sources.srs(BUSINESS, () -> {}).chains().load(held.chain())).thenReturn(Optional.of(changedCheckpoint(original, "checkpoint")));
+            clearInvocations(held.tail());
+            assertThatThrownBy(() -> f.coordinator.isolatePositions(expected)).isInstanceOf(TapstateException.class);
+            verify(held.tail(), never()).finishCheckpointing();
+            verify(held.tail(), never()).close();
+        }
+    }
+
+    private static SrsChainState changedCheckpoint(SrsChainState original, String change) {
+        var tables = change.equals("tables") ? Set.of("different") : original.requestedTables();
+        var override = change.equals("override") ? new SourceResumeOverride("changed", original.epoch(), Instant.EPOCH) : original.resumeOverride();
+        return new SrsChainState(original.miningChainId(), original.captureId(), original.retention(),
+                original.epoch() + (change.equals("epoch") ? 1 : 0), tables, original.servingTables(),
+                original.checkpointRevision() + (change.equals("revision") ? 0 : 1),
+                original.checkpoint() == null ? new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(original.epoch(), 0), "before"),
+                        original.servingTables().stream().collect(java.util.stream.Collectors.toMap(table -> table,
+                                table -> new SrsTableCheckpoint(new SrsModelKey(original.miningChainId(), table,
+                                        BUSINESS.cacheIncarnation(), original.epoch(), 0), -1)))) : original.checkpoint(),
+                (original.checkpointAt() == null ? Instant.EPOCH : original.checkpointAt()).plusNanos(1), original.consumerCount() + (change.equals("consumers") ? 1 : 0),
+                original.consumerRevision() + (change.equals("consumers") ? 1 : 0), override, original.pendingFreshFull());
+    }
+
+    private static Map<String, SrsChainState> positionStates(Fixture f, OwnedShared held) {
+        return Map.of(held.preparation().captureId(), f.sources.srs(BUSINESS, () -> {}).chains().load(held.chain()).orElseThrow());
+    }
+
+    @Test @SuppressWarnings("unchecked")
+    void positionEditingWaitsForOnlyItsCapturePruneBeforeAdmittingAnotherReader() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC); var calls = Executors.newFixedThreadPool(2)) {
+            var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "maintenance");
+            timer.shutdownNow();
+            assertThat(timer.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f);
+            held.run().stopCapture("flow", false);
+            String capture = held.preparation().captureId();
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var policy = new SrsRetentionPolicy(1, Map.of("orders", 1), true);
+            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+            when(chains.trimOnlyChains(null, 8)).thenReturn(new SrsChainStore.TrimOnlyPage(
+                    List.of(new SrsChainStore.TrimOnlyChain(held.chain(), capture, policy)), null));
+            when(f.ownership.acquireInitial(new CaptureId(capture))).thenAnswer(call -> {
+                entered.countDown();
+                assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+                return new CaptureOwnership.Permit(true, held.claim());
+            });
+            var pruning = calls.submit(() -> org.springframework.test.util.ReflectionTestUtils
+                    .invokeMethod(f.coordinator, "pruneStoppedLogs", System.nanoTime()));
+            try {
+                assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+                assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models()))
+                        .isInstanceOf(RingNotOpenYet.class);
+                try (var unrelated = f.coordinator.isolatePositions(Map.of("unrelated-capture", mock(SrsChainState.class)))) {
+                    assertThat(pruning).isNotDone();
+                }
+                var editing = calls.submit(() -> f.coordinator.isolatePositions(positionStates(f, held)));
+                var gates = (Set<String>) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "positionEdits");
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).until(() -> gates.contains(capture));
+                assertThat(editing).isNotDone();
+                release.countDown();
+                pruning.get(3, TimeUnit.SECONDS);
+                editing.get(3, TimeUnit.SECONDS).close();
+            } finally { release.countDown(); }
+        }
+    }
+
+    @Test @SuppressWarnings("unchecked")
+    void anInterruptedPositionWaitRetainsItsCauseAndReleasesAdmission() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            held.run().stopCapture("flow", false);
+            String capture = held.preparation().captureId();
+            var operations = (Map<String, CompletableFuture<Void>>) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "captureOperations");
+            var pending = new CompletableFuture<Void>();
+            synchronized (f.coordinator) { operations.put(capture, pending); }
+            var failure = new CompletableFuture<Throwable>();
+            var interrupted = new AtomicBoolean();
+            var started = new CountDownLatch(1);
+            Thread waiter = new Thread(() -> {
+                started.countDown();
+                try { f.coordinator.isolatePositions(positionStates(f, held)).close(); }
+                catch (RuntimeException | Error caught) { interrupted.set(Thread.currentThread().isInterrupted()); failure.complete(caught); }
+            });
+            try {
+                waiter.start();
+                assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+                waiter.interrupt();
+                assertThat(failure.get(3, TimeUnit.SECONDS)).isInstanceOfSatisfying(TapstateException.class,
+                        caught -> {
+                            assertThat(caught.code()).isEqualTo(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE);
+                            assertThat(caught.getCause()).isInstanceOf(InterruptedException.class);
+                        });
+                assertThat(interrupted).isTrue();
+            } finally {
+                synchronized (f.coordinator) { operations.remove(capture, pending); }
+                pending.complete(null);
+                waiter.interrupt();
+                waiter.join(3000);
+            }
+            try (var edit = f.coordinator.isolatePositions(positionStates(f, held))) {
+                assertThat(waiter.isAlive()).isFalse();
+            }
+        }
+    }
+
+    @Test @SuppressWarnings("unchecked")
+    void positionEditingDrainsARealOwnerOperationWithoutHoldingTheRegistry() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC); var calls = Executors.newSingleThreadExecutor()) {
+            var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "maintenance");
+            timer.shutdownNow();
+            assertThat(timer.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var owner = ownerOf(f, held);
+            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+            var original = chains.load(held.chain());
+            var expected = Map.of(held.preparation().captureId(), original.orElseThrow());
+            when(chains.load(held.chain())).thenAnswer(call -> {
+                entered.countDown();
+                assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+                return original;
+            });
+            synchronized (f.coordinator) {
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleOwnerOperation", owner,
+                        (Runnable) () -> org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintainOwner", owner));
+            }
+            try {
+                assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                String capture = held.preparation().captureId();
+                var editing = calls.submit(() -> f.coordinator.isolatePositions(expected));
+                var gates = (Set<String>) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "positionEdits");
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).until(() -> gates.contains(capture));
+                assertThat(editing).isNotDone();
+                try (var unrelated = f.coordinator.isolatePositions(Map.of("unrelated-capture", mock(SrsChainState.class)))) {
+                    verify(held.tail(), never()).close();
+                }
+                release.countDown();
+                editing.get(3, TimeUnit.SECONDS).close();
+                verify(held.tail()).close();
+            } finally { release.countDown(); }
+        }
+    }
+
+    @Test void aFailedPositionRetirementCanRetryItsOriginalPhysicalClose() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "close"), null);
+            doThrow(failure).doNothing().when(held.tail()).close();
+            assertThatThrownBy(() -> f.coordinator.isolatePositions(positionStates(f, held)))
+                    .isSameAs(failure);
+            try (var edit = f.coordinator.isolatePositions(positionStates(f, held))) {
+                verify(held.tail(), times(2)).close();
+            }
+        }
+    }
+
+    @Test void positionEditingRetiresTheDemandedReaderAndExcludesItsNextAttachment() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            verify(held.tail(), never()).close();
+            try (var edit = f.coordinator.isolatePositions(positionStates(f, held))) {
+                verify(held.tail()).close();
+                assertThatThrownBy(() -> f.coordinator.isolatePositions(positionStates(f, held)))
+                        .isInstanceOf(TapstateException.class);
+                var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+                assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models()))
+                        .isInstanceOf(RingNotOpenYet.class);
+            }
+            assertThatCode(() -> f.coordinator.isolatePositions(positionStates(f, held)).close())
+                    .doesNotThrowAnyException();
+        }
+    }
+
+    @Test void positionEditingCannotRetireAnAttachedReaderAndReleasesFailedExclusion() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            assertThatThrownBy(() -> f.coordinator.isolatePositions(positionStates(f, held)))
+                    .isInstanceOf(TapstateException.class);
+            verify(held.tail(), never()).close();
+            held.run().stopCapture("flow", false);
+            assertThatCode(() -> f.coordinator.isolatePositions(positionStates(f, held)).close())
+                    .doesNotThrowAnyException();
+        }
+    }
+
     @Test void repeatedDisableHintsCoalesceWithoutPostponingTheFallbackScan() {
         try (var f = new Fixture()) {
             long first = TimeUnit.SECONDS.toNanos(1);
