@@ -112,17 +112,31 @@ class SharedSrsRecoveryInspectorTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"selected", "direct", "unused", "snapshot"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selected", "direct", "unused", "snapshot", "unresolved", "wildcard", "partial", "wildcard-unused"})
     void onlySelectedSharedInputsMustBeAbleToResubscribeAfterPipelineClear(String mode) {
         var second = new SourceResource("second", null, input.connector(), Map.of("host", "second.invalid"),
-                input.mode(), List.of(TableRef.literal(mode.equals("unused") ? "quiet" : "orders")), null, null);
+                input.mode(), switch (mode) {
+                    case "wildcard", "wildcard-unused" -> List.of(TableRef.regex(".*"));
+                    case "partial" -> List.of(TableRef.literal("quiet"), TableRef.regex("ord.*"));
+                    default -> List.of(TableRef.literal(mode.equals("unused") ? "quiet" : "orders"));
+                }, null, null);
         var node = new SourceRef.Spec("second", !mode.equals("direct"), Map.of("preImage", false));
         var reader = new PipelineResource("a", null, List.of(pipeline("a").sources().getFirst(), node),
                 null, pipeline("a").view(), null, mode.equals("snapshot")
                         ? new Settings(null, null, null, null, ReadMode.SNAPSHOT_ONLY, null) : null, null);
         store.artifacts().saveAll(List.of(second, reader));
-        when(cache.schemas(eq(BUSINESS), any())).thenReturn(mock(SchemaStore.class));
-        if (mode.equals("selected")) {
+        var schemas = mock(SchemaStore.class);
+        when(cache.schemas(eq(BUSINESS), any())).thenReturn(schemas);
+        if (mode.equals("unresolved")) {
+            when(schemas.get("second")).thenReturn(Optional.of(new DiscoveredSourceModel("second", input.connector(), 1,
+                    new SourceModel(List.of(new SourceTable("changed", List.of(new SourceField("id", "INT")), List.of("id"), List.of()))))));
+        }
+        if (mode.startsWith("wildcard") || mode.equals("partial")) {
+            var scope = snapshot.pipelines().get("a").scope();
+            when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(PipelinePreparationInputs.of(scope, reader,
+                    Map.of("input", input, "second", second), Map.of("input", Set.of("orders"), "second", mode.endsWith("unused") ? Set.of() : Set.of("orders"))));
+        }
+        if (Set.of("selected", "unresolved", "wildcard", "partial").contains(mode)) {
             assertThatThrownBy(() -> inspector.inspect(selection)).isInstanceOfSatisfying(TapstateException.class, error -> {
                 assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
                 assertThat(error.args()).containsEntry("source", "second").containsEntry("pipelines", "a");
@@ -201,6 +215,18 @@ class SharedSrsRecoveryInspectorTest {
             assertThatThrownBy(() -> inspector.inspect(selected)).isInstanceOfSatisfying(TapstateException.class, failure ->
                     assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
             verifyNoInteractionsExceptRead();
+            var second = new SourceResource("second", null, input.connector(), Map.of("host", "second.invalid"),
+                    input.mode(), List.of(TableRef.literal("orders")), null, null);
+            store.artifacts().save(second);
+            for (var reader : List.of(localA, localB)) {
+                store.artifacts().save(new PipelineResource(reader.id(), null,
+                        List.of(reader.sourceReference("input"), SourceRef.spec("second", false)), null,
+                        new ViewBlock.Inline("view-" + reader.id(), FromRef.literal("second.orders"), "id",
+                                null, WriteMode.UPSERT, OnFullLoad.APPEND), null, null, null));
+            }
+            var unused = inspector.inspect(selected);
+            assertThat(unused.sharedSrs().consumers()).containsExactlyInAnyOrderElementsOf(members);
+            inspector.requireConfiguration(unused, true);
             store.artifacts().saveAll(List.of(
                     new PipelineResource("a", null, List.of(new SourceRef.Spec("input", false, options)),
                             null, localA.view(), null, null, null),

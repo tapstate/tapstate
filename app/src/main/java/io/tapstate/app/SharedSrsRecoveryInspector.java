@@ -169,18 +169,30 @@ final class SharedSrsRecoveryInspector {
         var discoveries = new HashMap<String, Optional<DiscoveredSourceModel>>();
         for (var affected : observed.pipelines().values()) {
             var scope = affected.scope();
-            var pipeline = PipelineInlining.inline(StoredArtifacts.requirePipeline(artifacts, scope.pipelineId()), artifacts);
+            var authored = StoredArtifacts.requirePipeline(artifacts, scope.pipelineId());
+            var pipeline = PipelineInlining.inline(authored, artifacts);
+            PipelinePreparationInputs routes = null;
             for (var ref : pipeline.sources()) {
                 if (!returning(pipeline, ref)) continue;
                 var source = StoredArtifacts.requireSource(artifacts, ref.id());
-                var retained = retainedTables.getOrDefault(scope.pipelineId(), Map.of()).get(ref.binding());
-                List<String> tables;
-                if (retained != null) {
-                    tables = List.copyOf(retained);
-                } else {
+                // Explicit names survive a discovery gap. Membership alone does not select an input after a graph edit.
+                var declared = SourceTableSelection.forOutputNames(source, null);
+                var tables = PipelineTableSelection.forOutputNames(pipeline, ref, declared.tables());
+                if (tables.isEmpty() && !declared.unresolved().isEmpty()) {
                     var model = discoveries.computeIfAbsent(source.id(), id -> cache.schemas(business, active).get(id));
                     var names = SourceTableSelection.forOutputNames(source, SourceDiscovery.matched(model, source));
                     tables = PipelineTableSelection.forOutputNames(pipeline, ref, names.tables());
+                    if (tables.isEmpty()) {
+                        var retained = retainedTables.getOrDefault(scope.pipelineId(), Map.of()).get(ref.binding());
+                        if (retained == null) {
+                            if (routes == null) routes = cache.retainedSourceRoutes(scope, active);
+                            if (!routes.pipelineHash().equals(CanonicalHash.of(authored))
+                                    || !CanonicalHash.of(source).equals(routes.sourceHashes().get(ref.binding()))) throw fenced();
+                            retained = routes.selectedTables().get(ref.binding());
+                        }
+                        tables = PipelineTableSelection.forOutputNames(pipeline, ref, retained.stream()
+                                .filter(table -> SourceTableSelection.selectsTableName(source, table)).toList());
+                    }
                 }
                 var selection = SourceCaptureResolution.forSelectedTables(pipeline, ref, source, tables);
                 if (selection.isEmpty()) continue;

@@ -113,7 +113,8 @@ class PipelineDirectPreparationIT {
     void sharedRecoveryRejectsAnotherActiveArtifactBeforeRetiringOffsets(String mode) {
         nativeSharedRecoveryCase(mode);
     }
-    @ParameterizedTest @ValueSource(strings={"omitted-plan","omitted-run","legacy-plan","second-plan","second-run"})
+    @ParameterizedTest @ValueSource(strings={"omitted-plan","omitted-run","legacy-plan","second-plan","second-run","second-missing-plan","second-missing-run",
+            "second-missing-regex-plan","second-missing-regex-run"})
     void sharedRecoveryChecksTheSubscriptionAfterClearingState(String mode) {
         nativeSharedRecoveryCase(mode);
     }
@@ -139,7 +140,15 @@ class PipelineDirectPreparationIT {
                 var other = source("second", "second", null);
                 var settings = new LinkedHashMap<>(other.config());
                 settings.put("preImage", true);
-                var second = new SourceResource(other.id(), null, other.connector(), settings, other.mode(), other.tables(),
+                boolean regex = mode.startsWith("second-missing-regex-");
+                if (regex) {
+                    var discovered = List.of("orders", "quiet").stream().map(name -> new SourceTable(name,
+                            List.of(new SourceField("id", "INT")), List.of("id"), List.of())).toList();
+                    f.cache.schemas(f.business(), ACTIVE).save(new DiscoveredSourceModel("second", "mongodb", 0,
+                            new SourceModel(discovered)));
+                }
+                var second = new SourceResource(other.id(), null, other.connector(), settings, other.mode(),
+                        regex ? List.of(TableRef.regex("orders|quiet")) : other.tables(),
                         new Srs("second-key", null, null, null, true), null);
                 sources.put("second", second);
                 f.configuration.artifacts().saveAll(List.of(second, new PipelineResource("flow", null,
@@ -206,6 +215,11 @@ class PipelineDirectPreparationIT {
                         if (mode.startsWith("catalog-")) {
                             var next = fixtureProvisioner("d".repeat(64)).resolve("mongodb");
                             when(catalog.resolve("mongodb")).thenReturn(next);
+                        }
+                        if (mode.startsWith("second-missing-")) {
+                            f.cache.schemas(f.business(), ACTIVE).save(new DiscoveredSourceModel("second", "mongodb", 1,
+                                    new SourceModel(List.of(new SourceTable("changed", List.of(new SourceField("id", "INT")),
+                                            List.of("id"), List.of())))));
                         }
                         if (mode.startsWith("omitted-") || multiple) {
                             // Model an older origin without inherited node values, including an already confirmed plan.
