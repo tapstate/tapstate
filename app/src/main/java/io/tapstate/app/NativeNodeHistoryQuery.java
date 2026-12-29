@@ -49,7 +49,9 @@ final class NativeNodeHistoryQuery implements PipelineNodeHistoryQuery {
 
         MongoCacheNodeMetricsStore.Selection found;
         try {
-            found = store.selectNodeHistory(pipeline, begin, end, execution, nodes, MAX_NODES, READ_ALLOWANCE);
+            var selection = store.selectNodeHistory(pipeline, begin, end, execution, nodes, MAX_NODES, READ_ALLOWANCE);
+            if (selection.isEmpty()) return View.empty(Status.UNAVAILABLE, begin, end, cutoff);
+            found = selection.orElseThrow();
         } catch (TapstateException unavailable) {
             if (unavailable.code() == IoError.DOCUMENT_UNREADABLE || unavailable.code() == IoError.STORE_UNAVAILABLE
                     || unavailable.code() == IoError.PIPELINE_INTENT_FENCED || unavailable.code() == IoError.CACHE_BUSINESS_FENCED) {

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.control.core.*;
 import io.tapstate.core.common.TapstateException;
@@ -76,6 +77,39 @@ class ThreeLayerObservationTest {
         assertThat(status.observedState()).isNull();
         verifyNoInteractions(f.cache);
         assertThatThrownBy(() -> f.port.state().read("pipeline")).isInstanceOf(TapstateException.class);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void historyDiscardsResultsAndFencesOnlyWhenItsGenerationChanges(boolean fenced) {
+        var f = new Fixture();
+        var history = mock(MongoCacheNodeMetricsStore.class);
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
+        var refusal = ThreeLayerStorePort.refused();
+        var replacement = new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null);
+        when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenAnswer(call -> {
+            f.mapping.set(replacement);
+            if (fenced) throw refusal;
+            return new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), false);
+        });
+
+        var query = new NativeNodeHistoryQuery(new ArtifactQueryService(f.artifacts), f.port,
+                Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
+        var view = query.read("pipeline", Instant.EPOCH.minusSeconds(60), Instant.EPOCH, null, List.of());
+        assertThat(view.status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
+        assertThat(view.points()).isEmpty();
+        verify(f.cache, only()).pipelineNodeMetrics(eq(f.scope), isNull(), any());
+    }
+
+    @Test void historyPropagatesAWorkloadFenceOnTheSameGeneration() {
+        var f = new Fixture();
+        var history = mock(MongoCacheNodeMetricsStore.class);
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
+        var refusal = ThreeLayerStorePort.refused();
+        when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenThrow(refusal);
+        var query = new NativeNodeHistoryQuery(new ArtifactQueryService(f.artifacts), f.port,
+                Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
+        assertThatThrownBy(() -> query.read("pipeline", Instant.EPOCH.minusSeconds(60), Instant.EPOCH, null, List.of()))
+                .isSameAs(refusal);
     }
 
     @Test void explainUsesTheActiveCheckpointToDistinguishClosingFromStopped() {

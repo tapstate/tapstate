@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.control.core.PipelineObservationQueryService.SnapshotObservation;
 import io.tapstate.core.common.TapstateException;
@@ -12,6 +13,7 @@ import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -1181,13 +1183,18 @@ final class ThreeLayerStorePort implements StorePort {
             if (absent) return Optional.empty();
             throw refused();
         }
-        var mapping = retained.orElseThrow();
+        return readStableGeneration(pipeline, retained.orElseThrow(),
+                scope -> readObservation(pipeline, scope).map(observation -> project.apply(scope, observation)));
+    }
+
+    private <T> Optional<T> readStableGeneration(String pipeline, PipelineStateMapping mapping,
+            Function<PipelineIntentScope, Optional<T>> read) {
         if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
                 || mapping.phase() == PipelineStateMapping.Phase.RETIRING) return Optional.empty();
         var original = activeScope(pipeline, mapping);
         try {
-            var reading = readObservation(pipeline, original).map(observation -> project.apply(original, observation));
-            // A display read never carries an old observation across a state transition.
+            var reading = read.apply(original);
+            // A display read never carries old data across a state transition.
             return mapping.equals(currentMapping(pipeline)) ? reading : Optional.empty();
         } catch (TapstateException failure) {
             boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
@@ -1242,16 +1249,18 @@ final class ThreeLayerStorePort implements StorePort {
             @Override public void delete(String pipeline) { throw refused(); }
         };
     }
-    io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore.Selection selectNodeHistory(
+    Optional<MongoCacheNodeMetricsStore.Selection> selectNodeHistory(
             String pipeline, Instant from, Instant to, io.tapstate.core.lifecycle.PipelineNodeMetrics.Execution execution,
             List<String> nodes, int limit, Duration allowance) {
-        var original = scope(pipeline);
-        if (unprepared(pipeline)) return new io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore.Selection(
-                List.of(), null, List.of(), false);
-        var result = bound.cache().pipelineNodeMetrics(original, null, this::active)
-                .select(from, to, execution, nodes, limit, allowance);
-        if (!original.equals(scope(pipeline))) throw refused();
-        return result;
+        // Keep an unavailable generation distinct from a stable one with no samples.
+        return readStableGeneration(pipeline, currentMapping(pipeline), original -> {
+            if ((pass != null || control != null) && !original.equals(scope(pipeline))) throw refused();
+            if (unprepared(pipeline)) {
+                return Optional.of(new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), false));
+            }
+            return Optional.of(bound.cache().pipelineNodeMetrics(original, null, this::active)
+                    .select(from, to, execution, nodes, limit, allowance));
+        });
     }
 
     @Override public RateHistoryStore rateHistory() {

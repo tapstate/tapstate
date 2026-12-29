@@ -325,6 +325,16 @@ class NativeStopCompletionIT {
                 assertThat(during.get("state")).isEqualTo("RUNNING");
                 assertThat(during.get("kind")).isNotNull().isEqualTo(before.get("kind"));
                 assertThat(during.get("pending")).isNull();
+
+                // The same clearing Stop can overlap an authenticated history refresh.
+                Instant end = Instant.now();
+                var response = control.sourceRequest("GET", "/api/pipelines/" + pipeline
+                        + "/metrics/node-history?from=" + end.minusSeconds(120) + "&to=" + end, null, null, 200);
+                var history = (Map<?, ?>) JsonReader.parse(response.body());
+                assertThat(history.get("status")).isEqualTo("UNAVAILABLE");
+                assertThat(history.get("executions")).isEqualTo(List.of());
+                assertThat(history.get("points")).isEqualTo(List.of());
+                assertThat(history.get("selectedExecution")).isNull();
             } finally {
                 mappings.updateOne(new Document("_id", pipeline).append("operationId", "explain-clearing-stop"),
                         new Document("$set", new Document("phase", "ACTIVE").append("operationId", null)));
