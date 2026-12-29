@@ -2650,6 +2650,18 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void stoppedInventoryEndsOnlyAfterTheLastPage() {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+            when(chains.trimOnlyChains(null, 8)).thenReturn(new SrsChainStore.TrimOnlyPage(List.of(), "next"));
+            when(chains.trimOnlyChains("next", 8)).thenReturn(new SrsChainStore.TrimOnlyPage(List.of(), null));
+            f.coordinator.pruneStoppedLogs();
+            verify(f.runtime, never()).completeStoppedScan();
+            f.coordinator.pruneStoppedLogs();
+            verify(f.runtime).completeStoppedScan();
+        }
+    }
+
     @Test void aFailedStoppedRingYieldsToTheNextRingOnAShortRetry() {
         var chains = mock(SrsChainStore.class);
         var log = mock(SrsLogStore.class);

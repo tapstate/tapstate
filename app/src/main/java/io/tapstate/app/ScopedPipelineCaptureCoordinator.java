@@ -3256,6 +3256,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (next - wakeup < 0) wakeup = next;
         }
         stoppedPruneCursor = page.nextChain();
+        if (stoppedPruneCursor == null) runtime.completeStoppedScan();
         return wakeup;
     }
 

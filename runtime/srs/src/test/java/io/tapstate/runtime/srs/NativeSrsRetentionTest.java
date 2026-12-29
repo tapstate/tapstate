@@ -195,6 +195,47 @@ class NativeSrsRetentionTest {
         }
     }
 
+    @Test void slowStoppedSweepsRotateEveryChainPastTheFirstTable() {
+        int chains = 1024;
+        var f = new Fixture(Set.of("a", "b"));
+        f.policy = new SrsRetentionPolicy(1, Map.of("a", 7, "b", 7), true);
+        f.afterExpiry = () -> f.nanos += Duration.ofSeconds(1).toNanos();
+        f.expiryTrimmed = true;
+        try (var unit = f.unit()) {
+            for (String table : List.of("a", "b")) {
+                f.scans.clear();
+                for (int i = 0; i < chains; i++) {
+                    f.expectedChain = "chain-" + i;
+                    unit.retainStopped(SCOPE, f.expectedChain, f.policy, CAPTURE, f::requireActive);
+                }
+                unit.completeStoppedScan();
+                assertThat(f.scans).hasSize(chains);
+                assertThat(Collections.frequency(f.scans, table)).as("chains that reached %s out of %s", table, chains).isEqualTo(chains);
+            }
+        }
+    }
+
+    @Test void aMissingStoppedChainLosesItsQueueOnlyAfterACompleteScan() {
+        var f = new Fixture(Set.of("a", "b"));
+        f.policy = new SrsRetentionPolicy(1, Map.of("a", 7, "b", 7), true);
+        f.afterExpiry = () -> f.nanos += Duration.ofSeconds(1).toNanos();
+        try (var unit = f.unit()) {
+            unit.retainStopped(SCOPE, CHAIN, f.policy, CAPTURE, f::requireActive);
+            unit.completeStoppedScan();
+            // The chain is still listed even if no claim is available during this scan.
+            assertThat(unit.expiryDelayNanos(SCOPE, CHAIN, f.policy)).isZero();
+            unit.completeStoppedScan();
+            unit.retainStopped(SCOPE, CHAIN, f.policy, CAPTURE, f::requireActive);
+            assertThat(f.scans).containsExactly("a", "b");
+            f.nanos += Duration.ofMinutes(1).toNanos();
+            unit.retainStopped(SCOPE, CHAIN, f.policy, CAPTURE, f::requireActive);
+            unit.completeStoppedScan();
+            unit.completeStoppedScan();
+            unit.retainStopped(SCOPE, CHAIN, f.policy, CAPTURE, f::requireActive);
+            assertThat(f.scans).containsExactly("a", "b", "a", "a");
+        }
+    }
+
     @Test void stoppedPassReacquiresAuthorityWithoutResettingAnIdleRing() {
         var f = new Fixture(Set.of("a", "b"));
         f.policy = new SrsRetentionPolicy(1, Map.of("a", 7, "b", 7), true);
@@ -340,6 +381,7 @@ class NativeSrsRetentionTest {
         SrsRetentionPolicy policy;
         boolean expiryTrimmed;
         long reclaimResult;
+        String expectedChain = CHAIN;
         WorkloadClaimFence expectedCapture = CAPTURE;
         int snapshotReads;
         int reclaims;
@@ -412,7 +454,8 @@ class NativeSrsRetentionTest {
                 }
                 case "trimExpired" -> {
                     String table = (String) args[2];
-                    assertThat(args[1]).isEqualTo(ring(table));
+                    assertThat(args[0]).isEqualTo(expectedChain);
+                    assertThat(args[1]).isEqualTo(SrsRingbuffer.ringName(expectedChain, table));
                     assertThat(args[3]).isEqualTo(policy.revision());
                     assertThat(args[5]).isEqualTo(expectedCapture);
                     scans.add(table);

@@ -42,7 +42,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private final Map<Runnable,Runnable> pendingCloses = new ConcurrentHashMap<>();
     private final Map<CaptureRun,Runnable> runOwners = new ConcurrentHashMap<>();
     private final Map<RetentionKey, RetentionState> retentionStates = new ConcurrentHashMap<>();
-    private final AtomicLong lastRetentionSweep = new AtomicLong(System.nanoTime());
+    private final AtomicLong lastRetentionSweep;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Object shutdown = new Object();
 
@@ -54,10 +54,21 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         private final LinkedHashSet<String> pending = new LinkedHashSet<>();
         private SrsRetentionPolicy scheduled;
         private long nextScan;
-        private volatile long lastUse;
+        private long lastUse;
+        private boolean seenStopped;
 
-        synchronized void resetIfFenceChanged(WorkloadClaimFence originalCapture) {
-            lastUse = System.nanoTime();
+        synchronized boolean inactive(long now) {
+            return (scheduled == null || !scheduled.trimOnly()) && now - lastUse > TimeUnit.MINUTES.toNanos(5);
+        }
+
+        synchronized boolean missedStoppedScan() {
+            boolean missing = scheduled != null && scheduled.trimOnly() && !seenStopped;
+            seenStopped = false;
+            return missing;
+        }
+
+        synchronized void resetIfFenceChanged(WorkloadClaimFence originalCapture, long now) {
+            lastUse = now;
             if (!originalCapture.equals(capture)) {
                 capture = originalCapture;
                 settledReclaimToken = null;
@@ -65,6 +76,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         }
 
         synchronized long delay(SrsRetentionPolicy policy, long now) {
+            if (policy.trimOnly()) seenStopped = true;
             return changed(policy) || !pending.isEmpty() ? 0 : Math.max(0, nextScan - now);
         }
 
@@ -76,6 +88,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         }
 
         synchronized int schedule(SrsRetentionPolicy policy, long now) {
+            seenStopped = policy.trimOnly();
             if (changed(policy) || now - nextScan >= 0) {
                 pending.retainAll(policy.daysByTable().keySet());
                 pending.addAll(new TreeSet<>(policy.daysByTable().keySet()));
@@ -130,6 +143,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     NativeSrsCaptureRunUnit(CacheBusinessScope scope, SrsStores stores, HazelcastInstance member,
             CaptureObservation.Factory observations, LongSupplier ticker) {
         this.ticker = ticker;
+        this.lastRetentionSweep = new AtomicLong(ticker.getAsLong());
         this.observations = Objects.requireNonNull(observations, "observations");
         Objects.requireNonNull(scope,"scope"); Objects.requireNonNull(stores,"stores");
         this.member = Objects.requireNonNull(member,"member");
@@ -269,16 +283,21 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     }
 
     private RetentionState retentionState(CacheBusinessScope scope, String chainId, WorkloadClaimFence originalCapture) {
+        long now = ticker.getAsLong();
         if (retentionStates.size() > 512) {
-            long now = System.nanoTime();
             long last = lastRetentionSweep.get();
             if (now - last >= TimeUnit.MINUTES.toNanos(1) && lastRetentionSweep.compareAndSet(last, now)) {
-                retentionStates.values().removeIf(state -> now - state.lastUse > TimeUnit.MINUTES.toNanos(5));
+                retentionStates.values().removeIf(state -> state.inactive(now));
             }
         }
         var state = retentionStates.computeIfAbsent(new RetentionKey(scope, chainId), ignored -> new RetentionState());
-        state.resetIfFenceChanged(originalCapture);
+        state.resetIfFenceChanged(originalCapture, now);
         return state;
+    }
+
+    /** Only a complete inventory can distinguish a removed stopped chain from a slow rotation. */
+    public void completeStoppedScan() {
+        retentionStates.values().removeIf(RetentionState::missedStoppedScan);
     }
 
     /** Scheduling hint only. The original claim and policy are always proved again by CACHE. */
