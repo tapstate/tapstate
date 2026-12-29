@@ -13,8 +13,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -215,15 +215,39 @@ class SharedPostgresSlotRetentionIT {
     private static PostgresSlots.Slot awaitSourceSlot(ControlPlane control, Map<String, Object> source,
             String name, String capture, boolean active, Duration bound, String description) {
         String state = active ? "RUNNING" : "STOPPED";
-        return Await.answered(description, bound,
+        var lastSource = new AtomicReference<SourceLogObservation>();
+        var lastSlots = new AtomicReference<List<PostgresSlots.Slot>>();
+        Await.until(description + " (capture=" + capture + ", logsEnabled=" + active
+                        + ", logState=" + state + ", slot=" + name + ", active=" + active + ")", bound,
                 () -> {
-                    if (!sourceLogIs(control, capture, active, state)) {
-                        return Optional.empty();
+                    var details = control.srsDetails(SOURCE_ID, "");
+                    var observation = new SourceLogObservation(details.get("capture"), details.get("logsEnabled"),
+                            details.get("logState"));
+                    lastSource.set(observation);
+                    if (!observation.matches(capture, active, state)) {
+                        return false;
                     }
                     List<PostgresSlots.Slot> slots = PostgresSlots.of(source);
-                    return originalSlotHasActivity(slots, name, active)
-                            ? Optional.of(slots.getFirst()) : Optional.empty();
+                    lastSlots.set(slots);
+                    return originalSlotHasActivity(slots, name, active);
+                },
+                () -> {
+                    var observation = lastSource.get();
+                    var slots = lastSlots.get();
+                    if (observation.matches(capture, active, state)) {
+                        return observation + ", slots=" + slots;
+                    }
+                    return observation + ", slots not read in this poll"
+                            + (slots == null ? " or any earlier poll" : ", last sampled slots=" + slots);
                 });
+        return lastSlots.get().getFirst();
+    }
+
+    private record SourceLogObservation(Object capture, Object logsEnabled, Object logState) {
+        boolean matches(String expectedCapture, boolean enabled, String state) {
+            return expectedCapture.equals(capture) && Boolean.valueOf(enabled).equals(logsEnabled)
+                    && state.equals(logState);
+        }
     }
 
     private static boolean originalSlotHasActivity(List<PostgresSlots.Slot> slots, String name, boolean active) {
@@ -233,12 +257,6 @@ class SharedPostgresSlotRetentionIT {
 
     private static void recordSlot(Tiers tier, String chain, String phase, PostgresSlots.Slot slot) {
         System.out.printf("postgres slot witness tier=%s chain=%s phase=%s slot=%s%n", tier, chain, phase, slot);
-    }
-
-    private static boolean sourceLogIs(ControlPlane control, String capture, boolean enabled, String state) {
-        var details = control.srsDetails(SOURCE_ID, "");
-        return capture.equals(details.get("capture")) && Boolean.valueOf(enabled).equals(details.get("logsEnabled"))
-                && state.equals(details.get("logState"));
     }
 
     private static void setSourceLog(ControlPlane control, Map<String, Object> source, boolean enabled) {
