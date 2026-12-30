@@ -18,8 +18,11 @@ transaction names it:
   root:
     from: tran
     key: [tran_id]
+    trackKeyChanges: true
     embed:
       - from: loc
+        key: [locn_code]
+        trackKeyChanges: true
         on: { locn_code: locn_code }
         orOn:
           - { hub_locn_id: hub_locn_id }
@@ -31,6 +34,7 @@ transaction names it:
 the embedded row's field on the left, the parent's field on the right. An alternative may match on
 several fields at once.
 
+Here each location has a stable unique code, and hub IDs are unique when present.
 Without `orOn` the same document takes two embeds, one per column, and a `map` step that picks
 one of the two and drops the other. `orOn` gives the same result in one embed.
 
@@ -61,10 +65,11 @@ redraws exactly the documents it affects:
 ## Limits
 
 - `orOn` is for embeds that point at one shared row (many to one), such as a location looked up
-  by code or by hub id. Every alternative must find at most one row, the same rule as any such
-  embed. An embed that gathers several rows under its parent matches on one condition; an
-  alternative that matches on the parent's own key is refused with `TS0490028`.
+  by code or by hub id. Use alternatives that each identify at most one row.
+  An alternative covering the whole parent key is refused with `TS0490028`.
+  Keep this embed a leaf (`TS0490009`) without rollups (`TS0490029`).
+  For descendants or multiple rows, use [ordinary matching](relations.md).
 - `orOn` must hold at least one alternative, and each alternative at least one field.
 - Row-level validation of a pipeline does not yet cover an embed with `orOn`, and says so.
-- The join step has the same feature in SQL: `LEFT JOIN … ON a = b OR c = d`. See
+- For SQL joins, see
   [Join: match on one column or another](../join/README.md#match-on-one-column-or-another).

@@ -88,16 +88,16 @@ class ColdNestRecoveryOutputTest {
         RecoveredNestDocuments.assertRecovered(member, materialize(emissions));
     }
 
-    @Test void appendPreservesEveryVersionInTheOrderItsTwoInputsArrive() throws Exception {
+    @Test void coldAssemblyReflectsTheOrderItsTwoInputsArrive() throws Exception {
         var line = new Embed("items", Map.of("order_id", "id"), EmbedAs.ARRAY, "items", List.of("id"), null, null, null);
-        var tree = new TransformBody.Nest(null, null, new NestRoot("orders", List.of("id"), "append", null, List.of(line)));
+        var tree = new TransformBody.Nest(null, null, new NestRoot("orders", List.of("id"), null, null, List.of(line)));
         var topology = NestTopology.compile("flow", "step", tree, name -> new NestTable(name, List.of("id")));
         var order = Map.<String, Object>of("id", 101, "note", "original");
         var edited = Map.<String, Object>of("id", 101, "note", "edited");
         var one = Map.<String, Object>of("id", 42, "order_id", 101, "qty", 1);
         var two = Map.<String, Object>of("id", 42, "order_id", 101, "qty", 2);
-        var roots = new SrsRingbuffer(member.getRingbuffer("append.orders"));
-        var children = new SrsRingbuffer(member.getRingbuffer("append.items"));
+        var roots = new SrsRingbuffer(member.getRingbuffer("cold.orders"));
+        var children = new SrsRingbuffer(member.getRingbuffer("cold.items"));
         assertThat(roots.append(new SrsItem(null, Op.UPDATE, 1, order, edited, 0, null, 1))).isZero();
         assertThat(children.append(new SrsItem(null, Op.UPDATE, 1, one, two, 0, null, 1))).isZero();
 

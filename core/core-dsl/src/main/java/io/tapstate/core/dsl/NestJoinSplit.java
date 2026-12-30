@@ -10,12 +10,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Deterministic splitter for a nest embed's {@code on:} mapping into a routing or lookup key plus
  * any extra render-time equality predicates.
  *
- * <p>Join direction is inferred strictly from resolved keys, checking exact key matches ahead of
+ * <p>The keyed fast path checks exact key matches ahead of
  * proper supersets so existing persisted-state topologies never flip direction on restart:
  * <ul>
  *   <li>When no parent key is known, every {@code on:} pair acts as the gathering routing key with
@@ -28,11 +29,10 @@ import java.util.Set;
  *       gathered under the parent (preserving gathering priority when both sides are supersets).</li>
  *   <li>Else when {@code childKey} is known and the child side of {@code on:} is a superset of
  *       {@code childKey}, the embed is a reference lookup keyed solely on {@code childKey}.</li>
- *   <li>When neither side covers its key, splitting returns empty so callers can refuse the join.</li>
+ *   <li>Without coverage, ordinary joins need explicit membership. Keyed-only consumers get no split.</li>
  * </ul>
  *
- * <p>Both {@code keyPairs} and {@code extraPredicates} preserve {@code on:} declaration order so
- * composite lookup and resolver tuple order stays stable across restarts.
+ * <p>The keyed splitter preserves input order. Ordinary joins sort pairs by child field first.
  */
 public final class NestJoinSplit {
 
@@ -53,7 +53,8 @@ public final class NestJoinSplit {
     /** Inferred direction of a nest relation. */
     public enum Direction {
         GATHERED,
-        REFERENCE
+        REFERENCE,
+        MATCHED
     }
 
     /**
@@ -85,6 +86,22 @@ public final class NestJoinSplit {
         public List<String> parentKeyFields() {
             return List.copyOf(keyPairs.values());
         }
+    }
+
+    /** Stable positional pairing for ordinary equality joins. Repeated parent columns are significant. */
+    public static Map<String, String> orderedPairs(Map<String, String> on) {
+        return Collections.unmodifiableMap(new TreeMap<>(on));
+    }
+
+    /**
+     * Key coverage selects an optimization only. Keep split() restricted to keyed joins for
+     * independent consumers that cannot verify general membership.
+     */
+    public static SplitResult ordinary(Map<String, String> on, List<String> parentKey, List<String> childKey) {
+        var pairs = orderedPairs(on);
+        if (parentKey == null || parentKey.isEmpty()) return new SplitResult(Direction.MATCHED, pairs, List.of());
+        return split(pairs, parentKey, childKey)
+                .orElseGet(() -> new SplitResult(Direction.MATCHED, pairs, List.of()));
     }
 
     /** Whether the parent side of {@code on} equals the exact column set of {@code parentKey}. */
