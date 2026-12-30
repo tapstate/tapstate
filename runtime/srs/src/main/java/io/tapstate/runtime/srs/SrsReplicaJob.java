@@ -248,6 +248,12 @@ public final class SrsReplicaJob {
                 }
                 if (!settled()) return;
                 Handoff handoff = slot.pendingHandoff();
+                if (handoff != null && run.hasCompletedOperation()) {
+                    workRevision = run.control().revision();
+                    workStarted = timer.begin();
+                    work = run.acknowledgeCompletedOperation().toCompletableFuture();
+                    return;
+                }
                 if (handoff == null) {
                     if (run.idle(System.nanoTime(), slot.requireActive)) return;
                     workRevision = run.control().revision();
