@@ -811,8 +811,19 @@ for target in ('actions/cache/save@v4', 'Record upstream connector inputs',
                'Verify selected input identities', 'actions/upload-artifact@v4'):
     assert producer.index(target) > verified
 for step in producer.split('\n      - ')[1:]:
-    assert 'continue-on-error:' not in step
+    if 'continue-on-error:' in step:
+        assert any(f'id: {step_id}\n' in step for step_id in (
+            'prior-producer', 'jars', 'producer-attestation', 'save-connector-generation', 'upload-producer-attestation'))
     assert not any(gate in step for gate in ('always()', 'failure()', 'cancelled()'))
+
+producer_steps = {step.split('id: ', 1)[1].splitlines()[0]: step
+                  for step in producer.split('\n      - ') if '\n        id: ' in step}
+for step_id in ('producer-attestation', 'save-connector-generation', 'upload-producer-attestation'):
+    assert 'continue-on-error: true' in producer_steps[step_id]
+assert "steps.producer-attestation.outcome == 'success'" in producer_steps['save-connector-generation']
+assert "steps.save-connector-generation.outcome == 'success'" in producer_steps['upload-producer-attestation']
+assert 'steps.producer-attestation' not in producer.split('      - name: Record upstream connector inputs', 1)[1]
+assert 'steps.upload-producer-attestation' not in producer
 
 # The child may already have returned success after a slow spawn crossed the cutoff.
 import importlib.util
@@ -844,7 +855,7 @@ with TemporaryDirectory() as tmp:
     scripts.mkdir(parents=True)
     (work / 'scripts').mkdir()
     deadline_helpers = ('connector-production-deadline.py', 'connector-production-deadline.sh')
-    for filename in deadline_helpers:
+    for filename in deadline_helpers + ('connector-cache-attestation.py', 'connector-cache-receipt.py'):
         shutil.copyfile(root / '.github/scripts' / filename, scripts / filename)
     (scripts / 'nightly-maven-releases.py').write_text('raise SystemExit(0)\n')
     fake_build = work / 'scripts/build-real-connectors.sh'
