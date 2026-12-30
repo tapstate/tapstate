@@ -158,6 +158,9 @@ def main():
     success = (100, 0, '200', '')
     replay(step, version, [(262100, 0, '200', '')], 0, [360000], ': OK')
     replay(step, version, [reset, success], 0, [360000, 358950], ': OK')
+    receive_reset = (50, 56, '200', 'curl: (56) Recv failure: Connection reset by peer')
+    replay(step, version, [receive_reset, success], 0, [360000, 358950], ': OK',
+           backoffs=[1], cause='Connection reset by peer')
     replay(step, version, [(358000, *reset[1:]), (999, *success[1:])],
            0, [360000, 1000], ': OK')
     replay(step, version, [(360000, *success[1:])], 28, [360000], 'deadline exhausted')
@@ -191,6 +194,7 @@ def main():
     for status, http_status, error in (
         (22, '404', 'HTTP 404'), (60, '000', 'certificate failed'),
         (23, '200', 'write failed'), (35, '000', 'wrong version number'),
+        (56, '200', 'Recv failure: unexpected EOF'),
     ):
         replay(step, version, [(50, status, http_status, error)], status, [360000],
                f'Maven download failed (curl exit {status})', cause=error)
