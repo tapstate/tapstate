@@ -113,6 +113,28 @@ class DraftModelPlannerTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "view"})
+    void replacementCannotProduceATransformedTargetModel(String stage) {
+        var store = new InMemoryStorePort();
+        seed(store, "crm", "old_orders");
+        boolean view = stage.equals("view");
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src", "source", "crm", "old_orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("step", stage, null, null, view ? Map.of("primaryKey", "id") : Map.of("expr", "id > 0"), Map.of()),
+                new PipelineDraft.Node("tgt", "target", "warehouse", null,
+                        Map.of("rename", Map.of("replace", Map.of("from", "old_", "to", ""))), Map.of())),
+                List.of(new PipelineDraft.Edge("in", "src", "step"), new PipelineDraft.Edge("out", view ? "src" : "step", "tgt")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        for (var answer : savedAndCandidate(store, graph)) {
+            assertThat(answer.outputs()).singleElement().satisfies(item -> {
+                assertThat(item.phase()).isEqualTo(io.tapstate.spi.store.DraftModelStore.Phase.BLOCKED);
+                assertThat(item.diagnostic()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code());
+                assertThat(item.model()).isNull();
+            });
+        }
+    }
+
     @Test
     void savedAndCandidateModelsBlockOnlyTheConflictingDestination() {
         var store = new InMemoryStorePort();
@@ -123,15 +145,7 @@ class DraftModelPlannerTest {
                 new PipelineDraft.Node("tgt", "target", "warehouse", null,
                         Map.of("rename", Map.of("replace", Map.of("from", "old_", "to", ""))), Map.of())),
                 List.of(new PipelineDraft.Edge("e", "src", "tgt")), new PipelineDraft.Viewport(0, 0, 1));
-        var draft = new PipelineDraft("copy", 1, 1, PipelineDraft.Mode.DAG, "copy", null, graph,
-                null, null, null, null, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
-        var models = new MemoryDraftModelStore();
-        var planner = new DraftModelPlanner(store);
-        var query = new io.tapstate.control.core.DraftNodeModels(() -> models, planner::plan);
-        var nodes = Set.of("tgt");
-        new io.tapstate.control.core.DraftModelRefresh(models, task -> planner.plan(task, nodes),
-                java.time.Clock.systemUTC()).refresh(draft);
-        for (var answer : List.of(query.saved(draft, nodes, null, null), query.candidate(draft, nodes, null, null))) {
+        for (var answer : savedAndCandidate(store, graph)) {
             assertThat(answer.outputs()).hasSize(2).anySatisfy(item -> {
                 assertThat(item.table()).isEqualTo("items");
                 assertThat(item.model()).isNotNull();
@@ -141,6 +155,19 @@ class DraftModelPlannerTest {
                 assertThat(item.model()).isNull();
             });
         }
+    }
+
+    private static List<io.tapstate.control.core.DraftNodeModels.Answer> savedAndCandidate(
+            InMemoryStorePort store, PipelineDraft.Graph graph) {
+        var draft = new PipelineDraft("copy", 1, 1, PipelineDraft.Mode.DAG, "copy", null, graph,
+                null, null, null, null, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+        var models = new MemoryDraftModelStore();
+        var planner = new DraftModelPlanner(store);
+        var query = new io.tapstate.control.core.DraftNodeModels(() -> models, planner::plan);
+        var nodes = Set.of("tgt");
+        new io.tapstate.control.core.DraftModelRefresh(models, task -> planner.plan(task, nodes),
+                java.time.Clock.systemUTC()).refresh(draft);
+        return List.of(query.saved(draft, nodes, null, null), query.candidate(draft, nodes, null, null));
     }
 
     @Test

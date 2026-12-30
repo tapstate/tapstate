@@ -735,22 +735,17 @@ final class StoreBackedDagSource implements DagSource {
     /** Check all affected destinations before recording schemas or binding the first writer. */
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
-        boolean direct = pipeline.view() == null && stepIds(pipeline).isEmpty();
-        boolean check = serve.sync().stream().anyMatch(sync -> TargetModelResolver.checksDestinations(pipeline, sync));
-        if (!direct) return;
+        var steps = stepIds(pipeline);
+        if (pipeline.view() != null || !steps.isEmpty()) return;
         // Even an affix alone can collide when two bindings publish the same physical name.
         var keys = sourceKeyByTable(vertices);
         var sources = sourceKeysById(vertices);
-        var steps = stepIds(pipeline);
         var streams = streamsReaching(pipeline, serve.from(), keys, sources, vertices, steps);
         rejectDuplicateStreams(vertices, streams, error -> { throw error; });
-        if (!check) return;
+        if (serve.sync().stream().noneMatch(sync -> TargetModelResolver.checksDestinations(pipeline, sync))) return;
         var names = outputModelsWithoutColumns(pipeline, vertices, streams);
-
         var owners = sourceIdByTable(pipeline, vertices);
-        var arriving = direct ? streams : landing(pipeline.id(), streams, names,
-                passedOnStreams(pipeline, keys, sources, vertices, steps));
-        TargetModelResolver.checkDestinations(pipeline, serve.sync(), arriving, names, owners,
+        TargetModelResolver.checkDestinations(pipeline, serve.sync(), streams, names, owners,
                 (sink, stream) -> TargetModelResolver.renameForStream(stream, names.get(stream), sink.rename(), owners));
     }
 

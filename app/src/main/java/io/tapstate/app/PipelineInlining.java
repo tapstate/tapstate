@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslError;
+import io.tapstate.core.dsl.RenameRules;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
@@ -42,6 +43,10 @@ final class PipelineInlining {
         var steps = inlineSteps(pipeline.transforms(), artifacts);
         ViewBlock view = inlineView(pipeline.view(), artifacts);
         ServeBlock serve = inlineServe(pipeline.serve(), artifacts);
+        if ((view != null || steps != null && !steps.isEmpty())
+                && serve instanceof ServeBlock.Inline inline && inline.sync() != null) {
+            for (int n = 0; n < inline.sync().size(); n++) RenameRules.checkTransformedRename(inline.sync().get(n).rename(), n);
+        }
         if (steps == pipeline.transforms() && view == pipeline.view() && serve == pipeline.serve()) {
             return pipeline;
         }

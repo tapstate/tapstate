@@ -3,6 +3,7 @@ package io.tapstate.control.core;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.MatchFieldsRules;
+import io.tapstate.core.dsl.RenameRules;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FieldRule;
@@ -1796,6 +1797,7 @@ public final class PipelineDraftCompiler {
             }
         }
         var rename = PipelineRepresentation.graphRename(target.config().getOrDefault("rename", Map.of()), tableMappings);
+        if (!direct) RenameRules.checkTransformedRename(rename, 0);
         if (rename != null && !physical.isEmpty()) {
             rename = new RenameSpec(rename.map(), rename.caseMode(), rename.prefix(), rename.suffix(), rename.replace(),
                     physical.stream().distinct().sorted().toList());

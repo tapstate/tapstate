@@ -154,6 +154,13 @@ public final class RenameRules {
                 || (rule.suffix() != null && !rule.suffix().isEmpty()));
     }
 
+    /** Check at composition time, including when a shared writer has changed since publication. */
+    public static void checkTransformedRename(RenameSpec rename, int index) {
+        if (rename != null && rename.replace() != null)
+            throw new DslException(DslError.COMPOSITION, "serve.sync[" + index + "].rename.replace", 0, 0, null,
+                    Map.of("detail", "Clear table replacement rules before adding a transform or view"));
+    }
+
     private static void checkPipeline(PipelineResource pipeline, Map<String, Resource> byId) {
         List<SyncElement> sync = switch (pipeline.serve()) {
             case null -> null;
@@ -162,12 +169,7 @@ public final class RenameRules {
         };
         if (sync == null || sync.isEmpty()) return;
         if (pipeline.view() != null || pipeline.transforms() != null && !pipeline.transforms().isEmpty()) {
-            for (int i = 0; i < sync.size(); i++) {
-                var rename = sync.get(i).rename();
-                if (rename != null && rename.replace() != null)
-                    throw new DslException(DslError.COMPOSITION, "serve.sync[" + i + "].rename.replace", 0, 0, null,
-                            Map.of("detail", "Clear table replacement rules before adding a transform or view"));
-            }
+            for (int i = 0; i < sync.size(); i++) checkTransformedRename(sync.get(i).rename(), i);
             checkTransformed(pipeline, byId);
             return;
         }

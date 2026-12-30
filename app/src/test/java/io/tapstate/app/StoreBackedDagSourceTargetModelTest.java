@@ -1892,6 +1892,29 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void updatingASharedSinkCannotAddReplacementToAFilter() {
+        var legacy = new SyncElement("warehouse", "orders_dest", null, new RenameSpec(null, RenameCase.UPPER, "live_", null), null);
+        var store = discoveredCopy(List.of("old_orders"), legacy);
+        var filter = Step.inline("filtered", FromClause.list(FromRef.literal("orders_src.old_orders")), new TransformBody.Filter("true"), null);
+        var task = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src")), List.of(filter), null,
+                new ServeBlock.Use(null, "shared", FromClause.list(FromRef.literal("filtered"))), null, null);
+        store.artifacts().save(new io.tapstate.core.model.ServeResource("shared", null, List.of(legacy), null, null, null));
+        store.artifacts().save(task);
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        dag.validateStart("p");
+        assertThat(dag.writeTargets(task)).extracting(row -> row.table()).containsOnly("live_OLD_ORDERS");
+        store.artifacts().save(new io.tapstate.core.model.ServeResource("shared", null, List.of(stripOld()), null, null, null));
+        for (Runnable attempt : List.<Runnable>of(() -> dag.validateStart("p"), () -> dag.dagFor("p"), () -> dag.writeTargets(task))) {
+            assertThatThrownBy(attempt::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(DslError.COMPOSITION);
+                assertThat(failure.args()).containsEntry("path", "serve.sync[0].rename.replace");
+            });
+            assertThat(bound).isEmpty();
+        }
+    }
+
+    @Test
     void existingFilterKeepsItsOriginalLowercaseLanding() {
         var sink = new SyncElement("a", "orders_dest", null, new RenameSpec(null, RenameCase.LOWER, null, null), null);
         var store = discoveredCopy(List.of("Orders", "ORDERS"), sink);
