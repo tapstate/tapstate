@@ -100,6 +100,51 @@ class ThreeLayerObservationTest {
         verifyNoInteractions(f.cache);
     }
 
+    @Test void anIssuedPreparationCannotOpenHistoryBeforeFirstCheckpoint() {
+        var f = new Fixture();
+        var prepared = f.preparations.read("pipeline").orElseThrow();
+        when(f.preparations.read("pipeline")).thenReturn(Optional.of(new PipelinePreparation("pipeline", 1,
+                PipelinePreparation.Phase.ISSUED, f.scope, prepared.preparationId(), prepared.issuerNode())));
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenThrow(ThreeLayerStorePort.refused());
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.NO_RETAINED_SAMPLES);
+        verifyNoInteractions(f.cache);
+    }
+
+    @Test void completePreparationCannotOpenHistoryForAnotherCache() {
+        var f = new Fixture();
+        var prepared = f.preparations.read("pipeline").orElseThrow();
+        var oldScope = new PipelineIntentScope("cluster", 1, "previous", "pipeline", 1);
+        when(f.preparations.read("pipeline")).thenReturn(Optional.of(new PipelinePreparation("pipeline", 1,
+                PipelinePreparation.Phase.COMPLETE, oldScope, prepared.preparationId(), prepared.issuerNode())));
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenThrow(ThreeLayerStorePort.refused());
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
+        verifyNoInteractions(f.cache);
+    }
+
+    @Test void historyIsUnavailableWhenTheMappingDisappearsBeforeOrDuringSelection() {
+        var f = new Fixture();
+        var history = mock(MongoCacheNodeMetricsStore.class);
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
+        when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenAnswer(call -> {
+            f.mapping.set(null);
+            return new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), true);
+        });
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
+        verify(f.cache, only()).pipelineNodeMetrics(eq(f.scope), isNull(), any());
+    }
+
+    @Test void historyKeepsTheBusinessFenceWhenTheMappingCannotBeRechecked() {
+        var f = new Fixture();
+        var history = mock(MongoCacheNodeMetricsStore.class);
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
+        when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenAnswer(call -> {
+            when(f.mappings.read("pipeline")).thenThrow(ThreeLayerStorePort.refused());
+            throw new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+        });
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
+    }
+
     @Test void aClaimedHistoryReadKeepsItsScopeDuringRebuild() {
         var f = new Fixture();
         var pass = mock(PipelineConvergencePass.class);

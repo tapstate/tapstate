@@ -1168,12 +1168,17 @@ final class ThreeLayerStorePort implements StorePort {
         });
     }
 
-    private <T> Optional<T> readPublishedObservation(
-            String pipeline, BiFunction<PipelineIntentScope, Observation, T> project) {
+    private Optional<PipelineStateMapping> displayMapping(String pipeline) {
         active();
         var retained = configuration.pipelineStates().read(pipeline);
         active();
         if (retained.isPresent() && !pipeline.equals(retained.orElseThrow().pipelineId())) throw refused();
+        return retained;
+    }
+
+    private <T> Optional<T> readPublishedObservation(
+            String pipeline, BiFunction<PipelineIntentScope, Observation, T> project) {
+        var retained = displayMapping(pipeline);
         if (retained.isEmpty() || retained.orElseThrow().phase() == PipelineStateMapping.Phase.RETIRED) {
             // A retained deletion fence is not an observable run. Only CONFIG absence can
             // classify this as unknown; a live definition with a missing mapping stays fenced.
@@ -1183,39 +1188,21 @@ final class ThreeLayerStorePort implements StorePort {
             if (absent) return Optional.empty();
             throw refused();
         }
-        return readStableGeneration(pipeline, retained.orElseThrow(), failure -> currentMapping(pipeline),
-                scope -> readObservation(pipeline, scope).map(observation -> project.apply(scope, observation)));
-    }
-
-    private <T> Optional<T> readStableGeneration(String pipeline, PipelineStateMapping mapping,
-            Function<TapstateException, PipelineStateMapping> recheckAfterFence,
-            Function<PipelineIntentScope, Optional<T>> read) {
-        if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE) return Optional.empty();
+        var mapping = retained.orElseThrow();
+        if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
+                || mapping.phase() == PipelineStateMapping.Phase.RETIRING) return Optional.empty();
         var original = activeScope(pipeline, mapping);
         try {
-            var reading = read.apply(original);
-            // A display read never carries old data across a state transition.
+            var reading = readObservation(pipeline, original).map(observation -> project.apply(original, observation));
+            // A display read never carries an old observation across a state transition.
             return mapping.equals(currentMapping(pipeline)) ? reading : Optional.empty();
         } catch (TapstateException failure) {
             boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
                     || failure.code() == IoError.CACHE_BUSINESS_FENCED;
-            if (!retiredScope) throw failure;
-            if (mapping.equals(recheckAfterFence.apply(failure))) throw failure;
+            if (!retiredScope || mapping.equals(currentMapping(pipeline))) throw failure;
             return Optional.empty();
         }
     }
-
-    private PipelineStateMapping recheckHistoryAfterFence(String pipeline, TapstateException failure) {
-        try {
-            return currentMapping(pipeline);
-        } catch (TapstateException recheck) {
-            // An unreadable mapping cannot establish that the workload fence was stale.
-            if (failure.code() != IoError.WORKLOAD_CLAIM_FENCED) throw recheck;
-            if (failure != recheck) failure.addSuppressed(recheck);
-            throw failure;
-        }
-    }
-
     private static Optional<Observation> startFailure(String pipeline, MongoConfigurationDomain.PipelineDisplayHeader header) {
         var refusal = header.startAdmissionFailure();
         if (refusal != null) {
@@ -1275,16 +1262,38 @@ final class ThreeLayerStorePort implements StorePort {
             if (!original.equals(scope(pipeline))) throw refused();
             return Optional.of(result);
         }
-        // Only display reads can treat missing preparation as empty, after confirming the generation.
-        return readStableGeneration(pipeline, currentMapping(pipeline),
-                failure -> recheckHistoryAfterFence(pipeline, failure), original -> {
-                    active();
-                    var prepared = configuration.preparations().read(pipeline);
-                    if (prepared.isEmpty() || prepared.get().phase() == PipelinePreparation.Phase.UNASSIGNED) {
-                        return emptyHistory();
-                    }
-                    return Optional.of(select.apply(original));
-                });
+        var retained = displayMapping(pipeline);
+        if (retained.isEmpty() || retained.get().phase() != PipelineStateMapping.Phase.ACTIVE) return Optional.empty();
+        var original = activeScope(pipeline, retained.get());
+        Optional<MongoCacheNodeMetricsStore.Selection> result;
+        try {
+            result = selectPreparedHistory(original, select);
+        } catch (TapstateException failure) {
+            // CACHE fences already project as unavailable. Only a workload refusal needs a recheck.
+            if (failure.code() != IoError.WORKLOAD_CLAIM_FENCED) throw failure;
+            if (retained.equals(recheckHistoryAfterFence(pipeline, failure))) throw failure;
+            return Optional.empty();
+        }
+        return retained.equals(displayMapping(pipeline)) ? result : Optional.empty();
+    }
+
+    private Optional<MongoCacheNodeMetricsStore.Selection> selectPreparedHistory(PipelineIntentScope original,
+            Function<PipelineIntentScope, MongoCacheNodeMetricsStore.Selection> select) {
+        active();
+        var prepared = configuration.preparations().read(original.pipelineId());
+        if (prepared.isEmpty() || prepared.get().phase() != PipelinePreparation.Phase.COMPLETE) return emptyHistory();
+        if (!original.equals(prepared.get().scope())) return Optional.empty();
+        return Optional.of(select.apply(original));
+    }
+
+    private Optional<PipelineStateMapping> recheckHistoryAfterFence(String pipeline, TapstateException failure) {
+        try {
+            return displayMapping(pipeline);
+        } catch (TapstateException recheck) {
+            // An unreadable mapping cannot establish that the workload fence was stale.
+            if (failure != recheck) failure.addSuppressed(recheck);
+            throw failure;
+        }
     }
 
     private static Optional<MongoCacheNodeMetricsStore.Selection> emptyHistory() {
