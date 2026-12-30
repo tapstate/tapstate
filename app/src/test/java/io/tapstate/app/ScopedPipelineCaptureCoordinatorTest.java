@@ -3853,7 +3853,10 @@ class ScopedPipelineCaptureCoordinatorTest {
             allowInitialRead(stores.consumers(), held);
             when(held.tail().usesSampledModels()).thenReturn(true);
             switch (scenario) {
-                case "ordinary" -> when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenReturn(Optional.empty());
+                case "ordinary" -> {
+                    when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenReturn(Optional.empty());
+                    unavailableReplicaLookup(f);
+                }
                 case "sibling" -> retainSourceLog(f, held, "other");
                 case "unchanged" -> when(held.tail().differsFrom(anyMap())).thenReturn(false);
                 case "replica" -> withReplica(f, live.captureId(), "input", true);
@@ -3864,6 +3867,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                     var chain = new SrsChainState(held.chain(), live.captureId(), live.retention(), live.epoch(),
                             tables, tables, 0, null, null, readers, readers, resume);
                     when(stores.chains().load(held.chain())).thenReturn(Optional.of(chain));
+                    unavailableReplicaLookup(f);
                 }
                 default -> throw new AssertionError(scenario);
             }
@@ -3874,6 +3878,13 @@ class ScopedPipelineCaptureCoordinatorTest {
             verify(held.tail(), never()).replaceOnPublication(any());
             verify(held.tail(), never()).close();
         }
+    }
+
+    private static void unavailableReplicaLookup(Fixture f) {
+        var replicas = mock(NativeSrsReplicaCoordinator.class);
+        when(replicas.retainsLog(anyString(), anyString())).thenThrow(
+                new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "replica lookup"), null));
+        f.coordinator.withReplicas(replicas);
     }
 
     @ParameterizedTest @ValueSource(strings = {"input", "other"})
@@ -3973,7 +3984,49 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @ParameterizedTest @ValueSource(strings = {"clear", "replica"})
+    @ParameterizedTest @ValueSource(strings = {"lost", "retry", "fenced", "retry-during-authorization"})
+    void aChangedOwnerDuringTheFinalReplicaReadCannotPauseTheWriter(String transition) {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var full = prepareLiveChange(f, held, "input");
+            when(held.tail().usesSampledModels()).thenReturn(true);
+            var owner = ownerOf(f, held);
+            var capture = held.preparation().captureId();
+            var cache = withReplica(f, capture, "input", false);
+            var fenced = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+            when(cache.hasSrsReplicaControl(eq(BUSINESS), eq(capture), any())).thenReturn(false).thenAnswer(call -> {
+                switch (transition) {
+                    case "lost" -> {
+                        // lost() publishes this flag before acquiring the coordinator monitor.
+                        var ended = (AtomicBoolean) org.springframework.test.util.ReflectionTestUtils.getField(owner, "ended");
+                        ended.set(true);
+                    }
+                    case "retry" -> interruptStream(owner);
+                    case "fenced" -> doThrow(fenced).when(f.authorization).requireCapture(any(), any());
+                    case "retry-during-authorization" -> doAnswer(check -> {
+                        interruptStream(owner);
+                        return check.getArgument(1);
+                    }).when(f.authorization).requireCapture(any(), any());
+                    default -> throw new AssertionError(transition);
+                }
+                return false;
+            });
+            doThrow(new AssertionError("snapshot started after the owner changed")).when(f.runtime)
+                    .beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(full), any(), any());
+
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            var failure = catchThrowable(() -> restart.startCapture("flow", f.snapshot(), f.models()));
+            verify(cache, times(2)).hasSrsReplicaControl(eq(BUSINESS), eq(capture), any());
+            verify(held.tail(), never()).replaceOnPublication(any());
+            verify(f.runtime, never()).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(full), any(), any());
+            if ("fenced".equals(transition)) assertThat(failure).isSameAs(fenced);
+            else assertThat(failure).isInstanceOf(RingNotOpenYet.class);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"clear", "replica", "final-replica"})
     void aFailedLookupCannotStartASampledReaderOnTheOldModel(String lookup) {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var held = ownedShared(f);
@@ -3982,12 +4035,15 @@ class ScopedPipelineCaptureCoordinatorTest {
             prepareLiveChange(f, held, "input");
             when(held.tail().usesSampledModels()).thenReturn(true);
             var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", lookup + " lookup"), null);
-            if ("replica".equals(lookup)) {
+            boolean afterInspection = "final-replica".equals(lookup);
+            if ("clear".equals(lookup)) {
+                when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenThrow(unavailable);
+            } else {
                 var capture = held.preparation().captureId();
                 var cache = withReplica(f, capture, "input", false);
-                when(cache.hasSrsReplicaControl(eq(BUSINESS), eq(capture), any())).thenThrow(unavailable);
-            } else {
-                when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenThrow(unavailable);
+                var read = when(cache.hasSrsReplicaControl(eq(BUSINESS), eq(capture), any()));
+                if (afterInspection) read.thenReturn(false).thenThrow(unavailable);
+                else read.thenThrow(unavailable);
             }
             var consumers = f.sources.srs(BUSINESS, () -> {}).consumers();
             clearInvocations(consumers);
@@ -3995,7 +4051,8 @@ class ScopedPipelineCaptureCoordinatorTest {
             var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
             assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isSameAs(unavailable);
             verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
-            verify(consumers, never()).inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), any());
+            verify(consumers, times(afterInspection ? 1 : 0)).inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), any());
+            verify(f.runtime, never()).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), any(), any(), any());
             verify(held.tail(), never()).replaceOnPublication(any());
             verify(held.tail(), never()).close();
         }

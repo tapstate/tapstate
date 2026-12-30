@@ -465,25 +465,30 @@ class MongoCacheSrsStoresIT {
                     .containsEntry("activeJob", placement.activeJob());
             assertThat(store.replace(running, drained)).isFalse();
 
-            var rebuilding = upgraded.place(new SrsReplicaControl.Placement(placement.homeJob(), "b".repeat(64)));
-            assertThat(store.replace(upgraded, rebuilding)).isTrue();
-            var replacementWriter = rebuilding.resume("temporary-writer", rebuilding.keyVersion());
-            assertThat(store.replace(rebuilding, replacementWriter)).isTrue();
-            var grant = replacementWriter.transfer("temporary-writer", "handoff:after-commit", replacementWriter.acknowledgedThrough());
-            assertThat(store.replace(replacementWriter, grant)).isTrue();
-            assertThat(store.replace(replacementWriter, grant)).isTrue();
-            var reopened = f.domain.srsReplicaControls(f.scope, ACTIVE);
-            var work = reopened.load(id).orElseThrow();
-            assertThat(work.handoffPending()).isTrue();
-            var accepted = work.acceptHandoff("original-job-writer");
-            assertThat(reopened.replace(work, accepted)).isTrue();
-            assertThat(store.replace(grant, grant.release(grant.writer()))).isFalse();
-            assertThat(store.load(id)).contains(accepted);
-            assertThat(accepted.nextSequence()).isEqualTo(replacementWriter.acknowledgedThrough() + 1);
-            assertThat(accepted.collection()).isEqualTo(upgraded.collection());
-            assertThat(accepted.placement()).isEqualTo(placement);
-            assertThat(reopened.replace(replacementWriter, grant)).isFalse();
+            verifyRebuildHandoff(f, store, id, upgraded, placement);
         });
+    }
+
+    private static void verifyRebuildHandoff(Fixture f, SrsReplicaControlStore store,
+            SrsReplicaId id, SrsReplicaControl upgraded, SrsReplicaControl.Placement placement) {
+        var rebuilding = upgraded.place(new SrsReplicaControl.Placement(placement.homeJob(), "b".repeat(64)));
+        assertThat(store.replace(upgraded, rebuilding)).isTrue();
+        var replacementWriter = rebuilding.resume("temporary-writer", rebuilding.keyVersion());
+        assertThat(store.replace(rebuilding, replacementWriter)).isTrue();
+        var grant = replacementWriter.transfer("temporary-writer", "handoff:after-commit", replacementWriter.acknowledgedThrough());
+        assertThat(store.replace(replacementWriter, grant)).isTrue();
+        assertThat(store.replace(replacementWriter, grant)).isTrue();
+        var reopened = f.domain.srsReplicaControls(f.scope, ACTIVE);
+        var work = reopened.load(id).orElseThrow();
+        assertThat(work.handoffPending()).isTrue();
+        var accepted = work.acceptHandoff("original-job-writer");
+        assertThat(reopened.replace(work, accepted)).isTrue();
+        assertThat(store.replace(grant, grant.release(grant.writer()))).isFalse();
+        assertThat(store.load(id)).contains(accepted);
+        assertThat(accepted.nextSequence()).isEqualTo(replacementWriter.acknowledgedThrough() + 1);
+        assertThat(accepted.collection()).isEqualTo(upgraded.collection());
+        assertThat(accepted.placement()).isEqualTo(placement);
+        assertThat(reopened.replace(replacementWriter, grant)).isFalse();
     }
 
     @Test void cacheRetirementCannotCommitBetweenReplicaAdmissionAndWriteIntent() {
