@@ -7,6 +7,8 @@ import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
 import io.tapdata.entity.schema.type.TapNumber;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.TapArrayValue;
+import io.tapdata.entity.schema.value.TapDoubleValue;
+import io.tapdata.entity.schema.value.TapFloatValue;
 import io.tapdata.entity.schema.value.TapMapValue;
 import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapRawValue;
@@ -68,7 +70,9 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                 && (value instanceof Collection<?> || value instanceof Map<?, ?>)) {
             originals.container(value, traversed);
         }
+        var slots = registered && originals != null ? originals.beforeCodec(traversed) : null;
         Object converted = filter.filter(path, traversed, nested);
+        if (slots != null) originals.followMoves(traversed, slots);
         // A declining codec can still have changed its input. Revisit its children,
         // remembering the fallback so an enclosing codec cannot reclassify a host copy.
         if ((array || registered) && (converted == null || converted == traversed
@@ -84,7 +88,8 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         // A driver codec can introduce children even when it returns the original container.
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && PdkValueConversions.containerFactory(box) != null
-                && (array || registered || traversed instanceof Number || box.getValue() != traversed)) {
+                && (array || registered || traversed instanceof Number
+                        || traversed instanceof java.time.temporal.Temporal || box.getValue() != traversed)) {
             converted = children(box, path, filter, false, originals, false);
             // A driver codec can mutate its input and return a different container.
             if (originals != null && registered) originals.registeredContainer(traversed, converted);
@@ -98,7 +103,15 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     private static TapValue<?, ?> remember(TapValue<?, ?> tap, Object value, PdkSourceRow originals) {
         // A codec can return the same numeric view for different inputs. Keep
         // provenance per occurrence without changing the connector's shared box.
-        if ("TapNumberValue".equals(PdkValueConversions.valueKind(tap))
+        var kind = PdkValueConversions.valueKind(tap);
+        if ("TapDoubleValue".equals(kind) || "TapFloatValue".equals(kind)) {
+            var occurrence = "TapDoubleValue".equals(kind)
+                    ? copyContainer(tap, new TapDoubleValue(), tap.getValue())
+                    : copyContainer(tap, new TapFloatValue(), tap.getValue());
+            originals.converted(occurrence, originals.original(tap, value));
+            return occurrence;
+        }
+        if ("TapNumberValue".equals(kind)
                 && PdkValueConversions.payloadValue(tap) instanceof Number number) {
             TapValue<?, TapNumber> occurrence;
             if (tap.getClass() == TapNumberValue.class) {
@@ -154,9 +167,11 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             var factory = PdkValueConversions.containerFactory(raw);
             if (factory == null) {
                 // A returned wrapper can enclose the same mutable numeric view on every call.
-                return originals != null && !originals.wasConverted(raw)
-                        && "TapNumberValue".equals(PdkValueConversions.valueKind(raw))
-                        ? remember(raw, raw, originals) : raw;
+                if (originals == null || originals.wasConverted(raw)) return raw;
+                return switch (PdkValueConversions.valueKind(raw)) {
+                    case "TapNumberValue", "TapFloatValue", "TapDoubleValue" -> remember(raw, raw, originals);
+                    case null, default -> raw;
+                };
             }
             Object payload = originals == null ? raw.getValue() : originals.revisit(raw.getValue());
             var converted = switch (payload) {

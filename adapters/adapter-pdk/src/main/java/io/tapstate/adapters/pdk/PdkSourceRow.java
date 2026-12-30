@@ -139,17 +139,26 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         if (copy == null) return payload;
         var latest = current(payload);
         if (copy.unchanged(payload)) return latest;
-        var retained = new IdentityHashMap<Object, Object>();
-        for (Object item : members(latest)) retained.put(original(item, item), item);
+        // A codec may return different results for repeated occurrences of one input.
+        var retained = new IdentityHashMap<Object, ArrayDeque<Integer>>();
+        var items = members(latest);
+        for (int i = 0; i < items.size(); i++) {
+            var item = items.get(i);
+            retained.computeIfAbsent(original(item, item), ignored -> new ArrayDeque<>()).add(i);
+        }
+        java.util.function.Function<Object, Object> next = value -> {
+            var slots = retained.get(value);
+            return slots == null || slots.isEmpty() ? value : items.get(slots.removeFirst());
+        };
         Object refreshed;
         if (payload instanceof Map<?, ?> map) {
             var result = new LinkedHashMap<>();
-            map.forEach((key, value) -> result.put(key, retained.getOrDefault(value, value)));
+            map.forEach((key, value) -> result.put(key, next.apply(value)));
             refreshed = result;
         } else {
             var now = members(payload);
             var result = new ArrayList<>(now.size());
-            for (var value : now) result.add(retained.getOrDefault(value, value));
+            for (var value : now) result.add(next.apply(value));
             refreshed = payload instanceof Object[] ? result.toArray() : result;
         }
         container(latest, refreshed);
@@ -222,6 +231,43 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         }
     }
 
+    // Remember unchanged siblings too. A bare number can be the very same object as a fallback.
+    Map<?, ?> beforeCodec(Object parent) {
+        if (replacedBoxes == null || !replacedBoxes.containsKey(parent)) return null;
+        return parent instanceof Map<?, ?> map ? new LinkedHashMap<>(map) : indexed(parent);
+    }
+
+    private static Map<Integer, Object> indexed(Object parent) {
+        var slots = new LinkedHashMap<Integer, Object>();
+        var items = parent instanceof Collection<?> collection ? collection : java.util.Arrays.asList((Object[]) parent);
+        for (Object item : items) slots.put(slots.size(), item);
+        return slots;
+    }
+
+    // A registered codec can rename a key or reorder a list after the host unboxes a child.
+    @SuppressWarnings("unchecked")
+    void followMoves(Object parent, Map<?, ?> before) {
+        var entries = replacedBoxes.get(parent);
+        var after = parent instanceof Map<?, ?> map ? map : indexed(parent);
+        var moved = new IdentityHashMap<Object, ArrayDeque<Replacement>>();
+        entries.entrySet().removeIf(entry -> {
+            var replacement = entry.getValue();
+            if (after.containsKey(entry.getKey()) && after.get(entry.getKey()) == replacement.value()) return false;
+            moved.computeIfAbsent(replacement.value(), ignored -> new ArrayDeque<>()).add(replacement);
+            return true;
+        });
+        if (moved.isEmpty()) return;
+        after.forEach((key, value) -> {
+            if (before.containsKey(key) && before.get(key) == value) return;
+            var slots = moved.get(value);
+            if (slots == null || slots.isEmpty()) return;
+            var replacement = slots.removeFirst();
+            if (parent instanceof Map<?, ?> map)
+                changedEntry((Map<Object, Object>) map, key, replacement.box(), value);
+            else entries.put(key, replacement);
+        });
+    }
+
     Object slot(Object parent, Object key, Object value, Object original) {
         var entries = replacedBoxes == null ? null : replacedBoxes.get(parent);
         var replacement = entries == null ? null : entries.get(key);
@@ -241,13 +287,16 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         int index = 0;
         for (Object value : converted) {
             Object original = previous.get(index);
-            positions.computeIfAbsent(value, ignored -> new ArrayDeque<>()).add(index);
             if (value != original) rememberReplacedBox(collection, index, original, value);
+            if (slot(collection, index, value, null) == null)
+                positions.computeIfAbsent(value, ignored -> new ArrayDeque<>()).add(index);
             index++;
         }
         restoreLater(() -> {
             // Restore our remaining values even when a codec changed or reordered other slots.
             Collection<?> restored = PdkContainerValues.collection(collection, (key, position, value) -> {
+                var box = slot(collection, position, value, null);
+                if (box != null) return box;
                 var slots = positions.get(value);
                 return slots == null || slots.isEmpty() ? value : previous.get(slots.removeFirst());
             });

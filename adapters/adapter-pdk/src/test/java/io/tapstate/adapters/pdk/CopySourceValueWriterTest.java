@@ -13,6 +13,8 @@ import io.tapdata.entity.schema.type.TapMap;
 import io.tapdata.entity.schema.type.TapRaw;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.TapArrayValue;
+import io.tapdata.entity.schema.value.TapDoubleValue;
+import io.tapdata.entity.schema.value.TapFloatValue;
 import io.tapdata.entity.schema.value.TapMapValue;
 import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapRawValue;
@@ -817,6 +819,155 @@ class CopySourceValueWriterTest {
             write(writer, decode(snapshot, order(Map.of("times", times)), source));
             assertThat(lastInsert()).containsEntry("times", times);
             assertThat(box.getValue()).isEqualTo(second);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void sharedRawClockCanWrapTheInputDirectly(boolean snapshot, @TempDir Path directory) throws Exception {
+        var first = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var times = List.of(first, first.withLaterOffsetAtOverlap());
+        var box = new TapRawValue();
+        var source = new TapCodecsRegistry().registerToTapValue(ZonedDateTime.class, (value, type) -> {
+            box.setValue(value);
+            return box;
+        });
+        try (var writer = writer(directory, target -> target.registerFromTapValue(TapRawValue.class,
+                raw -> new DriverClock(raw.getValue())))) {
+            write(writer, decode(snapshot, order(Map.of("times", times)), source));
+            assertThat(lastInsert()).containsEntry("times", times.stream().map(DriverClock::new).toList());
+            assertThat(box.getValue()).isSameAs(times.getLast());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void sharedFloatingBoxesKeepEachValue(boolean snapshot, @TempDir Path directory) throws Exception {
+        var doubles = new TapDoubleValue();
+        var floats = new TapFloatValue();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            var number = ((DriverNumber) value).value();
+            if (number instanceof Float f) {
+                floats.setValue(f.doubleValue());
+                return floats;
+            }
+            doubles.setValue(number.doubleValue());
+            return doubles;
+        });
+        var values = List.of(1.25d, 2.5f, 3.75d, 4.5f);
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(Map.of("v", values.stream().map(DriverNumber::new).toList())), source));
+            assertThat(lastInsert()).containsEntry("v", values);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void refreshedListKeepsRepeatedConversionsInOrder(boolean snapshot, @TempDir Path directory) throws Exception {
+        var child = new DriverNumber(1L);
+        var list = new ArrayList<>(List.of(child, child));
+        var row = new LinkedHashMap<String, Object>();
+        row.put("items", new TapRawValue(list));
+        row.put("later", new DriverGroup(1L));
+        var calls = new ArrayList<Object>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            calls.add(value);
+            return TapNumberValue.ofNumber((long) calls.size());
+        }).registerToTapValue(DriverGroup.class, (value, type) -> {
+            list.add(child);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(lastInsert()).containsEntry("items", List.of(1L, 2L, 3L));
+            assertThat(calls).containsExactly(child, child, child);
+            assertThat(list).containsExactly(child, child, child);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void movedFallbackKeepsItsBox(boolean snapshot, boolean rename, @TempDir Path directory) throws Exception {
+        var box = new TapRawValue();
+        box.setOriginValue(BigInteger.TEN.pow(38));
+        var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var list = new DriverList();
+        list.add(box);
+        list.add("other");
+        var map = new DriverMap();
+        map.put("old", box);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("data", rename ? map : list);
+        row.put("later", new DriverGroup(1L));
+        var source = numberCodecs().registerToTapValue(DriverMap.class, (raw, field) -> {
+            map.put("new", map.remove("old"));
+            return new TapMapValue(map);
+        }).registerToTapValue(DriverList.class, (raw, field) -> {
+            java.util.Collections.reverse(list);
+            return new TapRawValue(list);
+        }).registerToTapValue(DriverGroup.class, (raw, field) -> {
+            box.setOriginValue(invalid);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            assertRejectedNumber(invalid, () -> decode(snapshot, order(row), source));
+            assertThat(writes).isEmpty();
+            assertThat(rename ? map.get("new") : list.getLast()).isSameAs(box);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aRenamedFallbackDoesNotCaptureAnUnchangedSibling(boolean snapshot, @TempDir Path directory) throws Exception {
+        var number = BigInteger.TEN.pow(38);
+        var next = BigInteger.TEN.pow(39);
+        var box = new TapRawValue();
+        box.setOriginValue(number);
+        var map = new DriverMap();
+        map.put("old", box);
+        map.put("id", number);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("data", map);
+        row.put("later", new DriverGroup(1L));
+        var source = numberCodecs().registerToTapValue(DriverMap.class, (raw, field) -> {
+            map.put("new", map.remove("old"));
+            return new TapMapValue(map);
+        }).registerToTapValue(DriverGroup.class, (raw, field) -> {
+            box.setOriginValue(next);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(lastInsert()).containsEntry("data", Map.of("id", new BigDecimal(number), "new", new BigDecimal(next)));
+            assertThat(map.get("id")).isSameAs(number);
+            assertThat(map.get("new")).isSameAs(box);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aMovedFallbackDoesNotCaptureAnUnchangedSibling(boolean snapshot, @TempDir Path directory) throws Exception {
+        var number = BigInteger.TEN.pow(38);
+        var next = BigInteger.TEN.pow(39);
+        var box = new TapRawValue();
+        box.setOriginValue(number);
+        var list = new DriverList();
+        list.addAll(List.of(box, number, "other"));
+        var row = new LinkedHashMap<String, Object>();
+        row.put("data", list);
+        row.put("later", new DriverGroup(1L));
+        var source = numberCodecs().registerToTapValue(DriverList.class, (raw, field) -> {
+            java.util.Collections.reverse(list);
+            return new TapRawValue(list);
+        }).registerToTapValue(DriverGroup.class, (raw, field) -> {
+            box.setOriginValue(next);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(lastInsert()).containsEntry("data", List.of("other", new BigDecimal(number), new BigDecimal(next)));
+            assertThat(list.get(1)).isSameAs(number);
+            assertThat(list.getLast()).isSameAs(box);
         }
     }
 
