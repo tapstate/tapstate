@@ -470,9 +470,13 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         for (var id : selected) {
             PositionPause pause;
             synchronized (this) {
+                var job = running.get(id);
+                if (job == null) throw ThreeLayerStorePort.refused();
+                // Reconciliation attaches under this monitor and clears the failed-slot observation.
+                if (!positionPauses.containsKey(id) && !handoffs.containsKey(id) && job.failure(id.table()).isPresent()
+                        && bound.cache().srsReplicaControls(id.scope(), active).load(id)
+                                .filter(control -> control.writer() == null && control.pendingWrite() == null).isPresent()) continue;
                 pause = positionPauses.computeIfAbsent(id, ignored -> {
-                    var job = running.get(id);
-                    if (job == null) throw ThreeLayerStorePort.refused();
                     var existing = handoffs.get(id);
                     return new PositionPause(job, existing == null ? job.pause(id.table()) : existing);
                 });

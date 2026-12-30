@@ -62,6 +62,23 @@ class NativeSourcePositionEditsTest {
         order.verify(f.isolation).close();
     }
 
+    @Test void rewriteUsesTheCheckpointFlushedWhileRetiringTheSelectedCapture() {
+        var f = new Fixture();
+        var chain = f.current.chains().getFirst().chainId();
+        var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(SourceOrder.snapshotRow(1), "flushed"),
+                Map.of("orders", new SrsTableCheckpoint(new SrsModelKey(chain, "orders", "cache", 1, 0), -1)));
+        var flushed = new SrsChainState(chain, SourceCaptureIdentity.sharedCapture(chain), null, 1,
+                Set.of("orders"), Set.of("orders"), 2, checkpoint, Instant.EPOCH.plusSeconds(1), 0, 0);
+        doReturn(flushed).when(f.isolation).flushed(argThat(state -> chain.equals(state.miningChainId())));
+
+        f.edits.prepare("flow", f.current, f.moves).run();
+
+        org.mockito.ArgumentCaptor<List<SourcePositionEdits.Move>> changes = org.mockito.ArgumentCaptor.captor();
+        verify(f.writes).rewrite(changes.capture(), any(), any());
+        assertThat(changes.getValue()).filteredOn(move -> move.token().equals(f.moves.get(chain))).singleElement()
+                .isInstanceOfSatisfying(SourcePositionEdits.Logged.class, move -> assertThat(move.original()).isEqualTo(flushed));
+    }
+
     @Test void failedRetirementCannotAcquireAnEditClaimOrMutateThePosition() {
         var f = new Fixture();
         var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "retirement"), null);

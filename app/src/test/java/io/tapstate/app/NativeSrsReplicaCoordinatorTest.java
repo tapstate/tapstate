@@ -41,6 +41,51 @@ class NativeSrsReplicaCoordinatorTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     @SuppressWarnings("unchecked")
+    void aFailedReplicaSlotDrainsOnlyWithCurrentReleasedControl(boolean sharedJob) {
+        var f = new Fixture();
+        var job = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "running");
+        var retained = new SrsReplicaId(CACHE.businessScope(), SOURCE, "other-capture", "db", "", TABLE);
+        if (sharedJob) running.put(retained, job);
+        var failure = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null);
+        var refused = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        when(job.failure(TABLE)).thenReturn(java.util.Optional.of(failure));
+        when(job.pause(TABLE)).thenReturn(java.util.concurrent.CompletableFuture.failedFuture(refused));
+        var drained = new SrsReplicaControl(ID, ID.shortName(0), 4, 1, 1,
+                SrsReplicaControl.Phase.READY, null, null, ANCHOR, 0L, 2, HOME);
+        var writer = drained.resume("writer", 1);
+        for (var unavailable : List.of(java.util.Optional.<SrsReplicaControl>empty(), java.util.Optional.of(writer),
+                java.util.Optional.of(writer.beginWrite("writer", new SrsReplicaControl.Write("pending", 3))))) {
+            when(f.controls.load(ID)).thenReturn(unavailable);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN))
+                    .isSameAs(refused);
+            assertThat(running).containsEntry(ID, job);
+            verify(live, never()).cancel();
+        }
+        when(f.controls.load(ID)).thenReturn(java.util.Optional.of(drained));
+        when(job.failure(TABLE)).thenReturn(java.util.Optional.empty());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN))
+                .isSameAs(refused);
+        verify(job, times(4)).pause(TABLE);
+        when(job.failure(TABLE)).thenReturn(java.util.Optional.of(failure));
+        f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN);
+        assertThat(running).doesNotContainKey(ID);
+        verify(f.controls, times(4)).load(ID);
+        verify(job, times(4)).pause(TABLE);
+        verify(job, never()).attach(anyString(), any());
+        if (sharedJob) {
+            assertThat(running).containsEntry(retained, job);
+            verify(live, never()).cancel();
+        } else verify(live).cancel();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @SuppressWarnings("unchecked")
     void aCompletedPositionPauseCannotParkAnUnusedJobBeforeAdmission(boolean legacyWriter) {
         var f = new Fixture();
         var job = f.runningJob();
