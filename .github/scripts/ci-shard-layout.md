@@ -60,35 +60,23 @@ Every group of original residual tests receives the original Cloud preparation
 environment, even after a module moves out of the worker named `rest`. That
 preparation cost remains part of a candidate's actual execution cost.
 
-Module-prefixed duration keys take priority over bare class keys. Nested JUnit
-suites belong to their source outer class; main CI uses class-level timings,
-including `PublishedExamplesIT`. The separate nightly connector per-example
-duration map is unchanged. The planner lists missing hint identities and their
-explicit fallback. The checked-in layout uses 30 seconds for new source tests;
-this is an estimate, not a runtime bound. If the default layout file is absent,
-the legacy two-worker/one-second fallback is explicit in the plan. A missing
-custom layout, duplicate keys, nonfinite/boolean durations or invalid counts
-reject.
+Module-prefixed duration keys take priority over bare keys. Fast CI uses
+`module/class#method` for named methods and `module/class` for whole classes.
+All selected methods of an App class stay on the same worker. A missing
+selector receives the layout's 30-second estimate. The separate Nightly
+connector per-example duration map is unchanged. If the default layout file
+is absent, the plan records the legacy two-worker, one-second fallback.
+The planner rejects missing custom layouts, duplicate layout keys and invalid
+counts or durations.
 
-The plan retains layout and duration-input hashes. Timing provenance and timer
-aggregation limits accompany the duration map; nested suite timers can overlap.
-The provenance records all 1,290 source units from one complete, successful
-manual CI run. All thirteen original selected verify commands and validated
-worker packs retain that recorded source/run binding. The 1,295 XML reports
-include five additional nested-container suites; their times are summed under
-the owning source outer class. The current source set contains 1,291 units:
-it adds an unmeasured file-connector shutdown control and changes the test CSV
-fixture, and relocates reflection-only repetition metadata outside test discovery.
-Its identity set and test-source bytes differ from that recorded run.
-The new class uses the declared 30-second fallback; recorded weights remain
-estimates, including for callers of the changed fixture.
-Updating the weights changes worker assignments; the newly planned selected
-verify commands have not run, so their current-verify flag remains false.
-Of the recorded source classes, 99 have no testcase rows, and twelve have zero
-aggregate suite time. These reports remain visible; report presence or zero
-time cannot establish executed cases. The weights are scheduling estimates
-from that run, not an observed four-versus-six comparison, input equivalence,
-or PR performance acceptance.
+The plan retains layout and duration-input hashes. The original capture in
+`ci-test-durations-source.json` describes the initial full-reactor weights.
+Its `fast_app_refresh` section identifies the updated map and the five PR
+runs used for App estimates. The median comes from JUnit suite times for
+whole classes and individual testcase times for selected methods. Only the
+class estimates are shared with full reactor and Nightly planning. Suite
+timers can overlap and method times exclude some fixture setup. Compare the
+actual jobs to measure wall time.
 
 Source discovery and the exact multiset assignment remain authoritative for
 which tests run. Estimated balancing, historical main timings and a valid
