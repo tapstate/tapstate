@@ -1898,16 +1898,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         bindOpener(originalOwner, session, source);
         Supplier<Optional<CompletedPipelineFull>> completed = () -> stores.completedFull().find(
                 session.original.scope(), session.inputs, PipelineInputClosure.dependencyHashes(artifacts, authored, session.inputs));
-        var live = originalOwner.physical;
-        if (live != null && live.live.get() && live.tail != null && session.snapshot
-                && source.expectedModels() != null && before.servingTables().containsAll(source.selected.tables())) {
-            // Recovery can finish the writer before it detaches the physical tail.
-            requireAvailableTail(session, source, live);
-            if (needsInitialBaseline(retained) && live.tail.differsFrom(source.expectedModels())) {
-                prepareLiveReplacement(session, source, before, retained, node, live, completed);
-                return;
-            }
-        }
+        if (prepareLiveReplacement(session, source, before, retained, node, originalOwner.physical, completed)) return;
         try {
             if (stores.sources().supportsAdmittedCaptureStartup()) {
                 var opened = stores.sources().withCaptureStartup(stores.scope(), () -> ensureTail(source.owner, true, startupTail, session.openingFailure::set));
@@ -1917,7 +1908,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         } catch (SrsBaselineModelMismatch mismatch) {
             var failedTail = originalOwner.physical;
             if (failedTail != null) {
-                cleanup(mismatch, () -> awaitOwnerClose(originalOwner, () -> closePhysical(originalOwner, failedTail)));
+                cleanup(mismatch, () -> awaitOwnerOperation(originalOwner, () -> closePhysical(originalOwner, failedTail)));
             }
             if (!session.snapshot
                     || hostClosing
@@ -1944,35 +1935,85 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
-    private void prepareLiveReplacement(Session session, Source source, SrsChainState before,
+    private boolean prepareLiveReplacement(Session session, Source source, SrsChainState before,
             SrsConsumerProgress retained, WorkloadClaimFence node, Physical live,
             Supplier<Optional<CompletedPipelineFull>> completed) {
-        requireLiveOwner(session, source, live);
-        if (before.consumerCount() != 1 || before.resumeOverride() != null
-                || !before.servingTables().equals(source.expectedModels().keySet())) throw modelUnproven(source);
-        var full = completed.get().orElseThrow(() -> modelUnproven(source));
-        source.freshFull = source.srs.consumers().inspectLiveFreshFull(
-                full, source.consumer, retained.revision(), node, source.owner.fence, before);
+        if (live == null || !live.live.get() || live.tail == null || !session.snapshot
+                || source.expectedModels() == null || !before.servingTables().containsAll(source.selected.tables())) return false;
+        // Recovery can finish the writer before it detaches the physical tail.
+        requireAvailableTail(session, source, live);
+        if (!needsInitialBaseline(retained) || !live.tail.differsFrom(source.expectedModels())) return false;
+
+        // A different document sample alone must not displace a peer or block an ordinary attachment.
+        boolean exclusive = exclusiveLocalOwner(session, source, live) && before.consumerCount() == 1
+                && before.resumeOverride() == null && before.servingTables().equals(source.expectedModels().keySet());
+        var full = exclusive ? replacementRead(session, source, live, completed)
+                .filter(ignored -> replicasPermitReplacement(session, source, live))
+                : Optional.<CompletedPipelineFull>empty();
+        if (full.isEmpty() && live.tail.usesSampledModels()) return false;
+        var proof = full.orElseThrow(() -> modelUnproven(source));
+        source.freshFull = replacementRead(session, source, live, () -> source.srs.consumers().inspectLiveFreshFull(
+                proof, source.consumer, retained.revision(), node, live.owner.fence, before));
         source.replacing = live;
+        return true;
     }
 
     private Owner requireAvailableTail(Session session, Source source, Physical live) {
-        var owner = source.owner;
         requireSession(session);
+        return requireRunningTail(source, live);
+    }
+
+    private Owner requireRunningTail(Source source, Physical live) {
+        var owner = source.owner;
         if (owner != live.owner || owner.stopping || owner.ended.get() || owner.physical != live
                 || !live.live.get() || owner.retry.waiting() || owner.drainingReports() || live.jobFailedOnTopologyChange())
             throw new RingNotOpenYet(new CaptureId(source.prepared.captureId()));
         return owner;
     }
 
-    private void requireLiveOwner(Session session, Source source, Physical live) {
-        var owner = requireAvailableTail(session, source, live);
-        owner.require();
-        if (hostClosing || owner.handoff != null || source.handoff != null || live.failureFact().isPresent()
-                || !owner.sessions.equals(Set.of(session.original))
-                || owner.sourceDemand.keySet().stream().anyMatch(id -> !source.sourceId.equals(id))
-                || replicas != null && !replicas.enabledTables(source.sourceId, owner.prepared.captureId()).isEmpty())
+    // Only the affected owner is reserved while a store or authority read waits. Recheck even
+    // an empty result before falling back to the live writer, which may have exited during the read.
+    private <T> T replacementRead(Session session, Source source, Physical live, Supplier<T> read) {
+        var owner = requireRunningTail(source, live);
+        var demand = owner.demandRevision;
+        var result = new AtomicReference<T>();
+        awaitOwnerOperation(owner, () -> result.set(read.get()));
+        requireSessionLocal(session);
+        requireRunningTail(source, live);
+        execution.authorization().requireCaptureLocal(stores.scope(), owner.fence);
+        if (hostClosing || sessions.get(session.original) != session || owners.get(owner.prepared.captureId()) != owner
+                || owner.demandRevision != demand) throw new RingNotOpenYet(new CaptureId(owner.prepared.captureId()));
+        return result.get();
+    }
+
+    private boolean exclusiveLocalOwner(Session session, Source source, Physical live) {
+        var owner = live.owner;
+        replacementRead(session, source, live, () -> {
+            requireSession(session);
+            var fence = execution.authorization().requireCapture(stores.scope(), owner.fence);
+            if (!owner.fence.equals(fence)) throw refused();
+            return fence;
+        });
+        return stillExclusive(session, source, live);
+    }
+
+    private boolean stillExclusive(Session session, Source source, Physical live) {
+        var owner = requireRunningTail(source, live);
+        if (hostClosing || owner.handoff != null || source.handoff != null || live.failureFact().isPresent())
             throw modelUnproven(source);
+        return owner.sessions.equals(Set.of(session.original))
+                && owner.sourceDemand.keySet().stream().allMatch(source.sourceId::equals);
+    }
+
+    private boolean replicasPermitReplacement(Session session, Source source, Physical live) {
+        if (replicas == null) return true;
+        var capture = live.owner.prepared.captureId();
+        boolean retained = replacementRead(session, source, live, () -> replicas.retainsLog(source.sourceId, capture));
+        if (!exclusiveLocalOwner(session, source, live) || retained) return false;
+        // A replica enabled during CACHE or claim reads may not have a control yet.
+        // After the final CONFIG read, check both local proofs without waiting for another refresh.
+        boolean enabled = replacementRead(session, source, live, () -> !replicas.enabledTables(source.sourceId, capture).isEmpty());
+        return stillExclusive(session, source, live) && !enabled;
     }
 
     private void settleReplacement(Source source, boolean cancelled) {
@@ -1980,7 +2021,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (live == null) return;
         source.replacing = null;
         // Keep the owner reserved until even an interrupted caller's publication has settled.
-        awaitOwnerClose(source.owner, () -> {
+        awaitOwnerOperation(source.owner, () -> {
             if (cancelled && !live.tail.cancelReplacement(source.freshFull)) return;
             // A superseded stream cannot spend the new epoch's retry budget.
             try {
@@ -2404,12 +2445,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                             output,
                             guard);
         else {
-            if (source.replacing != null) {
-                // An earlier source may have released the monitor during retirement.
-                requireLiveOwner(session, source, source.replacing);
-                source.freshFull = source.replacing.tail.replaceOnPublication(source.freshFull);
-                source.replacementStarted = true;
-            }
+            beginLiveReplacement(session, source);
             source.run =
                     runtime.beginSnapshot(
                             source.consumer,
@@ -2435,6 +2471,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                                 source.prepared.captureId()));
                             });
         }
+    }
+
+    private void beginLiveReplacement(Session session, Source source) {
+        if (source.replacing == null) return;
+        // An earlier source may have released the monitor during retirement.
+        if (!exclusiveLocalOwner(session, source, source.replacing)
+                || !replicasPermitReplacement(session, source, source.replacing)) throw modelUnproven(source);
+        source.freshFull = source.replacing.tail.replaceOnPublication(source.freshFull);
+        source.replacementStarted = true;
     }
 
     // Waiting for one reader releases the monitor for every reader already retained by this start.
@@ -3206,23 +3251,23 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         owner.physical = null;
     }
 
-    private synchronized void awaitOwnerClose(Owner owner, Runnable release) {
+    private synchronized void awaitOwnerOperation(Owner owner, Runnable operation) {
         CompletableFuture<Void> reservation = reserveOwnerOperation(owner);
-        var closedTail = new CompletableFuture<Throwable>();
+        var operationResult = new CompletableFuture<Throwable>();
         ownerOperations.execute(() -> {
-            var failure = cleanup(null, release);
+            var failure = cleanup(null, operation);
             synchronized (this) {
-                closedTail.complete(failure);
+                operationResult.complete(failure);
                 notifyAll();
             }
         });
         // Keep the original owner's reservation while the coordinator monitor is released.
         try {
-            while (!closedTail.isDone()) wait();
+            while (!operationResult.isDone()) wait();
             finishOwnerOperation(owner, reservation);
-            rethrow(closedTail.join());
+            rethrow(operationResult.join());
         } catch (InterruptedException interrupted) {
-            closedTail.whenComplete((ignored, failure) -> finishOwnerOperation(owner, reservation));
+            operationResult.whenComplete((ignored, failure) -> finishOwnerOperation(owner, reservation));
             Thread.currentThread().interrupt();
             throw StorageRuntime.unavailable();
         }
