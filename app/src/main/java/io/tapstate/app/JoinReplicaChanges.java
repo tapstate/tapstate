@@ -8,6 +8,7 @@ import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.RowDelta;
 import io.tapstate.core.event.SourceOrder;
+import io.tapstate.runtime.engine.join.JoinStateEncoding;
 import io.tapstate.runtime.engine.join.JoinStores;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SrsReplicaRows;
@@ -82,6 +83,10 @@ final class JoinReplicaChanges {
         if (saved instanceof Map<?, ?> a && stored instanceof Map<?, ?> b)
             return a.keySet().equals(b.keySet()) && a.entrySet().stream()
                     .allMatch(entry -> sameStoredValue(entry.getValue(), b.get(entry.getKey())));
+        if (saved instanceof Object[] a && stored instanceof Object[] b && a.length == b.length) {
+            for (int i = 0; i < a.length; i++) if (!sameStoredValue(a[i], b[i])) return false;
+            return true;
+        }
         if (saved instanceof List<?> a && stored instanceof List<?> b && a.size() == b.size()) {
             for (int i = 0; i < a.size(); i++) if (!sameStoredValue(a.get(i), b.get(i))) return false;
             return true;
@@ -134,25 +139,29 @@ final class JoinReplicaChanges {
         boolean projectedClock = change.op() == Op.UPDATE && delta == null && change.after() != null
                 && change.after().entrySet().stream().anyMatch(field -> field.getKey().indexOf('.') > 0
                         && JoinReplicaMatches.containsOffsetTime(field.getValue()));
-        if (projectedClock) {
+        boolean fact = aliases.contains(factAlias);
+        boolean needsOriginal = projectedClock || fact && change.op() == Op.UPDATE && delta == null && change.after() != null;
+        if (needsOriginal) {
             // A settled duplicate no longer needs its original log entry, which may have been trimmed.
             if (!store.beginEvent(event, floor, false)) return;
             var original = retained(input, event.sequence());
             if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
             delta = original.rowDelta();
         }
+        FactChange replacement;
         try {
             requireImages(change.op(), change.before(), change.after());
             for (var alias : aliases) requireEventKeys(alias, change.before(), change.after(), delta);
+            replacement = fact ? prepareFact(event, change, delta) : null;
         } catch (TapstateException invalid) {
-            if (!projectedClock && !store.beginEvent(event, floor, false)) return;
+            if (!needsOriginal && !store.beginEvent(event, floor, false)) return;
             throw invalid;
         }
         if (!store.beginEvent(event, floor)) return;
-        boolean fact = aliases.remove(factAlias);
+        aliases.remove(factAlias);
         var matches = prepared.matches();
         matches.awaitApplied(aliases, order.seq(), guard);
-        if (fact) replaceFact(input, event, change, delta);
+        if (fact) replaceFact(input, event, replacement);
         if (!aliases.isEmpty()) matches.withSharedLookup(() -> {
             boolean indexed = matches.affected(aliases, change.before(), change.after(), state,
                     (key, row) -> settle(key, row, null));
@@ -172,7 +181,9 @@ final class JoinReplicaChanges {
         store.finishEvent(event);
     }
 
-    private void replaceFact(JoinReplicaPreparation.Input input, Event event, Envelope change, RowDelta delta) {
+    private record FactChange(String old, String next, Map<String, Object> row, byte[] encoded) {}
+
+    private FactChange prepareFact(Event event, Envelope change, RowDelta delta) {
         var before = change.before();
         var row = change.after();
         // Updates without an old key refer to the mirrored row under the current key.
@@ -182,13 +193,6 @@ final class JoinReplicaChanges {
         String old = before == null ? null : identity.apply(before);
         if (change.op() == Op.UPDATE && old != null) {
             var base = state.fact(old);
-            if (delta == null) {
-                // The generic source projection can omit assignment evidence. Consult the exact
-                // retained event, never a later source lookup or a different consumer's cursor.
-                var original = retained(input, event.sequence());
-                if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
-                delta = original.rowDelta();
-            }
             if (delta != null && !delta.completeImages()) {
                 if (base == null || !sameKey(base.get(delta.stableKey()), row.get(delta.stableKey())))
                     throw unavailable();
@@ -207,6 +211,14 @@ final class JoinReplicaChanges {
         prepared.matches().requireFactAssociations(prepared.pipeline(), row);
         String next = row == null ? null : identity.apply(row);
         if (old == null && next == null) throw unavailable();
+        byte[] encoded = row == null ? null : JoinStateEncoding.encodeRow(row);
+        if (next != null) prepared.results().requireRecoverySize(next, encoded.length, next.equals(old) ? null : event);
+        return new FactChange(old, next, row, encoded);
+    }
+
+    private void replaceFact(JoinReplicaPreparation.Input input, Event event, FactChange change) {
+        var old = change.old();
+        var next = change.next();
         if (old != null && !old.equals(next)) {
             var current = state.fact(old);
             if (current != null && !olderThanOrigin(old, event)) {
@@ -216,7 +228,9 @@ final class JoinReplicaChanges {
             }
         }
         if (next != null && !olderThanOrigin(next, event)) {
-            settle(next, row, next.equals(old) ? null : event);
+            guard.run();
+            if (!load.encodedFact(next, change.row(), next.equals(old) ? null : event, change.encoded()))
+                throw unavailable();
         }
     }
 
@@ -255,7 +269,7 @@ final class JoinReplicaChanges {
             while (cursor < end) {
                 var row = page.get(++cursor);
                 if (row == null) throw unavailable();
-                if (row.op() == Op.INSERT) requireImages(row.op(), row.before(), row.after());
+                requireImages(row.op(), row.before(), row.after());
                 boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after())) && sameStoredValue(current, row.after());
                 // Each model has one contiguous effective range. Prove both ends of every
                 // run with identical coordinates, including the exact replacement if found.

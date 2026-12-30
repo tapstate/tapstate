@@ -352,6 +352,16 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.OFFSET_CHANGE);
     }
 
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"OVERSIZED_CHANGE", "OVERSIZED_UPDATE"})
+    void aRejectedCdcImageLeavesTheTargetRetirable(JoinScenario scenario) throws Exception {
+        replicaJoin(scenario);
+    }
+
+    @Test void missingChangeImageReachesTheTerminalCheckpoint() throws Exception {
+        replicaJoin(JoinScenario.MISSING_CHANGE);
+    }
+
     @Test void aSingleOversizedRecoveryImagePreservesTheDiagnostic() throws Exception {
         replicaJoin(JoinScenario.OVERSIZED);
     }
@@ -575,7 +585,7 @@ class PreparedSrsSnapshotIT {
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK, MISSING_KEY,
         NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE, EXCESS_COUNT,
         WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR, ADJACENT,
-        EMPTY, OVERSIZED, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, ZONE, WIDTH, HOT_DECIMAL,
+        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, MISSING_CHANGE, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, ZONE, WIDTH, HOT_DECIMAL,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
         MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
@@ -910,6 +920,77 @@ class PreparedSrsSnapshotIT {
                     .isInstanceOf(TapstateException.class);
             Mockito.verify(sinks).openPreparedJoin(config, table, table.writeKey());
             long scan = load.beginScan();
+            if (scenario == JoinScenario.MISSING_CHANGE) {
+                try (load) {
+                    results.finishScan(scan);
+                    var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+                    f.stores.log().store(ring, 0, new SrsLogRecord("change", Op.UPDATE, 1L,
+                            Map.of("id", 41L), null, 0, f.capture, 1));
+                    assertThat(results.beginEvent(new MongoJoinResultStore.Event("t1", 1, 0), -1)).isTrue();
+                }
+                var checkpoint = results.checkpoint();
+                signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
+                var takeover = submitted.get();
+                verifyTerminal(f, plan, takeover, sinks, privateState,
+                        Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
+                                .withOrder(SourceOrder.snapshotRow(1)), scenario);
+                var saved = takeover.prepared().results();
+                assertThat(saved.checkpoint()).isEqualTo(checkpoint);
+                assertThat(saved.openEvent()).contains(new MongoJoinResultStore.Event("t1", 1, 0));
+                assertThat(saved.pending()).isEmpty();
+                assertThat(totals).isEmpty();
+                assertPinned.run();
+                return;
+            }
+            if (scenario == JoinScenario.OVERSIZED_CHANGE || scenario == JoinScenario.OVERSIZED_UPDATE) {
+                boolean update = scenario == JoinScenario.OVERSIZED_UPDATE;
+                var sourceBefore = update ? Map.<String, Object>of("id", 41L, "code", 7L) : null;
+                if (update) privateState.putFact("41", sourceBefore);
+                var largeEvent = TapInsertRecordEvent.create().table("t1")
+                        .after(Map.of("id", 41L, "code", 7L, "data", Collections.nCopies(20_000, 25)));
+                var row = TapEventCodec.decodeChange(largeEvent, new TapCodecsRegistry(), Map.of()).after();
+                var ringName = SrsRingbuffer.ringName(f.chain(), "t1");
+                var member = member(f.stores.log());
+                Envelope replay;
+                try (load) {
+                    results.finishScan(scan);
+                    var ring = new SrsRingbuffer(member.getRingbuffer(ringName));
+                    long position = ring.append(new io.tapstate.runtime.srs.SrsItem(null, update ? Op.UPDATE : Op.INSERT, 1L,
+                            sourceBefore, row, 0, f.capture, 1));
+                    var hot = ring.readOne(position).after();
+                    var cold = f.stores.log().load(ringName, position).orElseThrow().after();
+                    assertThat(JoinStateEncoding.encodeRow(cold).length).isGreaterThan(1_048_576);
+                    replay = (update ? Envelope.update(1L, "t1", sourceBefore, cold, null)
+                            : Envelope.insert(1L, "t1", cold, null)).withOrder(new SourceOrder(1, position));
+                    var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
+                            image -> image.get("id").toString(), () -> {});
+                    var checkpoint = results.checkpoint();
+                    for (var image : List.of(hot, cold)) {
+                        var event = (update ? Envelope.update(1L, "t1", sourceBefore, image, null)
+                                : Envelope.insert(1L, "t1", image, null)).withOrder(new SourceOrder(1, position));
+                        assertThatThrownBy(() -> changes.accept(event)).isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_TOO_LARGE));
+                        assertThat(results.checkpoint()).isEqualTo(checkpoint);
+                        assertThat(results.pending()).isEmpty();
+                        assertPinned.run();
+                        assertThat(totals).isEmpty();
+                    }
+                } finally {
+                    member.shutdown();
+                }
+                assertThat(results.openEvent()).isEmpty();
+                signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
+                var takeover = submitted.get();
+                verifyTerminal(f, plan, takeover, sinks, privateState, replay, scenario);
+                var saved = takeover.prepared().results();
+                assertThat(saved.openEvent()).isEmpty();
+                assertThat(saved.pending()).isEmpty();
+                assertThat(totals).isEmpty();
+                assertPinned.run();
+                signAndSubmit(open.get().orElseThrow().results(), MongoJoinResultStore.retirementContract("out"),
+                        expires, issuer, signer);
+                return;
+            }
             if (scenario == JoinScenario.OFFSET_CHANGE) {
                 try (load) {
                     results.finishScan(scan);
@@ -2430,7 +2511,10 @@ class PreparedSrsSnapshotIT {
             states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(), failure);
             var terminal = SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first()
                     .get("terminalFailure", Document.class);
-            if (scenario == JoinScenario.OFFSET_ASSOCIATION) {
+            if (scenario == JoinScenario.MISSING_CHANGE) {
+                assertThat(terminal.getString("code")).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE.code());
+                assertThat(terminal.get("params", Document.class)).containsOnly(Map.entry("chain", f.chain()));
+            } else if (scenario == JoinScenario.OFFSET_ASSOCIATION) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_INVALID.code());
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field", "join-association-key"));
@@ -2470,7 +2554,8 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.getString("code")).isEqualTo("TS0480004");
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field", "join-results"));
-            } else if (scenario == JoinScenario.OVERSIZED) {
+            } else if (scenario == JoinScenario.OVERSIZED || scenario == JoinScenario.OVERSIZED_CHANGE
+                    || scenario == JoinScenario.OVERSIZED_UPDATE) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_TOO_LARGE.code());
                 assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("id", pipeline));
             } else if (scenario.lookupFails()) {

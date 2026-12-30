@@ -908,6 +908,7 @@ class JoinReplicaMatchesTest {
         when(prepared.inputs()).thenReturn(Map.of("o", input));
         var event = new MongoJoinResultStore.Event("orders", 2, 0);
         when(store.beginEvent(event, -1)).thenReturn(true);
+        when(store.beginEvent(event, -1, false)).thenReturn(true);
         Object incomingId = widerKey ? (Object) 1L : 1;
         var row = Map.<String, Object>of("id", incomingId, "code", "C9", "profile.address.city", "Paris");
         assertThat(identity.apply(row)).isEqualTo(one);
@@ -998,7 +999,9 @@ class JoinReplicaMatchesTest {
         assertThat(state.fact("42")).isEqualTo(current);
     }
 
-    @Test void retainedReplacementReadsBoundedPagesAndChecksEachModelRange() {
+    @ParameterizedTest
+    @CsvSource({"INSERT,false", "UPDATE,false", "DELETE,false", "INSERT,true"})
+    void retainedReplacementReadsBoundedPagesAndChecksEachModelRange(Op malformed, boolean rescaled) {
         var prepared = mock(JoinReplicaPreparation.class);
         var store = mock(MongoJoinResultStore.class);
         var stores = mock(SrsStores.class);
@@ -1018,7 +1021,9 @@ class JoinReplicaMatchesTest {
         when(store.beginEvent(event, -1)).thenReturn(true);
         when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(4, 2, null, true));
         var state = new io.tapstate.runtime.engine.join.MapJoinStores();
-        var current = Map.<String, Object>of("id", 42, "label", "replacement");
+        var decimal = new java.math.BigDecimal(java.math.BigInteger.TEN.pow(55), 6177);
+        var current = Map.<String, Object>of("id", 42, "label", rescaled ? new Object[]{decimal} : "replacement");
+        var stored = rescaled ? Map.<String, Object>of("id", 42, "label", new Object[]{decimal.setScale(6155)}) : current;
         state.putFact("42", current);
         var bounds = new io.tapstate.spi.store.SrsLogBounds(300, -1);
         when(log.bounds(anyString())).thenReturn(bounds);
@@ -1030,8 +1035,10 @@ class JoinReplicaMatchesTest {
             reads.add(size);
             var records = new LinkedHashMap<Long, SrsLogRecord>();
             for (long seq = start; seq < start + size && seq <= 300; seq++) {
-                records.put(seq, new SrsLogRecord(null, io.tapstate.core.event.Op.INSERT, 9, null,
-                        seq == missingImage.get() ? null : seq == 257 ? current : Map.of("id", 7), seq < 80 ? 1 : 2, run.originalClaim(), 2));
+                boolean missing = seq == missingImage.get();
+                records.put(seq, new SrsLogRecord(null, missing ? malformed : Op.INSERT, 9,
+                        missing && malformed == Op.UPDATE ? Map.of("id", 7) : null,
+                        missing ? null : seq == 257 ? stored : Map.of("id", 7), seq < 80 ? 1 : 2, run.originalClaim(), 2));
             }
             return new io.tapstate.spi.store.SrsLogBatch(bounds, records);
         });

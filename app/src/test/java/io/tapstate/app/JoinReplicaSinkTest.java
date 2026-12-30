@@ -71,12 +71,13 @@ class JoinReplicaSinkTest {
         when(prepared.inputs()).thenReturn(inputs);
         when(prepared.matches()).thenReturn(mock(JoinReplicaMatches.class));
         when(results.beginEvent(any(), anyLong())).thenReturn(true);
+        when(results.beginEvent(any(), anyLong(), eq(false))).thenReturn(true);
         when(prepared.pipeline()).thenReturn("shop");
         when(results.admit(any(), any(), any(), any())).thenReturn(checkpoint);
         when(results.checkpoint()).thenReturn(checkpoint);
         var load = mock(JoinReplicaFullLoad.class);
         when(load.fact(any(), any())).thenReturn(true);
-        when(load.fact(any(), any(), any())).thenReturn(true);
+        when(load.encodedFact(any(), any(), any(), any())).thenReturn(true);
         when(load.beginScan()).thenReturn(2L);
         when(prepared.openHandle(any(), any(), any(), any())).thenReturn(load);
         if (rejected) when(prepared.openHandle(any(), any(), any(), any())).thenThrow(ThreeLayerStorePort.refused());
@@ -132,8 +133,9 @@ class JoinReplicaSinkTest {
                     when(stores.log()).thenReturn(log);
                     when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
                             new io.tapstate.spi.store.SrsLogBounds(0, 0), Map.of()));
-                    org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.write(List.of(row)))
-                            .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                    var result = writer.write(List.of(row)).toCompletableFuture();
+                    org.assertj.core.api.Assertions.assertThatThrownBy(result::join)
+                            .cause().isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                                     failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
                     verify(load, never()).beginScan();
                     verify(results, never()).finishEvent(any());
@@ -177,7 +179,8 @@ class JoinReplicaSinkTest {
                 var delivery = writer.write(List.of(change)).toCompletableFuture().join();
                 assertThat(delivery.acknowledgedRows()).isOne();
                 var ordered = inOrder(load, results);
-                ordered.verify(load).fact(anyString(), eq(change.after()), isNull());
+                ordered.verify(load).encodedFact(anyString(), eq(change.after()), isNull(),
+                        eq(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(change.after())));
                 ordered.verify(results).finishEvent(new MongoJoinResultStore.Event("orders", 2, 0));
             }
         }

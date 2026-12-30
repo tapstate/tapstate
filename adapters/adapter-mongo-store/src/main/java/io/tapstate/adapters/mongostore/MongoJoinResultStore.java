@@ -459,13 +459,28 @@ public final class MongoJoinResultStore {
         beginFact(fact, input, null);
     }
 
+    private static Document recoveryHead(String fact, byte[] input, Event origin) {
+        var head = new Document("fact", fact).append("image", new Binary(input));
+        if (origin != null) head.put("origin", origin.document());
+        return head;
+    }
+
+    /** Reject an unrepresentable fact change before opening an event or withdrawing the old key. */
+    public void requireRecoverySize(String fact, int bytes, Event origin) {
+        // The fixed fields, including the reservation and optional origin, occupy less than
+        // 128 bytes. Each UTF-16 code unit needs at most three UTF-8 bytes.
+        long characters = (long) fact.length() + (origin == null ? 0 : origin.stream().length());
+        if (bytes + 128L + 3 * characters <= PAGE_BYTES) return;
+        var header = recoveryHead(fact, new byte[0], origin).append("size", 0L);
+        requirePageSize((long) bytes + encodedSize(header));
+    }
+
     public void beginFact(String fact, byte[] input, Event origin) {
         boundary((target, session, state) -> {
             if (state.getBoolean("complete") != state.containsKey("event")
                     || state.getLong("scan") == 0 || state.containsKey("fact")) throw refused();
             if (input != null) {
-                var head = new Document("fact", fact).append("image", new Binary(input));
-                if (origin != null) head.put("origin", origin.document());
+                var head = recoveryHead(fact, input, origin);
                 target.reserve(session, state, head);
                 state.put("input", head);
             }
@@ -1384,11 +1399,15 @@ public final class MongoJoinResultStore {
         });
     }
 
+    private void requirePageSize(long size) {
+        if (size > PAGE_BYTES) throw new TapstateException(IoError.DOCUMENT_TOO_LARGE,
+                Map.of("id", access.scope.pipelineId()), null);
+    }
+
     private void reserve(ClientSession session, Document state, Document row) {
         row.put("size", 0L);
         long size = encodedSize(row);
-        if (size > PAGE_BYTES) throw new TapstateException(IoError.DOCUMENT_TOO_LARGE,
-                Map.of("id", access.scope.pipelineId()), null);
+        requirePageSize(size);
         // Every mutation also writes the original Pipeline state fence. Concurrent targets
         // therefore retry on a fresh snapshot before spending the same generation's allowance.
         long otherItems = 0;

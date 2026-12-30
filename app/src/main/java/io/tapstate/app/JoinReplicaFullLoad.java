@@ -93,7 +93,11 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     boolean fact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin) {
         matches.requireFactAssociations(pipeline, image);
-        store.beginFact(instance, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image), origin);
+        return encodedFact(instance, image, origin, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image));
+    }
+
+    boolean encodedFact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin, byte[] encoded) {
+        store.beginFact(instance, encoded, origin);
         return replace(instance, image);
     }
 

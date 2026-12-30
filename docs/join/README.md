@@ -109,8 +109,8 @@ Limits:
   and a later join whose `ON` names the `OR`-joined table are refused, and an unqualified column
   that only the joined table has is refused as ambiguous.
 - A direct selection such as `l.amount AS total` preserves the source type metadata
-  when the value and type are unchanged. Expressions such as `l.amount + 1` and casts
-  carry the SQL result type.
+  when the value and type are unchanged. Supported expressions such as
+  `l.amount + 1` carry the SQL result type. Join does not support `CAST`.
 
 ## Publish the output key
 
@@ -154,7 +154,9 @@ precision loss. Missing digits and type information cannot be recovered.
 
 ## Prepare and upgrade a current-result target
 
-1. Stop the old writers, revoke their access, close their sessions and check that
+1. Before upgrading, finish interrupted work with the previous version while it
+   still has the access it needs. Confirm all pending target effects have settled.
+   Stop the old writers, revoke their access, close their sessions and check that
    all transactions finished. Keep a consistent backup of configuration, private
    state and the targets. A permission change alone does not drain transactions.
 2. Prepare a dedicated empty table with compatible constraints for each current
@@ -163,9 +165,10 @@ precision loss. Missing digits and type information cannot be recovered.
    A replacement after reset requires the previous generation's retirement,
    a first allocation for every current-result destination and an empty-table
    check on each one.
-3. For incompatible old state (`TS0480070`), explicitly clear private state once
-   while stopped. For an existing signed allocation first obtain the retirement
-   receipt below. Clearing state leaves target rows intact. Keep shared replicas.
+3. To initialize a new Join from fresh captures, retire each previous signed
+   allocation using the receipt below and explicitly clear private state while
+   stopped. Do this even when the previous state is readable and no `TS0480070`
+   is reported. Clearing state leaves target rows intact. Keep shared replicas.
 4. Configure the installation with the trusted Ed25519 public key in
    `tapstate.join.target-public-key` (Base64 X.509). For each current-result node
    request and submit a fresh allocation receipt, then start normally. Check one
