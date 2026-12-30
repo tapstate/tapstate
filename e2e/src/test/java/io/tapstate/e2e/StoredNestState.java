@@ -26,7 +26,7 @@ final class StoredNestState {
             assertThat(row.get("state")).isInstanceOf(Binary.class);
             return null;
         }
-        assertThat(row).as("Nest state row %s", key).containsEntry("formatVersion", 3);
+        assertThat(row).as("Nest state row %s", key).containsEntry("formatVersion", 5);
         assertThat(row.get("state")).isInstanceOf(Document.class);
         var state = row.get("state", Document.class);
         return NestColdStateReader.decode(key, state.toJson(EXACT).getBytes(StandardCharsets.UTF_8));
