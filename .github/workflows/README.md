@@ -590,6 +590,88 @@ scope. This optional evidence workflow does not feed docs-impact or the normal
 merge checks. Its review artifact includes per-issue advisory results and a
 legacy-format draft for the corresponding candidate when all cases pass.
 
+## Packaged Web browser verification
+
+`release-images.yml` requires an explicit `web-verification-suite`. Release uses
+`release`; complete Feature and legacy Nightly runs use `nightly`. This check is
+independent of the legacy `skip-smoke` image probe input. The producer retains
+the pinned application source and its original full checks. It separately pins
+the trusted browser verifier. Release takes the verifier from the current Web
+commit captured by the release freeze; Nightly resolves its current Web main
+once. A historical application is built with its own locked dependencies and
+available original tests, including the older Storybook build or newer UI
+browser and documentation checks. Each application lists its full Vitest file
+inventory and compares actual executed files and assertions, rejects empty or
+unexpected skipped results, and reports only counts. The pre-existing optional
+Java AI stream fixture remains explicitly identified. Raw private JSON reports
+are removed locally and excluded from uploaded evidence. Historical source does
+not consume a new verifier CLI.
+
+The candidate archive is reused locally. The independent verifier exercises the
+actual embedded OP site. Release requires one successful real journey. Nightly
+requires two independent successful journeys and a controlled interruption,
+with complete cleanup after each scenario. The receipt binds the true producer
+workflow, run, attempt, artifact ID, both native OCI manifests, archive digest,
+Runtime and candidate Web commits, release version and embedded Web manifest.
+The result records the separate verifier revision and compatibility contract.
+Tooling and compatibility policy come from the active workflow revision.
+
+`.github/web-browser-compatibility.json` declares current, 0.9 and 0.10 browser
+contracts. Formal acceptance requires an activated contract with real source,
+archive and verifier evidence. Legacy candidates must descend from the supported
+Runtime and Web release baselines. The current validation-list capability is
+checked independently of the version string because it was added after the
+published 0.10.2 release while the development version remained 0.10.2.
+Unknown baselines, missing activation, failed cases, identity mismatches and
+incomplete cleanup fail the producer and its downstream release or full Nightly
+gate. Contract activation requires an actual candidate `verify-only` run, its exact
+run/attempt/artifact and source/verifier/archive identities, all three Nightly
+scenarios and successful original source checks. A local published-image
+rehearsal cannot activate a contract. The maintained release resolver accepts
+only the newest published patch per supported minor family, currently 0.9.0 and
+0.10.2; 0.10.0 and 0.10.1 cannot be maintenance dispatch bases.
+
+An existing `candidate-op-web-sha` diagnostic route can select `verify-only`
+mode and an exact `candidate-op-verifier-sha` from the trusted Web repository.
+The override is refused outside that route. An additional exact
+`candidate-op-runtime-sha` can select historical Runtime bytes only on a manual
+internal non-default branch with an explicit candidate Web SHA. It must be on
+the controlled workflow branch history or inside supported, protected
+maintenance ancestry. Full-suite, maintenance publication, reactor and connector
+diagnostic inputs cannot be mixed into this request. Historical Runtime builds
+seal their app image dependency closure through the existing `prepare-image`
+offline verification before building the candidate; full Nightly retains its
+original full-reactor Maven preparation. The source
+record keeps the workflow head and actual tested Runtime separate, marks this
+profile partial and rejects formal Nightly credit. This mode can collect proof for an
+inactive contract, emits `suite: verify-only` and `formalAcceptance: false`, and
+is excluded from full Nightly acceptance. A retained diagnostic archive can be
+reverified on the internal Feature workflow with `reverify-run-id`,
+`reverify-attempt`, `reverify-artifact-id` and a new exact
+`candidate-op-verifier-sha`. Dispatch both runs manually on internal `ws/`
+branches. The original producer can be Nightly Test or Nightly Feature Test.
+Use Nightly Feature Test for reverification. Do not select the default branch.
+Both producers now retain
+`nightly-source-<attempt>` for candidates with or without a Runtime override.
+Older Feature runs required `candidate-op-runtime-sha` alongside
+`candidate-op-web-sha` to record the diagnostic identity. Archives without
+that identity or the source artifact cannot be replayed. Build a new diagnostic
+candidate instead. The workflow validates the original producer and source
+checks before downloading the original archive once. It verifies the ZIP
+and OCI digests, runs all three scenarios against those bytes, and retains the
+new run receipt with its separate original artifact identity. It cannot produce
+formal acceptance or upload the archive again. Production Release always selects
+formal mode and the frozen verifier. Database and gateway images use pinned
+digests and local cache; cold inbound downloads are reported separately.
+
+Find sanitized reports, source-check inventory and receipts in
+`packaged-web-browser-<mode>-<suite>-<attempt>` for the original run and
+`packaged-web-archive-reverify-<attempt>` for archive reverification.
+Both retain evidence for 30 days and exclude private Web source and raw
+browser state. Run focused cases with
+`python3 -B .github/scripts/web-artifact-verification-test.py` and
+`python3 -B .github/scripts/web-source-verification-test.py`.
+
 ## Test placement
 
 Add new tests to the existing Maven reactor. Classify a new test or a material
