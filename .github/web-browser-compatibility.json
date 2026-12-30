@@ -1,0 +1,192 @@
+{
+  "schemaVersion": 1,
+  "contracts": {
+    "op-current-v1": {
+      "activated": true,
+      "runtimeCapability": {
+        "path": "control/rest-api/src/main/java/io/tapstate/control/restapi/ValidationConfigurationController.java",
+        "marker": "@Verb(\"validation.list\")"
+      },
+      "evidence": [
+        {
+          "kind": "candidate-archive-reverify",
+          "contract": "op-current-v1",
+          "repository": "tapstate/tapstate",
+          "workflow": "nightly-feature-test.yml",
+          "run": "52470631760",
+          "attempt": 1,
+          "artifact": "18121553908",
+          "runtime": "af6d07aa17db9bc136f107a0593b057ae8d2ddb2",
+          "web": "140959f5c17e2c2a5ef3eca5d7eecf828bf3305f",
+          "verifier": "dddc79ee095bd58363c74230c507ce3489c9f1a9",
+          "archive": "08cf05751a419633bc7117846adbd621cf46d6d972339daabbfb7835b93d8ceb",
+          "executedSuite": "nightly",
+          "caseCount": 3,
+          "passed": true,
+          "cleanup": "complete",
+          "sourceChecksPassed": true,
+          "evidence": "https://github.com/tapstate/tapstate/actions/runs/52470631760",
+          "origin": {
+            "repository": "tapstate/tapstate",
+            "workflow": "nightly-feature-test.yml",
+            "run": "52459111126",
+            "attempt": 1,
+            "artifact": "18121553908",
+            "zipSha256": "d94e5b1b1dd75d8da23bc0a82895da3c5ea008d464614a86fdcb7a67086f71a1",
+            "receipt": {
+              "repo": "tapstate/tapstate",
+              "workflow": "nightly-feature-test.yml",
+              "run": "52459111126",
+              "attempt": 1,
+              "artifact": "18121553908",
+              "archive": "08cf05751a419633bc7117846adbd621cf46d6d972339daabbfb7835b93d8ceb",
+              "platforms": {
+                "amd64": "sha256:74d481f76ccc90cf118840d5ec545a9bcb3646e975b50e9d6ca73416bd8ce597",
+                "arm64": "sha256:f3f1cb6615af65c7edfb40e7714de6698d877114d1bbf516c31449315dd79d1f"
+              },
+              "runtime": "af6d07aa17db9bc136f107a0593b057ae8d2ddb2",
+              "web": "140959f5c17e2c2a5ef3eca5d7eecf828bf3305f",
+              "version": "0.10.2",
+              "webFiles": "f53202b7fe9b2e85e688cd867b98a9f8143454a009c6ccd5ed706ac8f771e6c4"
+            },
+            "head": "af6d07aa17db9bc136f107a0593b057ae8d2ddb2",
+            "sourceArtifact": {
+              "id": "18117564562",
+              "name": "nightly-source-1",
+              "zipSha256": "64dc0d2cbdfe1d715b8334e6bc28bf7271edd7049f80fc3c4dffdb0c48dc0e59"
+            },
+            "evidenceArtifact": {
+              "id": "18122431139",
+              "name": "packaged-web-browser-verify-only-nightly-1",
+              "zipSha256": "d8a4f23e9c760c2b859f75d02a592f22efb9ce3801a5e6c0d371ea98b27620eb"
+            }
+          }
+        }
+      ]
+    },
+    "op-0.9-v1": {
+      "activated": true,
+      "releaseFamily": "0.9",
+      "runtimeBaseline": "87c545cf0211e1d60764cde7d3fde2da9728cd66",
+      "webBaseline": "eb2e1bfc8fb8881f90973f2c6947c8961581fcb3",
+      "evidence": [
+        {
+          "kind": "candidate-archive-reverify",
+          "contract": "op-0.9-v1",
+          "repository": "tapstate/tapstate",
+          "workflow": "nightly-feature-test.yml",
+          "run": "52470658086",
+          "attempt": 1,
+          "artifact": "18121523483",
+          "runtime": "87c545cf0211e1d60764cde7d3fde2da9728cd66",
+          "web": "eb2e1bfc8fb8881f90973f2c6947c8961581fcb3",
+          "verifier": "dddc79ee095bd58363c74230c507ce3489c9f1a9",
+          "archive": "731fc4c80321f0fd4b873784d05185a22f9a95ea181854e326d93c8b8fc9c504",
+          "executedSuite": "nightly",
+          "caseCount": 3,
+          "passed": true,
+          "cleanup": "complete",
+          "sourceChecksPassed": true,
+          "evidence": "https://github.com/tapstate/tapstate/actions/runs/52470658086",
+          "origin": {
+            "repository": "tapstate/tapstate",
+            "workflow": "nightly-feature-test.yml",
+            "run": "52460384708",
+            "attempt": 1,
+            "artifact": "18121523483",
+            "zipSha256": "4bf041a467b58b9bb8994784d5d1c608973afabfd1d74ece83dfeb8c430e404e",
+            "receipt": {
+              "repo": "tapstate/tapstate",
+              "workflow": "nightly-feature-test.yml",
+              "run": "52460384708",
+              "attempt": 1,
+              "artifact": "18121523483",
+              "archive": "731fc4c80321f0fd4b873784d05185a22f9a95ea181854e326d93c8b8fc9c504",
+              "platforms": {
+                "amd64": "sha256:eae633de5cbf577d73262a057cef98f935745437c34d8c060ae5294cd513f013",
+                "arm64": "sha256:70de09ac7ab6938ed38a48381703b3a3ebdc5137feebb90bfdb24fdf0526f281"
+              },
+              "runtime": "87c545cf0211e1d60764cde7d3fde2da9728cd66",
+              "web": "eb2e1bfc8fb8881f90973f2c6947c8961581fcb3",
+              "version": "0.9.0",
+              "webFiles": "beb681f8c50448207e611851760894034bee02198f5397bf20f228c650af2243"
+            },
+            "head": "d7313225fc6e0ed7bb5f04e3ac89a217263cce9a",
+            "sourceArtifact": {
+              "id": "18118509078",
+              "name": "nightly-source-1",
+              "zipSha256": "47dbabdc420cc056952166a1d4ad5c973681dbdef8d828e65f043fbb99e3ebe3"
+            },
+            "evidenceArtifact": {
+              "id": "18122800931",
+              "name": "packaged-web-browser-verify-only-nightly-1",
+              "zipSha256": "68cd8c7fee82f048d9bb2d8c8ef2e960e7ef324720c42c08e4d88af655a3bdbe"
+            }
+          }
+        }
+      ]
+    },
+    "op-0.10-v1": {
+      "activated": true,
+      "releaseFamily": "0.10",
+      "runtimeBaseline": "b5d6b1f1947d62e7b644e65bd9ce2fa6652841f5",
+      "webBaseline": "92793c2068350b9c6e53ad5f014a640dd24c7ae5",
+      "evidence": [
+        {
+          "kind": "candidate-archive-reverify",
+          "contract": "op-0.10-v1",
+          "repository": "tapstate/tapstate",
+          "workflow": "nightly-feature-test.yml",
+          "run": "52470680519",
+          "attempt": 1,
+          "artifact": "18123026442",
+          "runtime": "b5d6b1f1947d62e7b644e65bd9ce2fa6652841f5",
+          "web": "92793c2068350b9c6e53ad5f014a640dd24c7ae5",
+          "verifier": "dddc79ee095bd58363c74230c507ce3489c9f1a9",
+          "archive": "735b169c4b2f6119d3a61e037981320bd2ba25e43045c918ea20631b7784dbf1",
+          "executedSuite": "nightly",
+          "caseCount": 3,
+          "passed": true,
+          "cleanup": "complete",
+          "sourceChecksPassed": true,
+          "evidence": "https://github.com/tapstate/tapstate/actions/runs/52470680519",
+          "origin": {
+            "repository": "tapstate/tapstate",
+            "workflow": "nightly-feature-test.yml",
+            "run": "52460393561",
+            "attempt": 1,
+            "artifact": "18123026442",
+            "zipSha256": "3722fe39f911ad51045989f0a9ffebd17b9e2768666ea488b73a7757a31e852c",
+            "receipt": {
+              "repo": "tapstate/tapstate",
+              "workflow": "nightly-feature-test.yml",
+              "run": "52460393561",
+              "attempt": 1,
+              "artifact": "18123026442",
+              "archive": "735b169c4b2f6119d3a61e037981320bd2ba25e43045c918ea20631b7784dbf1",
+              "platforms": {
+                "amd64": "sha256:5f2182c26238244034f3d3c81e8e94dfb26fe16c1191c19e47c980420d8761b7",
+                "arm64": "sha256:d7bc2e1297599d562261d638eadf1bfcfe47fd33b954db9f0cf32e3960654502"
+              },
+              "runtime": "b5d6b1f1947d62e7b644e65bd9ce2fa6652841f5",
+              "web": "92793c2068350b9c6e53ad5f014a640dd24c7ae5",
+              "version": "0.10.2",
+              "webFiles": "fa442b9514c963d659ddab9d6569d4c6b7b8a17276f54e273197b917418279d7"
+            },
+            "head": "d7313225fc6e0ed7bb5f04e3ac89a217263cce9a",
+            "sourceArtifact": {
+              "id": "18119955369",
+              "name": "nightly-source-1",
+              "zipSha256": "dbd34922e4c963806354e15b64697b8dae6d161f94c68aeca48d1666c2d24103"
+            },
+            "evidenceArtifact": {
+              "id": "18122787233",
+              "name": "packaged-web-browser-verify-only-nightly-1",
+              "zipSha256": "576008d09b24754d8cf609e2e69bcb97bb11946d512a40609dcc40e1eb17ca21"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

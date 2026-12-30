@@ -578,7 +578,10 @@ def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "needs: [source, maven-inputs]" in nightly and "needs: [prepare, maven-inputs]" in nightly
     assert "github.run_attempt != 1" in maven and "github.run_attempt == 1" in maven
     assert "name: connector-maven-inputs" in maven and "name: connector-maven-inputs" in reactor
-    assert maven.index("restore-maven-dependencies") < maven.index("connector-maven-inputs.sh prepare")
+    resolve = 'connector-maven-inputs.sh "$phase"'
+    assert maven.index("restore-maven-dependencies") < maven.index(resolve)
+    assert 'phase=prepare' in maven and 'if [[ "$IMAGE_ONLY" == true ]]; then phase=prepare-image; fi' in maven
+    assert 'IMAGE_ONLY: ${{ inputs.image-only }}' in maven
     assert "cache-mode: read" in maven and "actions/cache/save@" not in maven
     assert "artifact-ids: ${{ inputs.maven-input-id }}" in reactor
     assert 'connector-maven-inputs.sh restore' in reactor and 'mvn -B -T 2 -o' in reactor
