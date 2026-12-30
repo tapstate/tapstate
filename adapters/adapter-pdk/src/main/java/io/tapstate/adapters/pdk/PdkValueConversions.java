@@ -50,7 +50,14 @@ final class PdkValueConversions {
     private final PdkConversionManager source;
     private final PdkConversionManager target;
 
+    private final boolean replica;
+
     PdkValueConversions(TapCodecsRegistry codecs) {
+        this(codecs, false);
+    }
+
+    PdkValueConversions(TapCodecsRegistry codecs, boolean replica) {
+        this.replica = replica;
         this.codecs = java.util.Objects.requireNonNull(codecs, "codecs");
         source = new PdkConversionManager(codecs);
         target = new PdkConversionManager(new RetainingTargetCodecs(codecs));
@@ -197,9 +204,23 @@ final class PdkValueConversions {
             return Optional.empty();
         }
         Map<String, Object> restored = new LinkedHashMap<>(row.size());
-        row.forEach((key, value) -> restored.put(key, restore(value, legacy)));
+        row.forEach((key, value) -> {
+            Object targetValue = restore(value, legacy);
+            restored.put(key, replica ? replicaValue(targetValue) : targetValue);
+        });
         target.transformFromTapValueMap(restored, null, targetFields);
         return Optional.of(restored);
+    }
+
+    // Zero dates have no instant. Keep the exact text already carried by the source
+    // when writing an internal replica. User targets still receive their own codec.
+    private static Object replicaValue(Object value) {
+        if (value instanceof TapValue<?, ?> tap && tap.getValue() instanceof DateTime time
+                && time.isContainsIllegal()) {
+            String text = time.getIllegalDate();
+            if ("0000-00-00".equals(text) || text != null && text.startsWith("0000-00-00 ")) return text;
+        }
+        return value;
     }
 
     private static final class RetainingTargetCodecs extends TapCodecsRegistry {

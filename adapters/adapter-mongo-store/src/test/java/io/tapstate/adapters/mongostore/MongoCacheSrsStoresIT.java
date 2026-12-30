@@ -1210,6 +1210,14 @@ class MongoCacheSrsStoresIT {
             assertThat(lookup.matching(id, readable.generation(), 1, required, byId, firstRow)).isEmpty();
 
             var applied = pending.confirmWrite("job", write);
+            assertThatThrownBy(() -> store.confirmUpdates(pending, List.of("a", "lost-after-check")))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsEntry("field", "replicaUpdateMatch");
+                    });
+            assertThat(store.load(id)).contains(pending);
+            assertThat(store.confirmUpdates(pending, List.of("a"))).isTrue();
+            assertThat(store.confirmUpdates(pending, List.of("a"))).isTrue();
             assertThat(store.replace(pending, applied)).isTrue();
             assertThat(store.load(id)).contains(applied);
             assertThat(applied.generation()).isEqualTo(readable.generation());
