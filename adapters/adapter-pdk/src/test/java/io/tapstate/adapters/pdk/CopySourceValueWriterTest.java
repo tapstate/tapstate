@@ -1031,6 +1031,39 @@ class CopySourceValueWriterTest {
 
     @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void aCopiedMapRetainsItsForwardedFallback(boolean snapshot, boolean exact, @TempDir Path directory)
+            throws Exception {
+        var original = BigInteger.TEN.pow(38);
+        var replacement = exact ? BigInteger.TEN.pow(39) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var box = new TapRawValue();
+        box.setOriginValue(original);
+        var map = new DriverMap();
+        map.put("item", box);
+        map.put("bare", original);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("data", map);
+        row.put("later", new DriverGroup(1L));
+        var source = numberCodecs().registerToTapValue(DriverMap.class,
+                (raw, field) -> new TapMapValue(new LinkedHashMap<>(map)))
+                .registerToTapValue(DriverGroup.class, (raw, field) -> {
+                    box.setOriginValue(replacement);
+                    return new TapRawValue("other");
+                });
+        try (var writer = writer(directory)) {
+            if (exact) {
+                write(writer, decode(snapshot, order(row), source));
+                assertThat(lastInsert()).containsEntry("data", Map.of("item", new BigDecimal(replacement), "bare", new BigDecimal(original)));
+            } else {
+                assertRejectedNumber(replacement, () -> decode(snapshot, order(row), source));
+                assertThat(writes).isEmpty();
+            }
+            assertThat(map.get("item")).isSameAs(box);
+            assertThat(map.get("bare")).isSameAs(original);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void refreshedMapKeepsSurvivingConversionsByKey(boolean snapshot, boolean reorder, @TempDir Path directory) throws Exception {
         var child = new DriverNumber(1L);
         var map = new LinkedHashMap<String, Object>();

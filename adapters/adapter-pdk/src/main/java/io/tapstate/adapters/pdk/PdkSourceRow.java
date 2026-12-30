@@ -67,17 +67,26 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     void registeredContainer(Object payload, Object wrapper) {
         if (registeredContainers == null) registeredContainers = new IdentityHashMap<>();
         registeredContainers.put(payload, wrapper);
-        // A shallow list copy can forward a temporarily unboxed value. Match only
-        // the original position and object, never an equal sibling.
-        if (payload instanceof List<?> && wrapper instanceof TapValue<?, ?> tap
-                && tap.getValue() instanceof List<?> list && list != payload && replacedBoxes != null) {
-            var entries = replacedBoxes.get(payload);
-            var copy = copies == null ? null : copies.get(list);
-            if (entries != null && copy != null) entries.forEach((key, entry) -> {
+        // A shallow copy can forward a temporarily unboxed value. Match only
+        // the original key or position and object, never an equal sibling.
+        if (replacedBoxes == null || copies == null || !(wrapper instanceof TapValue<?, ?> tap)) return;
+        var result = tap.getValue();
+        var entries = replacedBoxes.get(payload);
+        var copy = copies.get(result);
+        if (entries == null || copy == null || result == payload) return;
+        if (payload instanceof List<?> && result instanceof List<?>) {
+            entries.forEach((key, entry) -> {
                 int index = (Integer) key;
                 if (index < copy.values().size() && copy.values().get(index) == entry.value())
-                    rememberReplacedBox(list, index, entry.box(), entry.value());
+                    rememberReplacedBox(result, index, entry.box(), entry.value());
             });
+        } else if (payload instanceof Map<?, ?> && result instanceof Map<?, ?>) {
+            for (int i = 0; i < copy.keys().size(); i++) {
+                var key = copy.keys().get(i);
+                var entry = entries.get(key);
+                if (entry != null && copy.values().get(i) == entry.value())
+                    rememberReplacedBox(result, key, entry.box(), entry.value());
+            }
         }
     }
 
@@ -164,7 +173,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         var retained = new IdentityHashMap<Object, ArrayDeque<Integer>>();
         var items = members(latest);
         // Reserve surviving keys and positions before assigning moved occurrences by identity.
-        var now = payload instanceof Map<?, ?> ? null : members(payload);
+        var now = payload instanceof Map<?, ?> ? List.of() : members(payload);
         var kept = new LinkedHashMap<Object, Object>();
         var keys = latest instanceof Map<?, ?> map ? map.keySet().iterator() : null;
         for (int i = 0; i < items.size(); i++) {
@@ -177,7 +186,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
                     continue;
                 }
             }
-            if (now != null && i < now.size() && (now.get(i) == input || now.get(i) == item)) {
+            if (i < now.size() && (now.get(i) == input || now.get(i) == item)) {
                 kept.put(i, item);
                 continue;
             }
@@ -270,7 +279,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
 
     // Remember unchanged siblings too. A bare number can be the very same object as a fallback.
     Map<?, ?> beforeCodec(Object parent) {
-        if (replacedBoxes == null || !replacedBoxes.containsKey(parent)) return null;
+        if (replacedBoxes == null || !replacedBoxes.containsKey(parent)) return Map.of();
         var snapshot = parent instanceof Map<?, ?> map ? new LinkedHashMap<>(map) : indexed(parent);
         if (driverEntries == null) driverEntries = new IdentityHashMap<>();
         driverEntries.put(parent, snapshot);
@@ -286,7 +295,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
 
     // A registered codec can rename a key or reorder a list after the host unboxes a child.
     void followMoves(Object parent, Map<?, ?> before) {
-        followMoves(parent, before, null);
+        if (driverEntries != null && driverEntries.containsKey(parent)) followMoves(parent, before, null);
     }
 
     @SuppressWarnings("unchecked")
