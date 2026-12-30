@@ -1258,7 +1258,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
 
     private boolean successfulBoundedJob(String pipeline) {
         return run != null && isCurrentRun() && run.completed() && capture != null
-                && capture.isCapturing(pipeline) && !capture.captureBindings().snapshots().isEmpty();
+                && capture.isCapturing(pipeline) && capture.finiteLoad();
     }
     @Override public synchronized Optional<Completion> completion(String pipeline) {
         if (!completed(pipeline)) return Optional.empty();

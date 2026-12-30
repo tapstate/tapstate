@@ -30,10 +30,8 @@ import org.junit.jupiter.api.Test;
  * below the change that started the move for as long as it is outstanding, so a restart resumes at or below
  * that change and it arrives again, at both halves.
  *
- * <p>So the two halves have to be replayable, and they are replayable for different reasons. The half that
- * lets go moves whatever has not been moved yet, which after a completed move is nothing - it needs no record
- * of where it got to, because what is left in the document <em>is</em> where it got to. The half that takes
- * in applies changes that are decided by order, so applying them a second time settles on the same thing.
+ * <p>The old address keeps its children. A repeated departure cannot export those children or leave
+ * another pending handover. The destination must keep exactly its own policies after replay.
  *
  * <p><b>What is simulated here is losing the process, not losing the state.</b> The stores outlive the
  * processors, which is what they are for: a processor is built again on every restart and addresses the same
@@ -58,13 +56,14 @@ class AMoveInFlightIsCarriedOnAfterARestartTest {
     private final TestOutbox out = new TestOutbox(512);
 
     @Test
-    void aTreeParkedBeforeTheProcessWentIsCollectedAfterIt() throws Exception {
+    void aHandoverParkedBeforeTheProcessWentIsCollectedAfterIt() throws Exception {
         AssemblerProcessor losing = assembler();
         customer(losing, "C1");
         policies(losing, "C1", 3);
+        policies(losing, "C2", 3);
         feed(losing, DEPARTURES, renamed());
         assertThat(stores.forParking(TOPOLOGY.assembler()).count())
-                .describedAs("the tree really is in flight when the process is lost")
+                .describedAs("the handover is in flight when the process is lost")
                 .isPositive();
 
         // The process goes. Everything either half knew about the move goes with it; only the entries stay.
@@ -77,7 +76,7 @@ class AMoveInFlightIsCarriedOnAfterARestartTest {
         // none of it are both "fewer than three", and only one of them is the failure worth telling apart.
         assertThat(policyNumbersOf("C2"))
                 .describedAs("the replay carried on from where the move had got to")
-                .containsExactlyInAnyOrder("PN-0", "PN-1", "PN-2");
+                .containsExactlyInAnyOrder("C2-PN-0", "C2-PN-1", "C2-PN-2");
         assertThat(stores.forParking(TOPOLOGY.assembler()).count()).isZero();
     }
 
@@ -93,6 +92,7 @@ class AMoveInFlightIsCarriedOnAfterARestartTest {
         AssemblerProcessor gaining = assembler();
         customer(losing, "C1");
         policies(losing, "C1", 3);
+        policies(losing, "C2", 3);
         feed(losing, DEPARTURES, renamed());
         feed(gaining, OWN_ROWS, renamed());
         assertThat(policiesOf("C2")).hasSize(3);
@@ -119,23 +119,25 @@ class AMoveInFlightIsCarriedOnAfterARestartTest {
         AssemblerProcessor losing = assembler();
         customer(losing, "C1");
         policies(losing, "C1", 3);
+        policies(losing, "C2", 3);
 
         AssemblerProcessor gainingAgain = assembler();
-        feed(gainingAgain, OWN_ROWS, renamed());
-        assertThat(policiesOf("C2")).isEmpty();
+        assertThat(feed(gainingAgain, OWN_ROWS, renamed())).noneMatch(item -> item instanceof Envelope);
 
         feed(losing, DEPARTURES, renamed());
         gainingAgain.tryProcess();
-
-        assertThat(policiesOf("C2")).hasSize(3);
+        assertThat(out.queue(0)).anyMatch(item -> item instanceof Envelope event
+                && event.after() != null && "C2".equals(event.after().get("customer_id")));
+        assertThat(policyNumbersOf("C2")).containsExactlyInAnyOrder("C2-PN-0", "C2-PN-1", "C2-PN-2");
     }
 
-    /** The key that was left holds nothing after the restart either - it was emptied, not half emptied. */
+    /** A departed key cannot emit a document again without a new root. */
     @Test
     void theKeyThatWasLeftIsStillEmptyAfterTheRestart() throws Exception {
         AssemblerProcessor losing = assembler();
         customer(losing, "C1");
         policies(losing, "C1", 3);
+        policies(losing, "C2", 3);
         feed(losing, DEPARTURES, renamed());
 
         AssemblerProcessor losingAgain = assembler();
@@ -156,11 +158,13 @@ class AMoveInFlightIsCarriedOnAfterARestartTest {
         return processor;
     }
 
-    private void feed(AssemblerProcessor processor, int ordinal, Envelope event) {
+    private List<Object> feed(AssemblerProcessor processor, int ordinal, Envelope event) {
         TestInbox inbox = new TestInbox();
         inbox.queue().add(event);
         processor.process(ordinal, inbox);
-        out.drainQueueAndReset(0, new ArrayList<>(), false);
+        List<Object> emitted = new ArrayList<>();
+        out.drainQueueAndReset(0, emitted, false);
+        return emitted;
     }
 
     private void customer(AssemblerProcessor processor, String customerId) {
@@ -171,7 +175,7 @@ class AMoveInFlightIsCarriedOnAfterARestartTest {
     private void policies(AssemblerProcessor processor, String customerId, int count) {
         for (int i = 0; i < count; i++) {
             feed(processor, POLICIES, Envelope.insert(2, "policy",
-                    row("policy_id", "P" + i, "customer_id", customerId, "policy_no", "PN-" + i), null)
+                    row("policy_id", customerId + "-P" + i, "customer_id", customerId, "policy_no", customerId + "-PN-" + i), null)
                     .withOrder(at(2 + i)));
         }
     }
