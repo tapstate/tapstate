@@ -79,14 +79,42 @@ class ThreeLayerObservationTest {
         assertThatThrownBy(() -> f.port.state().read("pipeline")).isInstanceOf(TapstateException.class);
     }
 
-    @ParameterizedTest @EnumSource(value = PipelineStateMapping.Phase.class, names = {"REBUILDING", "RETIRING"})
-    void transitionalHistoryNeverOpensTheCache(PipelineStateMapping.Phase phase) {
+    @ParameterizedTest @EnumSource(value = PipelineStateMapping.Phase.class, names = {"REBUILDING", "RETIRING", "RETIRED"})
+    void nonActiveHistoryNeverOpensTheCache(PipelineStateMapping.Phase phase) {
         var f = new Fixture();
         f.mapping.set(new PipelineStateMapping("pipeline", 1, phase, "transition"));
         var view = f.history();
         assertThat(view.status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
         assertThat(view.points()).isEmpty();
         verifyNoInteractions(f.cache);
+    }
+
+    @Test void absentHistoryPreparationIsEmptyOnlyForAStableGeneration() {
+        var f = new Fixture();
+        when(f.preparations.read("pipeline")).thenReturn(Optional.empty()).thenAnswer(call -> {
+            f.mapping.set(new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.RETIRING, "delete"));
+            return Optional.empty();
+        });
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.NO_RETAINED_SAMPLES);
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
+        verifyNoInteractions(f.cache);
+    }
+
+    @Test void aClaimedHistoryReadKeepsItsScopeDuringRebuild() {
+        var f = new Fixture();
+        var pass = mock(PipelineConvergencePass.class);
+        when(pass.scope()).thenReturn(f.scope);
+        var claimed = f.port.forPass(pass);
+        f.mapping.set(new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.REBUILDING, "purge"));
+        var history = mock(MongoCacheNodeMetricsStore.class);
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
+        var result = new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), true);
+        var from = Instant.EPOCH.minusSeconds(60);
+        var allowance = java.time.Duration.ofSeconds(3);
+        when(history.select(from, Instant.EPOCH, null, List.of(), 32, allowance)).thenReturn(result);
+        assertThat(claimed.selectNodeHistory("pipeline", from, Instant.EPOCH, null, List.of(), 32, allowance))
+                .containsSame(result);
+        verifyNoInteractions(f.mappings);
     }
 
     @Test void stableHistorySkipsUnassignedCacheAndPreservesPreparedSelectionMetadata() {
@@ -517,6 +545,17 @@ class ThreeLayerObservationTest {
         var failure = new TapstateException(code, Map.of(), null);
         when(f.observations.read("pipeline")).thenThrow(failure);
         assertThatThrownBy(() -> f.port.observations().read("pipeline")).isSameAs(failure);
+    }
+
+    @ParameterizedTest @EnumSource(value = IoError.class, names = {"WORKLOAD_CLAIM_FENCED", "CACHE_BUSINESS_FENCED"})
+    void aFailedObservationRecheckStillReportsTheStorageFailure(IoError code) {
+        var f = new Fixture();
+        var recheck = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+        when(f.observations.read("pipeline")).thenAnswer(call -> {
+            when(f.mappings.read("pipeline")).thenThrow(recheck);
+            throw new TapstateException(code, Map.of(), null);
+        });
+        assertThatThrownBy(() -> f.port.observations().read("pipeline")).isSameAs(recheck);
     }
 
     @Test void aDependencyFailureIsNotAnEmptyObservationEvenDuringRebuild() {

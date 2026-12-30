@@ -92,13 +92,14 @@ class NativeNodeHistoryQueryTest {
                 .thenThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of(), null))
                 .thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null))
                 .thenThrow(new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null))
+                .thenThrow(new TapstateException(IoError.CACHE_AUTH_FENCED, Map.of(), null))
                 .thenThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null))
                 .thenThrow(new TapstateException(LifecycleError.UNKNOWN_PIPELINE, Map.of("pipeline", PIPELINE), null));
         var empty = query.read(PIPELINE, START, END, EXECUTION, NODES);
         assertThat(empty.status()).isEqualTo(Status.NO_RETAINED_SAMPLES);
         assertThat(empty.selectedExecution()).isNull();
         assertThat(empty.points()).isEmpty();
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             assertThat(query.read(PIPELINE, START, END, EXECUTION, NODES).status()).isEqualTo(Status.UNAVAILABLE);
         }
         assertThatThrownBy(() -> query.read(PIPELINE, START, END, EXECUTION, NODES))

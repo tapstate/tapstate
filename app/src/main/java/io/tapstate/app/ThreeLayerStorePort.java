@@ -1183,14 +1183,14 @@ final class ThreeLayerStorePort implements StorePort {
             if (absent) return Optional.empty();
             throw refused();
         }
-        return readStableGeneration(pipeline, retained.orElseThrow(),
+        return readStableGeneration(pipeline, retained.orElseThrow(), failure -> currentMapping(pipeline),
                 scope -> readObservation(pipeline, scope).map(observation -> project.apply(scope, observation)));
     }
 
     private <T> Optional<T> readStableGeneration(String pipeline, PipelineStateMapping mapping,
+            Function<TapstateException, PipelineStateMapping> recheckAfterFence,
             Function<PipelineIntentScope, Optional<T>> read) {
-        if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
-                || mapping.phase() == PipelineStateMapping.Phase.RETIRING) return Optional.empty();
+        if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE) return Optional.empty();
         var original = activeScope(pipeline, mapping);
         try {
             var reading = read.apply(original);
@@ -1200,12 +1200,12 @@ final class ThreeLayerStorePort implements StorePort {
             boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
                     || failure.code() == IoError.CACHE_BUSINESS_FENCED;
             if (!retiredScope) throw failure;
-            if (mapping.equals(recheckAfterFence(pipeline, failure))) throw failure;
+            if (mapping.equals(recheckAfterFence.apply(failure))) throw failure;
             return Optional.empty();
         }
     }
 
-    private PipelineStateMapping recheckAfterFence(String pipeline, TapstateException failure) {
+    private PipelineStateMapping recheckHistoryAfterFence(String pipeline, TapstateException failure) {
         try {
             return currentMapping(pipeline);
         } catch (TapstateException recheck) {
@@ -1265,15 +1265,30 @@ final class ThreeLayerStorePort implements StorePort {
     Optional<MongoCacheNodeMetricsStore.Selection> selectNodeHistory(
             String pipeline, Instant from, Instant to, io.tapstate.core.lifecycle.PipelineNodeMetrics.Execution execution,
             List<String> nodes, int limit, Duration allowance) {
-        // Keep an unavailable generation distinct from a stable one with no samples.
-        return readStableGeneration(pipeline, currentMapping(pipeline), original -> {
-            if ((pass != null || control != null) && !original.equals(scope(pipeline))) throw refused();
-            if (unprepared(pipeline)) {
-                return Optional.of(new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), false));
-            }
-            return Optional.of(bound.cache().pipelineNodeMetrics(original, null, this::active)
-                    .select(from, to, execution, nodes, limit, allowance));
-        });
+        Function<PipelineIntentScope, MongoCacheNodeMetricsStore.Selection> select = original ->
+                bound.cache().pipelineNodeMetrics(original, null, this::active)
+                        .select(from, to, execution, nodes, limit, allowance);
+        if (pass != null || control != null) {
+            var original = scope(pipeline);
+            if (unprepared(pipeline)) return emptyHistory();
+            var result = select.apply(original);
+            if (!original.equals(scope(pipeline))) throw refused();
+            return Optional.of(result);
+        }
+        // Only display reads can treat missing preparation as empty, after confirming the generation.
+        return readStableGeneration(pipeline, currentMapping(pipeline),
+                failure -> recheckHistoryAfterFence(pipeline, failure), original -> {
+                    active();
+                    var prepared = configuration.preparations().read(pipeline);
+                    if (prepared.isEmpty() || prepared.get().phase() == PipelinePreparation.Phase.UNASSIGNED) {
+                        return emptyHistory();
+                    }
+                    return Optional.of(select.apply(original));
+                });
+    }
+
+    private static Optional<MongoCacheNodeMetricsStore.Selection> emptyHistory() {
+        return Optional.of(new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), false));
     }
 
     @Override public RateHistoryStore rateHistory() {

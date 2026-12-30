@@ -54,7 +54,8 @@ final class NativeNodeHistoryQuery implements PipelineNodeHistoryQuery {
             found = selection.orElseThrow();
         } catch (TapstateException unavailable) {
             if (unavailable.code() == IoError.DOCUMENT_UNREADABLE || unavailable.code() == IoError.STORE_UNAVAILABLE
-                    || unavailable.code() == IoError.PIPELINE_INTENT_FENCED || unavailable.code() == IoError.CACHE_BUSINESS_FENCED) {
+                    || unavailable.code() == IoError.PIPELINE_INTENT_FENCED || unavailable.code() == IoError.CACHE_BUSINESS_FENCED
+                    || unavailable.code() == IoError.CACHE_AUTH_FENCED) {
                 return View.empty(Status.UNAVAILABLE, begin, end, cutoff);
             }
             throw unavailable;
