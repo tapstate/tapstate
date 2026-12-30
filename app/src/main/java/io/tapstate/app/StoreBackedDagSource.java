@@ -6886,6 +6886,7 @@ final class StoreBackedDagSource implements DagSource {
         private void collectAvailable(FromRef ref, Set<String> streams, Set<String> visiting, Set<FromRef> pending) {
             ViewBlock.Inline view = inlineViewNamed(pipeline, ref);
             // Keep pending step inputs, but report the view itself if no stream resolves.
+            Set<FromRef> branch = view != null && pending != null ? new LinkedHashSet<>() : pending;
             if (view != null) ref = view.from();
             requireAvailableReference(ref);
             if (selectorFailures.containsKey(ref)) throw selectorFailures.get(ref);
@@ -6895,9 +6896,10 @@ final class StoreBackedDagSource implements DagSource {
                     streams.add(source.stream());
                 } else {
                     collectStep(key, streams, visiting);
-                    if (pending != null) pending.addAll(pendingByStep.getOrDefault(key, Set.of()));
+                    if (branch != null) branch.addAll(pendingByStep.getOrDefault(key, Set.of()));
                 }
             }
+            if (branch != pending && !streams.isEmpty()) pending.addAll(branch);
         }
 
         private void collectStep(String key, Set<String> streams, Set<String> visiting) {

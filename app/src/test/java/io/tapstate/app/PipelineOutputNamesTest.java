@@ -1005,6 +1005,7 @@ class PipelineOutputNamesTest {
             "'[src.orders, other.customers]', /^f$/, customers",
             "'[src.orders, other.customers]', managed, customers",
             "src.orders, 'other.customers, src.orders', other.customers",
+            "direct, 'src.orders, managed', managed",
             "other.customers, 'src.orders, managed', managed"})
     void pendingInputStaysVisibleAlongsideResolvedTables(String inputs, String terminals, String pending) {
         var store = sources();
@@ -1017,9 +1018,9 @@ class PipelineOutputNamesTest {
                 source: [src, other]
                 %s
                 serve: {from: [%s], sync: [{source: target}]}
-                """.formatted(pending.equals("managed") ? "view: {id: managed, from: other.customers, primary_key: id}"
+                """.formatted(inputs.equals("direct") ? "view: {id: managed, from: other.customers, primary_key: id}"
                         : "transforms: [{id: f, type: filter, from: " + inputs + ", expr: 'true'}]"
-                                + (terminals.equals("managed") ? "\nview: {id: managed, from: f, primary_key: id}" : ""), terminals)));
+                                + (terminals.contains("managed") ? "\nview: {id: managed, from: f, primary_key: id}" : ""), terminals)));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
                 new StoreBackedPipelineOutputNames(store, false));
         var initial = service.get("p").dag();
@@ -1149,6 +1150,24 @@ class PipelineOutputNamesTest {
         assertThat(result.unresolved()).isEmpty();
         assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
                 .hasMessageContaining("TS0360004");
+    }
+
+    @Test
+    void cyclicForwardingRetainsTheTerminalAndItsEdge() {
+        var store = sources();
+        pipeline(store, """
+                transforms:
+                  - {id: first, type: filter, from: second, expr: 'true'}
+                  - {id: second, type: filter, from: first, expr: 'true'}
+                serve: {from: first, sync: [{id: sink, source: target}]}
+                """);
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
+                assertThat(node.label()).isEqualTo("first");
+                assertThat(view.dag().edges()).anyMatch(edge -> edge.target().equals(node.id()));
+            });
     }
 
     @Test

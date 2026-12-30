@@ -315,6 +315,8 @@ final class PipelineDagProjection {
     private static List<String> tablesForTerminal(FromClause from, Map<String, Step> stepsById) {
         Set<String> tables = new LinkedHashSet<>();
         collectTablesForClause(from, stepsById, new LinkedHashSet<>(), tables);
+        // A stored cycle has no leaf. Keep its terminal visible until it can be repaired.
+        if (tables.isEmpty()) collectTablesForClause(from, Map.of(), Set.of(), tables);
         return List.copyOf(tables);
     }
 
