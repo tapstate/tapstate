@@ -16,31 +16,38 @@ import java.util.Map;
 final class NestDeleteReplay {
     static final int BATCH = 16;
     static final long SWEEP_MILLIS = 1_000;
-    private record Binding(String alias, List<String> path, String chain) {}
+    private enum Purpose { WITHDRAWAL, RETIREMENT }
+    private record Binding(String alias, List<String> path, String chain, Purpose purpose) {}
     private record Head(List<Object> first, List<Object> last, long count, List<Object> retiring) {
         static Head empty() { return new Head(List.of(), List.of(), 0, List.of()); }
         boolean pending() { return count != 0 || !retiring.isEmpty(); }
     }
     private final class Queue {
+        final NestStream stream;
+        final Purpose purpose;
         final String chain;
         final List<Object> prefix;
         final List<Object> address;
         Head head;
         boolean scheduled;
         boolean repair = true;
-        Queue(NestStream stream, String chain) {
+        Queue(NestStream stream, String chain, Purpose purpose) {
+            this.stream = stream;
+            this.purpose = purpose;
             this.chain = chain;
             var source = topology.sources().get(stream.alias());
             prefix = List.of(stream.alias(), source == null ? stream.alias() : source.table(),
                     OperatorMapCoordinates.path(stream.pathId()), chain);
-            var key = new ArrayList<Object>();
-            key.add(false);
-            key.addAll(prefix);
-            address = List.copyOf(key);
+            address = key(false, List.of());
         }
         Object nodeKey(List<Object> ref) {
+            return key(true, ref);
+        }
+        private List<Object> key(boolean node, List<Object> ref) {
             var key = new ArrayList<Object>();
-            key.add(true);
+            // Members start with a string, existing withdrawal keys with a boolean.
+            if (purpose == Purpose.RETIREMENT) key.add(0);
+            key.add(node);
             key.addAll(prefix);
             key.addAll(ref);
             return Collections.unmodifiableList(key);
@@ -119,8 +126,10 @@ final class NestDeleteReplay {
                 .addAll(chains.getOrDefault(ordinal, List.of(alias))));
         for (var stream : topology.streams()) {
             for (var chain : bound.getOrDefault(stream.alias(), new LinkedHashSet<>())) {
-                var key = new Binding(stream.alias(), stream.pathId(), chain);
-                queues.computeIfAbsent(key, ignored -> new Queue(stream, chain));
+                for (var purpose : Purpose.values()) {
+                    var key = new Binding(stream.alias(), stream.pathId(), chain, purpose);
+                    queues.computeIfAbsent(key, ignored -> new Queue(stream, chain, purpose));
+                }
             }
         }
         // These keys come from the compiled bindings, never from a collection scan.
@@ -128,7 +137,15 @@ final class NestDeleteReplay {
     }
 
     Event event(NestStream stream, Envelope event, List<Object> rowKey, List<Object> physical) {
-        var queue = queues.get(new Binding(stream.alias(), stream.pathId(), event.src()));
+        return event(stream, event, rowKey, physical, Purpose.WITHDRAWAL);
+    }
+
+    void indexTombstone(NestStream stream, Envelope event, List<Object> rowKey) {
+        event(stream, event, rowKey, List.of(), Purpose.RETIREMENT).protect(Map.of());
+    }
+
+    private Event event(NestStream stream, Envelope event, List<Object> rowKey, List<Object> physical, Purpose purpose) {
+        var queue = queues.get(new Binding(stream.alias(), stream.pathId(), event.src(), purpose));
         if (queue == null) throw unreadable();
         var ref = new ArrayList<Object>();
         var position = NestKeys.orderOf(event);
@@ -211,7 +228,14 @@ final class NestDeleteReplay {
     private boolean finishRetiring(Queue queue) {
         var head = queue.head();
         if (head.retiring().isEmpty()) return false;
-        rows.remove(queue.nodeKey(head.retiring()));
+        // The durable retiring pointer survives either removal. A later use of this key wins.
+        var ref = head.retiring();
+        var rowKey = ref.subList(3, 3 + (int) number(ref.get(2)));
+        var address = NestMembership.address(topology.assembler(), queue.stream, rowKey);
+        var member = rows.load(address);
+        if (member != null && member.relation() == null && queue.chain.equals(member.chain())
+                && member.order().equals(order(ref))) rows.remove(address);
+        rows.remove(queue.nodeKey(ref));
         queue.save(new Head(head.first(), head.last(), head.count(), List.of()));
         return true;
     }

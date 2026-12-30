@@ -33,6 +33,117 @@ import org.junit.jupiter.params.provider.ValueSource;
 class NestDeleteReplayTest {
     private static final String CHAIN = "capture.payment_rows";
 
+    @ParameterizedTest
+    @ValueSource(strings = {"sparse", "full", "move"})
+    void reclaimWithdrawnMembersAfterRestartOnlyBeyondTheirOwnFloor(String kind) {
+        var f = new Fixture(false, 1000);
+        var before = row("id", 11, "physical", 11, "owner", 7, "site", "A");
+        var after = row("id", 12, "physical", 11, "owner", 7, "site", "A");
+        f.add("payments", 11, 7);
+        switch (kind) {
+            case "sparse" -> f.remove("payments", 11, 101);
+            case "full" -> f.feed("payments", Envelope.delete(1, CHAIN, before, null).withOrder(at(101)));
+            case "move" -> f.feed("payments", Envelope.update(1, CHAIN, before, after, null).withOrder(at(101)));
+        }
+        f.restart();
+        f.replay.sweep(chain -> Optional.empty());
+        f.replay.sweep(chain -> Optional.of(at(chain.equals(CHAIN) ? 101 : 999)));
+        assertThat(f.rows.tombstones()).isOne();
+        f.replay.sweep(chain -> Optional.of(at(102)));
+        assertThat(f.rows.tombstones()).isZero();
+        assertThat(f.rows.count()).isEqualTo(kind.equals("move") ? 3 : 2);
+    }
+
+    @Test void independentChainsRetireOnlyTheirOwnVersionOfTheSameKey() {
+        var f = new Fixture(false, 1000, "alternate");
+        f.add("payments", 11, 7);
+        f.remove("payments", 11, 101);
+        var before = row("id", 11, "physical", 11, "owner", 7, "site", "A");
+        f.feed("payments", Envelope.delete(1, "alternate", before, null).withOrder(at(101)));
+        f.restart();
+        assertThat(f.replay.sweep(chain -> chain.equals(CHAIN) ? Optional.of(at(102)) : Optional.empty())).isOne();
+        assertThat(f.rows.tombstones()).isOne();
+        assertThat(f.replay.sweep(chain -> chain.equals("alternate") ? Optional.of(at(102)) : Optional.empty())).isOne();
+        assertThat(f.rows.count()).isEqualTo(2);
+    }
+
+    @Test void idleRestartDrainsCompleteAndSparseDeletesWithinOneSharedBudget() throws Exception {
+        var f = new Fixture(false, 1000);
+        for (int id = 1; id <= 50; id++) {
+            f.add("payments", id, 7);
+            if (id % 2 == 0) f.remove("payments", id, 100 + id);
+            else f.feed("payments", Envelope.delete(1, CHAIN,
+                    row("id", id, "physical", id, "owner", 7, "site", "A"), null).withOrder(at(100 + id)));
+        }
+        var out = new TestOutbox(16);
+        var restarted = f.processor(out, new AtomicLong(), chain -> Optional.of(at(151)));
+        assertThat(f.rows.tombstones()).isEqualTo(50);
+        for (int i = 0; i < 4; i++) {
+            long before = f.rows.tombstones();
+            restarted.tryProcess();
+            assertThat(before - f.rows.tombstones()).isBetween(1L, (long) NestDeleteReplay.BATCH);
+        }
+        assertThat(f.rows.count()).isEqualTo(2);
+        assertThat(out.queue(0)).isEmpty();
+    }
+
+    @Test void cleanupPreservesReusedKeysAndLaterTombstones() {
+        var f = new Fixture(false, 1000);
+        for (int id : List.of(11, 12)) {
+            f.add("payments", id, 7);
+            f.remove("payments", id, 101);
+            f.add("payments", id, 8, 102);
+        }
+        f.remove("payments", 12, 103);
+        f.restart();
+        f.replay.sweep(chain -> Optional.of(at(103)));
+        assertThat(f.rows.tombstones()).isOne();
+        assertThat(f.remove("payments", 11, 104)).extracting(NestMembership.Update::key)
+                .containsExactly(List.of(2));
+        f.replay.sweep(chain -> Optional.of(at(105)));
+        assertThat(f.rows.count()).isEqualTo(2);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void restartResumesOnEitherSideOfRemovingTheOldKey(boolean after) {
+        var f = new Fixture(false, 1000);
+        f.add("payments", 11, 7);
+        var before = row("id", 11, "physical", 11, "owner", 7, "site", "A");
+        var changed = row("id", 12, "physical", 11, "owner", 7, "site", "A");
+        f.feed("payments", Envelope.update(1, CHAIN, before, changed, null).withOrder(at(101)));
+        f.rows.failRemove = key -> key instanceof List<?> list && "payments".equals(list.getFirst());
+        f.rows.after = after;
+        assertThatThrownBy(() -> f.replay.sweep(chain -> Optional.of(at(102)))).hasMessage("injected");
+        f.restart();
+        f.replay.sweep(chain -> Optional.empty());
+        assertThat(f.rows.count()).isEqualTo(3);
+        assertThat(f.rows.tombstones()).isZero();
+        assertThat(f.replay.pending()).isFalse();
+    }
+
+    @Test void fullDeleteCapacityRefusalPreservesTheLiveMember() {
+        var f = new Fixture(false, 1);
+        f.add("payments", 11, 7);
+        f.add("payments", 12, 8);
+        f.feed("payments", Envelope.delete(1, CHAIN, row("id", 11, "physical", 11, "owner", 7,
+                "site", "A", "note", "private-business"), null).withOrder(at(101)));
+        var second = Envelope.delete(1, CHAIN, row("id", 12, "physical", 12, "owner", 8, "site", "A"), null)
+                .withOrder(at(102));
+        assertThatThrownBy(() -> f.feed("payments", second)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> {
+                    assertThat(failure.code()).isEqualTo(NestError.PENDING_LIMIT_EXCEEDED);
+                    assertThat(failure.args()).containsEntry("limit", 1L).containsEntry("pending", 2L);
+                    assertThat(failure.args().toString()).doesNotContain("private-business");
+                });
+        assertThat(f.rows.text()).doesNotContain("private-business");
+        assertThat(f.rows.tombstones()).isOne();
+        f.restart();
+        f.replay.sweep(chain -> Optional.of(at(102)));
+        assertThat(f.remove("payments", 12, 102)).extracting(NestMembership.Update::key).containsExactly(List.of(2));
+        f.replay.sweep(chain -> Optional.of(at(103)));
+        assertThat(f.rows.count()).isEqualTo(2);
+    }
+
     @Test void safeFloorsAreScopedAndStrictAndRestartKeepsTheCleanupCursor() {
         var f = new Fixture(false, 1000);
         f.add("payments", 11, 7);
@@ -292,6 +403,7 @@ class NestDeleteReplayTest {
         }
         assertThat(f.rows.proofs()).isEmpty();
         assertThat(out.queue(0)).isEmpty();
+        assertThat(f.rows.count()).isEqualTo(2);
         int settledReads = reads.get();
         clock.addAndGet(1000);
         for (int i = 0; i < 20; i++) processor.tryProcess();
@@ -315,7 +427,7 @@ class NestDeleteReplayTest {
         final Map<String, NestBinding.RowSource> sources = new LinkedHashMap<>();
         NestDeleteReplay replay;
         NestMembership member;
-        Fixture(boolean extra, int limit) {
+        Fixture(boolean extra, int limit, String... additionalChains) {
             var on = new LinkedHashMap<String, String>();
             on.put("owner", "bucket");
             on.put("site", "site");
@@ -329,6 +441,9 @@ class NestDeleteReplayTest {
             aliases = extra ? Map.of(0, "parents", 1, "payments", 2, "other") : Map.of(0, "parents", 1, "payments");
             var origins = new LinkedHashMap<Integer, List<String>>();
             aliases.forEach((ordinal, alias) -> origins.put(ordinal, List.of(alias.equals("parents") ? "capture.parents" : CHAIN)));
+            var payments = new ArrayList<>(List.of(CHAIN));
+            payments.addAll(List.of(additionalChains));
+            origins.put(1, payments);
             chains = Map.copyOf(origins);
             for (String alias : aliases.values()) sources.put(alias, new NestBinding.RowSource() {
                 public List<String> key() { return List.of(alias.equals("parents") ? "id" : "physical"); }
@@ -401,6 +516,10 @@ class NestDeleteReplayTest {
             if (hit) throw new IllegalStateException("injected");
         }
         public long count() { return data.size(); }
+        long tombstones() {
+            return keys.values().stream().filter(key -> key instanceof List<?> list && list.getFirst() instanceof String)
+                    .filter(key -> load(key).relation() == null).count();
+        }
         List<NestMember> proofs() { return selected(true); }
         List<NestMember> headers() { return selected(false); }
         List<NestMember> selected(boolean proof) {

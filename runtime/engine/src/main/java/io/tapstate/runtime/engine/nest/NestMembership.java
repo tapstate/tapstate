@@ -87,6 +87,10 @@ final class NestMembership {
     }
 
     private List<String> identity(NestStream stream) {
+        return identity(root, stream);
+    }
+
+    private static List<String> identity(NestVertex root, NestStream stream) {
         if (stream.isRoot()) return root.partitionKey();
         if (!stream.relation().rowKey().isEmpty()) return stream.relation().rowKey();
         var local = new LinkedHashSet<>(stream.relation().on().keySet());
@@ -98,11 +102,11 @@ final class NestMembership {
         return NestKeys.stateKeyOf(image, identity(stream), root.mapName(), stream.alias(), "row identity");
     }
 
-    private List<Object> address(NestStream stream, List<Object> key) {
+    static List<Object> address(NestVertex root, NestStream stream, List<Object> key) {
         // Equal definitions on two paths share the same input row and ownership check.
         var address = new ArrayList<Object>();
         address.add(stream.alias());
-        address.add(OperatorMapCoordinates.path(identity(stream)));
+        address.add(OperatorMapCoordinates.path(identity(root, stream)));
         if (!stream.isRoot() && stream.relation().rowKey().isEmpty())
             address.add(OperatorMapCoordinates.path(stream.pathId()));
         address.addAll(key);
@@ -110,7 +114,7 @@ final class NestMembership {
     }
 
     private NestMember row(NestStream stream, List<Object> key) {
-        return rows.load(address(stream, key));
+        return rows.load(address(root, stream, key));
     }
 
     private List<Object> owner(NestStream stream, Map<String, Object> image) {
@@ -214,6 +218,9 @@ final class NestMembership {
                 for (String field : needed) keys.put(field, before.get(field));
             before = withdrawal.protect(keys);
         }
+        // A sparse delete already indexed this member when it protected its old relation.
+        if (deletions != null && withdrawal == null && (NestKeys.isDeletion(event) || !oldKey.equals(key)))
+            deletions.indexTombstone(stream, event, oldKey);
         if (live(current) && physical.isEmpty() && key.equals(oldKey)) physical = current.owner();
         if (event.op() == Op.READ && live(current) && current.order().equals(order)) {
             // A snapshot position is shared by all rows. Compare independent owners before folding.
@@ -328,11 +335,11 @@ final class NestMembership {
             if (change.redrawOnly()) continue;
             var stream = change.stream();
             if (!change.oldKey().equals(change.key()))
-                rows.save(address(stream, change.oldKey()), new NestMember(event.src(), change.next().order(), List.of(), null));
+                rows.save(address(root, stream, change.oldKey()), new NestMember(event.src(), change.next().order(), List.of(), null));
             var next = change.next();
             if (relations != null) next = new NestMember(next.chain(), next.order(), next.owner(),
                     relations.select(stream.pathId(), next.relation()));
-            rows.save(address(stream, change.key()), next);
+            rows.save(address(root, stream, change.key()), next);
             var lookup = lookups.get(stream.pathId());
             if (lookup != null) select(lookup, change);
             else if (!stream.isRoot()) register(stream, false, change);
