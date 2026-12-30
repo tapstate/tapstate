@@ -215,9 +215,25 @@ def main():
     fetch(inputs, os.environ, args.output)
 
 
+def failure_detail(error):
+    if isinstance(error, KeyError):
+        return "Missing required field or evidence file " + str(error)
+    if not isinstance(error, subprocess.CalledProcessError):
+        return str(error)
+    # The API endpoint is local. A download error can also contain a signed redirect URL.
+    detail = (error.stderr or b"").decode(errors="replace")
+    detail = re.sub(r"https?://\S+", "[redacted URL]", detail)
+    token = os.environ.get("GH_TOKEN")
+    if token:
+        detail = detail.replace(token, "[redacted]")
+    command = " ".join(error.cmd)
+    reason = " ".join(detail.split())[:500] or "no diagnostic output"
+    return f"{command} (exit {error.returncode}): {reason}"
+
+
 if __name__ == "__main__":
     try:
         main()
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
-        print("Archive reverification refused: " + (str(error) if isinstance(error, ValueError) else type(error).__name__), file=sys.stderr)
+        print("Archive reverification refused: " + failure_detail(error), file=sys.stderr)
         sys.exit(1)

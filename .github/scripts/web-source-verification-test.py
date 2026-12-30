@@ -5,6 +5,8 @@ import importlib.util
 import copy
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -85,6 +87,31 @@ class PinnedFrontendSourceTests(unittest.TestCase):
         for files in ([], [discovery[0], discovery[0]], [{"file": "../cloud/other.test.ts"}]):
             with self.subTest(discovery=files), self.assertRaises(verification.SourceError):
                 verification.verify_vitest(files, report, self.root, "web")
+
+    def test_cli_preserves_vitest_discovery_error_and_stops_before_execution(self):
+        git = self.root / "git"
+        git.write_text("#!/bin/sh\necho " + "a" * 40 + "\n")
+        git.chmod(0o700)
+        pnpm = self.root / "pnpm"
+        pnpm.write_text("""#!/bin/sh
+if [ "$5" = list ]; then
+    echo 'Unknown option --filesOnly' >&2
+    exit 7
+fi
+if [ "$3" = test ]; then echo started > executed; fi
+""")
+        pnpm.chmod(0o700)
+        output = self.root / "checks.json"
+        result = subprocess.run([sys.executable, "-B", verification.__file__, "--root", self.root,
+                                 "--contract", "op-0.9-v1", "--phase", "checks", "--output", output],
+                                env={"PATH": str(self.root)}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Unknown option --filesOnly", result.stderr)
+        self.assertIn("exit status 7", result.stderr)
+        self.assertFalse((self.root / "executed").exists())
+        report = json.loads(output.read_text())
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["unitTests"], {})
 
     def test_unknown_baseline_and_removed_original_tests_are_refused(self):
         with self.assertRaisesRegex(verification.SourceError, "Unknown"):

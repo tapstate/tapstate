@@ -139,7 +139,7 @@ def run_vitest(root, app, command, directory):
     with tempfile.TemporaryDirectory(prefix="web-source-vitest-", dir=directory) as temporary:
         discovery, execution = Path(temporary) / "discovery.json", Path(temporary) / "execution.json"
         subprocess.run(["pnpm", "--filter", app, "exec", "vitest", "list", "--filesOnly", "--json=" + str(discovery)],
-                       cwd=root, check=True, capture_output=True, text=True)
+                       cwd=root, check=True)
         subprocess.run([*command, "--reporter=json", "--outputFile=" + str(execution)], cwd=root, check=True)
         result = verify_vitest(json.loads(discovery.read_text()), json.loads(execution.read_text()), root, app)
         print("Full " + app + " test evidence " + json.dumps(result), flush=True)

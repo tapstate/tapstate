@@ -8,6 +8,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -226,8 +228,7 @@ class ReverificationTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 reuse.verification.validate_origin(changed["origin"], changed)
 
-    def test_incomplete_source_checks_stop_before_the_large_image_download(self):
-        self.evidence["web-source-checks.json"]["passed"] = False
+    def refresh_evidence_zip(self):
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
             for name, value in self.evidence.items():
@@ -235,6 +236,72 @@ class ReverificationTests(unittest.TestCase):
         data = buffer.getvalue()
         self.zips[4323] = data
         self.artifacts[2].update(size_in_bytes=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+
+    def run_cli(self, fail_at):
+        event = self.root / "event.json"
+        event.write_text(json.dumps(self.event))
+        (self.root / "run.json").write_text(json.dumps(self.run))
+        (self.root / "items.json").write_text(json.dumps(self.inventory))
+        for identifier in (4322, 4323):
+            (self.root / str(identifier)).write_bytes(self.zips[identifier])
+        gh = self.root / "gh"
+        gh.write_text("""#!/bin/sh
+case "$2" in
+    */attempts/1)
+        if [ "$FAIL_AT" = run ]; then
+            echo 'gh: Not Found (HTTP 404)' >&2
+            exit 4
+        fi
+        if [ "$FAIL_AT" = limit ]; then
+            echo "gh: API rate limit exceeded (HTTP 429) $GH_TOKEN" >&2
+            exit 1
+        fi
+        /bin/cat run.json ;;
+    */artifacts"?"per_page=100) /bin/cat items.json ;;
+    */4322/zip)
+        if [ "$FAIL_AT" = download ]; then
+            echo 'gh: Forbidden (HTTP 403) https://example.invalid/archive?sig=private' >&2
+            exit 6
+        fi
+        /bin/cat 4322 ;;
+    */4323/zip) /bin/cat 4323 ;;
+    *) echo 'Unexpected request' >&2; exit 9 ;;
+esac
+""")
+        gh.chmod(0o700)
+        output = self.root / fail_at
+        result = subprocess.run([sys.executable, "-B", reuse.__file__, "--output", output],
+                                cwd=self.root, capture_output=True, text=True,
+                                env=dict(self.env, PATH=str(self.root), GITHUB_EVENT_PATH=str(event),
+                                         GH_TOKEN="test-only-marker", FAIL_AT=fail_at))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Archive reverification refused", result.stderr)
+        self.assertFalse((output / "4321.zip").exists())
+        self.assertFalse((output / "web-browser-receipt.json").exists())
+        return result.stderr
+
+    def test_cli_reports_failed_request_and_exit_without_signed_urls(self):
+        for stage, endpoint, reason, code in (
+            ("run", "actions/runs/1234/attempts/1", "Not Found (HTTP 404)", 4),
+            ("limit", "actions/runs/1234/attempts/1", "API rate limit exceeded (HTTP 429)", 1),
+            ("download", "actions/artifacts/4322/zip", "Forbidden (HTTP 403)", 6),
+        ):
+            with self.subTest(stage=stage):
+                log = self.run_cli(stage)
+                self.assertIn(endpoint, log)
+                self.assertIn(reason, log)
+                self.assertIn("exit " + str(code), log)
+                self.assertNotIn("sig=private", log)
+                self.assertNotIn("test-only-marker", log)
+
+    def test_cli_names_missing_evidence_before_image_download(self):
+        del self.evidence["web-source-browser.json"]
+        self.refresh_evidence_zip()
+        self.assertIn("web-source-browser.json", self.run_cli("missing"))
+
+    def test_incomplete_source_checks_stop_before_the_large_image_download(self):
+        self.evidence["web-source-checks.json"]["passed"] = False
+        self.refresh_evidence_zip()
         downloads = []
         def download(item, directory):
             downloads.append(item["id"])
