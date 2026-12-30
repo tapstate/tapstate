@@ -225,12 +225,14 @@ final class JoinReplicaChanges {
         private final String next;
         private final Map<String, Object> row;
         private final byte[] encoded;
+        private final Event origin;
 
-        private FactChange(String old, String next, Map<String, Object> row, byte[] encoded) {
+        private FactChange(String old, String next, Map<String, Object> row, byte[] encoded, Event origin) {
             this.old = old;
             this.next = next;
             this.row = row;
             this.encoded = encoded;
+            this.origin = origin;
         }
     }
 
@@ -263,8 +265,9 @@ final class JoinReplicaChanges {
         String next = row == null ? null : identity.apply(row);
         if (old == null && next == null) throw unavailable();
         byte[] encoded = row == null ? null : JoinStateEncoding.encodeRow(row);
-        if (next != null) prepared.results().requireRecoverySize(next, encoded.length, next.equals(old) ? null : event);
-        return new FactChange(old, next, row, encoded);
+        Event origin = next != null && (!next.equals(old) || load.hasKeyedTarget()) ? event : null;
+        if (next != null) prepared.results().requireRecoverySize(next, encoded.length, origin);
+        return new FactChange(old, next, row, encoded, origin);
     }
 
     private void replaceFact(Event event, FactChange change) {
@@ -273,7 +276,7 @@ final class JoinReplicaChanges {
         var origin = prepared.results().origin(next).orElse(null);
         if (olderThanOrigin(origin, event)) return;
         guard.run();
-        // Replaying the very insert just recovered can otherwise change a native key's scale.
+        // Replaying the same source event can otherwise change a native key's scale.
         // A different source position must still pass the ordinary replacement predicate.
         if (event.equals(origin) && load.hasKeyedTarget()) {
             var saved = state.fact(next);
@@ -282,7 +285,7 @@ final class JoinReplicaChanges {
                 return;
             }
         }
-        if (!load.encodedFact(next, change.row, next.equals(change.old) ? null : event, change.encoded))
+        if (!load.encodedFact(next, change.row, change.origin, change.encoded))
             throw unavailable();
     }
 

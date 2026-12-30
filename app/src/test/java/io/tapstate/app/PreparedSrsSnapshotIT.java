@@ -259,8 +259,10 @@ class PreparedSrsSnapshotIT {
         replicaJoin(position == 128 ? JoinScenario.MISSING_END : JoinScenario.MISSING_START);
     }
 
-    @Test void hotDecimalKeyCanResume(@TempDir Path dir) throws Exception {
-        replicaJoin(JoinScenario.HOT_DECIMAL_KEY, dir);
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"HOT_DECIMAL_KEY", "HOT_DECIMAL_UPDATE"})
+    void hotDecimalKeyCanResume(JoinScenario scenario, @TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
     }
 
     @Test void hotInsertSurvivesExactDecimalRescalingOnTakeover() throws Exception {
@@ -376,7 +378,7 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"OVERSIZED_CHANGE", "OVERSIZED_UPDATE"})
+    @EnumSource(value = JoinScenario.class, names = {"OVERSIZED_CHANGE", "OVERSIZED_UPDATE", "KEYED_LIMIT"})
     void aRejectedCdcImageLeavesTheTargetRetirable(JoinScenario scenario) throws Exception {
         replicaJoin(scenario);
     }
@@ -610,7 +612,7 @@ class PreparedSrsSnapshotIT {
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK, MISSING_KEY,
         NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE, EXCESS_COUNT,
         WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR, ADJACENT,
-        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, MISSING_CHANGE, MISSING_DIMENSION, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, LARGE_SUCCESSOR, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
+        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, KEYED_LIMIT, MISSING_CHANGE, MISSING_DIMENSION, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, HOT_DECIMAL_UPDATE, LARGE_SUCCESSOR, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
         MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
@@ -736,7 +738,10 @@ class PreparedSrsSnapshotIT {
         boolean conflict = scenario == JoinScenario.JSON_OWNER || scenario == JoinScenario.NESTED_OWNER;
         boolean computed = scenario == JoinScenario.COMPUTED;
         boolean duplicatedProjection = scenario == JoinScenario.DUPLICATED;
-        boolean nativeKey = scenario == JoinScenario.HOT_DECIMAL_KEY || alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey
+        boolean hotUpdate = scenario == JoinScenario.HOT_DECIMAL_UPDATE;
+        boolean hotKey = hotUpdate || scenario == JoinScenario.HOT_DECIMAL_KEY;
+        boolean keyedLimit = scenario == JoinScenario.KEYED_LIMIT;
+        boolean nativeKey = keyedLimit || hotKey || alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey
                 || scenario == JoinScenario.NATIVE_KEY || scenario.evictedKey() || scenario == JoinScenario.NATIVE_MAP;
         boolean json = scenario == JoinScenario.CURRENT_NUMBER || selectedFloat || orderedKey || nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
         boolean wideKey = json || scenario == JoinScenario.WIDE_KEY;
@@ -988,12 +993,17 @@ class PreparedSrsSnapshotIT {
                 assertPinned.run();
                 return;
             }
-            if (scenario == JoinScenario.OVERSIZED_CHANGE || scenario == JoinScenario.OVERSIZED_UPDATE) {
-                boolean update = scenario == JoinScenario.OVERSIZED_UPDATE;
+            if (keyedLimit || scenario == JoinScenario.OVERSIZED_CHANGE || scenario == JoinScenario.OVERSIZED_UPDATE) {
+                boolean update = keyedLimit || scenario == JoinScenario.OVERSIZED_UPDATE;
                 var sourceBefore = update ? Map.<String, Object>of("id", 41L, "code", 7L) : null;
                 if (update) privateState.putFact("41", sourceBefore);
-                var largeEvent = TapInsertRecordEvent.create().table("t1")
-                        .after(Map.of("id", 41L, "code", 7L, "data", Collections.nCopies(20_000, 25)));
+                var fields = new LinkedHashMap<String, Object>(Map.of("id", 41L, "code", 7L));
+                if (keyedLimit) {
+                    fields.put("amount", 7L);
+                    fields.put("pad", "");
+                    fields.put("pad", "x".repeat(1_048_576 - 70 - JoinStateEncoding.encodeRow(fields).length));
+                } else fields.put("data", Collections.nCopies(20_000, 25));
+                var largeEvent = TapInsertRecordEvent.create().table("t1").after(fields);
                 var row = TapEventCodec.decodeChange(largeEvent, new TapCodecsRegistry(), Map.of()).after();
                 var ringName = SrsRingbuffer.ringName(f.chain(), "t1");
                 var member = member(f.stores.log());
@@ -1005,7 +1015,8 @@ class PreparedSrsSnapshotIT {
                             sourceBefore, row, 0, f.capture, 1));
                     var hot = ring.readOne(position).after();
                     var cold = f.stores.log().load(ringName, position).orElseThrow().after();
-                    assertThat(JoinStateEncoding.encodeRow(cold).length).isGreaterThan(1_048_576);
+                    if (keyedLimit) assertThat(JoinStateEncoding.encodeRow(cold).length).isBetween(1_048_480, 1_048_520);
+                    else assertThat(JoinStateEncoding.encodeRow(cold).length).isGreaterThan(1_048_576);
                     replay = (update ? Envelope.update(1L, "t1", sourceBefore, cold, null)
                             : Envelope.insert(1L, "t1", cold, null)).withOrder(new SourceOrder(1, position));
                     var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
@@ -1145,16 +1156,18 @@ class PreparedSrsSnapshotIT {
                                 expires, issuer, signer));
                 return;
             }
-            if (scenario == JoinScenario.HOT_DECIMAL || scenario == JoinScenario.HOT_DECIMAL_KEY) {
+            if (scenario == JoinScenario.HOT_DECIMAL || hotKey) {
                 var decimal = new BigDecimal(BigInteger.TEN.pow(55), 6177);
                 var row = Map.<String, Object>of("id", 41L, "code", 7L, "amount", decimal);
                 var ringName = SrsRingbuffer.ringName(f.chain(), "t1");
                 var member = member(f.stores.log());
                 try (load) {
+                    var priorRow = Map.<String, Object>of("id", 41L, "code", 7L, "amount", BigDecimal.ONE);
+                    if (hotUpdate) assertThat(load.fact("41", priorRow)).isTrue();
                     results.finishScan(scan);
                     var ring = new SrsRingbuffer(member.getRingbuffer(ringName));
-                    long position = ring.append(new io.tapstate.runtime.srs.SrsItem(null, Op.INSERT, 1L,
-                            null, row, 0, f.capture, 1));
+                    long position = ring.append(new io.tapstate.runtime.srs.SrsItem(null, hotUpdate ? Op.UPDATE : Op.INSERT,
+                            1L, hotUpdate ? priorRow : null, row, 0, f.capture, 1));
                     var hot = ring.readOne(position).after();
                     assertThat(hot.get("amount")).isEqualTo(decimal);
                     assertThat(f.stores.log().load(ringName, position).orElseThrow().after().get("amount"))
@@ -1163,7 +1176,8 @@ class PreparedSrsSnapshotIT {
                             image -> image.get("id").toString(), () -> {});
                     Mockito.doThrow(new IllegalStateException("interrupted")).doCallRealMethod()
                             .when(privateState).putFact(Mockito.eq("41"), Mockito.anyMap());
-                    var event = Envelope.insert(1L, "t1", hot, null).withOrder(new SourceOrder(1, position));
+                    var event = (hotUpdate ? Envelope.update(1L, "t1", priorRow, hot, null)
+                            : Envelope.insert(1L, "t1", hot, null)).withOrder(new SourceOrder(1, position));
                     assertThatThrownBy(() -> changes.accept(event)).hasMessage("interrupted");
                     assertThat(results.checkpoint().fact()).isEqualTo("41");
                     assertThat(results.recoveryInput("41")).isEqualTo(JoinStateEncoding.encodeRow(hot));
@@ -1179,9 +1193,15 @@ class PreparedSrsSnapshotIT {
                     resumed.beginScan();
                     changes.accept(retained);
                     assertThat(takeover.prepared().results().openEvent()).isEmpty();
-                    if (scenario == JoinScenario.HOT_DECIMAL_KEY) {
+                    if (hotKey) {
                         assertThat(targetRows).containsExactly(Map.of("code", decimal));
                         assertThat(privateState.fact("41").get("amount")).isEqualTo(decimal);
+                        var later = Envelope.update(2L, "t1", row, retained.after(), null)
+                                .withOrder(new SourceOrder(1, 1))
+                                .withRowDelta(new io.tapstate.core.event.RowDelta("id", List.of("code", "amount"), List.of(), true));
+                        assertThatThrownBy(() -> changes.accept(later))
+                                .isInstanceOfSatisfying(TapstateException.class, PreparedSrsSnapshotIT::assertKeyConflict);
+                        assertThat(targetRows).containsExactly(Map.of("code", decimal));
                     } else {
                         assertThat(privateState.fact("41").get("amount")).isEqualTo(decimal.setScale(6155));
                     }
@@ -2731,7 +2751,7 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field", "join-results"));
             } else if (scenario == JoinScenario.OVERSIZED || scenario == JoinScenario.OVERSIZED_CHANGE
-                    || scenario == JoinScenario.OVERSIZED_UPDATE || scenario == JoinScenario.DUPLICATED) {
+                    || scenario == JoinScenario.OVERSIZED_UPDATE || scenario == JoinScenario.KEYED_LIMIT || scenario == JoinScenario.DUPLICATED) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_TOO_LARGE.code());
                 assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("id", pipeline));
             } else if (scenario.lookupFails()) {
