@@ -96,14 +96,25 @@ class RollupFieldsAreCheckedWithTheTreeTest {
     }
 
     @Test
-    void aRollupOnAnEmbedTheLevelPointsAtIsRefused() {
+    void aRollupOnAnEmbedTheLevelPointsAtUsesItsEffectiveRowKey() {
         Embed prizeWithRollup = new Embed("pd", Map.of("id", "prize_definition_id"), EmbedAs.ARRAY, "prizes",
                 null, null, null, null, null, Map.of("n", RollupField.of(RollupFunction.COUNT, true, null, null, null)));
         Embed items = new Embed("i", Map.of("transaction_id", "id"), EmbedAs.ARRAY, "item_movement", null,
                 List.of("id"), null, null, List.of(prizeWithRollup), null, null);
-        assertThatThrownBy(() -> compile(items)).isInstanceOfSatisfying(TapstateException.class, e -> {
+        var topology = compile(items);
+        var prizes = topology.slots().getFirst().children().getFirst();
+        assertThat(prizes.rollups()).extracting(spec -> spec.field()).containsExactly("n");
+        assertThat(topology.snapshotBranches().getLast().edge().elementKey()).containsExactly("id");
+    }
+
+    @Test
+    void orderedAlternativesStillRejectRollups() {
+        var fallback = new Embed("pd", Map.of("id", "prize_definition_id"), EmbedAs.ARRAY, "prizes",
+                null, null, null, null, null, Map.of("n", RollupField.of(RollupFunction.COUNT, true, null, null, null)),
+                List.of(Map.of("id", "backup_id")));
+        assertThatThrownBy(() -> compile(fallback)).isInstanceOfSatisfying(TapstateException.class, e -> {
             assertThat(e.code()).isEqualTo(RollupError.ON_REFERENCE_EMBED);
-            assertThat(e.args()).containsEntry("embedPath", "item_movement.prizes");
+            assertThat(e.args()).containsEntry("embedPath", "prizes");
         });
     }
 

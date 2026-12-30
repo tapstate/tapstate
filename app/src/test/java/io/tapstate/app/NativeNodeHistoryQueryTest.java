@@ -72,7 +72,7 @@ class NativeNodeHistoryQueryTest {
         var newer = new GraphEntry(new PipelineNodeMetrics.Graph(new PipelineNodeMetrics.Execution(7, 82), "new",
                 START.plusSeconds(10), old.graph().nodes(), List.of()), END);
         when(store.selectNodeHistory(PIPELINE, cutoff, END, EXECUTION, NODES, 32, Duration.ofSeconds(3)))
-                .thenReturn(new Selection(List.of(newer), old, List.of(minute("one", 2)), true));
+                .thenReturn(Optional.of(new Selection(List.of(newer), old, List.of(minute("one", 2)), true)));
         var result = query.read(PIPELINE, cutoff.minusSeconds(1), END.plusSeconds(1), EXECUTION, NODES);
         assertThat(result.status()).isEqualTo(Status.AVAILABLE);
         assertThat(result.from()).isEqualTo(cutoff);
@@ -88,22 +88,30 @@ class NativeNodeHistoryQueryTest {
 
     @Test void absentExecutionAndUnavailableHistoryAreDifferentResults() {
         when(store.selectNodeHistory(PIPELINE, START, END, EXECUTION, NODES, 32, Duration.ofSeconds(3)))
-                .thenReturn(new Selection(List.of(), null, List.of(), false))
+                .thenReturn(Optional.of(new Selection(List.of(), null, List.of(), false)))
                 .thenThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of(), null))
                 .thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null))
                 .thenThrow(new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null))
+                .thenThrow(new TapstateException(IoError.CACHE_AUTH_FENCED, Map.of(), null))
                 .thenThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null))
                 .thenThrow(new TapstateException(LifecycleError.UNKNOWN_PIPELINE, Map.of("pipeline", PIPELINE), null));
         var empty = query.read(PIPELINE, START, END, EXECUTION, NODES);
         assertThat(empty.status()).isEqualTo(Status.NO_RETAINED_SAMPLES);
         assertThat(empty.selectedExecution()).isNull();
         assertThat(empty.points()).isEmpty();
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             assertThat(query.read(PIPELINE, START, END, EXECUTION, NODES).status()).isEqualTo(Status.UNAVAILABLE);
         }
         assertThatThrownBy(() -> query.read(PIPELINE, START, END, EXECUTION, NODES))
                 .isInstanceOfSatisfying(TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(LifecycleError.UNKNOWN_PIPELINE));
+    }
+
+    @Test void rebuildRequiredPreservesTheOperatorConflict() {
+        var rebuild = new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED, Map.of("pipeline", PIPELINE), null);
+        when(store.selectNodeHistory(PIPELINE, START, END, EXECUTION, NODES, 32, Duration.ofSeconds(3)))
+                .thenThrow(rebuild);
+        assertThatThrownBy(() -> query.read(PIPELINE, START, END, EXECUTION, NODES)).isSameAs(rebuild);
     }
 
     @Test void combinesOnlyCompatibleHistogramsAndOverlappingCollectorCoverage() {

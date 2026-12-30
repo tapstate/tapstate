@@ -93,6 +93,7 @@ jobs:
       sha: ${{ steps.sha.outputs.sha }}
       source_branch: ${{ steps.sha.outputs.source_branch }}
       web_sha: ${{ steps.web-pin.outputs.sha }}
+      web_verifier_sha: ${{ needs.freeze.outputs.web_sha }}
       skills_sha: ${{ steps.satellite-pins.outputs.skills_sha }}
       own_pin: ${{ steps.own-pin.outputs.created }}
       web_pin: ${{ steps.satellite-pins.outputs.web_sha }}
@@ -385,6 +386,9 @@ jobs:
       actions: write
     uses: ./.github/workflows/release-images.yml
     with:
+      web-verification-suite: release
+      web-verification-mode: formal
+      web-verifier-sha: ${{ needs.version.outputs.web_verifier_sha }}
       source-sha: ${{ needs.version.outputs.sha }}
       web-sha: ${{ needs.version.outputs.web_sha }}
       release-version: ${{ needs.version.outputs.version }}

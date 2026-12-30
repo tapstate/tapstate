@@ -259,8 +259,11 @@ class AnElementThatMovesToAnotherParentLeavesTheOneItCameFromTest {
         assertThat(delete.before()).containsEntry("name", "Alice");
         assertThat(insert.op()).isEqualTo(Op.INSERT);
         assertThat(insert.after()).containsEntry("name", "Bob").containsKey("profile");
-        for (var event : List.of(delete, insert)) {
-            assertThat(event.positions()).containsEntry("profile", position);
+        assertThat(insert.positions()).containsEntry("profile", position);
+        assertThat(delete.positions()).doesNotContainKey("profile");
+        for (var key : List.of("C1", "C2")) {
+            assertThat(documents.load(List.of(key)).outputHistory().outputs().get(target).positions())
+                    .containsEntry("profile", position);
         }
         assertThat(documents.load(List.of("C1")).outputHistory().outputs().get(target).visible()).isFalse();
         assertThat(documents.load(List.of("C2")).outputHistory().outputs().get(target).visible()).isTrue();

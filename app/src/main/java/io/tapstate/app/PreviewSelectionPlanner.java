@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.NestJoinSplit;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.Embed;
@@ -331,7 +332,9 @@ final class PreviewSelectionPlanner {
                     refuse("Nest relation '" + embed.from() + "' has no exact join keys");
                 }
                 List<List<RelationKey>> alternatives = new ArrayList<>();
-                for (Map<String, String> alternative : embed.alternatives()) {
+                var candidates = embed.hasAlternatives() ? embed.alternatives()
+                        : List.of(NestJoinSplit.orderedPairs(embed.on()));
+                for (Map<String, String> alternative : candidates) {
                     List<RelationKey> keys = new ArrayList<>();
                     for (Map.Entry<String, String> pair : alternative.entrySet()) {
                         String physical = requireRelationKey(embed.from(), child, pair.getKey());
