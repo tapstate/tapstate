@@ -4283,7 +4283,9 @@ class ScopedPipelineCaptureCoordinatorTest {
                 return Optional.empty();
             });
             var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
-            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+            var artifacts = f.snapshot();
+            var models = f.models();
+            assertThatThrownBy(() -> restart.startCapture("flow", artifacts, models)).isInstanceOf(RingNotOpenYet.class);
             verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
             verify(held.tail(), never()).replaceOnPublication(any());
         }
@@ -4309,7 +4311,9 @@ class ScopedPipelineCaptureCoordinatorTest {
                 return Optional.empty();
             });
             var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
-            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+            var artifacts = f.snapshot();
+            var models = f.models();
+            assertThatThrownBy(() -> restart.startCapture("flow", artifacts, models)).isInstanceOf(RingNotOpenYet.class);
             assertThat(completion).isCompletedExceptionally();
             verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
             verify(held.tail(), never()).replaceOnPublication(any());
