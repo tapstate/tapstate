@@ -1281,8 +1281,11 @@ final class ThreeLayerStorePort implements StorePort {
             Function<PipelineIntentScope, MongoCacheNodeMetricsStore.Selection> select) {
         active();
         var prepared = configuration.preparations().read(original.pipelineId());
-        if (prepared.isEmpty() || prepared.get().phase() != PipelinePreparation.Phase.COMPLETE) return emptyHistory();
-        if (!original.equals(prepared.get().scope())) return Optional.empty();
+        if (prepared.isEmpty()) return Optional.empty();
+        var preparation = prepared.orElseThrow();
+        if (preparation.phase() == PipelinePreparation.Phase.UNASSIGNED) return emptyHistory();
+        if (!original.equals(preparation.scope())) return Optional.empty();
+        if (preparation.phase() == PipelinePreparation.Phase.ISSUED) return emptyHistory();
         return Optional.of(select.apply(original));
     }
 
@@ -1290,9 +1293,9 @@ final class ThreeLayerStorePort implements StorePort {
         try {
             return displayMapping(pipeline);
         } catch (TapstateException recheck) {
-            // An unreadable mapping cannot establish that the workload fence was stale.
-            if (failure != recheck) failure.addSuppressed(recheck);
-            throw failure;
+            // Report why the mapping could not be verified and retain the triggering fence.
+            if (failure != recheck) recheck.addSuppressed(failure);
+            throw recheck;
         }
     }
 

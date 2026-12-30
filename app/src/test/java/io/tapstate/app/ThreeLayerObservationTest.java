@@ -89,13 +89,13 @@ class ThreeLayerObservationTest {
         verifyNoInteractions(f.cache);
     }
 
-    @Test void absentHistoryPreparationIsEmptyOnlyForAStableGeneration() {
+    @Test void absentHistoryPreparationCannotEstablishAnEmptyWindow() {
         var f = new Fixture();
         when(f.preparations.read("pipeline")).thenReturn(Optional.empty()).thenAnswer(call -> {
             f.mapping.set(new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.RETIRING, "delete"));
             return Optional.empty();
         });
-        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.NO_RETAINED_SAMPLES);
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
         assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
         verifyNoInteractions(f.cache);
     }
@@ -110,12 +110,13 @@ class ThreeLayerObservationTest {
         verifyNoInteractions(f.cache);
     }
 
-    @Test void completePreparationCannotOpenHistoryForAnotherCache() {
+    @ParameterizedTest @EnumSource(value = PipelinePreparation.Phase.class, names = {"ISSUED", "COMPLETE"})
+    void boundPreparationCannotOpenHistoryForAnotherCache(PipelinePreparation.Phase phase) {
         var f = new Fixture();
         var prepared = f.preparations.read("pipeline").orElseThrow();
         var oldScope = new PipelineIntentScope("cluster", 1, "previous", "pipeline", 1);
         when(f.preparations.read("pipeline")).thenReturn(Optional.of(new PipelinePreparation("pipeline", 1,
-                PipelinePreparation.Phase.COMPLETE, oldScope, prepared.preparationId(), prepared.issuerNode())));
+                phase, oldScope, prepared.preparationId(), prepared.issuerNode())));
         when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenThrow(ThreeLayerStorePort.refused());
         assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
         verifyNoInteractions(f.cache);
@@ -200,19 +201,33 @@ class ThreeLayerObservationTest {
         verify(f.cache, only()).pipelineNodeMetrics(eq(f.scope), isNull(), any());
     }
 
-    @ParameterizedTest @ValueSource(booleans = {false, true})
-    void historyPropagatesAWorkloadFenceUnlessReplacementIsConfirmed(boolean recheckFails) {
+    @Test void aStableWorkloadFenceIsPreservedByTheStoreAndUnavailableForDisplay() {
         var f = new Fixture();
         var history = mock(MongoCacheNodeMetricsStore.class);
         when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
         var refusal = ThreeLayerStorePort.refused();
+        when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenThrow(refusal);
+        assertThatThrownBy(() -> f.port.selectNodeHistory("pipeline", Instant.EPOCH.minusSeconds(60),
+                Instant.EPOCH, null, List.of(), 32, java.time.Duration.ofSeconds(3))).isSameAs(refusal);
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
+    }
+
+    @ParameterizedTest @EnumSource(value = IoError.class, names = {"DOCUMENT_UNREADABLE", "STORE_UNAVAILABLE"})
+    void failedHistoryRecheckReportsTheStorageFailureWithTheOriginalFence(IoError code) {
+        var f = new Fixture();
+        var history = mock(MongoCacheNodeMetricsStore.class);
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
+        var refusal = ThreeLayerStorePort.refused();
+        var recheck = new TapstateException(code, Map.of(), null);
         when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenAnswer(call -> {
-            if (recheckFails) {
-                when(f.mappings.read("pipeline")).thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null));
-            }
+            when(f.mappings.read("pipeline")).thenThrow(recheck);
             throw refusal;
         });
-        assertThatThrownBy(f::history).isSameAs(refusal);
+        assertThatThrownBy(() -> f.port.selectNodeHistory("pipeline", Instant.EPOCH.minusSeconds(60),
+                Instant.EPOCH, null, List.of(), 32, java.time.Duration.ofSeconds(3)))
+                .isSameAs(recheck).hasSuppressedException(refusal);
+        doReturn(Optional.of(f.mapping.get())).when(f.mappings).read("pipeline");
+        assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
     }
 
     @Test void explainUsesTheActiveCheckpointToDistinguishClosingFromStopped() {
