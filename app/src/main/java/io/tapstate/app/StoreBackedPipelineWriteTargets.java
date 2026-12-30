@@ -102,7 +102,7 @@ final class StoreBackedPipelineWriteTargets implements PipelineWriteTargets {
         var assessment = new NativeCdcStartAssessment(store, pipeline, scope.scope(), scope.verify(), connectors,
                 () -> source.cdcStartInputs(pipeline, captured, discovery, scope.scope()));
         return new StartPlanner.Reads(startProgress::chains,
-                startProgress::read, () -> source.startWriteTargets(pipeline, captured, discovery),
+                startProgress::read, () -> source.startWriteTargets(pipeline, captured, scope.scope(), discovery),
                 scope.verify(), () -> {
                     var expanded = PipelineInlining.inline(pipeline, captured);
                     var sources = new LinkedHashMap<String, SourceResource>();

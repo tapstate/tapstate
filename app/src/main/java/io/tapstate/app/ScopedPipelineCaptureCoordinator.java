@@ -597,6 +597,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 return remote != null && source.srs.chains().hasAcceptedPosition(source.prepared.chainId(), remote);
             });
         }
+        @Override public boolean finiteLoad() {
+            var held = current();
+            return held != null && (held.bounded || held.finiteNest);
+        }
         @Override public boolean loadDelivered(String pipeline) {
             requireId(pipeline); var held=current();
             if(held==null || !held.snapshot || held.sources.isEmpty())return true;
@@ -760,8 +764,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 pipeline.settings() == null || pipeline.settings().readMode() == null
                         ? ReadMode.SNAPSHOT_AND_CDC
                         : pipeline.settings().readMode();
-        var session = new Session(run.original, inputs.preparation(), execution.clock().instant(), mode, run.openingFailure);
-        if (replicas != null && mode == ReadMode.SNAPSHOT_AND_CDC) session.nestChildren = List.copyOf(children);
+        boolean finiteNest = pipeline.replicaSnapshotOnly();
+        var session = new Session(run.original, inputs.preparation(), execution.clock().instant(),
+                finiteNest ? ReadMode.SNAPSHOT_AND_CDC : mode, run.openingFailure);
+        session.finiteNest = finiteNest;
+        if (replicas != null && session.snapshot && !session.bounded) session.nestChildren = List.copyOf(children);
         session.replaysKeyedCopies = replayableKeyedCopy(pipeline);
         if (connectorExecutions != null)
             session.selection = connectorExecutions.selection(run.original.scope(), () -> requirePipeline(run.original));
@@ -2537,6 +2544,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         RetainedDirectCaptures readers;
         CompletableFuture<Void> handoffFinished;
         volatile boolean starting = true;
+        boolean finiteNest;
         boolean waitingForNestReplicas;
         boolean stopping;
         PipelineConnectorExecutions.Selection selection = PipelineConnectorExecutions.Selection.EMPTY;
@@ -2669,7 +2677,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return new io.tapstate.runtime.scheduler.CaptureMeasurements(
                 session.snapshot ? new SnapshotReading(loaded, session.began) : SnapshotReading.NONE,
                 session.snapshot ? new SnapshotReading(readThisRun, session.began) : SnapshotReading.NONE,
-                matchesPlan ? new InitialLoad(InitialLoad.executionKey(plan), at, session.mode.name().toLowerCase(Locale.ROOT), load) : null,
+                matchesPlan ? new InitialLoad(InitialLoad.executionKey(plan), at, (session.finiteNest ? ReadMode.SNAPSHOT_ONLY : session.mode).name().toLowerCase(Locale.ROOT), load) : null,
                 session.bounded ? Optional.empty() : Optional.of(positions));
     }
 

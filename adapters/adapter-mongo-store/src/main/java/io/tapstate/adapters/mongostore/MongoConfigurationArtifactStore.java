@@ -761,7 +761,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             var id = intent.getString("_id");
             var stored = collection("pipeline").find(session, new Document("_id", id)).first();
             if (stored != null && decode(stored) instanceof PipelineResource pipeline
-                    && (pipeline.settings() == null || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)
+                    && (pipeline.settings() == null || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY
+                            || pipeline.replicaSnapshotOnly(name -> getInTransaction(session, name).orElse(null)))
                     && hasSharedReader(session, pipeline, source)) {
                 running.add(id);
                 if (running.size() == 32) break;

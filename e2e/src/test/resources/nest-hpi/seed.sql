@@ -1,0 +1,12 @@
+CREATE TABLE cpi_case (hospital_code varchar, case_no varchar, patient_key varchar, PRIMARY KEY(hospital_code,case_no));
+CREATE TABLE cpi_patient (patient_key varchar PRIMARY KEY, name varchar);
+CREATE TABLE cpi_patient_hospital_data (patient_key varchar, hospital_code varchar, PRIMARY KEY(patient_key,hospital_code));
+CREATE TABLE discharge_information (hospital_code varchar, case_no varchar, PRIMARY KEY(hospital_code,case_no));
+ALTER TABLE cpi_case REPLICA IDENTITY FULL;
+ALTER TABLE cpi_patient REPLICA IDENTITY FULL;
+ALTER TABLE cpi_patient_hospital_data REPLICA IDENTITY FULL;
+ALTER TABLE discharge_information REPLICA IDENTITY FULL;
+INSERT INTO cpi_patient_hospital_data VALUES ('P1','H1'),('P1','H2'),('P2','H1'),('P3','H5');
+INSERT INTO discharge_information VALUES ('H1','C1'),('H2','C1'),('H1','C2'),('H3','C1');
+INSERT INTO cpi_patient VALUES ('P1','Ada'),('P2','Bea'),('P3','Cal');
+INSERT INTO cpi_case VALUES ('H1','C1','P1'),('H2','C1','P1'),('H1','C2','P1'),('H3','C1','P2'),('H4','C4','P2'),('H5','C5','P3');

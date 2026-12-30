@@ -152,7 +152,7 @@ can rely on it:
   `mirrored-table` writes;
 - `nested-json`: one `nest` step `assemble`; a child that shares the root's database is a second
   table on the **same** source, a child elsewhere gets its own `<child>_src`; each embed's
-  `arrayKey` is assumed `[id]` (the summary line says so); the view id defaults to `<root>_state`.
+  `key` is assumed `[id]` (the summary line says so); the view id defaults to `<root>_state`.
   The flag form (`--child …`, `--child-connector`, `--child-set`) names at most one other database —
   mixed placement is interactive only;
 - `consolidated-table`: sources are `<table>_1_src`, `<table>_2_src`, …; the `union` step
