@@ -283,7 +283,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @Test void aNewHintDuringFailureKeepsItsOwnBoundedReadRetry() {
+    @Test void aNewHintDuringFailureKeepsItsOwnBoundedReadRetry() throws Exception {
         try (var f = new Fixture()) {
             var artifacts = mock(ArtifactStore.class);
             when(artifacts.list()).thenReturn(List.of()).thenAnswer(call -> {
@@ -291,9 +291,13 @@ class ScopedPipelineCaptureCoordinatorTest {
                 throw new IllegalStateException("first read unavailable");
             }).thenThrow(new IllegalStateException("still unavailable"));
             f.coordinator.withSavedSources(artifacts, f.memory.schemas());
-            verify(artifacts, timeout(4000)).list();
+            runMaintenance(f);
+            verify(artifacts).list();
             f.coordinator.sourceLogDisabled();
-            verify(artifacts, timeout(5000).times(4)).list();
+            runMaintenance(f); // The failing read queues another hint.
+            runMaintenance(f); // The new hint fails independently.
+            runMaintenance(f); // Its single retry must consume the request.
+            verify(artifacts, times(4)).list();
             verify(artifacts, after(1500).times(4)).list();
         }
     }
@@ -342,7 +346,8 @@ class ScopedPipelineCaptureCoordinatorTest {
             logger.setLevel(ch.qos.logback.classic.Level.DEBUG);
             try {
                 f.coordinator.withSavedSources(artifacts, f.memory.schemas());
-                verify(artifacts, timeout(4000)).list();
+                runMaintenance(f);
+                verify(artifacts).list();
                 f.coordinator.sourceLogDisabled();
                 var event = events.poll(4, TimeUnit.SECONDS);
                 assertThat(event).isNotNull();
@@ -354,6 +359,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             } finally {
                 allowRecovery.countDown();
             }
+            runMaintenance(f);
             awaitDemandRemoval(f, "input", capture);
             verify(held.tail(), timeout(4000)).close();
             assertThat(scans).hasValue(3);
@@ -366,7 +372,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @Test void aReenabledSourceSurvivesAStaleRemovalSnapshot() {
+    @Test void aReenabledSourceSurvivesAStaleRemovalSnapshot() throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var held = ownedShared(f);
             retainSourceLog(f, held, "input");
@@ -379,9 +385,12 @@ class ScopedPipelineCaptureCoordinatorTest {
             }).thenReturn(List.of(f.source));
             when(artifacts.getAll(Set.of("input"))).thenReturn(Map.of("input", f.source));
             f.coordinator.withSavedSources(artifacts, f.memory.schemas());
-            verify(artifacts, timeout(4000)).list();
+            runMaintenance(f);
+            verify(artifacts).list();
             f.coordinator.sourceLogDisabled();
-            verify(artifacts, timeout(4000).times(3)).list();
+            runMaintenance(f);
+            runMaintenance(f);
+            verify(artifacts, times(3)).list();
             verify(artifacts).getAll(Set.of("input"));
             assertThat(f.coordinator.isSourceLogAttached("input", held.preparation().captureId())).isTrue();
             verify(held.tail(), never()).close();
@@ -397,36 +406,42 @@ class ScopedPipelineCaptureCoordinatorTest {
             var other = new SourceResource("other", null, f.source.connector(), f.source.config(),
                     SourceMode.CDC, f.source.tables(), f.source.srs(), null);
             var saved = new AtomicReference<List<Resource>>(List.of(f.source, other));
-            var firstScan = new CountDownLatch(1);
-            var secondScan = new CountDownLatch(2);
             var artifacts = mock(ArtifactStore.class);
-            when(artifacts.list()).thenAnswer(call -> {
-                var snapshot = saved.get();
-                firstScan.countDown();
-                secondScan.countDown();
-                return snapshot;
-            });
+            when(artifacts.list()).thenAnswer(call -> saved.get());
             f.coordinator.withSavedSources(artifacts, f.memory.schemas());
-            assertThat(firstScan.await(4, TimeUnit.SECONDS)).isTrue();
+            runMaintenance(f);
+            verify(artifacts).list();
             var disabled = new SourceResource("input", null, f.source.connector(), f.source.config(),
                     SourceMode.CDC, f.source.tables(), new Srs("key", null, null, null, false), null);
             saved.set(List.of(disabled, other));
             // A late hint for a disable that has already been reversed cannot detach the live source.
             saved.set(List.of(f.source, other));
             f.coordinator.sourceLogDisabled();
-            assertThat(secondScan.await(4, TimeUnit.SECONDS)).isTrue();
+            runMaintenance(f);
+            verify(artifacts, times(2)).list();
             assertThat(f.coordinator.isSourceLogAttached("input", held.preparation().captureId())).isTrue();
             saved.set(List.of(disabled, other));
             f.coordinator.sourceLogDisabled();
             String capture = held.preparation().captureId();
+            runMaintenance(f);
             awaitDemandRemoval(f, "input", capture);
             assertThat(f.coordinator.isSourceLogAttached("other", capture)).isTrue();
             verify(held.tail(), never()).close();
             saved.set(List.of());
             f.coordinator.sourceLogDisabled();
+            runMaintenance(f);
             awaitDemandRemoval(f, "other", capture);
             verify(held.tail(), timeout(4000)).close();
         }
+    }
+
+    // Queue a complete pass on the real worker so it cannot overlap the periodic task.
+    private static void runMaintenance(Fixture f) throws Exception {
+        var worker = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                .getField(f.coordinator, "maintenance");
+        worker.submit(() -> {
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+        }).get(4, TimeUnit.SECONDS);
     }
 
     private static void awaitDemandRemoval(Fixture f, String source, String capture) {
