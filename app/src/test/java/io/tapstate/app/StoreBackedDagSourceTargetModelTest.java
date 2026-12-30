@@ -2004,23 +2004,28 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "empty", "absent"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "empty", "absent", "filtered"})
     void editAndWriterSelectTheSamePhysicalInputs(String mode) {
         var rename = switch (mode) {
+            case "filtered" -> new RenameSpec(Map.of("other.orders", "sibling"), null, null, null,
+                    new RenameSpec.Replacement("orders", "live_orders"));
             case "active" -> new RenameSpec(Map.of("other.orders", "sibling"), null, "live_", null);
             case "empty" -> new RenameSpec(null, null, null, null);
             default -> null;
         };
-        var expected = mode.equals("active") ? List.of("live_orders", "sibling") : List.of("orders");
+        var expected = mode.equals("active") || mode.equals("filtered") ? List.of("live_orders", "sibling") : List.of("orders");
         var sink = new SyncElement("sink", "orders_dest", null, rename, null, null, null, null,
                 Map.of(expected.getFirst(), List.of("id")));
         var flow = new FromClause.Flow(List.of(FromRef.literal("orders_src.orders"), FromRef.literal("other.orders")));
+        List<Step> steps = mode.equals("filtered")
+                ? List.of(Step.inline("selected", flow, new TransformBody.Filter("true"), null)) : List.of();
+        if (!steps.isEmpty()) flow = new FromClause.Flow(List.of(FromRef.literal("selected")));
         var serve = new ServeBlock.Inline(null, flow, List.of(sink), null, null);
         for (boolean reverse : List.of(false, true)) {
             var store = dottedSources(sink, reverse);
             List<SourceRef> refs = List.of(SourceRef.bare("orders_src"), SourceRef.bare("other"));
-            var upstream = new PipelineResource("p", null, refs, List.of(), null, null, null, null);
-            store.artifacts().save(new PipelineResource("p", null, refs, null, null, serve, null, null));
+            var upstream = new PipelineResource("p", null, refs, steps, null, null, null, null);
+            store.artifacts().save(new PipelineResource("p", null, refs, steps, null, serve, null, null));
             var targets = new LinkedHashMap<String, TargetTable>();
             var dag = new StoreBackedDagSource(store, capturingMapBinder(targets));
             var inputs = new DraftModelInputs(store.artifacts(), store.schemas());

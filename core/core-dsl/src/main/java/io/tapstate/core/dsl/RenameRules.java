@@ -13,6 +13,7 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.TableRename;
+import io.tapstate.core.model.ViewBlock;
 
 import io.tapstate.core.sql.SqlFrontEnd;
 import io.tapstate.core.sql.SqlFrontEndException;
@@ -117,6 +118,10 @@ public final class RenameRules {
             var step = steps.get(name);
             if (step != null) {
                 pending.addAll(publishedInputs(step));
+            } else if (pipeline.view() instanceof ViewBlock.Inline view && name.equals(view.id())) {
+                pending.add(view.from());
+            } else if (pipeline.view() instanceof ViewBlock.Use view && name.equals(view.id())) {
+                pending.add(view.from());
             } else selected.add(name);
         }
         return selected;
@@ -233,7 +238,10 @@ public final class RenameRules {
         }
         var declared = tables.stream().map(name -> new Upstream(null, name)).toList();
         var selected = new LinkedHashSet<Upstream>();
-        if (serve.sync().stream().anyMatch(sync -> sync.rename() != null && sync.rename().replace() != null)) {
+        var affected = new LinkedHashSet<String>();
+        for (var sink : serve.sync())
+            if (sink.rename() != null && sink.rename().replace() != null) affected.add(sink.source());
+        if (!affected.isEmpty()) {
             var bindings = new LinkedHashSet<>(pipeline.sourceBindings());
             var inputs = copyTables(pipeline, sources);
             for (var ref : publishedRefs(pipeline, serve.from())) selectLiteral(ref, bindings, inputs, selected);
@@ -246,12 +254,13 @@ public final class RenameRules {
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
             var merged = new LinkedHashSet<String>();
             // A retained replacement may only claim selected inputs. Discovery checks dynamic selectors.
-            boolean replace = element.rename() != null && element.rename().replace() != null;
-            for (var input : replace ? selected : declared) {
+            boolean checkSelected = affected.contains(element.source());
+            for (var input : checkSelected ? selected : declared) {
                 var table = input.table();
                 String key = TableRename.mappingKey(table, input.source(), element.rename());
                 String target = TableRename.apply(key, element.rename());
-                if ((union.contains(table) || replace && target.equals(table)) && !merged.add(target)) continue;
+                boolean shared = checkSelected ? step != null || target.equals(table) : union.contains(table);
+                if (shared && !merged.add(target)) continue;
                 claim(target, table, element, i, claimed);
             }
         }

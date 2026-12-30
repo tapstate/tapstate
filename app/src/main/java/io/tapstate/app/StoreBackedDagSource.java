@@ -2575,14 +2575,19 @@ final class StoreBackedDagSource implements DagSource {
         if (terminal == null && pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null)
             terminal = serve.from();
         if (terminal == null && pipeline.serve() instanceof ServeBlock.Use use) terminal = use.from();
-        if (terminal != null && pipeline.view() == null && stepIds(pipeline).isEmpty()
+        var steps = stepIds(pipeline);
+        boolean retained = editTerminal != null || pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null
+                && serve.sync().stream().anyMatch(sink -> sink.rename() != null && sink.rename().replace() != null);
+        if (terminal != null && (retained || pipeline.view() == null && steps.isEmpty())
                 && vertices.values().stream().map(SourceVertex::stream).distinct().count() < vertices.size()) {
             var keys = sourceKeyByTable(vertices);
             var sources = sourceKeysById(vertices);
             var selected = new HashSet<String>();
             for (var ref : refsOf(terminal)) {
                 try {
-                    selected.addAll(upstreams(ref, keys, sources, vertices, Set.of()));
+                    var view = inlineViewNamed(pipeline, ref);
+                    collectPreviewSourceKeys(pipeline, view == null ? ref : view.from(), keys, sources,
+                            vertices, steps, selected, new HashSet<>());
                 } catch (TapstateException failure) {
                     if (selectorFailures == null) throw failure;
                     selectorFailures.put(ref, failure);

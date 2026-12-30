@@ -497,6 +497,42 @@ class RenameRulesTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"managed,false", "orders,true"})
+    void replacementUsesTheViewInput(String remove, boolean blank) {
+        var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement(remove, ""));
+        var sinks = List.of(new SyncElement("sink", "tgt", null, rule, null));
+        var resources = batch(List.of("orders"), sinks, List.of("tgt"));
+        resources.removeLast();
+        var view = new io.tapstate.core.model.ViewBlock.Inline("managed", FromRef.literal("src.orders"), "id", null);
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, view,
+                new ServeBlock.Inline(null, FromRef.literal("managed"), sinks, null, null), null, null));
+        if (blank) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+        else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"src,true,true", "local,true,true", "src,false,false", "src,false,true"})
+    void replacementUsesTheSameSelectedTablesForEveryWriter(String binding, boolean union, boolean both) {
+        var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
+        var sink = new SyncElement("sink", "tgt", null, rule, null);
+        var plain = new SyncElement("plain", "tgt", null, null, null);
+        var source = SourceRef.of("src", null, null, binding.equals("src") ? null : binding);
+        var input = FromRef.literal(binding + ".old_orders");
+        var from = both ? FromClause.list(input, FromRef.literal(binding + ".orders")) : FromClause.list(input);
+        var step = Step.inline("out", from, union ? new TransformBody.Union() : new TransformBody.Filter("true"), null);
+        for (var sinks : union ? List.of(List.of(sink)) : List.of(List.of(sink, plain), List.of(plain, sink))) {
+            var resources = batch(List.of("old_orders", "orders"), sinks, List.of("tgt"));
+            resources.removeLast();
+            resources.add(new PipelineResource("p", null, List.of(source), List.of(step), null,
+                    new ServeBlock.Inline(null, FromRef.literal("out"), sinks, null, null), null, null));
+            if (!union && both) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
     @Test
     void aFilteredUnionKeepsThePhysicalTableNamesOfBothBranches() {
         var spec = rename(Map.of("orders", "combined", "items", "combined"), null, null, null);
