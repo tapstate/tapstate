@@ -169,7 +169,10 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                 // A returned wrapper can enclose the same mutable numeric view on every call.
                 if (originals == null || originals.wasConverted(raw)) return raw;
                 return switch (PdkValueConversions.valueKind(raw)) {
-                    case "TapNumberValue", "TapFloatValue", "TapDoubleValue" -> remember(raw, raw, originals);
+                    case "TapNumberValue", "TapFloatValue", "TapDoubleValue" -> {
+                        if (sourceBox) originals.rememberPayload(raw);
+                        yield remember(raw, raw, originals);
+                    }
                     case null, default -> raw;
                 };
             }

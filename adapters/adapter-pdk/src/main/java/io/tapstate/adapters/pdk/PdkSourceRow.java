@@ -22,6 +22,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     private transient Map<TapValue<?, ?>, Object> fallbacks;
     private transient Map<Object, Object> registeredContainers;
     private transient Map<Object, Map<Object, Replacement>> replacedBoxes;
+    private transient Map<Object, Map<?, ?>> driverEntries;
     private transient Map<TapValue<?, ?>, TapValue<?, ?>> latestResults;
     private transient Map<TapValue<?, ?>, TapValue<?, ?>> resultSources;
     private transient Map<Object, Object> refreshedBoxes;
@@ -42,7 +43,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
 
     void rememberPayload(TapValue<?, ?> box) {
         if (payloads == null) payloads = new IdentityHashMap<>();
-        payloads.put(box, box.getValue());
+        payloads.put(box, PdkValueConversions.payloadValue(box));
     }
 
     // A later edit belongs to the last occurrence of a reused codec box.
@@ -74,7 +75,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
 
     boolean replacedPayload(Object value) {
         return value instanceof TapValue<?, ?> tap && payloads != null && payloads.containsKey(tap)
-                && payloads.get(tap) != tap.getValue();
+                && payloads.get(tap) != PdkValueConversions.payloadValue(tap);
     }
 
     // Traversing a box's children does not run a codec for the payload itself.
@@ -150,7 +151,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         // A codec may return different results for repeated occurrences of one input.
         var retained = new IdentityHashMap<Object, ArrayDeque<Integer>>();
         var items = members(latest);
-        // Reserve surviving keys before assigning any moved occurrences by identity.
+        // Reserve surviving keys and positions before assigning moved occurrences by identity.
+        var now = payload instanceof Map<?, ?> ? null : members(payload);
         var kept = new LinkedHashMap<Object, Object>();
         var keys = latest instanceof Map<?, ?> map ? map.keySet().iterator() : null;
         for (int i = 0; i < items.size(); i++) {
@@ -162,6 +164,10 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
                     kept.put(key, item);
                     continue;
                 }
+            }
+            if (now != null && i < now.size() && (now.get(i) == input || now.get(i) == item)) {
+                kept.put(i, item);
+                continue;
             }
             retained.computeIfAbsent(input, ignored -> new ArrayDeque<>()).add(i);
         }
@@ -175,9 +181,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
             map.forEach((key, value) -> result.put(key, kept.containsKey(key) ? kept.get(key) : next.apply(value)));
             refreshed = result;
         } else {
-            var now = members(payload);
             var result = new ArrayList<>(now.size());
-            for (var value : now) result.add(next.apply(value));
+            for (int i = 0; i < now.size(); i++) result.add(kept.containsKey(i) ? kept.get(i) : next.apply(now.get(i)));
             refreshed = payload instanceof Object[] ? result.toArray() : result;
         }
         container(latest, refreshed);
@@ -254,7 +259,11 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     // Remember unchanged siblings too. A bare number can be the very same object as a fallback.
     Map<?, ?> beforeCodec(Object parent) {
         if (replacedBoxes == null || !replacedBoxes.containsKey(parent)) return null;
-        return parent instanceof Map<?, ?> map ? new LinkedHashMap<>(map) : indexed(parent);
+        if (!(parent instanceof Map<?, ?> map)) return indexed(parent);
+        var snapshot = new LinkedHashMap<>(map);
+        if (driverEntries == null) driverEntries = new IdentityHashMap<>();
+        driverEntries.put(parent, snapshot);
+        return snapshot;
     }
 
     private static Map<Integer, Object> indexed(Object parent) {
@@ -265,8 +274,12 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     }
 
     // A registered codec can rename a key or reorder a list after the host unboxes a child.
-    @SuppressWarnings("unchecked")
     void followMoves(Object parent, Map<?, ?> before) {
+        followMoves(parent, before, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void followMoves(Object parent, Map<?, ?> before, Copy snapshot) {
         var entries = replacedBoxes.get(parent);
         var after = parent instanceof Map<?, ?> map ? map : indexed(parent);
         var moved = new IdentityHashMap<Object, ArrayDeque<Replacement>>();
@@ -277,8 +290,9 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
             return true;
         });
         if (moved.isEmpty()) return;
+        var prior = snapshot == null ? before : snapshot.slots();
         after.forEach((key, value) -> {
-            if (before.containsKey(key) && before.get(key) == value) return;
+            if (prior.containsKey(key) && prior.get(key) == value) return;
             var slots = moved.get(value);
             if (slots == null || slots.isEmpty()) return;
             var replacement = slots.removeFirst();
@@ -342,6 +356,16 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     @Override
     public void close() {
         RuntimeException failure = null;
+        // A later codec can move a temporary entry and fail before the final row is visited.
+        if (driverEntries != null) {
+            try {
+                driverEntries.forEach((parent, before) ->
+                        followMoves(parent, before, copies == null ? null : copies.get(parent)));
+            } catch (RuntimeException restoreFailed) {
+                failure = restoreFailed;
+            }
+            driverEntries = null;
+        }
         if (restorations != null) {
             for (int index = restorations.size() - 1; index >= 0; index--) {
                 try {

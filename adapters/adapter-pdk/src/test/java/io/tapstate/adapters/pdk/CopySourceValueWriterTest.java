@@ -887,6 +887,91 @@ class CopySourceValueWriterTest {
 
     @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void replacingOneAliasKeepsTheOtherPosition(boolean snapshot, boolean array, @TempDir Path directory)
+            throws Exception {
+        var child = new DriverNumber(1L);
+        Object[] values = {child, child};
+        var list = java.util.Arrays.asList(values);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("items", new TapRawValue(array ? values : list));
+        row.put("later", new DriverGroup(1L));
+        var calls = new ArrayList<Object>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            calls.add(value);
+            return TapNumberValue.ofNumber((long) calls.size());
+        }).registerToTapValue(DriverGroup.class, (value, type) -> {
+            list.set(0, null);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            var result = lastInsert().get("items");
+            if (array) assertThat((Object[]) result).containsExactly(null, 2L);
+            else assertThat(result).isEqualTo(java.util.Arrays.asList(null, 2L));
+            assertThat(calls).containsExactly(child, child);
+            assertThat(values).containsExactly(null, child);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void aChangedNumericBoxReachesItsOuterFallback(boolean snapshot, boolean exact, @TempDir Path directory)
+            throws Exception {
+        var next = exact ? new BigDecimal("23.50") : new BigDecimal(BigInteger.TEN.pow(34).add(BigInteger.ONE));
+        var inner = TapNumberValue.ofNumber(1L);
+        var outer = new TapRawValue();
+        outer.setOriginValue(inner);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("wrapped", outer);
+        row.put("later", new DriverGroup(1L));
+        var source = numberCodecs().registerToTapValue(DriverGroup.class, (raw, type) -> {
+            inner.setNumberValue(next);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            if (exact) {
+                write(writer, decode(snapshot, order(row), source));
+                assertThat(lastInsert()).containsEntry("wrapped", next);
+            } else {
+                assertRejectedNumber(next, () -> write(writer, decode(snapshot, order(row), source)));
+                assertThat(writes).isEmpty();
+            }
+            assertThat(outer.getOriginValue()).isSameAs(inner);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aFailedSiblingStillRestoresTheRenamedDriverChild(boolean snapshot, @TempDir Path directory) throws Exception {
+        var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var child = new DriverNumber(1L);
+        var map = new DriverMap();
+        map.put("old", child);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("data", map);
+        row.put("later", new DriverGroup(1L));
+        row.put("invalid", invalid);
+        var calls = new ArrayList<Object>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            calls.add(value);
+            return TapNumberValue.ofNumber((long) calls.size());
+        }).registerToTapValue(DriverMap.class, (value, type) -> new TapMapValue(map))
+                .registerToTapValue(DriverGroup.class, (raw, type) -> {
+                    map.put("new", map.remove("old"));
+                    return new TapRawValue("other");
+                });
+        try (var writer = writer(directory)) {
+            assertRejectedNumber(invalid, () -> decode(snapshot, order(row), source));
+            assertThat(writes).isEmpty();
+            write(writer, decode(snapshot, order(Map.of("data", map)), source));
+            assertThat(lastInsert()).containsEntry("data", Map.of("new", 2L));
+            assertThat(map.get("new")).isSameAs(child);
+            assertThat(calls).containsExactly(child, child);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void refreshedMapKeepsSurvivingConversionsByKey(boolean snapshot, boolean reorder, @TempDir Path directory) throws Exception {
         var child = new DriverNumber(1L);
         var map = new LinkedHashMap<String, Object>();

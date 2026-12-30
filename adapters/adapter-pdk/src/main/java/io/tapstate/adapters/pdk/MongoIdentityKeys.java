@@ -41,7 +41,7 @@ final class MongoIdentityKeys {
         String kind = carrier == null ? null : carrier.valueKind();
         if (value instanceof Instant instant) return instant(plan, carrier, instant);
         if (carrier != null && carrier.temporalDescription() != null) throw unsupported(plan);
-        if (value instanceof Long number && (numericKeyKind(kind) || carrier != null && SourceNumbers.marked(carrier))) {
+        if (value instanceof Long number && (numericKeyKind(kind) || SourceNumbers.marked(carrier))) {
             return Map.of("$numberLong", number.toString());
         }
         if (value instanceof Boolean bool && kindMatches(kind, "TapBooleanValue")) return bool;
