@@ -469,6 +469,16 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
         return bounds == null ? new SrsLogBounds(-1, -1) : MongoSrsLogStore.decodeSplitBounds(bounds);
     }
 
+    boolean hasControlForCapture(String capture) {
+        return StoreIo.call(() -> transact(false, session -> hasControlForCapture(session, database, scope, capture)));
+    }
+
+    static boolean hasControlForCapture(ClientSession session, MongoDatabase database, CacheBusinessScope scope,
+            String capture) {
+        var binding = new Document("_id.cacheIncarnation", scope.cacheIncarnation()).append("_id.captureBinding", capture);
+        return SystemCollections.SRS_REPLICA_CONTROL.on(database).find(session, binding).limit(1).first() != null;
+    }
+
     static long limitOrdinaryTrim(ClientSession session, MongoDatabase database, CacheBusinessScope scope,
             SrsModelKey table, long requested) {
         var query = anchors(scope, table.miningChainId()).append("replayAnchor.table", table.table());
@@ -501,6 +511,10 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
 
     private <T> T transact(SrsReplicaId replica, boolean mutate, Function<ClientSession, T> action) {
         if (!scope.equals(replica.scope())) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        return transact(mutate, action);
+    }
+
+    private <T> T transact(boolean mutate, Function<ClientSession, T> action) {
         requireActive.run();
         try (var session = client.startSession()) {
             T result = session.withTransaction(() -> {

@@ -380,6 +380,12 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 .map(setting -> setting.identity().table()).collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
+    boolean retainsLog(String source, String capture) {
+        // A disabled replica can still hold a replay anchor, even after its Source stops owning the log.
+        return !enabledTables(source, capture).isEmpty()
+                || bound.cache().hasSrsReplicaControl(bound.preparation().businessScope(), capture, active);
+    }
+
     private void observePendingWrite(SrsReplicaId id, SrsReplicaControl control) {
         var job = running.get(id);
         if (control.pendingWrite() != null && (job == null || job.job().getFuture().isDone())) {

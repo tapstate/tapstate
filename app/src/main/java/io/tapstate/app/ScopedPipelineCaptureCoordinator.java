@@ -1787,7 +1787,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             throw modelUnproven(source);
         return owner.sessions.equals(Set.of(session.original))
                 && owner.sourceDemand.keySet().stream().allMatch(source.sourceId::equals)
-                && (replicas == null || replicas.enabledTables(source.sourceId, owner.prepared.captureId()).isEmpty());
+                && (replicas == null || !replicas.retainsLog(source.sourceId, owner.prepared.captureId()));
     }
 
     private void settleReplacement(Source source, boolean cancelled) {

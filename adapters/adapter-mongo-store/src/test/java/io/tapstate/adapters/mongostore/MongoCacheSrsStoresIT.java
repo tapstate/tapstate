@@ -401,8 +401,11 @@ class MongoCacheSrsStoresIT {
             var id = new SrsReplicaId(f.scope, "first-source", CHAIN, "sales", "", "orders");
             var other = new SrsReplicaId(f.scope, "second-source", CHAIN, "sales", "", "orders");
             var anchor = new SrsTableCheckpoint(new SrsModelKey(CHAIN, "orders", f.scope.cacheIncarnation(), 1, 0), -1);
-            var reserved = first.reserveFirst(id, 1);
+            assertThat(f.domain.hasSrsReplicaControl(f.scope, CHAIN, ACTIVE)).isFalse();
             var unrelated = first.reserveFirst(other, 1);
+            assertThat(f.domain.hasSrsReplicaControl(f.scope, CHAIN, ACTIVE)).isTrue();
+            assertThat(f.domain.hasSrsReplicaControl(f.scope, "other-capture", ACTIVE)).isFalse();
+            var reserved = first.reserveFirst(id, 1);
             assertThat(unrelated.collection()).isNotEqualTo(reserved.collection());
 
             var running = reserved.startBuild("original-job", 1, anchor);
@@ -439,6 +442,7 @@ class MongoCacheSrsStoresIT {
             assertThatThrownBy(() -> running.place(placement)).isInstanceOf(IllegalStateException.class);
             var drained = running.release("legacy-writer");
             assertThat(store.replace(running, drained)).isTrue();
+            assertThat(f.domain.hasSrsReplicaControl(f.scope, CHAIN, ACTIVE)).isTrue();
             var upgraded = drained.place(placement);
             var sibling = store.reserveFirst(new SrsReplicaId(f.scope, "source", CHAIN, "sales", "", "items"), 1);
             var siblingPlacement = sibling.place(placement);
