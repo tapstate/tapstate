@@ -94,7 +94,10 @@ final class PipelineDagProjection {
                     String key = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
                     var names = destinations.get(new Sink(key, sync.source()));
                     names.addAll(pending);
-                    pendingSteps.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
+                    for (String table : pendingSteps) {
+                        String proposed = TableRename.apply(table, sync.rename());
+                        names.add(proposed.isBlank() ? table : proposed);
+                    }
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
                     if (names.isEmpty()) names.addAll(declared);

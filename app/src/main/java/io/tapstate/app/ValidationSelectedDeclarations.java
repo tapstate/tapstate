@@ -83,7 +83,7 @@ final class ValidationSelectedDeclarations {
         }
         for(var choice:choices){
             var inspection=inspections.get(choice.outputId());
-            if (selectedOperators.contains(choice.outputId())) inspection = inspection.independentTable(choice.sourceId(),choice.table());
+            if (selectedOperators.contains(choice.outputId())) inspection = inspection.independentTable(choice.sourceId(), choice.table(), choice.savedTarget());
             byMapping.put(choice.mappingId(),inspection);
             if(!inspection.upstreamSourceIds().contains(choice.sourceId()))throw invalid("sourceScope");
             var source=StoredArtifacts.requireSource(artifacts,choice.sourceId());
@@ -122,6 +122,10 @@ final class ValidationSelectedDeclarations {
             if (alias != null && aliases.aliases().get(alias) instanceof FromRef.Literal fact) {
                 boolean repeated = output.routes().stream().anyMatch(route ->
                         physicalTable.equals(route.table()) && !fact.equals(route.selector()));
+                if (!repeated && pipeline.view() != null && fact.ref().endsWith("." + physicalTable))
+                    repeated = pipeline.sourceBindings().stream().anyMatch(binding ->
+                            !fact.ref().equals(binding + "." + physicalTable)
+                                    && PipelineTableSelection.references(pipeline, binding, physicalTable));
                 for (var route : output.routes())
                     if (fact.equals(route.selector())) return directTable(pipeline, route, physicalTable,
                             repeated ? fact.ref() : physicalTable, output.sync());

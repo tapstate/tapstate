@@ -257,7 +257,14 @@ public final class RenameRules {
                 var assembly = steps.get(ref);
                 if (assembly == null) selectLiteral(ref, bindings, inputs, selected);
                 else if (AggregateStepRules.bodyOf(assembly, sources) instanceof TransformBody.Join join) {
-                    if (captured == null) captured = new Wiring(pipeline, sources).reachingBindings(serve.from());
+                    if (captured == null) {
+                        var wiring = new Wiring(pipeline, sources);
+                        captured = wiring.reachingBindings(serve.from());
+                        if (pipeline.view() != null) {
+                            var refView = pipeline.view() instanceof ViewBlock.Inline view ? view.from() : ((ViewBlock.Use) pipeline.view()).from();
+                            captured.addAll(wiring.reachingBindings(FromClause.list(refView)));
+                        }
+                    }
                     for (var fact : publishedInputs(assembly, join)) {
                         if (!(fact instanceof FromRef.Literal literal)) continue;
                         var roots = new LinkedHashSet<Upstream>();

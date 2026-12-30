@@ -108,6 +108,10 @@ public final class ValidationDeclarations {
 
         /** Keep the whole output's dependencies. Narrow only independent literal tables after all renames. */
         public Inspection independentTable(String source, String table) {
+            return independentTable(source, table, null);
+        }
+
+        public Inspection independentTable(String source, String table, String savedTarget) {
             if (sync == null || view != null || routes.size() < 2 || !pending.isEmpty() || steps.isEmpty()) return this;
             for (var step : steps.values()) {
                 if (!(step.body() instanceof TransformBody.MapProjection map) || map.softDelete() != null
@@ -125,8 +129,13 @@ public final class ValidationDeclarations {
                                     .map(sourceRef -> sourceRef.binding()).findFirst().orElse(route.source());
                     name = TableRename.mappingKey(name, binding, sync.rename());
                 }
-                if (!destinations.add(TableRename.apply(name, sync.rename()))) return this;
-                if (route.source().equals(source) && route.table().equals(table)) selected = route;
+                String target = TableRename.apply(name, sync.rename());
+                if (!destinations.add(target)) return this;
+                if (route.source().equals(source) && route.table().equals(table)
+                        && (savedTarget == null || savedTarget.equals(target))) {
+                    if (selected != null) return this;
+                    selected = route;
+                }
             }
             return selected == null ? this : new Inspection(this, selected);
         }

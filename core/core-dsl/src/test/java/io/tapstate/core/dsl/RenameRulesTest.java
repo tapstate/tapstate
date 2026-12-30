@@ -83,8 +83,10 @@ class RenameRulesTest {
             resources.add(new DslParser().parse(yaml.replace("from: j,", "from: [j, left.orders],")
                     .replace("from: right.orders, to: ''", "from: orders, to: invoices")));
             assertThatCode(() -> RenameRules.validate(resources)).doesNotThrowAnyException();
+            resources.removeLast();
+            resources.add(new DslParser().parse(yaml + "view: {id: visible, from: left.orders, primary_key: id}\n"));
         }
-        else assertThatThrownBy(() -> RenameRules.validate(resources)).isInstanceOfSatisfying(DslException.class,
+        assertThatThrownBy(() -> RenameRules.validate(resources)).isInstanceOfSatisfying(DslException.class,
                 failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
     }
 

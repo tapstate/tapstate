@@ -758,8 +758,7 @@ class PipelineOutputNamesTest {
         if (reusable) store.artifacts().save(new DslParser().parse(
                 "version: tapstate/v1\nkind: serve\nid: publish\n" + sync + "\n"));
         pipeline(store, "serve: {from: src, " + (reusable ? "use: publish" : sync) + "}");
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.outputTargets().outputs()).isEmpty();
             var targets = view.dag().nodes().stream().filter(n -> n.type().equals("target")).toList();
@@ -779,8 +778,7 @@ class PipelineOutputNamesTest {
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: serve\nid: publish\n"
                 + "sync: [{id: orders_view, source: target, rename: {prefix: out_}}]"));
         pipeline(store, "view: {id: orders_view, from: src.orders, primary_key: id}\nserve: {use: publish, from: '/^orders$/'}");
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.outputTargets().outputs()).extracting(PipelineOutputNames.Output::element)
                     .containsExactly("orders_view", "orders_view");
@@ -793,8 +791,7 @@ class PipelineOutputNamesTest {
     void pendingRegexDoesNotConsumeADottedPhysicalName() {
         var store = mixedSourceStore("[src.orders, '/^orders$/']");
         pipeline(store, "serve: {from: [src.src.orders, '/^orders$/'], sync: [{id: sink, source: target}]}");
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
                     .satisfies(node -> assertThat(node.tableRefs()).containsExactly("src.orders", "/^orders$/"));
@@ -842,8 +839,7 @@ class PipelineOutputNamesTest {
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, broken]\nserve: {from: "
                 + (mode.equals("qualifiedRegex") ? "[src.orders, '/^broken[.]orders$/']" : mode.equals("bare") ? "[orders, broken]" : mode.equals("regex") ? "['/ord.*/', broken]" : dynamic ? "[src, broken]" : healthy ? "[src.orders, broken]" : "broken")
                 + ", sync: [{id: sink, source: target, rename: {" + (mode.equals("bare") ? "map: {src.orders: out_orders}" : "prefix: out_") + "}}]}\n"));
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.outputTargets().unresolved()).anySatisfy(problem ->
                     assertThat(problem.params()).containsEntry("source", "broken"));
@@ -872,11 +868,25 @@ class PipelineOutputNamesTest {
         var store = mixedSourceStore("['/ord.*/']");
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\n"
                 + "serve: {from: '" + selector + "', sync: [{id: sink, source: target, rename: {prefix: out_}}]}\n"));
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
                     .satisfies(node -> assertThat(node.label()).isEqualTo(selector));
+            assertThat(view.dag().edges()).isNotEmpty();
+        }
+    }
+
+    @Test
+    void aPendingExceptionDoesNotLeaveABlankTarget() {
+        var store = mixedSourceStore("['/old.*/']");
+        pipeline(store, """
+                transforms: [{id: f, from: src.old_, type: filter, expr: 'true'}]
+                serve: {from: f, sync: [{source: target, rename: {map: {src.old_: archive}, replace: {from: old_, to: ''}}}]}
+                """);
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.label()).isNotBlank());
             assertThat(view.dag().edges()).isNotEmpty();
         }
     }
@@ -888,8 +898,7 @@ class PipelineOutputNamesTest {
         pipeline(store, dotted
                 ? "serve: {from: [src.src.orders, src.orders], sync: [{source: target, rename: {literalTables: [src.orders], map: {src.orders: special}}}]}"
                 : "serve: {from: '/^items$/', sync: [{source: target}]}");
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
                 if (dotted) assertThat(node.tableRefs()).containsExactly("special", "src.orders");
@@ -908,8 +917,7 @@ class PipelineOutputNamesTest {
         pipeline(store, bare ? "serve: {from: [orders, customers], sync: [{source: target}]}" : partial
                 ? "serve: {from: [src.orders, '/^items$/'], sync: [{source: target}]}"
                 : "serve: {from: src, sync: [{source: target, rename: {replace: {from: old_, to: ''}}}]}");
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.outputTargets().outputs()).hasSize(partial ? 1 : 0);
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
@@ -926,8 +934,7 @@ class PipelineOutputNamesTest {
         var store = mixedSourceStore("[orders, '/customer.*/']");
         String pending = regex ? "/^customers$/" : "src.customers";
         pipeline(store, "serve: {from: [orders, '" + pending + "'], sync: [{id: sink, source: target, rename: {map: {src.orders: archive}}}]}");
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
                     .satisfies(node -> assertThat(node.tableRefs()).containsExactly("archive", pending));
@@ -942,8 +949,7 @@ class PipelineOutputNamesTest {
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
                 + (whole ? "serve: {from: [src, other.orders], sync: [{source: target}]}"
                 : "serve: {from: [src.orders, other.orders], sync: [{source: target, rename: {prefix: out_}}]}")));
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
                     .satisfies(node -> assertThat(node.tableRefs()).containsExactly(whole ? "orders" : "out_orders", "other.orders"));
@@ -953,8 +959,7 @@ class PipelineOutputNamesTest {
     void unmatchedBareTableStaysVisibleUntilDiscovery() {
         var store = mixedSourceStore("['/.*/']");
         pipeline(store, "serve: {from: [orders, customers], sync: [{source: target, rename: {prefix: live_}}]}");
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var names : List.of(List.of("orders"), List.of("orders", "customers"))) {
             store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", names.size(),
                     new io.tapstate.spi.store.SourceModel(names.stream().map(name -> new io.tapstate.spi.store.SourceTable(
@@ -973,8 +978,7 @@ class PipelineOutputNamesTest {
         String source = binding.equals("src") ? "src" : "[{id: src, as: local}]";
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: " + source
                 + "\nserve: {from: [" + binding + ".orders, " + binding + ".customers], sync: [{source: target, rename: {prefix: out_}}]}"));
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
                     .satisfies(node -> assertThat(node.tableRefs()).containsExactly("out_orders", binding + ".customers"));
@@ -1023,8 +1027,7 @@ class PipelineOutputNamesTest {
                         : inputs.equals("reusable") ? "transforms: [{id: f, use: keep, from: other.customers}]"
                         : "transforms: [{id: f, type: filter, from: " + inputs + ", expr: 'true'}]"
                                 + (terminals.contains("managed") ? "\nview: {id: managed, from: f, primary_key: id}" : ""), terminals)));
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         var initial = service.get("p").dag();
         for (boolean discovered : List.of(false, true)) {
             String expected = discovered ? "customers" : pending;
@@ -1163,8 +1166,7 @@ class PipelineOutputNamesTest {
                   - {id: second, type: filter, from: first, expr: 'true'}
                 serve: {from: first, sync: [{id: sink, source: target}]}
                 """);
-        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                new StoreBackedPipelineOutputNames(store, false));
+        var service = views(store);
         for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
             assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
                 assertThat(node.label()).isEqualTo("first");
@@ -1277,18 +1279,28 @@ class PipelineOutputNamesTest {
     void aDirectOutputCanQualifyTheFactOfAnotherOutput() {
         var store = sources();
         discoverOrdersAndCustomers(store);
-        var pipeline = (PipelineResource) new DslParser().parse("""
+        String yaml = """
                 version: tapstate/v1
                 kind: pipeline
                 id: joined
                 source: [{id: src, as: left}, {id: src, as: right}]
                 transforms:
                   - {id: j, from: {o: right.orders, c: left.customers}, type: join, engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
-                serve: {from: [j, left.orders], sync: [{source: target, rename: {replace: {from: orders, to: invoices}}}]}
-                """);
+                serve: {from: [j, left.orders], sync: [{id: sink, source: target, rename: {replace: {from: orders, to: invoices}}}]}
+                """;
+        var pipeline = (PipelineResource) new DslParser().parse(yaml);
         store.artifacts().save(pipeline);
         assertThat(new StoreBackedPipelineWriteTargets(store).of(pipeline)).extracting(target -> target.table())
                 .containsExactlyInAnyOrder("right.invoices", "invoices");
+        var graph = (PipelineResource) new DslParser().parse(yaml.replace("[j, left.orders]", "j")
+                + "view: {id: visible, from: left.orders, primary_key: id}\n");
+        var resources = new java.util.LinkedHashMap<String, io.tapstate.core.model.Resource>();
+        store.artifacts().list().forEach(resource -> resources.put(resource.id(), resource));
+        resources.put(graph.id(), graph);
+        assertThat(new StoreBackedPipelineWriteTargets(store).of(graph)).extracting(target -> target.table()).contains("right.invoices");
+        var output = ValidationDeclarations.inspect(graph, resources,
+                ValidationDeclarations.selectedOutput(graph, resources, "sink"), ValidationDeclarations.Limits.defaults());
+        assertThat(ValidationSelectedDeclarations.syncTable(graph, output, "src", "orders", null)).isEqualTo("right.invoices");
     }
 
     @Test
@@ -2115,6 +2127,11 @@ class PipelineOutputNamesTest {
                 (config, request, listener) -> { throw new AssertionError("must not follow rows"); });
         return new ViewCatalogService(artifacts, new PipelineObservationQueryService(artifacts, store.observations()),
                 browser, new StoreBackedPipelineOutputNames(store, false), clock);
+    }
+
+    private static PipelineViewService views(InMemoryStorePort store) {
+        return new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
     }
 
     private static void discoverOrdersAndCustomers(InMemoryStorePort store) {

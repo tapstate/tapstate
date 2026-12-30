@@ -187,6 +187,22 @@ class ValidationSelectedDeclarationsTest {
         assertThat(split.mappings()).extracting(entry -> entry.mapping().target().table()).containsExactly("orders");
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"priced, right.orders", "right.orders, priced"})
+    void repeatedBindingsNeedTheSavedDestination(String refs) {
+        var inputs = inputs("""
+                transforms: [{id: priced, type: map, from: left.orders, fields: {price: $amount}}]
+                serve: {from: [%s], sync: [{id: out, source: target, rename: {map: {left.orders: archive}, replace: {from: orders, to: invoices}}}]}
+                """.formatted(refs), false, List.of(TableRef.literal("orders")), "[{id: input, as: left}, {id: input, as: right}]");
+        assertThatThrownBy(() -> ValidationSelectedDeclarations.preflight(inputs, List.of(choice("orders"))))
+                .isInstanceOf(TapstateException.class).hasMessageContaining("targetTableScope");
+        for (String target : List.of("archive", "invoices")) {
+            var choice = new ValidationSelectedDeclarations.Choice("m", "out", "input", "orders", target);
+            var selected = ValidationSelectedDeclarations.preflight(inputs, List.of(choice));
+            assertThat(selected.mapping("m").steps().isEmpty()).isEqualTo(target.equals("invoices"));
+        }
+    }
+
     @Test void physicalBindingsAreDerivedFromTheSelectedSnapshotBeforeAnyTaskOrModelExists(){
         var inputs=inputs("serve: { from: [input.orders, input.items], sync: [{ id: out, source: target, rename: { prefix: checked_ } }] }",false);
         var selected=ValidationSelectedDeclarations.inspect(inputs,List.of(choice("orders"),choice("items")));
@@ -1965,10 +1981,13 @@ class ValidationSelectedDeclarationsTest {
         return inputs(body, extra, List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("more"),TableRef.literal("s0"),TableRef.literal("s1")));
     }
     private static ValidationTaskStore.DeclarationInputs inputs(String body,boolean extra,List<TableRef> tables){
+        return inputs(body, extra, tables, "[input]");
+    }
+    private static ValidationTaskStore.DeclarationInputs inputs(String body, boolean extra, List<TableRef> tables, String sources) {
         var input=new SourceResource("input",null,"fixture",Map.of("database","source_db","schema","source_schema","password","source-secret"),
                 SourceMode.CDC,tables,null,null);
         var target=new SourceResource("target",null,"fixture",Map.of("database","target_db","password","target-secret"),null,null,null,null);
-        var resources=new ArrayList<Resource>(List.of(input,target,new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: [input]\n"+body+"\n")));
+        var resources=new ArrayList<Resource>(List.of(input,target,new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: "+sources+"\n"+body+"\n")));
         if(extra)resources.add(new SourceResource("unrelated",null,"fixture",Map.of("password","unrelated-secret"),null,null,null,null));
         var hashes=new TreeMap<String,String>();var canonical=new TreeMap<String,String>();
         for(var resource:resources){hashes.put(resource.id(),CanonicalHash.of(resource));canonical.put(resource.id(),new CanonicalWriter().write(resource));}
