@@ -176,32 +176,36 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
             controls.values().stream().filter(control -> control.claim()!=null).forEach(PipelineActuationOwnership.Control::released);
             fixed.run();
         } catch (RuntimeException | Error failed) { primary = failed; throw failed; }
-        finally {
-            try { releaseOwned(captures, controls, primary); }
-            catch (RuntimeException | Error failed) {
-                if (primary == null) primary = failed;
-                throw failed;
-            } finally {
-                if (isolation != null) {
-                    isolation.close();
-                    if (primary != null) isolation.restoreAfterFailure(primary);
-                }
+        finally { finishEdit(captures, controls, isolation, primary); }
+    }
+    private void finishEdit(Map<String,CaptureOwnership.Permit> captures,
+            Map<Reader,PipelineActuationOwnership.Control> controls,
+            ScopedPipelineCaptureCoordinator.PositionEdit isolation, Throwable primary) {
+        try {
+            var cleanup = releaseOwned(captures, controls);
+            if (cleanup == null) return;
+            if (primary != null) combine(primary, cleanup);
+            else {
+                primary = cleanup;
+                if (cleanup instanceof RuntimeException failed) throw failed;
+                throw (Error)cleanup;
+            }
+        } finally {
+            if (isolation != null) {
+                isolation.close();
+                if (primary != null) isolation.restoreAfterFailure(primary);
             }
         }
     }
-    private void releaseOwned(Map<String,CaptureOwnership.Permit> captures,
-            Map<Reader,PipelineActuationOwnership.Control> controls, Throwable primary) {
+    private Throwable releaseOwned(Map<String,CaptureOwnership.Permit> captures,
+            Map<Reader,PipelineActuationOwnership.Control> controls) {
         Throwable cleanup = null;
         for (var permit : captures.values()) try { captureOwnership.release(permit.claim()); }
         catch (RuntimeException | Error failed) { cleanup = combine(cleanup, failed); }
         var reverse = new ArrayList<>(controls.values()); Collections.reverse(reverse);
         for (var control : reverse) try { control.close(); }
         catch (RuntimeException | Error failed) { cleanup = combine(cleanup, failed); }
-        if (cleanup != null) {
-            if (primary != null) combine(primary, cleanup);
-            else if (cleanup instanceof RuntimeException failed) throw failed;
-            else throw (Error)cleanup;
-        }
+        return cleanup;
     }
     private static Throwable combine(Throwable primary, Throwable next) {
         if (primary == null) return next;

@@ -79,6 +79,7 @@ class NativeSourcePositionEditsTest {
         doThrow(cleanup).when(f.captures).release(f.first);
         assertThatThrownBy(command::run).isSameAs(original).satisfies(error -> assertThat(error.getSuppressed()).contains(cleanup));
         verify(f.captures).release(f.second); verify(f.control).close(); verify(f.isolation).close();
+        verify(f.isolation).restoreAfterFailure(original);
     }
     @Test void aCommandDelayedByAuditRefusesChangedConfigurationBeforeAcquiringAnyOwner() {
         var f = new Fixture(); var command = f.edits.prepare("flow", f.current, f.moves);
