@@ -1972,6 +1972,8 @@ class StoreBackedDagSourceTargetModelTest {
                     assertThat(plan.deriveJson()).isNull();
                 }).noneMatch(plan -> "orders_src.orders".equals(plan.output().stream()));
         assertRefusedBeforeBinding(store, DslError.COMPOSITION);
+        assertThatThrownBy(() -> new StoreBackedDagSource(store).previewDag(pipeline, "samples", "rows", null, "ambiguous"))
+                .isInstanceOfSatisfying(TapstateException.class, ex -> assertThat(ex.code()).isEqualTo(DslError.COMPOSITION));
         var report = new StoreBackedPipelineOutputNames(store, false).resolve(pipeline);
         assertThat(report.unresolved()).anyMatch(problem -> problem.code().equals(DslError.COMPOSITION.code()));
         assertThat(report.outputs()).noneMatch(output -> output.table().equals("archive") || output.table().equals("orders_src.orders"));

@@ -1040,23 +1040,30 @@ class PipelineApiTest {
                 %s{"id":"dest","type":"target","sourceId":"warehouse","config":{"rename":{"prefix":"live_"}},"metadata":{}}],
                 "edges":[],"viewport":{"x":0,"y":0,"zoom":1}}}
                 """;
-        client().post().uri(path).header(HttpHeaders.AUTHORIZATION, auth).contentType(MediaType.APPLICATION_JSON)
-                .body(body.formatted("")).retrieve().toBodilessEntity();
         String edit = body.formatted("{\"id\":\"f\",\"type\":\"filter\",\"config\":{\"expr\":\"true\"},\"metadata\":{}},");
         String candidate = "{\"revision\":1,\"nodeIds\":[\"dest\"],\"candidate\":" + edit + "}";
-        for (String suffix : List.of("", ":preview", ":node-models")) {
-            var response = (suffix.isEmpty() ? client().put() : client().post()).uri(path + suffix)
-                    .header(HttpHeaders.AUTHORIZATION, auth).header(HttpHeaders.IF_MATCH, "\"1\"")
-                    .contentType(MediaType.APPLICATION_JSON).body(suffix.isEmpty() ? edit : candidate)
-                    .exchange((request, result) -> {
-                        assertThat(result.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-                        return result.bodyTo(ApiError.class);
-                    });
-            assertThat(response.code()).isEqualTo(ControlError.MALFORMED_REQUEST.code());
-            assertThat(response.message()).contains("Clear table naming rules");
+        assertNamingRefused(client().post().uri(path), auth, edit);
+        var status = client().get().uri(path).header(HttpHeaders.AUTHORIZATION, auth)
+                .exchange((req, res) -> res.getStatusCode());
+        assertThat(status).isEqualTo(HttpStatus.NOT_FOUND);
+        client().post().uri(path).header(HttpHeaders.AUTHORIZATION, auth).contentType(MediaType.APPLICATION_JSON)
+                .body(body.formatted("")).retrieve().toBodilessEntity();
+        assertNamingRefused(client().put().uri(path).header(HttpHeaders.IF_MATCH, "\"1\""), auth, edit);
+        for (String suffix : List.of(":preview", ":node-models")) {
+            assertNamingRefused(client().post().uri(path + suffix).header(HttpHeaders.IF_MATCH, "\"1\""), auth, candidate);
         }
         assertThat(client().get().uri(path).header(HttpHeaders.AUTHORIZATION, auth).retrieve()
                 .toBodilessEntity().getHeaders().getETag()).isEqualTo("\"1\"");
+    }
+
+    private static void assertNamingRefused(RestClient.RequestBodySpec request, String auth, String body) {
+        var error = request.header(HttpHeaders.AUTHORIZATION, auth).contentType(MediaType.APPLICATION_JSON).body(body)
+                .exchange((req, res) -> {
+                    assertThat(res.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    return res.bodyTo(ApiError.class);
+                });
+        assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST.code());
+        assertThat(error.message()).contains("Clear table naming rules");
     }
 
     @Test

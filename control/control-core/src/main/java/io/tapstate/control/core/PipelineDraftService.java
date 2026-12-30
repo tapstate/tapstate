@@ -169,7 +169,7 @@ public final class PipelineDraftService {
         if (!Objects.equals(draft.baseArtifactHash(), baseArtifactHash)) {
             return new WriteResult(PipelineDraftMutation.ARTIFACT_CONFLICT, null);
         }
-        validateNewWizardMarkers(null, draft.wizard());
+        validateDraftEdit(null, draft);
         validateSourceNodeConfigs(draft);
         PipelineDraft created = new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), 1, draft.mode(),
                 draft.name(), draft.description(), draft.graph(), draft.wizard(), baseArtifactHash, null, null,
@@ -233,9 +233,9 @@ public final class PipelineDraftService {
     }
 
     private static void validateDraftEdit(PipelineDraft saved, PipelineDraft next) {
-        validateNewWizardMarkers(saved.wizard(), next.wizard());
+        validateNewWizardMarkers(saved == null ? null : saved.wizard(), next.wizard());
         if (next.graph() == null || !hasProcessing(next.graph())) return;
-        boolean existing = saved.graph() != null && hasProcessing(saved.graph());
+        boolean existing = saved != null && saved.graph() != null && hasProcessing(saved.graph());
         for (var node : next.graph().nodes()) {
             if (!"target".equals(node.type()) || !(node.config().get("rename") instanceof Map<?, ?> rules) || rules.isEmpty()) continue;
             // Keep legacy transformed drafts editable without allowing new rules on them.

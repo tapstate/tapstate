@@ -1691,6 +1691,11 @@ final class StoreBackedDagSource implements DagSource {
                 || serve.sync() == null || serve.sync().isEmpty()) {
             throw previewRefused("the selected output has no materialized rows");
         }
+        // Check labels before indexing models by stream, using the original copy scope.
+        if (original.view() == null && stepIds(original).isEmpty()) {
+            var streams = streamsReaching(pipeline, serve.from(), sourceKeyByTable, sourceKeysById, vertices, stepIds);
+            rejectDuplicateStreams(vertices, streams, error -> { throw error; });
+        }
         SyncElement selected = serve.sync().getFirst();
         Map<String, TargetTable> verified = Map.of();
         if (selected.hasMatchFields()) {
