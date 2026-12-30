@@ -2,7 +2,7 @@
 # Exercise snapshot freshness, complete provenance, and cached jar admission without network access.
 set -euo pipefail
 python3 - "$(cd "$(dirname "$0")" && pwd)/connector-cache.sh" <<'PY'
-import json, os, pathlib, subprocess, sys, tempfile
+import hashlib, json, os, pathlib, subprocess, sys, tempfile
 helper = pathlib.Path(sys.argv[1])
 with tempfile.TemporaryDirectory() as temporary:
     root = pathlib.Path(temporary)
@@ -167,17 +167,20 @@ else:
     copytree(jars, restored)
     stamp = restored / 'connector-cache-manifest.json'
     good = json.loads(stamp.read_text())
+    receipt = '1:' + hashlib.sha256((jars / stamp.name).read_bytes()).hexdigest()
     untrusted = 'UNTRUSTED_CACHE_INPUT'
     failures = []
 
-    def readback(case, message, *, key=first, hit='true', status=1, checkout=workspace):
+    def readback(case, message, *, key=first, hit='true', status=1, checkout=workspace, verified_hashes=False):
         result = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', verify],
-                                cwd=checkout, env=dict(env, RUNNER_TEMP=str(runner), KEY=key, HIT=hit),
+                                cwd=checkout, env=dict(env, RUNNER_TEMP=str(runner), KEY=key, HIT=hit,
+                                                       PRODUCER_RECEIPT=receipt),
                                 capture_output=True, text=True, timeout=10)
         output = result.stdout + result.stderr
         ok = (result.returncode == status and message in output
               and all(banned not in output for banned in (untrusted, 'Traceback', str(runner)))
-              and (status == 0 or 'jar hashes verified' not in output))
+              and (status == 0 or ('jar hashes verified' in output) == verified_hashes)
+              and ('match the current producer receipt' in output) == (status == 0))
         print(f'prewarm readback {case}: exit {result.returncode} {"PASS" if ok else "FAIL"}')
         if not ok:
             failures.append(f'{case}: expected exit {status} and {message!r}, got {output.strip()!r}')
@@ -228,6 +231,11 @@ else:
     jar = restored / 'mysql-connector-v1.jar'
     jar.write_bytes(b'changed')
     readback('corrupt-jar', 'cached connector jars do not match the requested provenance and file hashes')
+    call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest,
+         '--repo-local', repo, '--jars', restored)
+    readback('different-sealed-record', 'Restored prewarm connector contents do not match the verified producer receipt.',
+             verified_hashes=True)
+    write_stamp(good)
     jar.unlink()
     readback('missing-jar', 'expected exactly one shaded mysql connector jar')
     jar.mkdir()
