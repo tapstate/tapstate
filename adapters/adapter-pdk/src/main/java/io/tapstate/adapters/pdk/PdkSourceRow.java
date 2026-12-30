@@ -107,6 +107,12 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
                     members(source), result);
         }
 
+        Map<Object, Object> slots() {
+            var slots = new LinkedHashMap<Object, Object>();
+            for (int i = 0; i < values.size(); i++) slots.put(keys.isEmpty() ? i : keys.get(i), values.get(i));
+            return slots;
+        }
+
         boolean unchanged(Object source) {
             if (source instanceof Map<?, ?> map) {
                 return identical(keys, map.keySet()) && identical(values, map.values());
@@ -139,12 +145,25 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         if (copy == null) return payload;
         var latest = current(payload);
         if (copy.unchanged(payload)) return latest;
+        var replacements = replacedBoxes == null ? null : replacedBoxes.get(payload);
+        if (replacements != null) followMoves(payload, copy.slots());
         // A codec may return different results for repeated occurrences of one input.
         var retained = new IdentityHashMap<Object, ArrayDeque<Integer>>();
         var items = members(latest);
+        // Reserve surviving keys before assigning any moved occurrences by identity.
+        var kept = new LinkedHashMap<Object, Object>();
+        var keys = latest instanceof Map<?, ?> map ? map.keySet().iterator() : null;
         for (int i = 0; i < items.size(); i++) {
             var item = items.get(i);
-            retained.computeIfAbsent(original(item, item), ignored -> new ArrayDeque<>()).add(i);
+            var input = original(item, item);
+            if (keys != null && payload instanceof Map<?, ?> map) {
+                var key = keys.next();
+                if (map.containsKey(key) && (map.get(key) == input || map.get(key) == item)) {
+                    kept.put(key, item);
+                    continue;
+                }
+            }
+            retained.computeIfAbsent(input, ignored -> new ArrayDeque<>()).add(i);
         }
         java.util.function.Function<Object, Object> next = value -> {
             var slots = retained.get(value);
@@ -153,7 +172,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         Object refreshed;
         if (payload instanceof Map<?, ?> map) {
             var result = new LinkedHashMap<>();
-            map.forEach((key, value) -> result.put(key, next.apply(value)));
+            map.forEach((key, value) -> result.put(key, kept.containsKey(key) ? kept.get(key) : next.apply(value)));
             refreshed = result;
         } else {
             var now = members(payload);
@@ -162,6 +181,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
             refreshed = payload instanceof Object[] ? result.toArray() : result;
         }
         container(latest, refreshed);
+        if (replacements != null) replacedBoxes.put(refreshed, new LinkedHashMap<>(replacements));
         copies.put(payload, new Copy(payload, refreshed));
         return refreshed;
     }
@@ -220,7 +240,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     }
 
     // The same unboxed value may be shared by unrelated fields or distinct empty boxes.
-    private record Replacement(TapValue<?, ?> box, Object value) {}
+    private record Replacement(Object box, Object value) {}
 
     void rememberReplacedBox(Object parent, Object key, Object previous, Object converted) {
         if (previous instanceof TapValue<?, ?> box
@@ -275,7 +295,14 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     }
 
     void changedEntry(Map<Object, Object> map, Object key, Object previous, Object converted) {
-        rememberReplacedBox(map, key, previous, converted);
+        if (map != (Object) this) {
+            // Driver children also need restoration when the codec renames a key.
+            if (replacedBoxes == null) replacedBoxes = new IdentityHashMap<>();
+            replacedBoxes.computeIfAbsent(map, ignored -> new LinkedHashMap<>())
+                    .put(key, new Replacement(previous, converted));
+        } else {
+            rememberReplacedBox(map, key, previous, converted);
+        }
         restoreLater(() -> {
             // Keep deliberate codec replacements. Only undo a slot still holding our wrapper.
             if (map.get(key) == converted && map.containsKey(key)) map.put(key, previous);

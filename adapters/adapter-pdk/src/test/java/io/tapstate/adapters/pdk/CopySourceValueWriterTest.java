@@ -887,7 +887,59 @@ class CopySourceValueWriterTest {
 
     @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
-    void movedFallbackKeepsItsBox(boolean snapshot, boolean rename, @TempDir Path directory) throws Exception {
+    void refreshedMapKeepsSurvivingConversionsByKey(boolean snapshot, boolean reorder, @TempDir Path directory) throws Exception {
+        var child = new DriverNumber(1L);
+        var map = new LinkedHashMap<String, Object>();
+        map.put("a", child);
+        map.put("b", child);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("items", new TapRawValue(map));
+        row.put("later", new DriverGroup(1L));
+        var calls = new ArrayList<Object>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            calls.add(value);
+            return TapNumberValue.ofNumber((long) calls.size());
+        }).registerToTapValue(DriverGroup.class, (value, type) -> {
+            var first = map.remove("a");
+            if (reorder) map.put("a", first);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(lastInsert()).containsEntry("items", reorder ? Map.of("a", 1L, "b", 2L) : Map.of("b", 2L));
+            assertThat(calls).containsExactly(child, child);
+            assertThat(map.get("b")).isSameAs(child);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void renamedDriverChildIsRestoredForTheNextRead(boolean snapshot, @TempDir Path directory) throws Exception {
+        var child = new DriverNumber(1L);
+        var map = new DriverMap();
+        map.put("old", child);
+        var calls = new ArrayList<Object>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            calls.add(value);
+            return TapNumberValue.ofNumber((long) calls.size());
+        }).registerToTapValue(DriverMap.class, (value, type) -> {
+            if (map.containsKey("old")) map.put("new", map.remove("old"));
+            return new TapMapValue(map);
+        });
+        try (var writer = writer(directory)) {
+            for (long count = 1; count <= 2; count++) {
+                write(writer, decode(snapshot, order(Map.of("data", map)), source));
+                assertThat(lastInsert()).containsEntry("data", Map.of("new", count));
+            }
+            assertThat(map.get("new")).isSameAs(child);
+            assertThat(calls).containsExactly(child, child);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true,true", "true,false,true", "false,true,true", "false,false,true",
+            "true,true,false", "true,false,false", "false,true,false", "false,false,false"})
+    void movedFallbackKeepsItsBox(boolean snapshot, boolean rename, boolean later, @TempDir Path directory) throws Exception {
         var box = new TapRawValue();
         box.setOriginValue(BigInteger.TEN.pow(38));
         var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
@@ -900,12 +952,16 @@ class CopySourceValueWriterTest {
         row.put("data", rename ? map : list);
         row.put("later", new DriverGroup(1L));
         var source = numberCodecs().registerToTapValue(DriverMap.class, (raw, field) -> {
-            map.put("new", map.remove("old"));
+            if (!later) map.put("new", map.remove("old"));
             return new TapMapValue(map);
         }).registerToTapValue(DriverList.class, (raw, field) -> {
-            java.util.Collections.reverse(list);
+            if (!later) java.util.Collections.reverse(list);
             return new TapRawValue(list);
         }).registerToTapValue(DriverGroup.class, (raw, field) -> {
+            if (later) {
+                if (rename) map.put("new", map.remove("old"));
+                else java.util.Collections.reverse(list);
+            }
             box.setOriginValue(invalid);
             return new TapRawValue("other");
         });
