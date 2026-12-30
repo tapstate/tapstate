@@ -57,6 +57,17 @@ class MongoPipelineLogWindowTest {
     }
 
     @Test
+    void aMissingMappingIsAbsentOnlyAfterThePipelineIsGone() {
+        var fixture = new Fixture();
+        fixture.reads(true, null);
+        assertThatThrownBy(() -> fixture.store.read(PIPELINE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        fixture.reads(false, null);
+        assertThat(fixture.store.read(PIPELINE)).isEmpty();
+    }
+
+    @Test
     void inconsistentLifetimeFactsCannotExposeAnUnscopedTail() {
         var fixture = new Fixture();
         fixture.reads(true, mapping(7, "ACTIVE").append("retirement", retirement(4, "RETIRING")));
