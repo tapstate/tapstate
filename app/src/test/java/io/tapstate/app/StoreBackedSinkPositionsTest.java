@@ -37,7 +37,7 @@ class StoreBackedSinkPositionsTest {
     private static final String PIPELINE = "orders-pipe";
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"sync: [{source: dest}]", "use: shared", "filtered"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"sync: [{source: dest}]", "use: shared", "filtered", "view"})
     void aDottedCaptureCannotOverwriteAQualifiedSourcePosition(String writer) {
         var artifacts = new InMemoryArtifactStore();
         var store = new InMemoryStorePort(artifacts);
@@ -54,19 +54,26 @@ class StoreBackedSinkPositionsTest {
                 id: shared
                 sync: [{source: dest, rename: {replace: {from: old_, to: ''}}}]
                 """));
-        for (String extra : List.of("", ", '/^fourth[.]items$/'", ", '/^items$/'")) {
-            artifacts.save(new io.tapstate.core.dsl.DslParser().parse("""
-                    version: tapstate/v1
-                    kind: pipeline
-                    id: orders-pipe
-                    source: [src, other, third%s]
-                    %s
-                    """.formatted(extra.contains("fourth") ? ", fourth" : "", writer.equals("filtered")
-                            ? "transforms: [{id: f, type: filter, expr: 'true', from: [src.orders, other.orders" + extra + "]}]\nserve: {from: f, use: shared}"
-                            : "serve: {from: [src.orders, other.orders" + extra + "], " + writer + "}")));
-            assertThat(new StoreBackedSinkPositions(store).apply(PIPELINE)).containsOnly(
-                    entry("src.orders", "src-position"), entry("other.orders", "other-position"),
-                    entry("third.src.orders", "third-position"));
+        artifacts.save(new io.tapstate.core.dsl.DslParser().parse(
+                "version: tapstate/v1\nkind: view\nid: shared_view\nprimary_key: id\n"));
+        for (String order : List.of("third, src, other", "src, other, third")) {
+            for (String extra : List.of("", ", '/^fourth[.]items$/'", ", '/^items$/'")) {
+                artifacts.save(new io.tapstate.core.dsl.DslParser().parse("""
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: orders-pipe
+                        source: [%s%s]
+                        %s
+                        """.formatted(order, extra.contains("fourth") ? ", fourth" : "", writer.equals("view")
+                                ? "view: {id: v, use: shared_view, from: src.orders}\nserve: {from: [v, other.orders" + extra
+                                        + "], sync: [{source: dest, rename: {replace: {from: old_, to: ''}}}]}"
+                                : writer.equals("filtered")
+                                ? "transforms: [{id: f, type: filter, expr: 'true', from: [src.orders, other.orders" + extra + "]}]\nserve: {from: f, use: shared}"
+                                : "serve: {from: [src.orders, other.orders" + extra + "], " + writer + "}")));
+                assertThat(new StoreBackedSinkPositions(store).apply(PIPELINE)).containsOnly(
+                        entry("src.orders", "src-position"), entry("other.orders", "other-position"),
+                        entry("third.src.orders", "third-position"));
+            }
         }
     }
 

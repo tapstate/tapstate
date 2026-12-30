@@ -113,11 +113,12 @@ final class ValidationSelectedDeclarations {
     static String syncTable(PipelineResource pipeline, ValidationDeclarations.Inspection output, String source, String physicalTable, String saved) {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
-        if (output.steps().isEmpty()) {
+        var rule = output.sync().rename();
+        if (output.steps().isEmpty() || rule != null && rule.replace() != null) {
             var destinations = new LinkedHashSet<String>();
             for (var route : output.routes())
                 if (source.equals(route.source()) && (route.table() == null || route.table().equals(physicalTable)))
-                    destinations.add(directTable(pipeline, route, physicalTable, output.sync()));
+                    destinations.add(directTable(pipeline, route, physicalTable, published, output.sync()));
             if (saved != null && destinations.contains(saved)) return saved;
             if (destinations.size() > 1) throw invalid("targetTableScope");
             if (!destinations.isEmpty()) return destinations.getFirst();
@@ -126,6 +127,11 @@ final class ValidationSelectedDeclarations {
     }
 
     static String directTable(PipelineResource pipeline, ValidationDeclarations.Route route, String table, SyncElement sync) {
+        return directTable(pipeline, route, table, table, sync);
+    }
+
+    private static String directTable(PipelineResource pipeline, ValidationDeclarations.Route route,
+            String table, String published, SyncElement sync) {
         String binding = pipeline.sources().stream().filter(ref -> ref.id().equals(route.source()))
                 .map(SourceRef::binding).findFirst().orElse(route.source());
         if (route.selector() instanceof FromRef.Literal literal) {
@@ -133,7 +139,7 @@ final class ValidationSelectedDeclarations {
             if (route.table() == null) binding = ref;
             else if (ref.endsWith("." + table)) binding = ref.substring(0, ref.length() - table.length() - 1);
         }
-        return TableRename.apply(TableRename.mappingKey(table, binding, sync.rename()), sync.rename());
+        return TableRename.apply(TableRename.mappingKey(published, binding, sync.rename()), sync.rename());
     }
 
     private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {

@@ -87,6 +87,8 @@ class AggregateStepRulesTest {
                         + " rename: {replace: {from: by_region, to: ''}}}]")))
                 .isInstanceOfSatisfying(DslException.class, failure ->
                         org.assertj.core.api.Assertions.assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+        Workspace.of(batch(BY_REGION, "sync: [{id: dw, source: tgt, write_mode: upsert, on_full_load: clear,"
+                + " rename: {map: {src_orders.by_region: summary}, replace: {from: by_region, to: ''}}}]"));
     }
 
     @Test

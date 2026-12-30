@@ -2598,7 +2598,9 @@ final class StoreBackedDagSource implements DagSource {
             var visited = new HashSet<String>();
             for (var ref : refsOf(terminal)) {
                 var view = inlineViewNamed(pipeline, ref);
-                collectPreviewSourceKeys(pipeline, view == null ? ref : view.from(), keys, sources,
+                var input = pipeline.view() instanceof ViewBlock.Use use && ref instanceof FromRef.Literal literal
+                        && use.id().equals(literal.ref()) ? use.from() : view == null ? ref : view.from();
+                collectPreviewSourceKeys(pipeline, input, keys, sources,
                         vertices, steps, selected, visited, selectorFailures);
             }
             // Keep the complete capture roster for the execution fence. An unselected
