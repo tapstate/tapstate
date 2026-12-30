@@ -159,6 +159,37 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @Test void aPublishedDeclarationCanBeObservedAndTheReaderCancelledBeforeInvocation() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var invocation = new AtomicReference<CaptureListener>();
+        var stopped = new java.util.concurrent.CancellationException("fixture completed");
+        var full = new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.FULL);
+        f.capabilityProbe = (config, start) -> Map.of("orders", Map.of(Op.UPDATE, full));
+        assertThatThrownBy(() -> writer.start(f.port(writer, invocation, false, true), f.config(),
+                CaptureStart.earliest(), new CaptureHealth(), CaptureObservation.none(), () -> {
+                    assertThat(invocation).hasValue(null);
+                    assertThat(f.log.declarations).contains(
+                            new CapabilityDeclaration(f.ring("orders"), 2, FENCE, Map.of(Op.UPDATE, full)));
+                    throw stopped;
+                })).isSameAs(stopped);
+        assertThat(invocation).hasValue(null);
+    }
+
+    @Test void aFailedDeclarationNeverSignalsReaderReadiness() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var invocation = new AtomicReference<CaptureListener>();
+        var failed = new IllegalStateException("fixture declaration failure");
+        f.log.beforeDeclaration = () -> { throw failed; };
+        assertThatThrownBy(() -> writer.start(f.port(writer, invocation, false, true), f.config(),
+                CaptureStart.earliest(), new CaptureHealth(), CaptureObservation.none(),
+                () -> { throw new AssertionError("readiness must follow a successful declaration"); }))
+                .isSameAs(failed);
+        assertThat(invocation).hasValue(null);
+        assertThat(f.log.declarations).isEmpty();
+    }
+
     @Test void aTimedOutProbeCannotPublishItsLaterResultIntoTheRunningWriter() throws Exception {
         var f = new Fixture();
         var writer = f.writer();
@@ -1220,10 +1251,19 @@ class SrsCaptureWriterTest {
                     member, () -> {}, false, true, actual.keySet(), publish);
         }
         CapturePort port(SrsCaptureWriter writer, AtomicReference<CaptureListener> callback, boolean prepare) {
+            return port(writer, callback, prepare, false);
+        }
+        CapturePort port(SrsCaptureWriter writer, AtomicReference<CaptureListener> callback, boolean prepare,
+                boolean prepareBeforeProbe) {
             return new CapturePort() {
                 @Override public CaptureBatch snapshot(CaptureConfig config) { throw new AssertionError(); }
                 @Override public Map<String, Map<Op, CdcEventCapability>> cdcCapabilities(CaptureConfig config, CaptureStart start) {
                     return capabilityProbe.apply(config, start);
+                }
+                @Override public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener,
+                        CdcCapabilitiesObserver observer) {
+                    if (prepareBeforeProbe) writer.prepare(actual);
+                    return CapturePort.super.cdc(config, start, listener, observer);
                 }
                 @Override public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener) {
                     if (prepare) writer.prepare(actual); callback.set(listener);
@@ -1298,9 +1338,11 @@ class SrsCaptureWriterTest {
         final Map<String, Long> high = new ConcurrentHashMap<>(); final Map<String, Map<Long, SrsLogRecord>> rows = new ConcurrentHashMap<>();
         Runnable beforeBatch = () -> {};
         Runnable afterBatch = () -> {};
+        Runnable beforeDeclaration = () -> {};
         final List<CapabilityDeclaration> declarations = new ArrayList<>();
         @Override public void declareCdcCapabilities(String ring, long epoch, WorkloadClaimFence fence,
                 Map<Op, CdcEventCapability> evidence) {
+            beforeDeclaration.run();
             declarations.add(new CapabilityDeclaration(ring, epoch, fence, evidence));
         }
         @Override public void store(String ring, long seq, SrsLogRecord record) { rows.computeIfAbsent(ring, ignored -> new ConcurrentHashMap<>()).put(seq, record); high.merge(ring, seq, Math::max); }

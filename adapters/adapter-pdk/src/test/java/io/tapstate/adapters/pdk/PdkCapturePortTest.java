@@ -31,6 +31,8 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -2002,6 +2004,75 @@ class PdkCapturePortTest {
         assertThat(parked.interrupted.await(5, TimeUnit.SECONDS))
                 .as("the close reached the parked batch, so the stream had a failure to report")
                 .isTrue();
+    }
+
+    @Test
+    void closingBeforeStreamReadInterruptsTheObserverWithoutReportingAFailure(@TempDir Path dir) throws Exception {
+        verifyBeforeReadCancellation(dir, false);
+    }
+
+    @Test
+    void cancellingTheObserverWhileDeliveryIsOpenReportsTheOriginalFailure(@TempDir Path dir) throws Exception {
+        verifyBeforeReadCancellation(dir, true);
+    }
+
+    private static void verifyBeforeReadCancellation(Path dir, boolean cancelWhileOpen) throws Exception {
+        String streamEntry = "tapstate.test.pdk-stream-entry." + java.util.UUID.randomUUID();
+        try {
+            verifyBeforeReadCancellation(dir, cancelWhileOpen, streamEntry);
+            assertThat(System.getProperty(streamEntry)).as("physical stream entry").isNull();
+        } finally {
+            System.clearProperty(streamEntry);
+        }
+    }
+
+    private static void verifyBeforeReadCancellation(Path dir, boolean cancelWhileOpen, String streamEntry) throws Exception {
+        Path jar = Synthetic.emittingSource(dir, streamEntry);
+        var parked = new CountDownLatch(1);
+        var wait = new CompletableFuture<Void>();
+        var closeInterrupted = new AtomicReference<InterruptedException>();
+        var originalCancellation = new AtomicReference<CancellationException>();
+        var reported = new CompletableFuture<Throwable>();
+        var read = new AtomicBoolean();
+        var listener = new CaptureListener() {
+            @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
+                read.set(true);
+            }
+            @Override public void onError(Throwable failure) { reported.complete(failure); }
+        };
+        try (var port = new PdkCapturePort(provisioner(jar, "synthetic.EmittingSource", null));
+                var subscription = port.cdc(config("t1"), CaptureStart.present(), listener, probe -> {
+                    parked.countDown();
+                    try {
+                        wait.get();
+                    } catch (CancellationException cancelled) {
+                        originalCancellation.set(cancelled);
+                        throw cancelled;
+                    } catch (InterruptedException interrupted) {
+                        closeInterrupted.set(interrupted);
+                        Thread.currentThread().interrupt();
+                        var stopping = new CancellationException("fixture reader interrupted");
+                        stopping.initCause(interrupted);
+                        throw stopping;
+                    } catch (ExecutionException failed) {
+                        throw new AssertionError(failed);
+                    }
+                })) {
+            assertThat(parked.await(5, TimeUnit.SECONDS)).isTrue();
+            if (cancelWhileOpen) {
+                wait.cancel(false);
+                assertThat(reported.get(5, TimeUnit.SECONDS)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    assertThat(originalCancellation.get()).isNotNull();
+                    assertThat(failure.getCause()).isSameAs(originalCancellation.get());
+                });
+            }
+        }
+        assertThat(read).isFalse();
+        if (!cancelWhileOpen) {
+            assertThat(closeInterrupted.get()).isNotNull();
+            assertThat(reported).isNotCompleted();
+        }
     }
 
     /** Parks the first batch until a close interrupts it, then fails the way it was told to. */
