@@ -1210,7 +1210,7 @@ final class ThreeLayerStorePort implements StorePort {
         } catch (TapstateException failure) {
             boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
                     || failure.code() == IoError.CACHE_BUSINESS_FENCED;
-            if (!retiredScope || mapping.equals(currentMapping(pipeline))) throw failure;
+            if (!retiredScope || mapping.equals(recheckAfterFence(failure, () -> currentMapping(pipeline)))) throw failure;
             return Optional.empty();
         }
     }
@@ -1260,6 +1260,11 @@ final class ThreeLayerStorePort implements StorePort {
             @Override public void delete(String pipeline) { throw refused(); }
         };
     }
+    /**
+     * Display reads discard a workload refusal only after a confirmed generation change.
+     * CACHE business and authentication fences belong to the binding, not the generation.
+     * Propagate them unchanged to the history query without a second mapping read.
+     */
     Optional<MongoCacheNodeMetricsStore.Selection> selectNodeHistory(
             String pipeline, Instant from, Instant to, io.tapstate.core.lifecycle.PipelineNodeMetrics.Execution execution,
             List<String> nodes, int limit, Duration allowance) {
@@ -1280,9 +1285,8 @@ final class ThreeLayerStorePort implements StorePort {
         try {
             result = selectPreparedHistory(original, select);
         } catch (TapstateException failure) {
-            // CACHE fences already project as unavailable. Only a workload refusal needs a recheck.
             if (failure.code() != IoError.WORKLOAD_CLAIM_FENCED) throw failure;
-            if (retained.equals(recheckHistoryAfterFence(pipeline, failure))) throw failure;
+            if (retained.equals(recheckAfterFence(failure, () -> displayMapping(pipeline)))) throw failure;
             return Optional.empty();
         }
         return retained.equals(displayMapping(pipeline)) ? result : Optional.empty();
@@ -1300,10 +1304,10 @@ final class ThreeLayerStorePort implements StorePort {
         return Optional.of(select.apply(original));
     }
 
-    private Optional<PipelineStateMapping> recheckHistoryAfterFence(String pipeline, TapstateException failure) {
+    private static <T> T recheckAfterFence(TapstateException failure, Supplier<T> readMapping) {
         try {
-            return displayMapping(pipeline);
-        } catch (TapstateException recheck) {
+            return readMapping.get();
+        } catch (RuntimeException recheck) {
             // Report why the mapping could not be verified and retain the triggering fence.
             if (failure != recheck) recheck.addSuppressed(failure);
             throw recheck;

@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore;
 import io.tapstate.control.core.ArtifactQueryService;
+import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.PipelineNodeHistoryQuery;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.LifecycleError;
@@ -53,7 +54,8 @@ final class NativeNodeHistoryQuery implements PipelineNodeHistoryQuery {
             if (selection.isEmpty()) return View.empty(Status.UNAVAILABLE, begin, end, cutoff);
             found = selection.orElseThrow();
         } catch (TapstateException unavailable) {
-            if (unavailable.code() == IoError.DOCUMENT_UNREADABLE || unavailable.code() == IoError.STORE_UNAVAILABLE
+            if (unavailable.code() == ControlError.STORAGE_UNAVAILABLE || unavailable.code() == IoError.STORE_UNAVAILABLE
+                    || unavailable.code() == IoError.DOCUMENT_UNREADABLE
                     || unavailable.code() == IoError.PIPELINE_INTENT_FENCED || unavailable.code() == IoError.CACHE_BUSINESS_FENCED
                     || unavailable.code() == IoError.CACHE_AUTH_FENCED || unavailable.code() == IoError.WORKLOAD_CLAIM_FENCED) {
                 return View.empty(Status.UNAVAILABLE, begin, end, cutoff);

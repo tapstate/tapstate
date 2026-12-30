@@ -135,15 +135,38 @@ class ThreeLayerObservationTest {
         verify(f.cache, only()).pipelineNodeMetrics(eq(f.scope), isNull(), any());
     }
 
-    @Test void historyKeepsTheBusinessFenceWhenTheMappingCannotBeRechecked() {
+    @ParameterizedTest @EnumSource(value = IoError.class, names = {"CACHE_BUSINESS_FENCED", "CACHE_AUTH_FENCED"})
+    void historyLeavesCacheFencesIntactEvenDuringReplacement(IoError code) {
         var f = new Fixture();
         var history = mock(MongoCacheNodeMetricsStore.class);
         when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
+        var fence = new TapstateException(code, Map.of(), null);
         when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenAnswer(call -> {
-            when(f.mappings.read("pipeline")).thenThrow(ThreeLayerStorePort.refused());
-            throw new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+            f.mapping.set(new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null));
+            throw fence;
         });
+        assertThatThrownBy(f::storedHistory).isSameAs(fence);
+        verify(f.mappings, only()).read("pipeline");
+    }
+
+    @Test void aStoppedStorageRuntimeCannotServeHistory() {
+        var f = new Fixture();
+        doThrow(StorageRuntime.unavailable()).when(f.bound).requireBusiness();
         assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
+        verifyNoInteractions(f.cache, f.mappings);
+    }
+
+    @Test void unexpectedRecheckErrorsKeepTheWorkloadFence() {
+        var f = new Fixture();
+        var history = mock(MongoCacheNodeMetricsStore.class);
+        when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
+        var refusal = ThreeLayerStorePort.refused();
+        var recheck = new IllegalStateException("mapping reader closed");
+        when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenAnswer(call -> {
+            when(f.mappings.read("pipeline")).thenThrow(recheck);
+            throw refusal;
+        });
+        assertThatThrownBy(f::history).isSameAs(recheck).hasSuppressedException(refusal);
     }
 
     @Test void aClaimedHistoryReadKeepsItsScopeDuringRebuild() {
@@ -207,8 +230,7 @@ class ThreeLayerObservationTest {
         when(f.cache.pipelineNodeMetrics(eq(f.scope), isNull(), any())).thenReturn(history);
         var refusal = ThreeLayerStorePort.refused();
         when(history.select(any(), any(), isNull(), anyList(), anyInt(), any())).thenThrow(refusal);
-        assertThatThrownBy(() -> f.port.selectNodeHistory("pipeline", Instant.EPOCH.minusSeconds(60),
-                Instant.EPOCH, null, List.of(), 32, java.time.Duration.ofSeconds(3))).isSameAs(refusal);
+        assertThatThrownBy(f::storedHistory).isSameAs(refusal);
         assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
     }
 
@@ -223,8 +245,7 @@ class ThreeLayerObservationTest {
             when(f.mappings.read("pipeline")).thenThrow(recheck);
             throw refusal;
         });
-        assertThatThrownBy(() -> f.port.selectNodeHistory("pipeline", Instant.EPOCH.minusSeconds(60),
-                Instant.EPOCH, null, List.of(), 32, java.time.Duration.ofSeconds(3)))
+        assertThatThrownBy(f::storedHistory)
                 .isSameAs(recheck).hasSuppressedException(refusal);
         doReturn(Optional.of(f.mapping.get())).when(f.mappings).read("pipeline");
         assertThat(f.history().status()).isEqualTo(PipelineNodeHistoryQuery.Status.UNAVAILABLE);
@@ -611,11 +632,12 @@ class ThreeLayerObservationTest {
     void aFailedObservationRecheckStillReportsTheStorageFailure(IoError code) {
         var f = new Fixture();
         var recheck = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+        var fence = new TapstateException(code, Map.of(), null);
         when(f.observations.read("pipeline")).thenAnswer(call -> {
             when(f.mappings.read("pipeline")).thenThrow(recheck);
-            throw new TapstateException(code, Map.of(), null);
+            throw fence;
         });
-        assertThatThrownBy(() -> f.port.observations().read("pipeline")).isSameAs(recheck);
+        assertThatThrownBy(() -> f.port.observations().read("pipeline")).isSameAs(recheck).hasSuppressedException(fence);
     }
 
     @Test void aDependencyFailureIsNotAnEmptyObservationEvenDuringRebuild() {
@@ -669,6 +691,11 @@ class ThreeLayerObservationTest {
                 new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.ACTIVE, null));
         final Observation observed = new Observation("pipeline", PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null, Instant.EPOCH);
         final ThreeLayerStorePort port;
+        Optional<MongoCacheNodeMetricsStore.Selection> storedHistory() {
+            return port.selectNodeHistory("pipeline", Instant.EPOCH.minusSeconds(60), Instant.EPOCH,
+                    null, List.of(), 32, java.time.Duration.ofSeconds(3));
+        }
+
         PipelineNodeHistoryQuery.View history() {
             var query = new NativeNodeHistoryQuery(new ArtifactQueryService(artifacts), port,
                     Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
