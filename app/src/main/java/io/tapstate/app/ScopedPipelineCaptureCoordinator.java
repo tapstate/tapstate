@@ -1787,8 +1787,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     private boolean exclusiveLocalOwner(Session session, Source source, Physical live) {
         var owner = requireAvailableTail(session, source, live);
-        owner.require();
-        requireRunningTail(source, live);
+        // A failed claim read is authoritative. Independent lease loss while it waits defers the reader.
+        if (!owner.fence.equals(execution.authorization().requireCapture(stores.scope(), owner.fence))) throw refused();
+        return stillExclusive(session, source, live);
+    }
+
+    private boolean stillExclusive(Session session, Source source, Physical live) {
+        requireSessionLocal(session);
+        var owner = requireRunningTail(source, live);
+        execution.authorization().requireCaptureLocal(stores.scope(), owner.fence);
         if (hostClosing || owner.handoff != null || source.handoff != null || live.failureFact().isPresent())
             throw modelUnproven(source);
         return owner.sessions.equals(Set.of(session.original))
@@ -1797,9 +1804,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     private boolean replicasPermitReplacement(Session session, Source source, Physical live) {
         if (replicas == null) return true;
-        boolean retained = replicas.retainsLog(source.sourceId, live.owner.prepared.captureId());
-        // Lease loss and stream interruption can be reported while the replica reads block.
-        return exclusiveLocalOwner(session, source, live) && !retained;
+        var capture = live.owner.prepared.captureId();
+        boolean retained = replicas.retainsLog(source.sourceId, capture);
+        if (!exclusiveLocalOwner(session, source, live) || retained) return false;
+        // A replica enabled during CACHE or claim reads may not have a control yet.
+        // After the final CONFIG read, check both local proofs without waiting for another refresh.
+        boolean enabled = !replicas.enabledTables(source.sourceId, capture).isEmpty();
+        return stillExclusive(session, source, live) && !enabled;
     }
 
     private void settleReplacement(Source source, boolean cancelled) {
