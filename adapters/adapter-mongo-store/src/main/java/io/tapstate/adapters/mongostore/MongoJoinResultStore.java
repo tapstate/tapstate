@@ -374,9 +374,8 @@ public final class MongoJoinResultStore {
         boolean writerBound = countedIdentity != null || checkReplacement != null;
         if (state.containsKey("input") || writerBound && (state.containsKey("fact") || state.containsKey("pending")))
             recoveryInput(state, state.get("fact"));
-        long cursor = fragment(state);
-        if (!state.containsKey("fact") && cursor != 0) throw access.unreadable("join-results");
         if (state.containsKey("fact")) attempt(state);
+        else if (fragment(state) != 0) throw access.unreadable("join-results");
         if ((state.containsKey("fact") || state.containsKey("event"))
                 && !Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
             throw access.unreadable("join-recovery-input");
@@ -387,7 +386,7 @@ public final class MongoJoinResultStore {
                 || state.containsKey("stage")) && !stageMatches(state))
             throw access.unreadable("join-recovery-input");
         // With no pending effect, replay cannot check the preceding receipt before writing.
-        if (state.containsKey("input") && !state.containsKey("pending") && cursor > 0) {
+        if (state.containsKey("input") && !state.containsKey("pending") && fragment(state) > 0) {
             var key = new Document("run", run).append("batch", state.getLong("prefix") + 1)
                     .append("fragment", state.get("fragment"));
             var settled = replay.find(session, key).first();
