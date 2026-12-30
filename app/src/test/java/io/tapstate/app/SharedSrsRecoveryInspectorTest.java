@@ -108,7 +108,7 @@ class SharedSrsRecoveryInspectorTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"selected", "direct", "unused", "snapshot", "unresolved", "wildcard", "partial",
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selected", "direct", "unused", "snapshot", "finite", "finite-compatible", "unresolved", "wildcard", "partial",
             "wildcard-remaining", "wildcard-unused", "wildcard-other", "wildcard-edited", "wildcard-stale"})
     void onlySelectedSharedInputsMustBeAbleToResubscribeAfterPipelineClear(String mode) {
         var second = new SourceResource("second", null, input.connector(), Map.of("host", "second.invalid"),
@@ -118,10 +118,20 @@ class SharedSrsRecoveryInspectorTest {
                     case "partial" -> List.of(TableRef.literal("quiet"), TableRef.regex("ord.*"));
                     default -> List.of(TableRef.literal(mode.equals("unused") ? "quiet" : "orders"));
                 }, null, null);
-        var node = new SourceRef.Spec("second", !mode.equals("direct"), Map.of("preImage", false));
+        var node = new SourceRef.Spec("second", !mode.equals("direct"),
+                mode.equals("finite-compatible") ? Map.of() : Map.of("preImage", false));
         var reader = new PipelineResource("a", null, List.of(pipeline("a").sources().getFirst(), node),
                 null, pipeline("a").view(), null, mode.equals("snapshot")
                         ? new Settings(null, null, null, null, ReadMode.SNAPSHOT_ONLY, null) : null, null);
+        if (mode.startsWith("finite")) {
+            var child = new Embed("items", Map.of("id", "id"), EmbedAs.ARRAY, "items", List.of("id"), null, null, true, List.of());
+            var root = new NestRoot("orders", List.of("id"), null, false, List.of(child));
+            var from = FromClause.aliases(Map.of("orders", FromRef.literal("input.orders"), "items", FromRef.literal("second.orders")));
+            reader = new PipelineResource("a", null, reader.sources(),
+                    List.of(Step.inline("assembled", from, new TransformBody.Nest(null, null, null, null, root), null)),
+                    new ViewBlock.Inline("view-a", FromRef.literal("assembled"), "id", null, WriteMode.UPSERT, OnFullLoad.APPEND),
+                    null, new Settings(null, null, null, null, ReadMode.SNAPSHOT_ONLY, null), null);
+        }
         store.artifacts().saveAll(List.of(second, reader));
         var schemas = mock(SchemaStore.class);
         when(cache.schemas(eq(BUSINESS), any())).thenReturn(schemas);
@@ -143,7 +153,7 @@ class SharedSrsRecoveryInspectorTest {
             when(cache.retainedSourceRoutes(eq(scope), any())).thenReturn(PipelinePreparationInputs.of(scope, prior,
                     Map.of("input", input, "second", second), Map.of("input", Set.of("orders"), "second", previous)));
         }
-        if (Set.of("selected", "unresolved", "wildcard", "partial", "wildcard-remaining").contains(mode)) {
+        if (Set.of("selected", "finite", "unresolved", "wildcard", "partial", "wildcard-remaining").contains(mode)) {
             assertThatThrownBy(() -> inspector.inspect(selection)).isInstanceOfSatisfying(TapstateException.class, error -> {
                 assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
                 assertThat(error.args()).containsEntry("source", "second").containsEntry("pipelines", "a");

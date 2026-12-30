@@ -266,6 +266,36 @@ class PipelineRecoveryInspectorTest {
         verify(intents).startRecovered(permission, 2, initial.inputs().pipelineHash());
     }
 
+    @Test void aFiniteNestRequiresSharedAdmissionDuringFullRecovery() {
+        var child = new Embed("items", Map.of("id", "id"), EmbedAs.ARRAY, "items", List.of("id"), null, null, true, List.of());
+        var root = new NestRoot("orders", List.of("id"), null, false, List.of(child));
+        var nest = Step.inline("assembled", FromClause.aliases(Map.of(
+                "orders", FromRef.literal("src.orders"), "items", FromRef.literal("src.items"))),
+                new TransformBody.Nest(null, null, null, null, root), null);
+        var table = new SourceField("id", "BIGINT", TapstateType.INT64);
+        store.schemas().save(new DiscoveredSourceModel("src", "mysql", 2, new SourceModel(List.of(
+                new SourceTable("orders", List.of(table), List.of("id"), List.of()),
+                new SourceTable("items", List.of(table), List.of("id"), List.of())))));
+        store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "source.invalid"), SourceMode.CDC,
+                List.of(TableRef.literal("orders"), TableRef.literal("items")), new Srs(null, null, null, null, true), null));
+        var reader = new PipelineResource("flow", null, List.of(SourceRef.of("src", true, Map.of("nodeOnly", true))),
+                List.of(nest), null, new ServeBlock.Inline("serve", FromRef.literal("assembled"),
+                List.of(new SyncElement("sync", "target", null, null, null, OnFullLoad.CLEAR)), null, null),
+                new Settings(null, null, null, null, ReadMode.SNAPSHOT_ONLY, null), null);
+        store.artifacts().save(new PipelineResource(reader.id(), null, List.of(SourceRef.of("src", true, Map.of())),
+                reader.transforms(), null, reader.serve(), reader.settings(), null));
+        stopped();
+        inspector.inspect(AUTH, SELECT);
+        store.artifacts().save(reader);
+        for (var check : List.<org.assertj.core.api.ThrowableAssert.ThrowingCallable>of(
+                () -> inspector.inspect(AUTH, SELECT), () -> inspector.inspectCurrent(AUTH, SELECT),
+                () -> inspector.inspectContinuation(AUTH, SELECT))) {
+            assertThatThrownBy(check).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        }
+        verifyNoInteractionsExceptReads();
+    }
+
     @Test void fullRecoveryCannotCreateANewIncompatibleSharedLog() {
         sharedReader(Map.of("nodeOnly", true));
         assertThatThrownBy(() -> inspector.inspect(AUTH, SELECT)).isInstanceOfSatisfying(TapstateException.class,

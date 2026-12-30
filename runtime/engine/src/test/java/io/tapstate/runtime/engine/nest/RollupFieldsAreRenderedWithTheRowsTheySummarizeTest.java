@@ -49,19 +49,7 @@ class RollupFieldsAreRenderedWithTheRowsTheySummarizeTest {
     private static final List<String> ITEMS = List.of("item_movement");
     private static final List<String> RATINGS = List.of("$rollup[r]");
 
-    @Test
-    void derivedRollupFieldsAgreeWithTheRenderedEmptyAndMissingReferenceDocuments() {
-        var rules = new LinkedHashMap<>(itemRollups());
-        rules.put("item_count", RollupField.of(RollupFunction.COUNT, true, null, null, null));
-        rules.put("reward_count", RollupField.of(RollupFunction.COUNT, true,
-                "=after.prize_definition.prize_code == 'reward-points'", null, -1));
-        rules.put("average_amount", RollupField.of(RollupFunction.AVG, "$amount", null, null, null));
-        rules.put("distinct_prizes", RollupField.of(RollupFunction.COUNT_DISTINCT, "$prize_definition_id", null, null, null));
-        rules.put("least_amount", RollupField.of(RollupFunction.MIN, "$amount", null, RollupResultType.DOUBLE, null));
-        rules.put("greatest_amount", RollupField.of(RollupFunction.MAX, "$amount", null, null, -1));
-        rules.put("first_amount", RollupField.of(RollupFunction.FIRST, new RollupPick("$amount", List.of("$id")), null, null, -1));
-        var declared = List.of(items(rules), ratings());
-        var tree = compile(declared.toArray(Embed[]::new));
+    private static NodeModelEvidence inferredModel(List<Embed> declared) {
         var tables = RollupFieldsAreCheckedWithTheTreeTest.TABLES;
         var sources = new java.util.ArrayList<NodeModelDerivation.SourceNode>();
         var constraints = new LinkedHashMap<String, List<NodeModelEvidence.SourceIdentity>>();
@@ -76,7 +64,82 @@ class RollupFieldsAreRenderedWithTheRowsTheySummarizeTest {
         var nest = new TransformBody.Nest(null, null, new NestRoot("t", List.of("id"), null, null, declared));
         var pipeline = new PipelineResource("transactions", null, bindings.keySet().stream().<SourceRef>map(SourceRef::bare).toList(),
                 List.of(Step.inline("doc", FromClause.aliases(bindings), nest, null)), null, null, null, null);
-        var model = NodeModelDerivation.deriveWithEvidence(pipeline, sources, tables.keySet(), Map.of(), false, constraints).outputs().get("doc");
+        return NodeModelDerivation.deriveWithEvidence(pipeline, sources, tables.keySet(), Map.of(), false, constraints).outputs().get("doc");
+    }
+
+    @Test
+    void aReferencedSubtreeExposesItsOwnRollupInBothModels() {
+        var count = new Embed("r", Map.of("trans_id", "prize_value"), EmbedAs.ROLLUP, null,
+                List.of("trans_id", "rating_type"), null, null, null, null,
+                Map.of("ratings", RollupField.of(RollupFunction.COUNT, true, null, null, null)));
+        var shared = new Embed("pd", Map.of("id", "prize_definition_id"), EmbedAs.OBJECT,
+                "prize", List.of("id"), null, null, null, List.of(count));
+        var rows = new Embed("i", Map.of("transaction_id", "id"), EmbedAs.ARRAY, "items",
+                List.of("id"), null, null, null, List.of(shared),
+                Map.of("total", RollupField.of(RollupFunction.SUM, "$prize.ratings", null, null, 99),
+                        "item_count", RollupField.of(RollupFunction.COUNT, true, null, null, null)));
+        var model = inferredModel(List.of(rows));
+        var tree = compile(rows);
+        var spec = tree.slots().getFirst().rollups().stream()
+                .filter(field -> field.field().equals("total")).findFirst().orElseThrow();
+        assertThat(spec.references()).containsExactly("prize");
+        assertThat(spec.resultType()).isEqualTo(ValueType.INT64);
+        assertThat(model.fields().get("total").type()).isEqualTo(TapstateType.INT64);
+        assertThat(tree.snapshotBranches().getLast().parentFields()).containsExactly("prize_value");
+        var root = new RootAssembly();
+        root.applyRoot(row("id", 1L), at(1));
+        var item = new ElementRef(List.of("items"), null, List.of(2L), List.of(2L));
+        root.applyElement(item, itemRow(2L, 1L, 9L, 1L), at(2), noPositions());
+        assertThat(root.render(tree.slots()).orElseThrow()).containsEntry("item_count", 1L)
+                .containsEntry("total", null);
+        var prize = new ElementRef(List.of("items", "prize"), List.of(2L), List.of(9L), List.of(9L));
+        root.applyElement(prize, row("id", 9L, "prize_value", 7L), at(3), noPositions());
+        assertThat(root.render(tree.slots()).orElseThrow()).containsEntry("total", 0L);
+        root.applyElement(new ElementRef(List.of("items", "prize", "$rollup[r]"), List.of(9L),
+                List.of(7L, "A"), null), row("trans_id", 7L, "rating_type", "A"), at(4), noPositions());
+        assertThat(root.render(tree.slots()).orElseThrow()).containsEntry("total", 1L);
+        root.deleteElement(prize, at(5), noPositions());
+        assertThat(root.render(tree.slots()).orElseThrow()).containsEntry("total", null);
+    }
+
+    @Test
+    void childKeyMatchesContributeToBothArrayAndPathlessCounts() {
+        var count = RollupField.of(RollupFunction.COUNT, true, null, null, null);
+        for (var shape : List.of(EmbedAs.ROLLUP, EmbedAs.ARRAY)) {
+            var path = shape == EmbedAs.ARRAY ? "prizes" : null;
+            var tree = compile(new Embed("pd", Map.of("id", "player_id"), shape, path,
+                    null, null, null, null, null, Map.of("n", count)));
+            var root = new RootAssembly();
+            root.applyRoot(row("id", 1L, "player_id", 9L), at(1), noPositions());
+            var empty = root.render(tree.slots(), Map.of()).orElseThrow();
+            assertThat(empty).containsEntry("n", 0L);
+            var prize = row("id", 9L, "prize_value", 42L);
+            var result = root.render(tree.slots(),
+                    Map.of(tree.lookups().getFirst().mapName(), Map.of(List.of(9L), prize))).orElseThrow();
+            assertThat(result).containsEntry("n", 1L);
+            if (path == null) {
+                assertThat(result).containsOnlyKeys("id", "player_id", "n");
+            } else {
+                assertThat(empty).containsEntry(path, List.of());
+                assertThat(result).containsEntry(path, List.of(prize));
+            }
+        }
+    }
+
+    @Test
+    void derivedRollupFieldsAgreeWithTheRenderedEmptyAndMissingReferenceDocuments() {
+        var rules = new LinkedHashMap<>(itemRollups());
+        rules.put("item_count", RollupField.of(RollupFunction.COUNT, true, null, null, null));
+        rules.put("reward_count", RollupField.of(RollupFunction.COUNT, true,
+                "=after.prize_definition.prize_code == 'reward-points'", null, -1));
+        rules.put("average_amount", RollupField.of(RollupFunction.AVG, "$amount", null, null, null));
+        rules.put("distinct_prizes", RollupField.of(RollupFunction.COUNT_DISTINCT, "$prize_definition_id", null, null, null));
+        rules.put("least_amount", RollupField.of(RollupFunction.MIN, "$amount", null, RollupResultType.DOUBLE, null));
+        rules.put("greatest_amount", RollupField.of(RollupFunction.MAX, "$amount", null, null, -1));
+        rules.put("first_amount", RollupField.of(RollupFunction.FIRST, new RollupPick("$amount", List.of("$id")), null, null, -1));
+        var declared = List.of(items(rules), ratings());
+        var tree = compile(declared.toArray(Embed[]::new));
+        var model = inferredModel(declared);
         var empty = new RootAssembly();
         empty.applyRoot(row("id", 1L, "player_id", 9L), at(1), noPositions());
         var emptyDocument = empty.render(tree.slots(), Map.of(), "t1").orElseThrow();

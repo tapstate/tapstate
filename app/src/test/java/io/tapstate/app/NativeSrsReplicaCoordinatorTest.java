@@ -6,6 +6,10 @@ import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
+import io.tapstate.runtime.srs.SrsItem;
+import io.tapstate.runtime.srs.SrsReplicaTableRun.ReplayEvent;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
@@ -320,6 +324,331 @@ class NativeSrsReplicaCoordinatorTest {
                 NativeSrsReplicaCoordinator.openOwned(fixture.controls, owned, () -> { throw failure; }))
                 .hasCause(failure);
         assertThat(failure.getSuppressed()).containsExactly(cleanup);
+    }
+
+    private static final Map<String, Object> H7 = Map.of("patient", "P1", "hospital", "H7");
+    private static final Map<String, Object> H8 = Map.of("patient", "P1", "hospital", "H8");
+
+    private static ReplayEvent change(long sequence, Op op, Map<String, Object> before, Map<String, Object> after) {
+        return new ReplayEvent(new SrsItem(null, op, 1, before, after, 1, null, 1), sequence);
+    }
+
+    private static final class Replay {
+        final SrsReplicaControlStore controls = mock(SrsReplicaControlStore.class);
+        final SrsModelStore models = mock(SrsModelStore.class);
+        final SrsLogStore log = mock(SrsLogStore.class);
+        final NativeSrsReplicaTable table = new NativeSrsReplicaTable(mock(HazelcastInstance.class),
+                new SrsStores(mock(SrsChainStore.class), models, log, mock(SrsConsumerStore.class)),
+                controls, mock(PdkCapturePort.class), mock(io.tapstate.adapters.pdk.PdkSinkPort.class));
+        final SrsReplicaControl held = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.READY, "writer", null, ANCHOR, 0L, 0, HOME);
+        final NativeSrsReplicaTable.PhysicalTarget target;
+
+        Replay(SrsReplicaSettingsStore.KeyKind kind) {
+            this(kind, kind == SrsReplicaSettingsStore.KeyKind.SELECTED ? List.of() : List.of("patient", "hospital"));
+        }
+
+        Replay(SrsReplicaSettingsStore.KeyKind kind, List<String> primaryKey) {
+            var key = List.of("patient", "hospital");
+            var fields = List.of("patient", "hospital", "note", "other", "_id").stream()
+                    .map(name -> new SourceField(name, "varchar")).toList();
+            var schema = new SourceTable(TABLE, fields, primaryKey, List.of());
+            var model = new SrsModel(ANCHOR.model(), SrsRingbuffer.ringName(CHAIN, TABLE), schema, 0);
+            when(models.requireEvent(eq(ANCHOR.model()), eq(model.ringName()), anyLong(), isNull())).thenReturn(model);
+            target = NativeSrsReplicaCoordinator.target(schema, new SrsReplicaSettingsStore.RowKey(kind, key), held.collection());
+        }
+
+        List<List<Envelope>> project(boolean fixed, ReplayEvent... changes) {
+            return table.replayBatch(held, new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null),
+                    target.rows(), fixed, List.of(changes));
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = SrsReplicaSettingsStore.KeyKind.class, names = {"DISCOVERED", "SELECTED"})
+    void retainedLogsUseTheCompleteBoundKeyAndNeverWriteAnOmittedColumn(SrsReplicaSettingsStore.KeyKind kind) {
+        var f = new Replay(kind);
+        when(f.controls.precedingKeys(f.held, List.of(H7))).thenReturn(List.of(H7));
+        var full = Map.<String, Object>of("patient", "P1", "hospital", "H7", "note", "corrected", "other", "keep");
+        var results = f.project(true, change(1, Op.UPDATE, H7, Map.of("note", "corrected")),
+                change(2, Op.UPDATE, H7, full),
+                change(3, Op.UPDATE, H7, java.util.Collections.singletonMap("other", null)),
+                change(4, Op.UPDATE, H7, Map.of("_id", "source")));
+        verify(f.controls).precedingKeys(f.held, List.of(H7));
+        verifyNoMoreInteractions(f.controls);
+        verify(f.models).requireEvent(ANCHOR.model(), SrsRingbuffer.ringName(CHAIN, TABLE), 1, null);
+        verify(f.models).requireEvent(ANCHOR.model(), SrsRingbuffer.ringName(CHAIN, TABLE), 4, null);
+        verifyNoMoreInteractions(f.models);
+        for (var group : results) {
+            assertThat(group).singleElement().satisfies(write -> {
+                assertThat(write.op()).isEqualTo(Op.UPDATE);
+                assertThat(write.before()).isEqualTo(Map.of("_id", H7));
+                assertThat(write.removed()).isEmpty();
+            });
+        }
+        assertThat(results.getFirst().getFirst().after()).isEqualTo(Map.of("_id", H7, "note", "corrected"));
+        assertThat(results.get(1).getFirst().after()).isEqualTo(Map.of("_id", H7, "note", "corrected", "other", "keep"));
+        assertThat(results.get(2).getFirst().after()).containsOnlyKeys("_id", "other").containsEntry("other", null);
+        assertThat(results.getLast().getFirst().after()).isEqualTo(Map.of("_id", H7, "_srs_source_id", "source"));
+    }
+
+    @Test void aMoveSeesEarlierAssignmentsAndADeleteAllowsTheSameKeyToBeReused() {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.SELECTED);
+        var inserted = Map.<String, Object>of("patient", "P1", "hospital", "H7", "note", "old", "other", "old");
+        var batch = f.project(true, change(1, Op.INSERT, null, inserted),
+                change(2, Op.UPDATE, H7, Map.of("note", "first")), change(3, Op.UPDATE, H7, Map.of("other", "second")),
+                change(4, Op.UPDATE, H7, Map.of("hospital", "H8")), change(5, Op.DELETE, H8, null),
+                change(6, Op.INSERT, null, inserted), change(7, Op.UPDATE, H7, Map.of("note", "third")));
+        assertThat(batch.get(3)).extracting(Envelope::op).containsExactly(Op.DELETE, Op.INSERT);
+        assertThat(batch.get(3).getFirst().before()).isEqualTo(Map.of("_id", H7));
+        assertThat(batch.get(3).getLast().after()).isEqualTo(Map.of("_id", H8, "patient", "P1", "hospital", "H8",
+                "note", "first", "other", "second"));
+        assertThat(batch.getLast().getFirst().after()).isEqualTo(Map.of("_id", H7, "note", "third"));
+        verify(f.controls).precedingRows(f.held, List.of(H7, H8));
+    }
+
+    private static String givenScannedMove(Replay f, SrsReplicaControl scan, ReplayEvent move,
+            Map<String, Object> scanned) {
+        long last = move.sequence();
+        var item = move.item();
+        var stored = f.target.rows().snapshot(Envelope.read(1, TABLE, scanned, null)).after();
+        when(f.controls.precedingRows(eq(scan), anyList())).thenAnswer(call ->
+                ((List<?>) call.getArgument(1)).contains(H8) ? List.of(stored) : List.of());
+        return scanTail(f, item, last);
+    }
+
+    private static String scanTail(Replay f, SrsItem item, long last) {
+        var ring = SrsRingbuffer.ringName(CHAIN, TABLE);
+        when(f.log.readBatch(eq(ring), anyLong(), anyInt())).thenAnswer(call -> {
+            long first = call.getArgument(1);
+            int count = call.getArgument(2);
+            assertThat(count).isBetween(1, 128);
+            assertThat(first + count - 1).isLessThanOrEqualTo(last);
+            var records = new java.util.LinkedHashMap<Long, SrsLogRecord>();
+            for (long i = first; i < first + count; i++) {
+                records.put(i, i == last ? new SrsLogRecord(null, item.op(), 1, item.before(), item.after(), 1, null, 1, item.rowDelta())
+                        : new SrsLogRecord(null, Op.INSERT, 1, null, Map.of("patient", "P2", "hospital", "H" + i), 1, null, 1));
+            }
+            return new SrsLogBatch(new SrsLogBounds(last, -1), records);
+        });
+        return ring;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"1,converted", "130,converted", "1,wrongTime", "130,wrongTime",
+            "1,otherOwner", "130,otherOwner", "1,sameOwner", "130,sameOwner"})
+    void scanEvidenceChecksAllSourceKeyFieldsAndPortableValues(int distance, String scenario) {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("patient", "other"));
+        long last = distance + 1L;
+        var scan = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.CATCHING_UP, "writer", null, ANCHOR, last, 0, HOME);
+        var instant = java.time.Instant.parse("2026-12-01T12:00:00Z");
+        boolean converted = scenario.equals("converted") || scenario.equals("wrongTime");
+        Object note = converted ? new io.tapstate.core.event.ConvertedValue(instant, "DATETIME") : "changed";
+        var before = Map.<String, Object>of("patient", "P1", "hospital", "H7", "other", 9, "note", note);
+        var after = Map.<String, Object>of("patient", "P1", "hospital", "H8", "other", 9, "note", note);
+        var delta = new io.tapstate.core.event.RowDelta("patient", List.of("other", "hospital", "note"), List.of(), true);
+        var patch = change(1, Op.UPDATE, Map.of("patient", "P1", "hospital", "H7",
+                "other", scenario.equals("otherOwner") ? 8 : 9), Map.of("note", note));
+        var move = new ReplayEvent(new SrsItem(null, Op.UPDATE, 1, before, after, 1, null, 1, delta), last);
+        var scanned = new java.util.LinkedHashMap<>(after);
+        if (converted) scanned.put("note", scenario.equals("converted") ? instant : instant.plusMillis(1));
+        givenScannedMove(f, scan, move, scanned);
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        var events = distance == 1 ? List.of(patch, move) : List.of(patch);
+        if (scenario.equals("converted") || scenario.equals("sameOwner")) {
+            var result = f.table.replayBatch(scan, input, f.target.rows(), true, events);
+            assertThat(result).hasSize(events.size()).allSatisfy(batch -> assertThat(batch).isEmpty());
+        } else {
+            rejected(() -> f.table.replayBatch(scan, input, f.target.rows(), true, events),
+                    IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+        }
+        verify(f.controls, never()).replace(any(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"1,true", "2,true", "130,true", "1,false", "2,false", "130,false"})
+    void aScanMayAlreadyContainTheMoveAfterAnEarlierPatch(int distance, boolean sameOwner) {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.SELECTED);
+        long last = 1L + distance;
+        var scan = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.CATCHING_UP, "writer", null, ANCHOR, last, 0, HOME);
+        var before = Map.<String, Object>of("patient", "P1", "hospital", "H7", "other", 8, "note", "changed");
+        var after = Map.<String, Object>of("patient", "P1", "hospital", "H8", "other", 8, "note", "changed");
+        var delta = new io.tapstate.core.event.RowDelta("other", List.of("patient", "hospital", "note"), List.of(), true);
+        var patch = change(1, Op.UPDATE, H7, Map.of("note", "changed"));
+        var move = new ReplayEvent(new SrsItem(null, Op.UPDATE, 1, before, after, 1, null, 1, delta), last);
+        var scanned = new java.util.LinkedHashMap<>(after);
+        if (!sameOwner) scanned.put("other", 9);
+        var ring = givenScannedMove(f, scan, move, scanned);
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        var events = distance == 1 ? List.of(patch, move) : List.of(patch, change(2, Op.UPDATE, H7, Map.of("note", "changed")));
+        if (sameOwner) {
+            var result = f.table.replayBatch(scan, input, f.target.rows(), true, events);
+            assertThat(result).hasSize(events.size()).allSatisfy(batch -> assertThat(batch).isEmpty());
+        } else {
+            rejected(() -> f.table.replayBatch(scan, input, f.target.rows(), true, events),
+                    IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+        }
+        verify(f.log, times((distance - 1 + 127) / 128)).readBatch(eq(ring), anyLong(), anyInt());
+        verify(f.controls, never()).replace(any(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"1,9", "130,9", "1,8", "130,8"})
+    void aScannedDeletionCannotCoverAnUpdateOfADifferentSourceOwner(int distance, int owner) {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("patient", "other"));
+        long last = distance + 1L;
+        var scan = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.CATCHING_UP, "writer", null, ANCHOR, last, 0, HOME);
+        var patch = change(1, Op.UPDATE, Map.of("patient", "P1", "hospital", "H7", "other", owner),
+                Map.of("note", "changed"));
+        var deleted = change(last, Op.DELETE, Map.of("patient", "P1", "hospital", "H7", "other", 9), null);
+        scanTail(f, deleted.item(), last);
+        var events = distance == 1 ? List.of(patch, deleted) : List.of(patch);
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        if (owner == 9) {
+            var writes = f.table.replayBatch(scan, input, f.target.rows(), true, events);
+            assertThat(writes).hasSize(events.size());
+            assertThat(writes.getFirst()).isEmpty();
+            if (distance == 1) assertThat(writes.getLast()).extracting(Envelope::op).containsExactly(Op.DELETE);
+        } else {
+            rejected(() -> f.table.replayBatch(scan, input, f.target.rows(), true, events),
+                    IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+        }
+        verify(f.controls, never()).replace(any(), any());
+    }
+
+    @Test void aReusedKeyCannotJustifyAnEarlierMissingPatch() {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.SELECTED);
+        var scan = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.CATCHING_UP, "writer", null, ANCHOR, 3L, 0, HOME);
+        var events = List.of(change(1, Op.UPDATE, H7, Map.of("note", "missing")),
+                change(2, Op.INSERT, null, H7), change(3, Op.DELETE, H7, null));
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        rejected(() -> f.table.replayBatch(scan, input, f.target.rows(), true, events),
+                IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+        verifyNoInteractions(f.log);
+        verify(f.controls, never()).replace(any(), any());
+    }
+
+    @Test void onlyTheExactScannedPostMoveImageCanExplainAnAlreadyOccupiedDestination() {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.SELECTED);
+        var duringScan = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.CATCHING_UP, "writer", null, ANCHOR, 1L, 0, HOME);
+        var before = Map.<String, Object>of("patient", "P1", "hospital", "H7", "other", 8);
+        var after = Map.<String, Object>of("patient", "P1", "hospital", "H8", "other", 8);
+        var delta = new io.tapstate.core.event.RowDelta("other", List.of("patient", "hospital"), List.of(), true);
+        var event = new ReplayEvent(new SrsItem(null, Op.UPDATE, 1, before, after, 1, null, 1, delta), 1);
+        var exact = f.target.rows().snapshot(Envelope.read(1, TABLE, after, null)).after();
+        var other = new java.util.LinkedHashMap<>(exact);
+        other.put("other", 9);
+        when(f.controls.precedingRows(duringScan, List.of(H7, H8))).thenReturn(List.of(exact)).thenReturn(List.of(other));
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        assertThat(f.table.replayBatch(duringScan, input, f.target.rows(), true, List.of(event))).containsExactly(List.of());
+        rejected(() -> f.table.replayBatch(duringScan, input, f.target.rows(), true, List.of(event)),
+                IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+        when(f.controls.precedingRows(f.held, List.of(H7, H8))).thenReturn(List.of(exact));
+        rejected(() -> f.project(true, event), IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+    }
+
+    @Test void ambiguousOperationsLostPredecessorsAndOccupiedDestinationsStopAtTheirOwnSequence() {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.DISCOVERED);
+        var update = change(1, Op.UPDATE, H7, Map.of("note", "corrected"));
+        rejected(() -> f.project(false, update), IoError.SRS_REPLICA_DELTA_SEMANTICS_UNPROVEN, 1);
+        rejected(() -> f.project(true, change(1, Op.UPDATE, H7, Map.of("$inc", 2))),
+                IoError.SRS_REPLICA_DELTA_SEMANTICS_UNPROVEN, 1);
+        rejected(() -> f.project(true, change(1, Op.UPDATE, Map.of("patient", "P1"), H7)),
+                IoError.SRS_REPLICA_UPDATE_KEY_UNPROVEN, 1);
+        rejected(() -> f.project(true, update), IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+        when(f.controls.precedingKeys(f.held, List.of(H7))).thenReturn(List.of(H7));
+        rejected(() -> f.project(true, change(1, Op.DELETE, H7, null), change(2, Op.UPDATE, H7, Map.of("note", "x"))),
+                IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 2);
+        when(f.controls.precedingRows(f.held, List.of(H7, H8))).thenReturn(List.of(Map.of("_id", H7), Map.of("_id", H8)));
+        rejected(() -> f.project(true, change(1, Op.UPDATE, H7, Map.of("hospital", "H8"))),
+                IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+        verify(f.controls, never()).replace(any(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"move", "pair", "split", "differentRow", "wrongOwner",
+            "missing", "unconfirmed", "sameEpoch", "newToken", "differentPatch", "differentTime", "intervening"})
+    void onlyAnAcknowledgedMoveRepeatedAtTheCaptureBoundaryCanExplainAMissingKey(String scenario) {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.DISCOVERED);
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        var from = Map.<String, Object>of("patient", "P1", "hospital", "H7", "note", "original");
+        var edited = Map.<String, Object>of("patient", "P1", "hospital", "H7", "note", "edited");
+        var moved = Map.<String, Object>of("patient", "P1", "hospital", "H8", "note", "edited");
+        var replacement = Map.<String, Object>of("patient", "P1", "hospital", "H7", "note", "new");
+        var stored = f.target.rows().snapshot(Envelope.read(1, TABLE, moved, null)).after();
+        when(f.controls.precedingRows(any(), anyList())).thenAnswer(call ->
+                ((List<?>) call.getArgument(1)).contains(H8) ? List.of(scenario.equals("differentRow")
+                        ? Map.of("_id", H8, "patient", "P1", "hospital", "H8", "note", "other") : stored) : List.of());
+        var key = new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, CAPTURE);
+        var previous = new WorkloadClaimFence(scenario.equals("wrongOwner")
+                ? new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, "another") : key,
+                new WorkloadOwner("node", "first"), 2, 0, 1);
+        var next = new WorkloadClaimFence(key, new WorkloadOwner("node", "second"), 3, 0, 1);
+        long epoch = scenario.equals("sameEpoch") ? 1 : 2;
+        var model = new SrsModelKey(CHAIN, TABLE, "cache", epoch, 1);
+        String ring = SrsRingbuffer.ringName(CHAIN, TABLE);
+        var schema = new SourceTable(TABLE, List.of("patient", "hospital", "note").stream()
+                .map(column -> new SourceField(column, "varchar")).toList(), List.of("patient", "hospital"), List.of());
+        when(f.models.requireEvent(eq(model), eq(ring), anyLong(), eq(next))).thenReturn(new SrsModel(model, ring, schema, 3));
+        var records = new java.util.LinkedHashMap<Long, SrsLogRecord>();
+        var delta = new io.tapstate.core.event.RowDelta("patient", List.of("hospital", "note"), List.of(), true);
+        records.put(1L, new SrsLogRecord("patch", Op.UPDATE, 11, scenario.equals("differentPatch") ? replacement : from,
+                edited, 1, previous, 1, delta));
+        if (!scenario.equals("missing")) records.put(2L, new SrsLogRecord("move", Op.UPDATE,
+                scenario.equals("differentTime") ? 10 : 12, edited, moved, 1, previous, 1));
+        boolean pair = !scenario.equals("move");
+        if (pair) records.put(3L, new SrsLogRecord(null, Op.UPDATE, 11, from, edited, 1, next, epoch, delta));
+        if (scenario.equals("intervening")) records.put(3L, new SrsLogRecord(null, Op.INSERT, 11, null, from, 1, next, epoch));
+        long last = pair ? 4 : 3;
+        records.put(last, new SrsLogRecord(scenario.equals("newToken") ? "unrelated" : null,
+                Op.UPDATE, 12, edited, moved, 1, next, epoch));
+        when(f.log.readBatch(eq(ring), anyLong(), anyInt())).thenAnswer(call -> {
+            long first = call.getArgument(1);
+            int size = call.getArgument(2);
+            assertThat(size).isBetween(1, 128);
+            return new SrsLogBatch(new SrsLogBounds(last, -1), new java.util.TreeMap<>(records)
+                    .subMap(first, first + size));
+        });
+        var events = new java.util.ArrayList<ReplayEvent>();
+        records.forEach((seq, r) -> {
+            if (seq >= 3) events.add(new ReplayEvent(new SrsItem(r.srcToken() == null ? null
+                    : new io.tapstate.spi.capture.SourcePosition(r.srcToken()), r.op(), r.ts(), r.before(),
+                    r.after(), 1, next, epoch, r.rowDelta()), seq));
+        });
+        var control = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.READY, "writer", null, ANCHOR, 0L, scenario.equals("unconfirmed") ? 1 : 2, HOME);
+        if (scenario.equals("split")) {
+            assertThat(f.table.replayBatch(control, input, f.target.rows(), true, List.of(events.getFirst())))
+                    .containsExactly(List.of());
+            var advanced = new SrsReplicaControl(ID, ID.shortName(0), 4, 2, 4,
+                    SrsReplicaControl.Phase.READY, "writer", null, ANCHOR, 0L, 3, HOME);
+            assertThat(f.table.replayBatch(advanced, input, f.target.rows(), true, List.of(events.getLast())))
+                    .containsExactly(List.of());
+        } else if (scenario.equals("move") || scenario.equals("pair")) {
+            events.add(new ReplayEvent(new SrsItem(null, Op.INSERT, 13, null, replacement, 1, next, epoch), last + 1));
+            var writes = f.table.replayBatch(control, input, f.target.rows(), true, events);
+            assertThat(writes).hasSize(events.size());
+            assertThat(writes.subList(0, events.size() - 1)).allSatisfy(batch -> assertThat(batch).isEmpty());
+            assertThat(writes.getLast()).singleElement().satisfies(row ->
+                    assertThat(row.after()).containsEntry("_id", H7).containsEntry("note", "new"));
+        } else {
+            if (scenario.equals("intervening")) events.removeFirst();
+            rejected(() -> f.table.replayBatch(control, input, f.target.rows(), true, events),
+                    IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, events.getFirst().sequence());
+        }
+        verify(f.controls, never()).replace(any(), any());
+    }
+
+    private static void rejected(Runnable attempt, IoError code, long sequence) {
+        org.assertj.core.api.Assertions.assertThatThrownBy(attempt::run).isInstanceOfSatisfying(TapstateException.class, error -> {
+            assertThat(error.code()).isEqualTo(code);
+            assertThat(error.args()).containsEntry("sequence", sequence).containsEntry("table", TABLE);
+        });
     }
 
     private static final class Fixture {

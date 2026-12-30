@@ -119,7 +119,7 @@ final class PipelineRecoveryInspector {
             // Keep private notes usable if this reader later switches to direct capture.
             nodeConfigs.put(namespace,ref.nodeConfig());
             boolean shared=ref instanceof SourceRef.Spec spec && spec.srs()
-                    && (pipeline.settings()==null || pipeline.settings().readMode()!=ReadMode.SNAPSHOT_ONLY);
+                    && !SourceCaptureResolution.privateSnapshot(pipeline);
             if(shared && !selected.isEmpty()) {
                 var bound = predecessor == null ? null : predecessor.find(ref.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
                 String hash = artifacts.get(source.connector());

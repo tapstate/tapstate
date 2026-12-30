@@ -31,8 +31,9 @@ public record Embed(
                 + "declared key is used, and a stream that declares none is refused.",
                 key = "key")
         List<String> key,
-        @Doc(value = "Fields that tell one element apart from the others in the same array, which may be "
-                + "unique only within that array. Absent means the row identity above is used.",
+        @Deprecated
+        @Doc(value = "Deprecated. Use key for new arrays and rollups. Existing definitions may identify "
+                + "elements locally within each parent using these fields, independently of the row key.",
                 key = "arrayKey")
         List<String> arrayKey,
         @Doc(value = "When true, updates to the child rows are not propagated into the parent.",

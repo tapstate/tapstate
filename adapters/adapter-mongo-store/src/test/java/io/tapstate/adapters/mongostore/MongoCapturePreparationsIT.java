@@ -1506,9 +1506,39 @@ class MongoCapturePreparationsIT {
         });
     }
 
+    private static TransformResource sharedNest() {
+        var child = new Embed("orders", Map.of("customer", "id"), EmbedAs.ARRAY, "orders",
+                List.of("id"), null, null, true, List.of());
+        var root = new NestRoot("customers", List.of("id"), null, false, List.of(child));
+        return new TransformResource("shared_nest", null, new TransformBody.Nest(null, null, null, null, root), null);
+    }
+
+    private static PipelineResource finiteNest() {
+        var from = FromClause.list(FromRef.literal("customers"), FromRef.literal("orders"));
+        return new PipelineResource("finite", null, List.of(SourceRef.of("input", true, Map.of())),
+                List.of(Step.use("assemble", "shared_nest", from)), null, null,
+                new Settings(null, null, null, null, ReadMode.SNAPSHOT_ONLY, null), null);
+    }
+
+    @Test void finiteReferencedNestRequiresAnEnabledSharedSource() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "finite", 1);
+        var source = new SourceResource("input", null, "mysql", Map.of("host", "server-a"), SourceMode.CDC,
+                null, new Srs(null, null, null, null, false), null);
+        var definitions = Map.<String, Resource>of("finite", finiteNest(), "input", source, "shared_nest", sharedNest());
+        assertThatThrownBy(() -> MongoPipelineStatePreparations.verifiedInputs(scope, null, definitions,
+                id -> { throw new AssertionError("Unexpected additional read of " + id); }))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.SRS_SOURCE_LOG_DISABLED);
+                    assertThat(failure.args()).containsOnlyKeys("pipeline", "source")
+                            .containsEntry("pipeline", "finite").containsEntry("source", "input");
+                });
+    }
+
     @Test void retainedCaptureConfigUsesOneSnapshotPerReadWithFreshSourceValidation() {
         withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
             var retained = f.issue(f.request).preparation();
+            f.configuration.artifacts().create(sharedNest());
+            var finite = f.pipeline(finiteNest(), Set.of("customers", "orders"));
             var source = (SourceResource) f.configuration.artifacts().get("input").orElseThrow();
             var owner = new RequiredNoteOwner(f.scope.bindingVersion(), "pdk.chain." + retained.canonicalChainId(),
                     RequiredNoteOwner.Kind.CHAIN, retained.canonicalChainId(), 0);
@@ -1537,6 +1567,10 @@ class MongoCapturePreparationsIT {
                 commands.clear();
                 assertThat(store.issueForStartup(f.request, retained.canonicalChainId())).isEqualTo(new CaptureCreationResult.AlreadyIssued(retained));
                 assertThat(commands).containsExactly("aggregate");
+                commands.clear();
+                assertThat(store.issueForStartup(finite, retained.canonicalChainId()))
+                        .isEqualTo(new CaptureCreationResult.AlreadyIssued(retained));
+                assertThat(commands).contains("aggregate").doesNotContain("commitTransaction");
                 commands.clear();
                 assertThat(artifacts.retainedCaptureSourceBinding(source.id())).get()
                         .satisfies(binding -> assertThat(binding.contentHash()).isEqualTo(CanonicalHash.of(source)));
@@ -1632,6 +1666,11 @@ class MongoCapturePreparationsIT {
             var pipeline = new PipelineResource(id, null,
                     List.of(SourceRef.of(sourceId, mode != CapturePreparation.Mode.DIRECT, nodeConfig)),
                     null, null, null, new Settings(null, null, null, null, readMode, start), null);
+            return pipeline(pipeline, tables);
+        }
+        CapturePreparationRequest pipeline(PipelineResource pipeline, Set<String> tables) {
+            String sourceId = pipeline.sources().getFirst().id();
+            String id = pipeline.id();
             configuration.artifacts().create(pipeline);var original=new PipelineIntentScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation(),id,1);
             configuration.intents().compareAndSet(original,0,new DesiredState(id,PipelineState.RUNNING,CanonicalHash.of(pipeline),false));
             var source=(SourceResource)configuration.artifacts().get(sourceId).orElseThrow();var inputs=PipelinePreparationInputs.of(original,pipeline,Map.of(sourceId,source),Map.of(sourceId,tables));

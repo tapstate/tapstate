@@ -69,10 +69,15 @@ record SourceCaptureResolution(
         return Optional.of(withTables(source, tables, ref).scopedTo(pipeline.id(), !direct));
     }
 
+    static boolean privateSnapshot(PipelineResource pipeline) {
+        return pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY
+                && !pipeline.replicaSnapshotOnly();
+    }
+
     /** Native scoped capture preparations give new shared readers their own coordinate. */
     SourceCaptureResolution forNativeScope(PipelineResource pipeline, SourceResource source) {
         if (pipeline.sourceReference(sourceId) instanceof SourceRef.Spec spec && !spec.srs()
-                || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY)
+                || privateSnapshot(pipeline))
             return this;
         var reference = pipeline.sourceReference(sourceId);
         var shared = PipelineSourceConfig.sharedReference(reference, source);

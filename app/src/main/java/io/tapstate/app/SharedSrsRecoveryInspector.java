@@ -80,7 +80,7 @@ final class SharedSrsRecoveryInspector {
                     || !ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),settings,selected.nodeConfig()))throw fenced();
             if (!verifyArtifact) continue;
             retainedTables.computeIfAbsent(key.pipelineId(), ignored -> new HashMap<>()).put(key.sourceId(), consumer.tables());
-            if (!returning(pipeline, current) && selected != ref) {
+            if (selected != ref && !returning(PipelineInlining.inline(pipeline, artifacts), current)) {
                 var artifact = connectors.resolve(source.connector(), origin.artifactHash());
                 if (!ConnectorNoteOrigin.inheritsNodeSettings(source.connector(), artifact, settings, ref.nodeConfig())
                         || !ConnectorNoteOrigin.sourcePreImageMatches(origin, artifact, settings, ref.nodeConfig()))
@@ -155,7 +155,7 @@ final class SharedSrsRecoveryInspector {
     }
     private static boolean returning(PipelineResource pipeline, SourceRef ref) {
         return ref instanceof SourceRef.Spec spec && Boolean.TRUE.equals(spec.srs())
-                && (pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.SNAPSHOT_ONLY);
+                && !SourceCaptureResolution.privateSnapshot(pipeline);
     }
 
     // Clearing the affected Pipeline removes its entire binding roster, including inputs on healthy chains.
