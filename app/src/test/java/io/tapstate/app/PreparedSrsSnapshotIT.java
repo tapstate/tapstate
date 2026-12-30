@@ -98,6 +98,7 @@ import static org.assertj.core.api.Assertions.*;
 /** Native storage and the actual isolated PDK host callback; no production connector or Jet job runs. */
 @RequiresDocker
 class PreparedSrsSnapshotIT {
+    @TempDir Path joinDirectory;
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
     @Test void nestedRawBoxesSurviveTheStoredSourceLog() throws Exception {
         withFixture(f -> {
@@ -228,11 +229,18 @@ class PreparedSrsSnapshotIT {
         });
     }
 
+    @Test void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts() throws Exception {
+        replicaJoin(JoinScenario.REPLAY);
+    }
+
+    @Test void aDimensionMoveFindsThePreviousFactOnTakeover() throws Exception {
+        replicaJoin(JoinScenario.REPLAY_DIMENSION);
+    }
+
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"REPLAY", "REPLAY_DIMENSION"})
-    void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts(JoinScenario scenario)
-            throws Exception {
-        replicaJoin(scenario);
+    @EnumSource(value = JoinScenario.class, names = {"UPDATE_SUCCESSOR", "UPDATE_GAP", "UPDATE_END", "INSERT_SUCCESSOR", "MOVE_SUCCESSOR"})
+    void aRescanUpdateDoesNotProveAnIncarnation(JoinScenario scenario, @TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
     }
 
     @Test void aLaterIncarnationMustFitWithItsRecoveryPosition() throws Exception {
@@ -247,10 +255,12 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.WIDTH);
     }
 
-    @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"COMPUTED", "DUPLICATED"})
-    void untouchedProjectionCanRetire(JoinScenario scenario, @TempDir Path dir) throws Exception {
-        replicaJoin(scenario, dir);
+    @Test void untouchedProjectionCanRetire() throws Exception {
+        replicaJoin(JoinScenario.COMPUTED, joinDirectory);
+    }
+
+    @Test void anOversizedProjectionCanRetire() throws Exception {
+        replicaJoin(JoinScenario.DUPLICATED, joinDirectory);
     }
 
     @ParameterizedTest
@@ -259,10 +269,12 @@ class PreparedSrsSnapshotIT {
         replicaJoin(position == 128 ? JoinScenario.MISSING_END : JoinScenario.MISSING_START);
     }
 
-    @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"HOT_DECIMAL_KEY", "HOT_DECIMAL_UPDATE"})
-    void hotDecimalKeyCanResume(JoinScenario scenario, @TempDir Path dir) throws Exception {
-        replicaJoin(scenario, dir);
+    @Test void hotDecimalKeyCanResume() throws Exception {
+        replicaJoin(JoinScenario.HOT_DECIMAL_KEY, joinDirectory);
+    }
+
+    @Test void aHotKeyedUpdateCanResume() throws Exception {
+        replicaJoin(JoinScenario.HOT_DECIMAL_UPDATE, joinDirectory);
     }
 
     @Test void hotInsertSurvivesExactDecimalRescalingOnTakeover() throws Exception {
@@ -612,7 +624,7 @@ class PreparedSrsSnapshotIT {
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK, MISSING_KEY,
         NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE, EXCESS_COUNT,
         WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR, ADJACENT,
-        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, KEYED_LIMIT, MISSING_CHANGE, MISSING_DIMENSION, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, HOT_DECIMAL_UPDATE, LARGE_SUCCESSOR, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
+        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, KEYED_LIMIT, MISSING_CHANGE, MISSING_DIMENSION, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, HOT_DECIMAL_UPDATE, LARGE_SUCCESSOR, UPDATE_SUCCESSOR, UPDATE_GAP, UPDATE_END, INSERT_SUCCESSOR, MOVE_SUCCESSOR, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
         MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
@@ -741,7 +753,10 @@ class PreparedSrsSnapshotIT {
         boolean hotUpdate = scenario == JoinScenario.HOT_DECIMAL_UPDATE;
         boolean hotKey = hotUpdate || scenario == JoinScenario.HOT_DECIMAL_KEY;
         boolean keyedLimit = scenario == JoinScenario.KEYED_LIMIT;
-        boolean nativeKey = keyedLimit || hotKey || alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey
+        boolean rescanUpdate = scenario == JoinScenario.INSERT_SUCCESSOR || scenario == JoinScenario.MOVE_SUCCESSOR
+                || scenario == JoinScenario.UPDATE_SUCCESSOR || scenario == JoinScenario.UPDATE_GAP
+                || scenario == JoinScenario.UPDATE_END;
+        boolean nativeKey = rescanUpdate || keyedLimit || hotKey || alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey
                 || scenario == JoinScenario.NATIVE_KEY || scenario.evictedKey() || scenario == JoinScenario.NATIVE_MAP;
         boolean json = scenario == JoinScenario.CURRENT_NUMBER || selectedFloat || orderedKey || nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
         boolean wideKey = json || scenario == JoinScenario.WIDE_KEY;
@@ -1077,6 +1092,52 @@ class PreparedSrsSnapshotIT {
                 org.junit.jupiter.api.Assertions.assertAll(
                         () -> assertThat(event).isEmpty(),
                         () -> signAndSubmit(retiring, MongoJoinResultStore.retirementContract("out"), expires, issuer, signer));
+                return;
+            }
+            if (rescanUpdate) {
+                var row = Map.<String, Object>of("id", 41L, "code", 7L, "amount", 11L);
+                boolean moved = scenario == JoinScenario.MOVE_SUCCESSOR;
+                var prior = Map.<String, Object>of("id", moved ? 42L : 41L, "code", 7L, "amount", 10L);
+                var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+                var records = new ArrayList<SrsLogRecord>();
+                boolean inserted = scenario == JoinScenario.INSERT_SUCCESSOR;
+                records.add(inserted ? new SrsLogRecord("insert", Op.INSERT, 1L, null, row, 0, f.capture, 1)
+                        : new SrsLogRecord("update", Op.UPDATE, 1L, prior, row, 0, f.capture, 1));
+                records.add(new SrsLogRecord("delete", Op.DELETE, 2L, row, null, 0, f.capture, 1));
+                if (scenario == JoinScenario.UPDATE_GAP)
+                    records.add(new SrsLogRecord("gap", Op.UPDATE, 3L, Map.of("id", 42L), null, 0, f.capture, 1));
+                if (scenario != JoinScenario.UPDATE_END)
+                    records.add(new SrsLogRecord("next", Op.INSERT, 4L, null, row, 0, f.capture, 1));
+                f.stores.log().storeAll(ring, 0, records);
+                try (load) {
+                    long nextScan = load.beginScan();
+                    assertThat(nextScan).isEqualTo(2);
+                    assertThat(load.fact("41", row)).isTrue();
+                    results.finishScan(nextScan);
+                    var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
+                            image -> image.get("id").toString(), () -> {});
+                    var start = inserted ? Envelope.insert(1L, "t1", row, null) : Envelope.update(1L, "t1", prior, row, null);
+                    changes.accept(start.withOrder(new SourceOrder(1, 0)));
+                    assertThat(targetRows).containsExactly(Map.of("code", 11L));
+                    var event = Envelope.delete(2L, "t1", row, null).withOrder(new SourceOrder(1, 1));
+                    var saved = results.checkpoint();
+                    if (scenario == JoinScenario.UPDATE_GAP) {
+                        assertThatThrownBy(() -> changes.accept(event)).isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+                        assertThat(results.checkpoint()).isEqualTo(saved);
+                    } else changes.accept(event);
+                    if (inserted || moved || scenario == JoinScenario.UPDATE_END) {
+                        assertThat(targetRows).isEmpty();
+                        assertThat(privateState.fact("41")).isNull();
+                    } else {
+                        assertThat(targetRows).containsExactly(Map.of("code", 11L));
+                        assertThat(privateState.fact("41")).containsEntry("amount", 11L);
+                        if (scenario == JoinScenario.UPDATE_SUCCESSOR)
+                            assertThat(results.origin("41")).contains(new MongoJoinResultStore.Event("t1", 1, 2));
+                    }
+                    assertThat(results.pending()).isEmpty();
+                    assertThat(results.openEvent()).isEmpty();
+                }
                 return;
             }
             boolean largeSuccessor = scenario == JoinScenario.LARGE_SUCCESSOR;

@@ -165,9 +165,9 @@ final class JoinReplicaChanges {
                 var origin = store.origin(replacement.old).orElse(null);
                 if (!olderThanOrigin(origin, event)) {
                     Event successor = null;
-                    if (origin == null && store.checkpoint().scan() > 1) {
+                    if (origin == null ? store.checkpoint().scan() > 1 : load.keyedRescan()) {
                         if (!needsOriginal && !store.beginEvent(event, floor, false)) return;
-                        successor = retainedReplacement(input, event, replacement.old, current);
+                        successor = retainedReplacement(input, event, replacement.old, current, origin);
                     }
                     withdrawal = new Withdrawal(replacement.old, successor == null ? null : current, successor);
                 }
@@ -240,9 +240,7 @@ final class JoinReplicaChanges {
         var before = change.before();
         var row = change.after();
         // Updates without an old key refer to the mirrored row under the current key.
-        if (change.op() == Op.UPDATE && (before == null || factKeys.stream()
-                .anyMatch(key -> io.tapstate.core.event.ConvertedValue.unwrap(change.before().get(key)) == null)))
-            before = row;
+        if (change.op() == Op.UPDATE && missingKey(before)) before = row;
         String old = before == null ? null : identity.apply(before);
         if (change.op() == Op.UPDATE && old != null) {
             var base = state.fact(old);
@@ -305,17 +303,33 @@ final class JoinReplicaChanges {
         return origin != null && origin.stream().equals(event.stream()) && origin.sequence() > event.sequence();
     }
 
+    private boolean missingKey(Map<String, Object> before) {
+        return before == null || factKeys.stream()
+                .anyMatch(key -> io.tapstate.core.event.ConvertedValue.unwrap(before.get(key)) == null);
+    }
+
     /** An interrupted rescan may already contain a later incarnation. Look ahead without moving
      * the consumer or suppressing any intervening change for a different key. */
     private Event retainedReplacement(JoinReplicaPreparation.Input input, Event event,
-            String key, Map<String, Object> current) {
+            String key, Map<String, Object> current, Event origin) {
         String ring = SrsRingbuffer.ringName(input.binding().run().miningChainId(), input.table());
-        long through = prepared.stores().log().bounds(ring).largestSequence();
+        var log = prepared.stores().log();
+        var bounds = log.bounds(ring);
+        long through = bounds.largestSequence();
+        // A keyed UPDATE records its position for exact retries. Only an insertion or
+        // a move to this key proves that the rescan image has already been replaced.
+        if (origin != null && through > event.sequence() && origin.sequence() > bounds.trimmedThrough()) {
+            var prior = log.load(ring, origin.sequence()).orElse(null);
+            if (prior != null && prior.epoch() == origin.epoch()) {
+                if (prior.op() == Op.INSERT || prior.op() == Op.UPDATE && !missingKey(prior.before())
+                        && !key.equals(identity.apply(prior.before()))) return null;
+            }
+        }
         long cursor = event.sequence();
         while (cursor < through) {
             guard.run();
             int count = (int) Math.min(LOOKAHEAD_PAGE, through - cursor);
-            var page = prepared.stores().log().readBatch(ring, cursor + 1, count).records();
+            var page = log.readBatch(ring, cursor + 1, count).records();
             long end = cursor + count;
             long first = cursor + 1;
             while (cursor < end) {

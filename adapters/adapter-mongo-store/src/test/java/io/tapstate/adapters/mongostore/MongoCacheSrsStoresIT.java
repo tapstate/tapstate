@@ -636,9 +636,39 @@ class MongoCacheSrsStoresIT {
         };
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"fresh", "pending", "settled", "restart", "takeover", "reopened", "previous", "missing"})
-    void onlyAnUnissuedFirstFactCanDiscardItsOwnPageAcrossTargets(String scenario) throws Exception {
+    @Test void onlyAnUnissuedFirstFactCanDiscardItsOwnPageAcrossTargets() throws Exception {
+        verifyFirstAttempt("fresh");
+    }
+
+    @Test void aPendingEffectBlocksDiscard() throws Exception {
+        verifyFirstAttempt("pending");
+    }
+
+    @Test void aSettledEffectBlocksDiscard() throws Exception {
+        verifyFirstAttempt("settled");
+    }
+
+    @Test void aRestartCannotDiscardAnOpenPage() throws Exception {
+        verifyFirstAttempt("restart");
+    }
+
+    @Test void aNewWriterCannotDiscardAnOpenPage() throws Exception {
+        verifyFirstAttempt("takeover");
+    }
+
+    @Test void aReopenedEventBlocksDiscard() throws Exception {
+        verifyFirstAttempt("reopened");
+    }
+
+    @Test void anEarlierFactBlocksDiscard() throws Exception {
+        verifyFirstAttempt("previous");
+    }
+
+    @Test void aMissingFactImageBlocksDiscard() throws Exception {
+        verifyFirstAttempt("missing");
+    }
+
+    private void verifyFirstAttempt(String scenario) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         withFixture(f -> {
             var pipeline = f.pipeline();

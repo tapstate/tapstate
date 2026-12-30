@@ -31,6 +31,11 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private final Executor cleanup;
     private final JoinStores privateState;
     private List<JoinReplicaFullLoad> targets = List.of(this);
+    private boolean keyedRescan;
+
+    boolean keyedRescan() {
+        return keyedRescan;
+    }
 
     void onFailure(java.util.function.Consumer<io.tapstate.core.common.FailureFact> observer) {
         targets.forEach(target -> target.writer.onFailure(observer));
@@ -86,11 +91,10 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             matches.requireFactAssociations(pipeline, image);
             if (!resume(saved.fact(), image)) throw refused();
         }
-        if (saved.complete()) {
-            scheduleCleanup();
-            return saved.scan();
-        }
-        return store.startScan().scan();
+        long scan = saved.complete() ? saved.scan() : store.startScan().scan();
+        keyedRescan = scan > 1 && hasKeyedTarget();
+        if (saved.complete()) scheduleCleanup();
+        return scan;
     }
 
     boolean fact(String instance, Map<String, Object> image) {
