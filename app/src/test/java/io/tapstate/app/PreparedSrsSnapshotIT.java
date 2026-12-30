@@ -1942,6 +1942,10 @@ class PreparedSrsSnapshotIT {
                             assertThat(targetRows).isEmpty();
                             return;
                         }
+                        var owners = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+                        var active = new Document("active", true);
+                        var priorOwner = owners.find(active).first();
+                        assertThat(priorOwner).isNotNull().containsEntry("fact", "41");
                         assertThat(catchThrowable(() -> load.fact(otherOwner ? "42" : "41", projected.apply(replacement))))
                                 .as("target after replacement %s", targetRows)
                                 .isInstanceOfSatisfying(TapstateException.class, error -> {
@@ -1955,6 +1959,7 @@ class PreparedSrsSnapshotIT {
                         assertThat(results.pending()).isEmpty();
                         assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
                         assertThat(targetRows).containsExactly(Map.of("code", original));
+                        assertThat(owners.find(active).into(new ArrayList<>())).containsExactly(priorOwner);
                         if (scenario == JoinScenario.KEY_SCALE) {
                             signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
                             var takeover = submitted.get();
@@ -2095,9 +2100,17 @@ class PreparedSrsSnapshotIT {
                 var replica = Map.<String, Object>of("code", 7L, "amount", min);
                 for (var image : List.of(carried, replica, carried)) assertThat(load.fact("41", image)).isTrue();
                 assertThat(totals).containsExactly(1L, 1L, 1L);
+                var owners = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+                var active = new Document("active", true);
+                var priorOwner = owners.find(active).first();
+                assertThat(priorOwner).isNotNull().containsEntry("fact", "41");
+                var prefix = results.checkpoint().prefix();
                 assertThatThrownBy(() -> load.fact("42", replica))
                         .isInstanceOfSatisfying(TapstateException.class, failure -> assertOwnerConflict(failure, run));
                 assertThat(totals).containsExactly(1L, 1L, 1L);
+                assertThat(owners.find(active).into(new ArrayList<>())).containsExactly(priorOwner);
+                assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                assertThat(results.pending()).isEmpty();
                 assertPinned.run();
                 load.close();
                 return;
