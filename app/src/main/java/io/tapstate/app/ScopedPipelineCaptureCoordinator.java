@@ -394,6 +394,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     /** Excludes local capture admission until the position writer has released its claims. */
     PositionEdit isolatePositions(Map<String, SrsChainState> expected) {
+        return isolatePositions(expected, this::active);
+    }
+
+    PositionEdit isolatePositions(Map<String, SrsChainState> expected, Runnable requireCurrent) {
         var selected = Set.copyOf(expected.keySet());
         synchronized (this) {
             active();
@@ -403,22 +407,34 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var edit = new PositionEdit(selected);
         try {
             for (String capture : selected) {
-                var flushed = retirePositionCapture(capture, expected.get(capture));
-                if (flushed != null) edit.flushed.put(capture, flushed);
+                var retired = retirePositionCapture(capture, expected.get(capture), requireCurrent);
+                if (retired != null) edit.retired.put(capture, retired);
             }
             return edit;
         } catch (RuntimeException | Error failed) {
             edit.close();
+            edit.restoreAfterFailure(failed);
             throw failed;
         }
     }
 
+    private record PositionRetirement(SrsChainState state, CapturePreparation preparation, Set<String> sources) {}
+
     final class PositionEdit implements AutoCloseable {
         private final Set<String> captures;
-        private final Map<String, SrsChainState> flushed = new HashMap<>();
+        private final Map<String, PositionRetirement> retired = new HashMap<>();
         private boolean released;
         private PositionEdit(Set<String> captures) { this.captures = captures; }
-        SrsChainState flushed(SrsChainState original) { return flushed.getOrDefault(original.captureId(), original); }
+        SrsChainState flushed(SrsChainState original) {
+            var completed = retired.get(original.captureId());
+            return completed == null ? original : completed.state();
+        }
+        void restoreAfterFailure(Throwable primary) {
+            for (var completed : retired.values()) {
+                try { restorePositionSources(completed); }
+                catch (RuntimeException | Error failure) { if (failure != primary) primary.addSuppressed(failure); }
+            }
+        }
         @Override public void close() {
             synchronized (ScopedPipelineCaptureCoordinator.this) {
                 if (released) return;
@@ -429,33 +445,58 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
-    private SrsChainState retirePositionCapture(String capture, SrsChainState expected) {
-        Owner owner;
-        CompletableFuture<Void> retirement;
+    private record PositionOwner(Owner owner, CompletableFuture<Void> reservation) {}
+
+    private PositionOwner reservePositionOwner(String capture, Runnable requireCurrent) {
         for (;;) {
+            requireCurrent.run();
             CompletableFuture<Void> preceding;
             synchronized (this) {
-                owner = owners.get(capture);
+                var owner = owners.get(capture);
                 preceding = captureOperations.get(capture);
                 if (owner == null && preceding == null) return null;
-                if (owner != null && !owner.sessions.isEmpty()) throw refused();
+                if (owner != null && (!owner.sessions.isEmpty() || owner.drainingReports())) throw refused();
                 if (preceding == null) preceding = owner.retentionRead;
-                if (preceding == null) {
-                    retirement = reserveOwnerOperation(owner);
-                    break;
-                }
+                if (preceding == null) return new PositionOwner(owner, reserveOwnerOperation(owner));
             }
-            try { preceding.get(); }
-            catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new TapstateException(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE, Map.of(), interrupted);
-            } catch (ExecutionException failed) { throwFailure(failed.getCause()); }
+            awaitPositionOperation(preceding);
         }
+    }
+
+    private static void awaitPositionOperation(CompletableFuture<Void> preceding) {
+        try { preceding.get(); }
+        catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new TapstateException(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE, Map.of(), interrupted);
+        } catch (ExecutionException failed) { throwFailure(failed.getCause()); }
+    }
+
+    private void requirePositionBaseline(SrsChainStore chains, SrsChainState expected) {
+        if (!chains.load(expected.miningChainId()).filter(expected::equals).isPresent()) throw refused();
+    }
+
+    private PositionRetirement retirePositionCapture(String capture, SrsChainState expected, Runnable requireCurrent) {
+        var chains = stores.sources().srs(stores.scope(), this::active).chains();
+        var held = reservePositionOwner(capture, requireCurrent);
+        if (held == null) {
+            requireCurrent.run();
+            requirePositionBaseline(chains, expected);
+            return null;
+        }
+        var owner = held.owner();
+        boolean draining = false;
         try {
-            if (replicas != null) replicas.drainCaptureForPosition(capture, owner.prepared.chainId());
-            var chains = stores.sources().srs(stores.scope(), this::active).chains();
-            if (!owner.prepared.chainId().equals(expected.miningChainId())
-                    || !chains.load(expected.miningChainId()).filter(expected::equals).isPresent()) throw refused();
+            requireCurrent.run();
+            if (!owner.ended.get()) owner.require();
+            if (!owner.prepared.chainId().equals(expected.miningChainId())) throw refused();
+            requirePositionBaseline(chains, expected);
+            if (replicas != null) {
+                draining = true;
+                replicas.drainCaptureForPosition(capture, owner.prepared.chainId());
+            }
+            requireCurrent.run();
+            requirePositionBaseline(chains, expected);
+            if (!owner.ended.get()) owner.require();
             owner.finishCheckpointingForRetirement();
             owner.maintenanceRetirementPending = true;
             owner.ended.set(true);
@@ -465,10 +506,55 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             }
             var flushed = chains.load(expected.miningChainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
             requireCheckpointFlush(expected, flushed);
+            var sources = Set.copyOf(owner.sourceDemand.keySet());
             owner.release();
             synchronized (this) { owners.remove(capture, owner); }
-            return flushed;
-        } finally { finishOwnerOperation(owner, retirement); }
+            return new PositionRetirement(flushed, owner.prepared, sources);
+        } catch (RuntimeException | Error failed) {
+            if (draining) restorePositionReplicas(owner, failed);
+            throw failed;
+        } finally { finishOwnerOperation(owner, held.reservation()); }
+    }
+
+    private void restorePositionReplicas(Owner owner, Throwable primary) {
+        synchronized (this) {
+            if (owners.get(owner.prepared.captureId()) != owner || owner.ended.get() || owner.drainingReports()) return;
+        }
+        try {
+            owner.require();
+            reconcileReplicas(owner, savedSources.get(), source -> ownsSharedLog(source)
+                    && stores.configuration().readForSource(stores.scope(), source.id(), owner.prepared.captureId())
+                            .filter(owner.prepared::equals).isPresent());
+        } catch (RuntimeException | Error failure) { if (failure != primary) primary.addSuppressed(failure); }
+    }
+
+    private void restorePositionSources(PositionRetirement retired) {
+        var configured = savedSources.get();
+        if (configured == null) return;
+        for (String id : retired.sources()) {
+            active();
+            var source = configured.artifacts().get(id).filter(SourceResource.class::isInstance)
+                    .map(SourceResource.class::cast).filter(ScopedPipelineCaptureCoordinator::ownsSharedLog).orElse(null);
+            if (source == null || stores.configuration().readForSource(stores.scope(), id, retired.preparation().captureId())
+                    .filter(retired.preparation()::equals).isEmpty()) continue;
+            var model = SourceDiscovery.matched(configured.schemas().get(id), source);
+            if (model == null && source.tables() == null) continue;
+            admitSourceLog(source, SourceCaptureResolution.of(source, model), retired.preparation());
+            restorePositionOwner(retired.preparation());
+        }
+    }
+
+    private void restorePositionOwner(CapturePreparation original) {
+        Owner owner;
+        CompletableFuture<Void> reservation;
+        synchronized (this) {
+            owner = owners.get(original.captureId());
+            if (owner == null || !original.equals(owner.prepared) || owner.ended.get() || owner.drainingReports()
+                    || owner.stopping || captureOperations.containsKey(original.captureId()) || positionEdits.contains(original.captureId())) return;
+            reservation = reserveOwnerOperation(owner);
+        }
+        try { owner.require(); maintainOwner(owner); }
+        finally { finishOwnerOperation(owner, reservation); }
     }
 
     static void requireCheckpointFlush(SrsChainState original, SrsChainState flushed) {
@@ -3258,12 +3344,21 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || source.mode() == null && source.srs() != null && Boolean.TRUE.equals(source.srs().enabled()));
     }
 
-    private synchronized void admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
+    private void admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
+        admitSourceLog(source, selected, null);
+    }
+
+    private synchronized void admitSourceLog(SourceResource source, SourceCaptureResolution selected, CapturePreparation expected) {
         if (closed.get()) return;
         var artifact = connectors.resolveCaptureStartup(source.connector());
         var sourceHash = CanonicalHash.of(source);
         var request = stores.configuration().issueForSource(stores.scope(), source.id(), sourceHash,
                 artifact.contentHash(), execution.node().get().orElseThrow(ScopedPipelineCaptureCoordinator::refused));
+        if (expected != null) {
+            var requested = request instanceof CaptureCreationResult.Issued issued ? issued.creation().preparation()
+                    : ((CaptureCreationResult.AlreadyIssued) request).preparation();
+            if (!expected.equals(requested)) throw refused();
+        }
         var prepared = request instanceof CaptureCreationResult.Issued issued
                 ? stores.preparations().createFirst(issued.creation())
                 : stores.preparations().load(((CaptureCreationResult.AlreadyIssued) request).preparation());
@@ -3712,6 +3807,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private void reconcileReplicas(Owner owner, SavedSources configuredSources) {
+        reconcileReplicas(owner, configuredSources, source -> true);
+    }
+
+    private void reconcileReplicas(Owner owner, SavedSources configuredSources, Predicate<SourceResource> allowed) {
         if (replicas == null || owner.physical == null || configuredSources == null || owner.configured == null) {
             return;
         }
@@ -3721,7 +3820,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         .filter(SourceResource.class::isInstance)
                         .map(SourceResource.class::cast)
                         .orElse(null);
-                if (saved == null || !saved.srsEnabled()) continue;
+                if (saved == null || !saved.srsEnabled() || !allowed.test(saved)) continue;
                 var model = SourceDiscovery.matched(configuredSources.schemas().get(id), saved);
                 if (model != null) {
                     var port = owner.configured.port(owner.config, stores.notes(), connectors, owner::require);

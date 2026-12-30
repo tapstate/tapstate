@@ -479,7 +479,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 if (running.get(id) != pause.job()) throw ThreeLayerStorePort.refused();
             }
         }
-        var unused = unusedPositionJobs(capture);
+        var unused = unusedPositionJobs(id -> id.captureBinding().equals(capture));
         for (var job : unused) if (!job.job().getFuture().isDone()) job.job().cancel();
         synchronized (this) {
             stopWhere(id -> id.captureBinding().equals(capture), true);
@@ -487,24 +487,37 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         }
     }
 
-    private synchronized Set<SrsReplicaJob> unusedPositionJobs(String capture) {
+    private synchronized Set<SrsReplicaJob> unusedPositionJobs(java.util.function.Predicate<SrsReplicaId> selected) {
         var unused = new HashSet<SrsReplicaJob>();
-        running.forEach((id, job) -> { if (id.captureBinding().equals(capture)) unused.add(job); });
-        homes.forEach((id, home) -> { if (id.captureBinding().equals(capture) && jobs.get(home) != null) unused.add(jobs.get(home)); });
-        running.forEach((id, job) -> { if (!id.captureBinding().equals(capture)) unused.remove(job); });
-        homes.forEach((id, home) -> { if (!id.captureBinding().equals(capture)) unused.remove(jobs.get(home)); });
+        running.forEach((id, job) -> { if (selected.test(id)) unused.add(job); });
+        homes.forEach((id, home) -> { if (selected.test(id) && jobs.get(home) != null) unused.add(jobs.get(home)); });
+        running.forEach((id, job) -> { if (!selected.test(id)) unused.remove(job); });
+        homes.forEach((id, home) -> { if (!selected.test(id)) unused.remove(jobs.get(home)); });
         return unused;
     }
 
     private void resumePositionPauses(String capture) {
-        var iterator = positionPauses.entrySet().iterator();
-        while (iterator.hasNext()) {
-            var entry = iterator.next();
-            var pause = entry.getValue();
-            if (!entry.getKey().captureBinding().equals(capture) || !pause.receipt().isDone()) continue;
-            if (!pause.receipt().isCompletedExceptionally()) running.remove(entry.getKey(), pause.job());
-            iterator.remove();
-        }
+        if (positionPauses.isEmpty()) return;
+        var drained = new HashSet<SrsReplicaId>();
+        var completed = new HashMap<SrsReplicaId, PositionPause>();
+        positionPauses.forEach((id, pause) -> {
+            if (!id.captureBinding().equals(capture) || !pause.receipt().isDone()) return;
+            completed.put(id, pause);
+            if (!pause.receipt().isCompletedExceptionally() && running.get(id) == pause.job()) drained.add(id);
+        });
+        if (completed.isEmpty()) return;
+        var unused = unusedPositionJobs(drained::contains);
+        // Keep the receipts and registry intact if cancellation fails, so the next reconciliation can retry.
+        for (var job : unused) if (!job.job().getFuture().isDone()) job.job().cancel();
+        jobs.values().removeIf(unused::contains);
+        completed.forEach((id, pause) -> {
+            if (drained.contains(id)) {
+                running.remove(id, pause.job());
+                homes.remove(id);
+                handoffs.remove(id);
+            }
+            positionPauses.remove(id, pause);
+        });
     }
 
     private static void awaitPositionPause(CompletableFuture<SrsReplicaControl> pause, String chain) {

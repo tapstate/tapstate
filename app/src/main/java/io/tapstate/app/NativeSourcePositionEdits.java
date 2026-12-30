@@ -154,8 +154,9 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                 operators.requireRetired(original.scope(),claim,fixed);
             }
             if (!logged.isEmpty()) {
+                fixed.run();
                 isolation = coordinator.isolatePositions(logged.stream().collect(java.util.stream.Collectors.toMap(
-                        item -> item.state().captureId(), Logged::state)));
+                        item -> item.state().captureId(), Logged::state)), fixed);
                 fixed.run();
             }
             for (String name:names) {
@@ -177,7 +178,15 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
         } catch (RuntimeException | Error failed) { primary = failed; throw failed; }
         finally {
             try { releaseOwned(captures, controls, primary); }
-            finally { if (isolation != null) isolation.close(); }
+            catch (RuntimeException | Error failed) {
+                if (primary == null) primary = failed;
+                throw failed;
+            } finally {
+                if (isolation != null) {
+                    isolation.close();
+                    if (primary != null) isolation.restoreAfterFailure(primary);
+                }
+            }
         }
     }
     private void releaseOwned(Map<String,CaptureOwnership.Permit> captures,
