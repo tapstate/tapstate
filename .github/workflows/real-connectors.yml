@@ -137,18 +137,132 @@ jobs:
           MAVEN_SHA512: "831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6"
         run: |
           set -euo pipefail
+          launching=false
+          cancellation=0
+          child=
+          stop_maven_setup() {
+            trap '' INT TERM
+            if [[ -n "$child" ]]; then
+              # Curl or sleep is the only job. Stop it even before it has executed.
+              kill -KILL %+ 2>/dev/null || true
+              wait "$child" 2>/dev/null || true
+            fi
+            echo "::error::Maven toolchain setup cancelled."
+            exit "$cancellation"
+          }
+          cancel_maven_setup() {
+            (( cancellation != 0 )) || cancellation=$1
+            # Let Bash finish registering the job before trying to stop it.
+            [[ "$launching" == true ]] || stop_maven_setup
+          }
+          finish_launch() {
+            launching=false
+            (( cancellation == 0 )) || stop_maven_setup
+          }
+          trap 'cancel_maven_setup 130' INT
+          trap 'cancel_maven_setup 143' TERM
+
+          monotonic_millis() {
+            python3 -B -c 'import time; print(time.monotonic_ns() // 1_000_000)'
+          }
+          retry_after_seconds() {
+            python3 -B - "$1" <<'PY'
+          from datetime import timezone
+          from email.utils import parsedate_to_datetime
+          from math import ceil
+          import sys
+          import time
+
+          value = sys.argv[1].strip(" \t")
+          delay = 0
+          if value.isascii() and value.isdecimal():
+              digits = value.lstrip("0")
+              delay = int(digits or "0") if len(digits) <= 3 else 360
+          else:
+              try:
+                  when = parsedate_to_datetime(value)
+                  # Obsolete asctime HTTP dates also represent UTC.
+                  if when.tzinfo is None:
+                      when = when.replace(tzinfo=timezone.utc)
+                  delay = ceil(when.timestamp() - time.time())
+              except (TypeError, ValueError, OverflowError, OSError):
+                  pass
+          # A delay of 360 seconds or more cannot fit in this download window.
+          print(max(0, min(delay, 360)))
+          PY
+          }
+          download_deadline() {
+            echo "::error::Maven download deadline exhausted${1:-.}"
+            exit 28
+          }
           archive="$RUNNER_TEMP/apache-maven-$MAVEN_VERSION-bin.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz" \
-            --output "$archive"
-          echo "$MAVEN_SHA512  $archive" | sha512sum --check --strict
+          url="https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz"
+          # The archive can take several minutes even when transport succeeds.
+          deadline=$(( $(monotonic_millis) + 360000 ))
+          for attempt in 1 2 3 4; do
+            remaining=$(( deadline - $(monotonic_millis) ))
+            (( remaining > 0 )) || download_deadline
+            printf -v transfer_limit '%d.%03d' "$(( remaining / 1000 ))" "$(( remaining % 1000 ))"
+            # Disable curl configuration so every invocation makes at most one attempt.
+            launching=true
+            LC_ALL=C curl --disable --fail --silent --show-error --location \
+              --max-time "$transfer_limit" --write-out '%{http_code}\n%header{retry-after}\n' \
+              --output "$archive" "$url" > "$archive.response" 2> "$archive.curl-error" &
+            child=$!
+            finish_launch
+            status=0
+            wait "$child" || status=$?
+            child=
+            cat "$archive.curl-error" >&2
+            remaining=$(( deadline - $(monotonic_millis) ))
+            (( remaining > 0 )) || download_deadline
+            if (( status == 0 )); then
+              break
+            fi
+
+            retry=false
+            {
+              IFS= read -r http_status || true
+              IFS= read -r retry_after || true
+            } < "$archive.response"
+            case "$status:$http_status" in
+              35:*) [[ "$(< "$archive.curl-error")" == *"Connection reset by peer"* ]] && retry=true ;;
+              28:*|22:408|22:429|22:500|22:502|22:503|22:504) retry=true ;;
+            esac
+            if [[ "$retry" == true ]] && (( attempt < 4 )); then
+              backoff=$(( 1 << (attempt - 1) ))
+              if [[ -n "$retry_after" ]]; then
+                server_delay=$(retry_after_seconds "$retry_after")
+                remaining=$(( deadline - $(monotonic_millis) ))
+                if (( server_delay > 0 && remaining <= server_delay * 1000 )); then
+                  download_deadline " before Retry-After for HTTP $http_status (curl exit $status)."
+                fi
+                (( server_delay <= backoff )) || backoff=$server_delay
+              fi
+              (( remaining > backoff * 1000 )) || download_deadline
+              echo "Maven download attempt $attempt failed (curl exit $status). Retrying in ${backoff}s."
+              launching=true
+              sleep "$backoff" &
+              child=$!
+              finish_launch
+              wait "$child"
+              child=
+              continue
+            fi
+            echo "::error::Maven download failed (curl exit $status)."
+            exit "$status"
+          done
+          if ! echo "$MAVEN_SHA512  $archive" | sha512sum --check --strict; then
+            echo "::error::Maven archive verification failed (SHA-512)."
+            exit 1
+          fi
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           maven_home="$RUNNER_TEMP/apache-maven-$MAVEN_VERSION"
-          echo "$maven_home/bin" >> "$GITHUB_PATH"
-          echo "MAVEN_HOME=$maven_home" >> "$GITHUB_ENV"
           python3 -B .github/scripts/nightly-maven-releases.py configure "$maven_home/conf/settings.xml" "$maven_home/conf/settings.xml"
           bash .github/scripts/maven-central/install.sh "$maven_home"
           "$maven_home/bin/mvn" --version
+          echo "$maven_home/bin" >> "$GITHUB_PATH"
+          echo "MAVEN_HOME=$maven_home" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source-sha }}

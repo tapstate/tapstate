@@ -793,3 +793,4 @@ bash "$here/connector-maven-inputs-smoke.sh"
 python3 -B "$here/nightly-artifact-results-test.py"
 
 python3 -B "$here/nightly-maven-releases-smoke.py"
+python3 -B "$here/connector-maven-download-smoke.py"
