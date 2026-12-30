@@ -1,0 +1,7 @@
+version: tapstate/v1
+kind: source
+id: documents
+connector: mongodb
+config:
+  isUri: true
+  uri: "mongodb://127.0.0.1:27017/relation_documents?directConnection=true"

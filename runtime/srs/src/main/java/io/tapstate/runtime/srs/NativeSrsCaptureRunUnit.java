@@ -546,6 +546,10 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             return writer.differsFrom(expected);
         }
 
+        public boolean usesSampledModels() {
+            return writer.usesSampledModels();
+        }
+
         /** Pause source releases before sampling a new seam. Appends and checkpoints may continue. */
         public synchronized SrsFreshFullPreparation replaceOnPublication(SrsFreshFullPreparation replacement) {
             if (pendingReplacement != null) throw stillEnding(replacement.originalChain().captureId());

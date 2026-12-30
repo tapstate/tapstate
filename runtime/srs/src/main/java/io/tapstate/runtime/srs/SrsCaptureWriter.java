@@ -31,6 +31,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /** One original native capture session: actual models precede its events and complete checkpoints. */
 public final class SrsCaptureWriter implements AutoCloseable {
@@ -197,19 +198,36 @@ public final class SrsCaptureWriter implements AutoCloseable {
         }
     }
 
+    synchronized boolean usesSampledModels() {
+        ready();
+        return streamComparison == SourceModelComparison.SAMPLED_DOCUMENT;
+    }
+
+    // A cleared reader can request a new sample even when the old model is safe for recovery.
+    // Document order, inferred types and widths can change without a change in field membership.
     synchronized boolean differsFrom(Map<String, SourceTable> expected) {
         ready();
         return expected.entrySet().stream().anyMatch(entry -> {
             var held = preparedModel(entry.getKey());
-            return held != null && !streamComparison.acceptsObservation(held.table(), entry.getValue());
+            if (held == null) return false;
+            var observed = entry.getValue();
+            if (!streamComparison.acceptsObservation(held.table(), observed)) return true;
+            return streamComparison == SourceModelComparison.SAMPLED_DOCUMENT
+                    && !fieldNames(held.table()).equals(fieldNames(observed));
         });
+    }
+
+    private static Set<String> fieldNames(SourceTable table) {
+        return table.fields().stream().map(SourceField::name).collect(Collectors.toSet());
     }
 
     // Serialize the cut with append and checkpoint flush. On refusal the old writer remains usable.
     synchronized SrsFreshFullReceipt replace(SrsFreshFullPreparation replacement, long epoch, String position,
             Map<String, SourceTable> actual, java.time.Instant at) {
         ready();
-        if (epoch != opened.epoch() + 1 || !actual.keySet().equals(frontiers.keySet()) || !differsFrom(actual))
+        // Discovery chose this handoff. The fresh snapshot can sample a different set of documents.
+        if (epoch != opened.epoch() + 1 || !actual.keySet().equals(frontiers.keySet())
+                || (streamComparison != SourceModelComparison.SAMPLED_DOCUMENT && !differsFrom(actual)))
             throw unproven();
         try {
             var receipt = replacement.publish(epoch, position, actual, at);

@@ -930,7 +930,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             var missing = new java.util.LinkedHashSet<>(authored.sourceIds());
             missing.removeAll(captured.keySet());
             if (!missing.isEmpty()) captured.putAll(artifacts.preparationInputsInTransaction(session, missing));
-            MongoPipelineStatePreparations.verifiedInputs(scope, inputs, captured, captured::get);
+            MongoPipelineStatePreparations.verifiedInputs(scope, inputs, captured,
+                    id -> artifacts.getInTransaction(session, id).orElseThrow(MongoPipelineIntentStore::fenced));
 
             var current = MongoStartConfigRead.row(snapshot, "intent", pipeline);
             if (current.isEmpty()) {
@@ -1389,7 +1390,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         }
         var fallback = paused ? pausedSourceFallback(session, artifacts, pipeline, definitions) : Set.<String>of();
         MongoPipelineStatePreparations.requireSharedSources(pipeline, id ->
-                definitions.get(id) instanceof SourceResource source ? source : null, fallback);
+                definitions.get(id) instanceof SourceResource source ? source : null, fallback,
+                pipeline.replicaSnapshotOnly(id -> artifacts.getInTransaction(session, id).orElseThrow(MongoPipelineIntentStore::fenced)));
     }
 
     private void verifyResumeSources(PipelineResource pipeline, Map<String, Resource> definitions) {
