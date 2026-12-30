@@ -173,6 +173,50 @@ class CdcNestRequirementsTest {
         }, rootOutputHistory, proof);
     }
 
+    @Test
+    void trackingAChildKeyLookupAlsoChecksItsOwnOldColumns() {
+        var rows = new Embed("child", Map.of("id", "favorite", "region", "zone"), EmbedAs.ARRAY,
+                "rows", List.of("id"), null, null, true, List.of());
+        var base = fixture(new NestRoot("root", List.of("parent_id"), null, false, List.of(rows)),
+                new NestTable("parents", List.of("parent_id")), new NestTable("children", List.of("id")));
+        var guards = compile(base, false, (source, columns) -> true);
+        assertThat(guards).filteredOn(g -> g.alias().equals("child")).singleElement().satisfies(g ->
+                assertThat(g.columns()).containsExactlyInAnyOrder("id", "region"));
+        assertThat(guards).filteredOn(g -> g.alias().equals("root")).singleElement().satisfies(g ->
+                assertThat(g.columns()).containsExactlyInAnyOrder("parent_id", "favorite", "zone"));
+    }
+
+    @Test
+    void bothSidesOfSharedMembershipTraceToTheirOriginalColumns() {
+        var rows = new Embed("child", Map.of("owner", "group", "area", "zone"), EmbedAs.ARRAY,
+                "rows", List.of("row_id"), List.of("local"), null, true, List.of());
+        var base = fixture(new NestRoot("root", List.of("id"), null, false, List.of(rows)),
+                new NestTable("parents", List.of("id")), new NestTable("children", List.of("pk")));
+        var rename = Step.inline("renamed", FromClause.list(FromRef.literal("parents")),
+                new TransformBody.MapProjection(Map.of("group", new FieldRule.Rename("parent_group"))), null);
+        var step = Step.inline("assemble", FromClause.aliases(Map.of("root", FromRef.literal("renamed"),
+                "child", FromRef.literal("children"))), base.step().body(), null);
+        java.util.function.Function<FromRef, List<String>> upstream = ref -> List.of(((FromRef.Literal) ref).ref());
+        var guards = CdcNestRequirements.compile(step, base.topology(), List.of(rename, step), upstream,
+                false, (stream, columns) -> true);
+        assertThat(guards).hasSize(2);
+        assertThat(guards).filteredOn(g -> g.alias().equals("root")).singleElement().satisfies(g -> {
+            assertThat(g.reason()).isEqualTo(CdcNestRequirements.Reason.REFERENCE_REGISTRATION);
+            assertThat(g.columns()).containsExactlyInAnyOrder("id", "parent_group", "zone");
+            assertThat(decision(g, BeforeImage.NONE)).isEqualTo(Decision.BLOCK);
+        });
+        assertThat(guards).filteredOn(g -> g.alias().equals("child")).singleElement().satisfies(g ->
+                assertThat(g.columns()).containsExactlyInAnyOrder("owner", "area", "row_id", "local"));
+
+        var binding = new OperatorCoordinatePlan.NestStep("cache", base.topology(),
+                io.tapstate.runtime.engine.nest.NestSettings.defaults());
+        var moves = SourceMoveColumns.forDirectInputs(Map.of("assemble", step, "renamed", rename), Map.of(),
+                Map.of("assemble", binding), upstream, java.util.Set.of("parents", "children"));
+        for (var guard : guards) {
+            assertThat(moves.get(guard.subject().stream())).containsExactlyInAnyOrderElementsOf(guard.columns());
+        }
+    }
+
     private static Fixture nested(boolean trackedChild, boolean trackedRoot) {
         var child = new Embed("child", Map.of("parent_id", "id"), EmbedAs.ARRAY, "children",
                 List.of("child_id"), null, null, trackedChild, List.of());

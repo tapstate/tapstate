@@ -15,6 +15,9 @@ import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.WriteResult;
+import io.tapstate.spi.store.WriterFrontier;
+import io.tapstate.spi.store.WriterProgress;
+import io.tapstate.spi.store.WriterRun;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -810,6 +813,65 @@ class SinkProcessorTest {
         // waits for a strictly higher position of its own to settle -- which on a chain that has gone quiet
         // never comes, so its last position stays open for the life of the run.
         assertThat(ack.calls).containsExactlyInAnyOrder("orders=p1", "lines=p1");
+    }
+
+    @Test
+    void aTokenlessMiddleBatchHoldsBackTheWritersThatReceivedTheTailAndTheNextEvent() throws Exception {
+        var roster = List.of("A", "B", "C", "D");
+        var before = new SourceOrder(1, 100);
+        var tail = new ChainPosition(new SourceOrder(1, 101), "z");
+        var next = new ChainPosition(new SourceOrder(1, 102), "a");
+        class Reports {
+            WriterRun run = new WriterRun("run", Map.of("orders", roster), Map.of(), null);
+            SinkAck writer(String id) {
+                return new SinkAck() {
+                    @Override public void advance(String chain, ChainPosition position) {
+                        run = run.advance(chain, id, new WriterProgress(position.order(), position));
+                    }
+                    @Override public void bounded(String chain, SourceOrder through) {
+                        run = run.advance(chain, id, new WriterProgress(through, null));
+                    }
+                };
+            }
+        }
+        var reports = new Reports();
+        var lanes = new LinkedHashMap<String, SinkProcessor>();
+        var writers = new LinkedHashMap<String, ManualWriter>();
+        for (String id : roster) {
+            var writer = new ManualWriter();
+            writers.put(id, writer);
+            var lane = init(new SinkProcessor(writer, reports.writer(id), SettledFloor.forRoutedWriter(AXES, 32), 1,
+                    id.equals("C") || id.equals("D") ? 1 : 2));
+            lanes.put(id, lane);
+            lane.tryProcessWatermark(boundAt("orders", 100));
+        }
+        assertThat(WriterFrontier.landed(reports.run, "orders").orElseThrow().durableThrough()).isEqualTo(before);
+        for (int i = 0; i < 2; i++) {
+            var lane = lanes.get(roster.get(i));
+            lane.process(0, new TestInbox(List.of(event(i * 2 + 1), event(i * 2 + 2))));
+        }
+        lanes.get("C").process(0, new TestInbox(List.of(event(5).withPosition(tail))));
+        for (var lane : lanes.values()) lane.tryProcessWatermark(boundAt("orders", 101));
+        for (var id : List.of("C", "A")) {
+            writers.get(id).completeAll();
+            lanes.get(id).tryProcess();
+        }
+        var progress = reports.run.progressFor("orders");
+        assertThat(progress.get("C").lastTokened()).isEqualTo(tail);
+        for (String id : List.of("A", "D")) assertThat(progress.get(id)).isEqualTo(new WriterProgress(tail.order(), null));
+        assertThat(progress.get("B").durableThrough()).isEqualTo(before);
+        assertThat(writers.get("B").pending.values()).containsExactly(2);
+        lanes.get("D").process(0, new TestInbox(List.of(event(6).withPosition(next))));
+        writers.get("D").completeAll();
+        lanes.get("D").tryProcess();
+        assertThat(reports.run.progressFor("orders").get("D").lastTokened()).isNull();
+        for (var lane : lanes.values()) lane.tryProcessWatermark(boundAt("orders", 102));
+        assertThat(reports.run.progressFor("orders").get("D").lastTokened()).isEqualTo(next);
+        assertThat(WriterFrontier.landed(reports.run, "orders").orElseThrow().durableThrough()).isEqualTo(before);
+        writers.get("B").completeAll();
+        lanes.get("B").tryProcess();
+        assertThat(WriterFrontier.landed(reports.run, "orders")).contains(new WriterFrontier.Landed(next.order(), next));
+        for (var lane : lanes.values()) lane.close();
     }
 
     @Test

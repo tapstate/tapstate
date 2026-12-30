@@ -148,14 +148,14 @@ class ApplyServiceNestValidationTest {
     }
 
     @Test
-    void rejectsMissingCompositeParentKeyKeylessArrayAmbiguousKeyAndReferencedChildrenBeforeApply() {
+    void acceptsPartialAndSharedJoinsButRejectsMissingAndAmbiguousRowKeys() {
         seedHospitalSchemas();
 
-        // TS0490002: missing hospital_code from composite parent key
+        // One column of a composite key can match many cases.
         String missingParentKey = """
                 version: tapstate/v1
                 kind: pipeline
-                id: bad_join
+                id: partial_join
                 source: HPI
                 transforms:
                   - id: case_doc
@@ -173,12 +173,8 @@ class ApplyServiceNestValidationTest {
                   from: case_doc
                   sync: [ { id: out, source: tgt_mg, write_mode: upsert } ]
                 """;
-        assertThatThrownBy(() -> applyService.apply("author", batch(missingParentKey)))
-                .isInstanceOfSatisfying(TapstateException.class, e -> {
-                    assertThat(e.code().code()).isEqualTo(NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY.code());
-                    assertThat(e.args()).containsEntry("embedPath", "Discharge");
-                });
-        assertThat(artifacts.get("bad_join")).isEmpty();
+        applyService.apply("author", batch(missingParentKey));
+        assertThat(artifacts.get("partial_join")).isPresent();
 
         // TS0490007: discovered keyless discharge_information without key/arrayKey
         String keylessArray = """
@@ -232,7 +228,7 @@ class ApplyServiceNestValidationTest {
                 .isInstanceOfSatisfying(TapstateException.class, e ->
                         assertThat(e.code().code()).isEqualTo(NestErrorDefinitions.KEY_AMBIGUOUS.code()));
 
-        // TS0490009: referenced level carrying nested child embed
+        // A referenced patient can have a hospital.
         String refWithChild = """
                 version: tapstate/v1
                 kind: pipeline
@@ -258,9 +254,8 @@ class ApplyServiceNestValidationTest {
                   from: case_doc
                   sync: [ { id: out, source: tgt_mg, write_mode: upsert } ]
                 """;
-        assertThatThrownBy(() -> applyService.apply("author", batch(refWithChild)))
-                .isInstanceOfSatisfying(TapstateException.class, e ->
-                        assertThat(e.code().code()).isEqualTo(NestErrorDefinitions.REFERENCED_LEVEL_CARRIES_EMBEDS.code()));
+        applyService.apply("author", batch(refWithChild));
+        assertThat(artifacts.get("ref_child")).isPresent();
     }
 
     @Test
@@ -291,7 +286,7 @@ class ApplyServiceNestValidationTest {
     }
 
     @Test
-    void draftPreviewAndPublishRejectInvalidNestWithActionableDiagnosticContext() {
+    void draftPreviewAndPublishAcceptIndependentAndNestedRelations() {
         seedHospitalSchemas();
         applyService.apply("author", List.of(
                 new ArtifactDraft("source.yaml", SOURCE_YAML),
@@ -301,27 +296,13 @@ class ApplyServiceNestValidationTest {
         PipelineDraftService draftService = new PipelineDraftService(
                 draftStore, new PipelineDraftCompiler(), new CanonicalWriter(), FIXED_CLOCK, null, applyService);
 
-        PipelineDraft badDraft = wizardDraft("bad_preview_draft",
+        PipelineDraft partialDraft = wizardDraft("partial_preview_draft",
                 List.of(new PipelineDraft.FieldPair("case_no", "case_no")),
                 List.of("hospital_code", "case_no", "specialty", "create_dtm"));
-        draftService.create("alice", badDraft);
+        draftService.create("alice", partialDraft);
 
-        assertThatThrownBy(() -> draftService.previewCandidate("bad_preview_draft", badDraft))
-                .isInstanceOfSatisfying(TapstateException.class, e -> {
-                    assertThat(e.code()).isEqualTo(PipelineDraftError.INVALID);
-                    assertThat(String.valueOf(e.args().get("reason")))
-                            .contains("TS0490002")
-                            .contains("Discharge")
-                            .contains("parentKey: hospital_code, case_no");
-                });
-
-        assertThatThrownBy(() -> draftService.publish("bad_preview_draft", 1L, null, "alice"))
-                .isInstanceOfSatisfying(TapstateException.class, e -> {
-                    assertThat(e.code().code()).isEqualTo(NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY.code());
-                    assertThat(e.args())
-                            .containsEntry("embedPath", "Discharge")
-                            .containsEntry("parentKey", "hospital_code, case_no");
-                });
+        draftService.previewCandidate("partial_preview_draft", partialDraft);
+        assertThat(draftService.publish("partial_preview_draft", 1L, null, "alice").published()).isTrue();
 
         PipelineDraft.Related patient = new PipelineDraft.Related(
                 "rel_patient", "root", "HPI", "cpi_patient",
@@ -345,14 +326,23 @@ class ApplyServiceNestValidationTest {
                         new PipelineDraft.Output("atlas", Map.of("sourceId", "tgt_mg", "table", "cpi_case"))),
                 null, null, null, FIXED_CLOCK.instant(), FIXED_CLOCK.instant(), "alice");
         draftService.create("alice", refChildDraft);
-        assertThatThrownBy(() -> draftService.previewCandidate("ref_child_draft", refChildDraft))
+        draftService.previewCandidate("ref_child_draft", refChildDraft);
+        assertThat(draftService.publish("ref_child_draft", 1L, null, "alice").published()).isTrue();
+
+        var unresolved = wizardDraft("unresolved", List.of(new PipelineDraft.FieldPair("case_no", "case_no")), List.of());
+        draftService.create("alice", unresolved);
+        assertThatThrownBy(() -> draftService.previewCandidate("unresolved", unresolved))
                 .isInstanceOfSatisfying(TapstateException.class, e -> {
                     assertThat(e.code()).isEqualTo(PipelineDraftError.INVALID);
-                    assertThat(String.valueOf(e.args().get("reason")))
-                            .contains("TS0490009")
-                            .contains("Patient")
-                            .contains("table: cpi_patient");
+                    assertThat(e.args().get("reason").toString())
+                            .contains("TS0490007", "Discharge", "discharge_information");
                 });
+        assertThatThrownBy(() -> draftService.publish("unresolved", 1L, null, "alice"))
+                .isInstanceOfSatisfying(TapstateException.class, e -> {
+                    assertThat(e.code().code()).isEqualTo(NestErrorDefinitions.ARRAY_KEY_UNRESOLVABLE.code());
+                    assertThat(e.args()).containsEntry("embedPath", "Discharge");
+                });
+        assertThat(artifacts.get("unresolved")).isEmpty();
 
         // Valid superset draft previews and publishes cleanly
         PipelineDraft goodDraft = wizardDraft("good_preview_draft",
@@ -364,6 +354,51 @@ class ApplyServiceNestValidationTest {
         assertThatCode(() -> draftService.previewCandidate("good_preview_draft", goodDraft))
                 .doesNotThrowAnyException();
         assertThat(draftService.publish("good_preview_draft", 1L, null, "alice").published()).isTrue();
+    }
+
+    @Test
+    void publishingPreservesOmittedAndLegacyIdentitiesWithoutInventingKeys() {
+        seedHospitalSchemas();
+        var yaml = """
+                version: tapstate/v1
+                kind: pipeline
+                id: identity_roundtrip
+                source: HPI
+                transforms:
+                  - id: doc
+                    type: nest
+                    from: { c: cpi_case, d: discharge_information, u: unique_only }
+                    root:
+                      from: c
+                      embed:
+                        - { from: d, on: { case_no: case_no }, as: array, path: local, arrayKey: [specialty] }
+                        - { from: d, on: { case_no: case_no }, as: array, path: same, key: [specialty], arrayKey: [specialty] }
+                        - { from: d, on: { case_no: case_no }, as: array, path: different, key: [create_dtm], arrayKey: [specialty] }
+                        - { from: u, on: { case_no: case_no }, as: array, path: inferred }
+                        - { from: u, on: { hospital_code: hospital_code }, as: rollup, rollup: { n: { count: true } } }
+                        - { from: d, on: { hospital_code: hospital_code }, as: rollup, key: [create_dtm], rollup: { m: { count: true } } }
+                serve:
+                  from: doc
+                  sync: [ { id: out, source: tgt_mg, write_mode: upsert } ]
+                """;
+        var parser = new io.tapstate.core.dsl.DslParser();
+        var writer = new CanonicalWriter();
+        applyService.apply("author", batch(yaml));
+        var canonical = writer.write(artifacts.get("identity_roundtrip").orElseThrow());
+        assertThat(canonical).containsOnlyOnce("path: local");
+        assertThat(applyService.validateTyped(parser.parse(canonical)).diagnostics()).isEmpty();
+        var edited = canonical.replace("path: local", "path: edited");
+        applyService.apply("author", batch(edited));
+        var published = (io.tapstate.core.model.PipelineResource) parser.parse(
+                writer.write(artifacts.get("identity_roundtrip").orElseThrow()));
+        var tree = (io.tapstate.core.model.TransformBody.Nest)
+                ((io.tapstate.core.model.Step.Inline) published.transforms().getFirst()).body();
+        var rows = tree.root().embed();
+        assertThat(rows.getFirst().path()).isEqualTo("edited");
+        assertThat(rows).extracting(e -> e.key()).containsExactly(null, List.of("specialty"),
+                List.of("create_dtm"), null, null, List.of("create_dtm"));
+        assertThat(rows).extracting(e -> e.arrayKey()).containsExactly(List.of("specialty"), List.of("specialty"),
+                List.of("specialty"), null, null, null);
     }
 
     @Test
