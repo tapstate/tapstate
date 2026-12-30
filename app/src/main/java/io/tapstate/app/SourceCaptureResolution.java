@@ -66,7 +66,7 @@ record SourceCaptureResolution(
     /** Native scoped capture preparations give new shared readers their own coordinate. */
     SourceCaptureResolution forNativeScope(PipelineResource pipeline) {
         if (pipeline.sourceReference(sourceId) instanceof SourceRef.Spec spec && !spec.srs()
-                || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY)
+                || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY && !pipeline.replicaSnapshotOnly())
             return this;
         String isolated = SourceCaptureIdentity.pipelineShared(
                 config.connectorId(), config.settings(), srsKey, config.nodeConfig());

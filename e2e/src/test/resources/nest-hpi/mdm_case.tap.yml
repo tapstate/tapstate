@@ -1,0 +1,49 @@
+version: tapstate/v1
+kind: pipeline
+id: mdm_case
+source:
+  - id: HPI
+    as: input_root
+    srs: true
+    nodeConfig:
+      batchReadThreadSize: 4
+  - id: HPI
+    srs: true
+  - id: HPI
+    as: input_hosp
+    srs: true
+    nodeConfig:
+      batchReadThreadSize: 8
+transforms:
+  - id: mdm_case_nest
+    type: nest
+    from:
+      root: input_root.cpi_case
+      patient: HPI.cpi_patient
+      hosp: input_hosp.cpi_patient_hospital_data
+      discharge: HPI.discharge_information
+    root:
+      from: root
+      key: [hospital_code, case_no]
+      embed:
+        - from: patient
+          on: { patient_key: patient_key }
+          as: object
+          path: cpi_patient
+          key: [patient_key]
+          embed:
+            - from: hosp
+              on: { patient_key: patient_key }
+              as: array
+              path: hospital_data
+              key: [patient_key, hospital_code]
+        - from: discharge
+          on: { hospital_code: hospital_code, case_no: case_no }
+          as: array
+          path: discharge_information
+          key: [hospital_code, case_no]
+serve:
+  from: mdm_case_nest
+  sync:
+    - id: out
+      source: atlas_store

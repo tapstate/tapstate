@@ -513,10 +513,38 @@ class SrsReplicaTableRunTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void aPendingPauseOrHandoffRetriesTheCompletedWriteAcknowledgement(boolean handoff, boolean committed) throws Exception {
+        var member = Hazelcast.newHazelcastInstance(replicaMemberConfig());
+        try {
+            var fixture = new Fixture(initial());
+            var job = SrsReplicaJob.submit(member, Map.of(MODEL.table(), () -> fixture.run(-1)));
+            try {
+                await(() -> fixture.store.current.phase() == SrsReplicaControl.Phase.READY);
+                fixture.target.delayed = new CompletableFuture<>();
+                fixture.change(0, new SrsItem(null, Op.INSERT, 1, null, Map.of("id", 1), 0, null, 1));
+                await(() -> fixture.target.writeCalls == 1 && fixture.store.current.pendingWrite() != null);
+                var receipt = handoff ? job.handoff(MODEL.table(), "successor") : job.pause(MODEL.table());
+                assertThat(receipt).isNotDone();
+                fixture.store.failNextAcknowledgement.set(committed);
+                fixture.change(1, new SrsItem(null, Op.INSERT, 2, null, Map.of("id", 2), 0, null, 1));
+                fixture.target.delayed.complete(new WriteResult(1));
+                var drained = receipt.get(10, TimeUnit.SECONDS);
+                assertThat(drained.pendingWrite()).isNull();
+                assertThat(drained.nextSequence()).isEqualTo(1);
+                assertThat(drained.writer()).isEqualTo(handoff ? "successor" : null);
+                assertThat(fixture.target.writeCalls).isOne();
+                assertThat(fixture.target.rows).containsOnlyKeys(1);
+            } finally { job.job().cancel(); }
+        } finally { member.shutdown(); }
+    }
+
     private static final class Target implements SinkWriter {
         private final Map<Integer, Map<String, Object>> rows = new TreeMap<>();
         private volatile RuntimeException rejection;
-        private int writeCalls;
+        private volatile int writeCalls;
+        private volatile CompletableFuture<WriteResult> delayed;
         @Override public CompletableFuture<WriteResult> write(List<Envelope> records) {
             var failure = rejection;
             if (failure != null) return CompletableFuture.failedFuture(failure);
@@ -525,7 +553,7 @@ class SrsReplicaTableRunTest {
                 if (event.op() == Op.DELETE) rows.remove((Integer) event.before().get("id"));
                 else rows.put((Integer) event.after().get("id"), event.after());
             }
-            return CompletableFuture.completedFuture(new WriteResult(records.size()));
+            return delayed == null ? CompletableFuture.completedFuture(new WriteResult(records.size())) : delayed;
         }
         @Override public void close() { }
     }

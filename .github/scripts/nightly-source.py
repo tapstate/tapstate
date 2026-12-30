@@ -6,6 +6,7 @@ import re
 import subprocess
 import nightly_chain as chain
 from nightly_batch_control import validate_automation_inputs
+from nightly_candidate_source import candidate_release_version, candidate_source, candidate_web_identity
 
 
 def test_inputs(event, environment):
@@ -45,6 +46,12 @@ def source_record(event, environment, result):
             'eligible': result['eligible'] == 'true', 'tested_sha': result['sha'],
             'head_sha': environment['GITHUB_SHA'], 'definition_sha': environment['GITHUB_WORKFLOW_SHA'],
             'parent_run': parent['id'] if parent else None}
+    if inputs.get('candidate-op-web-sha'):
+        record['diagnostic_only'] = True
+        record['formal_acceptance'] = False
+        record.update(candidate_web_identity(inputs))
+        if inputs.get('candidate-op-runtime-sha'):
+            record['candidate_version'] = result.get('candidate-version', '')
     if parent:
         slot = chain.dispatched_slot(parent, event['repository'])
     else:
@@ -72,6 +79,9 @@ def main():
     inputs = test_inputs(event, os.environ)
     lane = os.environ['NIGHTLY_LANE']
     source = inputs.get('source-sha') or os.environ['GITHUB_SHA']
+    candidate = candidate_source(event, os.environ)
+    if candidate:
+        source = candidate
     if connector_only(inputs):
         validate_connector_diagnostic(event, os.environ, inputs, source)
     if not os.environ.get('NIGHTLY_BATCH_SOURCE') and os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
@@ -83,8 +93,11 @@ def main():
     else:
         if not re.fullmatch('[0-9a-f]{40}', source):
             raise ValueError('source-sha must be an exact commit')
-        subprocess.run(['git', 'merge-base', '--is-ancestor', source, 'HEAD'], check=True)
+        if not candidate:
+            subprocess.run(['git', 'merge-base', '--is-ancestor', source, 'HEAD'], check=True)
         result = {'eligible': 'true', 'sha': source}
+        if candidate:
+            result['candidate-version'] = candidate_release_version(candidate, inputs['candidate-op-web-sha'])
     if result['eligible'] == 'true':
         record = source_record(event, os.environ, result)
         destination = Path(os.environ['RUNNER_TEMP']) / 'nightly-source.json'

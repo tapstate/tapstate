@@ -1,0 +1,59 @@
+version: tapstate/v1
+kind: pipeline
+id: case_documents
+source: relations
+settings: { read_mode: snapshot_and_cdc }
+transforms:
+  - id: assemble_cases
+    type: nest
+    from:
+      case_row: cases
+      patient: patients
+      record: hospital_data
+      visit: visits
+      payment: payments
+      extension: patient_ext
+    root:
+      from: case_row
+      key: [hospital_code, case_no]
+      trackKeyChanges: true
+      embed:
+        - from: patient
+          key: [patient_id]
+          on: { patient_id: patient_id }
+          as: object
+          path: patient
+          trackKeyChanges: true
+          embed:
+            - from: record
+              key: [record_id]
+              on: { patient_id: patient_id }
+              as: array
+              path: hospital_data
+              trackKeyChanges: true
+            - from: visit
+              key: [visit_id]
+              on: { patient_no: patient_no }
+              as: array
+              path: visits
+              trackKeyChanges: true
+              rollup:
+                visit_count: { count: true }
+            - from: payment
+              key: [payment_id]
+              on: { patient_no: patient_no }
+              as: rollup
+              trackKeyChanges: true
+              rollup:
+                paid: { sum: $amount }
+            - from: extension
+              key: [ext_id]
+              on: { owner_id: patient_id }
+              as: flat
+              trackKeyChanges: true
+serve:
+  from: assemble_cases
+  sync:
+    - source: documents
+      write_mode: upsert
+      match_fields: [hospital_code, case_no]

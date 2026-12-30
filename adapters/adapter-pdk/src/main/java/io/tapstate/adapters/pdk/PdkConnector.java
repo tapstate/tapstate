@@ -604,6 +604,10 @@ final class PdkConnector implements AutoCloseable {
         return context;
     }
 
+    Map<String, String> replicaAlternatives() {
+        return PdkWritePolicies.replica(connectorId, specification);
+    }
+
     Map<String,String> writeAlternatives(io.tapstate.spi.sink.WriteMode mode) {
         return PdkWritePolicies.select(connectorId,specification,mode);
     }

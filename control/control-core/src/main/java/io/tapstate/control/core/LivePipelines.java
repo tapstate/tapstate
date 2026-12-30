@@ -232,7 +232,8 @@ public final class LivePipelines {
                 .filter(PipelineResource.class::isInstance)
                 .map(PipelineResource.class::cast)
                 .filter(pipeline -> (pipeline.settings() == null
-                        || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)
+                        || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY
+                        || pipeline.replicaSnapshotOnly(name -> allStored.stream().filter(r -> r.id().equals(name)).findFirst().orElse(null)))
                         && pipeline.sources().stream().anyMatch(ref -> ref.id().equals(stored.id())
                         && (!(ref instanceof SourceRef.Spec spec) || !Boolean.FALSE.equals(spec.srs()))))
                 .map(Resource::id)
