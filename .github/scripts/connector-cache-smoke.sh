@@ -2,7 +2,7 @@
 # Exercise snapshot freshness, complete provenance, and cached jar admission without network access.
 set -euo pipefail
 python3 - "$(cd "$(dirname "$0")" && pwd)/connector-cache.sh" <<'PY'
-import hashlib, json, os, pathlib, subprocess, sys, tempfile
+import json, os, pathlib, subprocess, sys, tempfile
 helper = pathlib.Path(sys.argv[1])
 with tempfile.TemporaryDirectory() as temporary:
     root = pathlib.Path(temporary)
@@ -144,7 +144,7 @@ else:
     assert first != second, 'republished PDK did not invalidate key'
     prepare()
     call('prepare', '--checkout', checkout, '--checkout', enterprise, '--repo-local', repo, '--output', manifest, extra={'METADATA_WARNING':'1'}, ok=False)
-    for name in ('mysql', 'mongodb', 'postgres', 'oracle', 'sqlserver', 'mongodb-atlas', 'aws-rds-mysql'): (jars / f'{name}-connector-v1.jar').write_bytes(b'connector')
+    for name in ('mysql', 'mongodb', 'postgres', 'oracle', 'sqlserver', 'mongodb-atlas', 'aws-rds-mysql'): (jars / f'{name}-connector-v1-202612291731.jar').write_bytes(b'connector')
     # Locally installed prerequisites have no remote timestamp metadata; their source
     # revisions bind them instead. They must not poison the remote snapshot stamp.
     local = repo / 'io/tapdata/sql-core/1.0-SNAPSHOT'
@@ -154,6 +154,7 @@ else:
     call('verify', '--manifest', manifest, '--jars', jars)
 
     # Execute the real workflow step against the seven sealed fixture jars.
+    from shlex import quote
     from shutil import copytree
     from textwrap import dedent
 
@@ -167,7 +168,21 @@ else:
     copytree(jars, restored)
     stamp = restored / 'connector-cache-manifest.json'
     good = json.loads(stamp.read_text())
-    receipt = '1:' + hashlib.sha256((jars / stamp.name).read_bytes()).hexdigest()
+    producer_step = workflow.split('      - name: Open the bounded prewarm cache check\n', 1)[1]
+    producer = dedent(producer_step.split('        run: |\n', 1)[1].split('      - name:', 1)[0])
+    producer_runner = root / 'producer'
+    producer_runner.mkdir()
+    copytree(jars, producer_runner / 'connectors')
+    (producer_runner / 'connector-inputs.json').write_bytes(manifest.read_bytes())
+    producer_output = producer_runner / 'output'
+    subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', producer],
+                   cwd=workspace, check=True,
+                   env=dict(env, RUNNER_TEMP=str(producer_runner), GITHUB_OUTPUT=str(producer_output),
+                            GITHUB_RUN_ATTEMPT='1', PREWARM_CACHE_START_BY_NS=str(2**63 - 1)))
+    producer_fields = dict(line.split('=', 1) for line in producer_output.read_text().splitlines())
+    assert producer_fields['key'] == first and producer_fields['available'] == 'true'
+    receipt = producer_fields['receipt']
+    assert receipt.startswith('1:')
     untrusted = 'UNTRUSTED_CACHE_INPUT'
     failures = []
 
@@ -189,8 +204,36 @@ else:
         stamp.write_text(json.dumps(data), encoding='utf-8')
 
     readback('exact-seven', 'connector cache provenance and jar hashes verified', status=0)
-    failed_digest = bin_dir / 'sha256sum'
-    failed_digest.write_text(f'#!/bin/bash\necho "{untrusted}" >&2\nexit 47\n')
+    # A repeated build can change staging timestamps without changing the seven JARs.
+    for path in restored.glob('*.jar'):
+        path.rename(path.with_name(path.name.replace('-202612291731.jar', '-202612301731.jar')))
+    call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest,
+         '--repo-local', repo, '--jars', restored)
+    readback('repeated-prewarm', 'connector cache provenance and jar hashes verified', status=0)
+    changed = restored / 'mysql-connector-v1-202612301731.jar'
+    changed.write_bytes(b'different connector bytes')
+    call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest,
+         '--repo-local', repo, '--jars', restored)
+    readback('repeated-prewarm-other-bytes', 'Restored prewarm connector contents do not match the verified producer receipt.',
+             verified_hashes=True)
+    changed.write_bytes(b'connector')
+    changed.rename(changed.with_name('mysql-connector-v2-202612301731.jar'))
+    call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest,
+         '--repo-local', repo, '--jars', restored)
+    readback('repeated-prewarm-other-version', 'Restored prewarm connector contents do not match the verified producer receipt.',
+             verified_hashes=True)
+    (restored / 'mysql-connector-v2-202612301731.jar').rename(changed)
+    for path in restored.glob('*.jar'):
+        path.rename(path.with_name(path.name.replace('-202612301731.jar', '-202612291731.jar')))
+    (restored / 'mysql-connector-v1-202612291731.jar').write_bytes(b'connector')
+    stamp.write_bytes((jars / stamp.name).read_bytes())
+    failed_digest = bin_dir / 'python3'
+    failed_digest.write_text(
+        '#!/bin/bash\n'
+        'if [[ "$*" == *connector-cache-receipt.py* ]]; then\n'
+        f'  echo "{untrusted}" >&2\n  exit 47\n'
+        f'fi\nexec {quote(sys.executable)} "$@"\n'
+    )
     failed_digest.chmod(0o700)
     readback('fingerprint-command-error', 'Could not fingerprint the restored prewarm connector record.',
              verified_hashes=True)
@@ -234,7 +277,7 @@ else:
         write_stamp(dict(good, **{field: untrusted}))
         readback('invalid-stamped-' + field, 'cached connector jars do not match the requested provenance and file hashes')
     write_stamp(good)
-    jar = restored / 'mysql-connector-v1.jar'
+    jar = restored / 'mysql-connector-v1-202612291731.jar'
     jar.write_bytes(b'changed')
     readback('corrupt-jar', 'cached connector jars do not match the requested provenance and file hashes')
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest,
@@ -261,12 +304,12 @@ else:
     assert not (runner / 'connector-inputs.json').exists(), 'readback wrote a derived manifest'
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', default_probe, '--repo-local', repo, '--jars', jars, ok=False)
     for name in ('mongodb-atlas', 'aws-rds-mysql'):
-        (jars / f'{name}-connector-v1.jar').unlink()
+        (jars / f'{name}-connector-v1-202612291731.jar').unlink()
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', default_probe, '--repo-local', repo, '--jars', jars)
     call('verify', '--manifest', default_probe, '--jars', jars)
     call('verify', '--manifest', manifest, '--jars', jars, ok=False)
     for name in ('mongodb-atlas', 'aws-rds-mysql'):
-        (jars / f'{name}-connector-v1.jar').write_bytes(b'connector')
+        (jars / f'{name}-connector-v1-202612291731.jar').write_bytes(b'connector')
     call('verify', '--manifest', default_probe, '--jars', jars, ok=False)
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest, '--repo-local', repo, '--jars', jars)
     malformed_probe = root / 'malformed.json'
@@ -274,7 +317,7 @@ else:
     call('key', '--manifest', malformed_probe, ok=False)
     call('verify', '--manifest', malformed_probe, '--jars', jars, ok=False)
     for name in ('mongodb-atlas', 'aws-rds-mysql'):
-        managed_jar = jars / f'{name}-connector-v1.jar'
+        managed_jar = jars / f'{name}-connector-v1-202612291731.jar'
         managed_jar.unlink()
         call('verify', '--manifest', manifest, '--jars', jars, ok=False)
         managed_jar.write_bytes(b'connector')
@@ -291,7 +334,7 @@ else:
     (checkout / 'pom.xml').write_text('<project>changed</project>')
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest, '--repo-local', repo, '--jars', jars, ok=False)
     (checkout / 'pom.xml').write_text('<project/>')
-    jar = jars / 'mysql-connector-v1.jar'
+    jar = jars / 'mysql-connector-v1-202612291731.jar'
     jar.write_bytes(b'changed')
     call('verify', '--manifest', manifest, '--jars', jars, ok=False)
     jar.write_bytes(b'connector')

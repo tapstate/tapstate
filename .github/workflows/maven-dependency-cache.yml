@@ -256,12 +256,12 @@ jobs:
             exit 1
           fi
           key=$(.github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json")
-          if ! digest=$(sha256sum 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json"); then
+          if ! digest=$(python3 -B .github/scripts/connector-cache-receipt.py 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json"); then
             echo "::error::Could not fingerprint the verified connector producer record."
             exit 1
           fi
           echo "key=$key" >> "$GITHUB_OUTPUT"
-          echo "receipt=$GITHUB_RUN_ATTEMPT:${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "receipt=$GITHUB_RUN_ATTEMPT:$digest" >> "$GITHUB_OUTPUT"
           echo "available=true" >> "$GITHUB_OUTPUT"
       - name: Look up the exact prewarm connector key
         if: steps.cache-window.outputs.available == 'true'
@@ -313,6 +313,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /.github/scripts/connector-cache.sh
+            /.github/scripts/connector-cache-receipt.py
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -332,11 +333,11 @@ jobs:
             exit 1
           fi
           .github/scripts/connector-cache.sh verify --expected-key "$KEY" --jars "$RUNNER_TEMP/connectors"
-          if ! digest=$(sha256sum 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json"); then
+          if ! digest=$(python3 -B .github/scripts/connector-cache-receipt.py 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json"); then
             echo "::error::Could not fingerprint the restored prewarm connector record."
             exit 1
           fi
-          if [[ "${digest%% *}" != "${PRODUCER_RECEIPT#*:}" ]]; then
+          if [[ "$digest" != "${PRODUCER_RECEIPT#*:}" ]]; then
             echo "::error::Restored prewarm connector contents do not match the verified producer receipt."
             exit 1
           fi
