@@ -3,9 +3,11 @@ package io.tapstate.app;
 import io.tapstate.adapters.mongostore.MongoJoinResultStore;
 import io.tapstate.adapters.mongostore.MongoJoinResultStore.Change;
 import io.tapstate.adapters.mongostore.MongoJoinResultStore.Effect;
+import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.adapters.pdk.PdkJoinWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.core.event.RowValueError;
 import io.tapstate.runtime.engine.join.JoinStateEncoding;
 import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.spi.store.IoError;
@@ -72,7 +74,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             target.store.pending().ifPresent(effect -> target.apply(effect, Delivery.REPLAY));
             target.store.restartFact(instance);
         }
-        return replace(instance, image);
+        return stageReplacement(instance, image) && finishReplacement(instance, image);
     }
 
     /** Finish the interrupted head before the new traversal can consume its first input. */
@@ -101,8 +103,22 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     boolean encodedFact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin, byte[] encoded) {
-        store.beginFact(instance, encoded, origin);
-        return replace(instance, image);
+        var initial = store.beginInitialFact(instance, encoded, origin);
+        try {
+            if (!stageReplacement(instance, image)) return false;
+        } catch (TapstateException failure) {
+            if (failure.code() == RowValueError.DECIMAL_NOT_EXACT || failure.code() == IoError.DOCUMENT_TOO_LARGE
+                    || failure.code() == ConnectorError.TARGET_IDENTITY_CHECK_FAILED
+                    && "target key equivalence conflict".equals(failure.args().get("detail"))) {
+                try {
+                    initial.discardUnissued();
+                } catch (TapstateException unproven) {
+                    failure.addSuppressed(unproven);
+                }
+            }
+            throw failure;
+        }
+        return finishReplacement(instance, image);
     }
 
     // Only one consecutive run is retained. Repeated values separated by other results
@@ -134,7 +150,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         }
     }
 
-    private boolean replace(String instance, Map<String, Object> image) {
+    private boolean stageReplacement(String instance, Map<String, Object> image) {
         List<Long> rejected = null;
         while (image != null && !stageFact(instance, image)) {
             // A rejected view may have delivered pages. Discard every peer's attempt
@@ -148,6 +164,10 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         }
         // A rejected read may have settled pages. Only a complete view proves absence.
         for (var target : targets) target.drainCandidates();
+        return true;
+    }
+
+    private boolean finishReplacement(String instance, Map<String, Object> image) {
         for (var target : targets) target.retractStale();
         matches.persist(privateState, instance, image);
         store.confirmPrivate(instance, image != null);

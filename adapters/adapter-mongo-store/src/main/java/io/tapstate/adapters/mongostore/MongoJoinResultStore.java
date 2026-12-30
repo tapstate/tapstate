@@ -388,17 +388,22 @@ public final class MongoJoinResultStore {
         });
     }
 
+    private enum Opening { SETTLED, EXISTING, NEW }
+
+    // Consumed by the first fact only. Takeover and an already-open event have no such proof.
+    private Event freshEvent;
+
     public boolean beginEvent(Event event, long floor) {
         return beginEvent(event, floor, true);
     }
 
     /** Check the original order without opening work when a projected input still needs evidence. */
     public boolean beginEvent(Event event, long floor, boolean install) {
-        Boundary<Boolean> check = (target, session, state) -> {
+        Boundary<Opening> check = (target, session, state) -> {
             if (!state.getBoolean("complete") || event.epoch() < 1 || event.sequence() < 0) throw refused();
             if (state.containsKey("event")) {
                 if (!event.document().equals(state.get("event"))) throw refused();
-                return true;
+                return Opening.EXISTING;
             }
             long through = floor;
             for (var row : state.getList("settledThrough", Document.class, java.util.List.of())) {
@@ -407,14 +412,16 @@ public final class MongoJoinResultStore {
                 if (last.sequence() == event.sequence() && last.epoch() != event.epoch()) throw refused();
                 through = Math.max(through, last.sequence());
             }
-            if (event.sequence() <= through) return false;
+            if (event.sequence() <= through) return Opening.SETTLED;
             if (event.sequence() != through + 1) throw refused();
             if (install) state.put("event", event.document());
-            return true;
+            return Opening.NEW;
         };
         // A probe can only request more input. Opening or skipping work still requires the writer fence.
-        if (!install && boundary(false, check)) return true;
-        return boundary(check);
+        if (!install && boundary(false, check) != Opening.SETTLED) return true;
+        var opened = boundary(check);
+        if (install) freshEvent = opened == Opening.NEW ? event : null;
+        return opened != Opening.SETTLED;
     }
 
     public void finishEvent(Event event) {
@@ -476,7 +483,21 @@ public final class MongoJoinResultStore {
     }
 
     public void beginFact(String fact, byte[] input, Event origin) {
-        boundary((target, session, state) -> {
+        beginInitialFact(fact, input, origin);
+    }
+
+    /** The caller receives a proof for this exact invocation, never for a resumed fact. */
+    public InitialFact beginInitialFact(String fact, byte[] input, Event origin) {
+        var opening = freshEvent;
+        freshEvent = null;
+        Map<MongoJoinResultStore, String> attempts;
+        if (destinations.size() == 1) {
+            attempts = Map.of(this, UUID.randomUUID().toString());
+        } else {
+            attempts = new java.util.IdentityHashMap<>(destinations.size());
+            for (var target : destinations) attempts.put(target, UUID.randomUUID().toString());
+        }
+        long prefix = boundary((target, session, state) -> {
             if (state.getBoolean("complete") != state.containsKey("event")
                     || state.getLong("scan") == 0 || state.containsKey("fact")) throw refused();
             if (input != null) {
@@ -485,9 +506,73 @@ public final class MongoJoinResultStore {
                 state.put("input", head);
             }
             state.put("fact", Objects.requireNonNull(fact));
-            state.put("attempt", UUID.randomUUID().toString());
-            return null;
+            state.put("attempt", attempts.get(target));
+            return state.getLong("prefix");
         });
+        return new InitialFact(fact, opening, attempts, prefix);
+    }
+
+    public final class InitialFact {
+        private final String fact;
+        private final Event opening;
+        private final Map<MongoJoinResultStore, String> attempts;
+        private final long prefix;
+
+        private InitialFact(String fact, Event opening, Map<MongoJoinResultStore, String> attempts, long prefix) {
+            this.fact = fact;
+            this.opening = opening;
+            this.attempts = attempts;
+            this.prefix = prefix;
+        }
+
+        /** All destinations roll back together. No settled contribution or source position is changed. */
+        public void discardUnissued() {
+            if (attempts.size() != destinations.size()) throw refused();
+            boundary((target, session, state) -> {
+                if (!fact.equals(state.get("fact")) || !target.attempt(state).equals(attempts.get(target))
+                        || state.getLong("prefix") != prefix || target.fragment(state) != 0
+                        || state.containsKey("pending") || target.requireWriter(session).containsKey("pending")
+                        || !Boolean.valueOf(opening != null).equals(state.get("complete"))
+                        || !Objects.equals(state.get("event"), opening == null ? null : opening.document()))
+                    throw refused();
+                if (opening != null) {
+                    for (var row : state.getList("settledThrough", Document.class, java.util.List.of())) {
+                        var last = Event.read(row);
+                        if (last.stream().equals(opening.stream()) && last.sequence() >= opening.sequence()) throw refused();
+                    }
+                }
+                if (target.replay.find(session, new Document("run", target.run).append("batch", prefix + 1)).first() != null)
+                    throw refused();
+                if (target.recoveryInput(state, fact).length() == 0) throw refused();
+                target.discardCandidates(session, state);
+                release(state, 1, state.get("input", Document.class).getLong("size"));
+                state.remove("input");
+                state.remove("fact");
+                state.remove("attempt");
+                state.remove("event");
+                return null;
+            });
+        }
+    }
+
+    private void discardCandidates(ClientSession session, Document state) {
+        var key = new Document("run", run).append("fact", state.get("fact"))
+                .append("revision", state.getLong("prefix") + 1);
+        var ids = new java.util.ArrayList<Document>();
+        long bytes = 0;
+        try (var rows = results.find(session, key).limit(257).iterator()) {
+            while (rows.hasNext()) {
+                var row = checkedCandidate(rows.next(), state);
+                bytes += encodedSize(row);
+                if (row.getBoolean("active") || ids.size() == 256 || bytes > PAGE_BYTES) throw refused();
+                ids.add(row.get("_id", Document.class));
+            }
+        }
+        if (ids.size() != state.getInteger("candidateItems", 0) || bytes != state.getInteger("candidateBytes", 0))
+            throw refused();
+        if (!ids.isEmpty() && results.deleteMany(session, new Document("_id", new Document("$in", ids)))
+                .getDeletedCount() != ids.size()) throw refused();
+        clearCandidateBudget(state);
     }
 
     /** A zero-length image denotes a previously proven retraction. Absence is never a deletion. */

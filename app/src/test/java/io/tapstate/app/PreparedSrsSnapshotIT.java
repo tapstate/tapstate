@@ -241,6 +241,12 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"COMPUTED", "DUPLICATED"})
+    void untouchedProjectionCanRetire(JoinScenario scenario, @TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {128, 129})
     void missingFutureImageDoesNotOpenAWithdrawal(int position) throws Exception {
         replicaJoin(position == 128 ? JoinScenario.MISSING_END : JoinScenario.MISSING_START);
@@ -595,7 +601,7 @@ class PreparedSrsSnapshotIT {
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK, MISSING_KEY,
         NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE, EXCESS_COUNT,
         WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR, ADJACENT,
-        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, MISSING_CHANGE, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, MISSING_END, MISSING_START,
+        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, MISSING_CHANGE, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
         MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
@@ -719,6 +725,8 @@ class PreparedSrsSnapshotIT {
         boolean full = scenario == JoinScenario.CAPACITY;
         boolean nested = scenario == JoinScenario.NESTED_KEY || scenario == JoinScenario.NESTED_OWNER;
         boolean conflict = scenario == JoinScenario.JSON_OWNER || scenario == JoinScenario.NESTED_OWNER;
+        boolean computed = scenario == JoinScenario.COMPUTED;
+        boolean duplicatedProjection = scenario == JoinScenario.DUPLICATED;
         boolean nativeKey = scenario == JoinScenario.HOT_DECIMAL_KEY || alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey
                 || scenario == JoinScenario.NATIVE_KEY || scenario.evictedKey() || scenario == JoinScenario.NATIVE_MAP;
         boolean json = scenario == JoinScenario.CURRENT_NUMBER || selectedFloat || orderedKey || nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
@@ -760,11 +768,13 @@ class PreparedSrsSnapshotIT {
             var columns = List.of(new io.tapstate.core.sql.SourceColumn("code",
                     offsetKey ? TapstateType.TIME
                             : association ? TapstateType.JSON : TapstateType.INT64, false),
-                    new io.tapstate.core.sql.SourceColumn("amount", json || order || delivery
+                    new io.tapstate.core.sql.SourceColumn("amount", computed ? TapstateType.DECIMAL : json || order || delivery || duplicatedProjection
                             ? TapstateType.JSON : TapstateType.INT64, false),
                     new io.tapstate.core.sql.SourceColumn("stamp", TapstateType.DATETIME, false));
             var plan = io.tapstate.core.sql.SqlFrontEnd.derive(
-                    offsetKey ? "SELECT o.amount AS code FROM t1 o LEFT JOIN t2 c ON o.code=c.code"
+                    computed ? "SELECT o.code, o.amount + 1 AS amount FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : duplicatedProjection ? "SELECT o.code, o.amount, o.amount AS extra FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : offsetKey ? "SELECT o.amount AS code FROM t1 o LEFT JOIN t2 c ON o.code=c.code"
                             : delivery ? "SELECT o.code, o.amount FROM t1 o JOIN t2 c ON o.code=c.code"
                             : scenario.pendingNumber() ? "SELECT o.code, c.amount FROM t1 o JOIN t2 c ON o.code=c.code"
                             : wideKey || order ? "SELECT o.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
@@ -805,7 +815,7 @@ class PreparedSrsSnapshotIT {
                     Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
             var left = new Document("_id", 1).append("code", 7);
             var right = new Document("_id", 2).append("code",
-                    keyed || wideKey || order || delivery ? 8 : 7);
+                    keyed || wideKey || order || delivery || computed || duplicatedProjection ? 8 : 7);
             var min = new BigDecimal("9223372036854775808");
             var max = new BigDecimal("18446744073709551615");
             long exact = 9_007_199_254_740_993L;
@@ -848,12 +858,14 @@ class PreparedSrsSnapshotIT {
             long expires = Instant.now().plusSeconds(120).getEpochSecond();
             var signer = Signature.getInstance("Ed25519");
             signer.initSign(issuer.getPrivate());
-            var table = order ? new TargetTable("physical",
+            var table = duplicatedProjection ? new TargetTable("physical", List.of(new TargetField("code", "integer", true),
+                    new TargetField("amount", "json", false), new TargetField("extra", "json", false)))
+                    : order ? new TargetTable("physical",
                     List.of(new TargetField("code", "json", false)))
                     : json ? new TargetTable("physical",
                     List.of(new TargetField("code", "json", false)), List.of(), null,
                     List.of("code"), null, false, false)
-                    : new TargetTable("physical", scenario.pendingNumber() || delivery ? List.of(
+                    : new TargetTable("physical", scenario.pendingNumber() || computed || delivery ? List.of(
                     new TargetField("code", "integer", true),
                     new TargetField("amount", delivery ? "json" : "decimal", false)) : List.of(
                     keyed ? new TargetField("stamp", "datetime", true)
@@ -884,7 +896,8 @@ class PreparedSrsSnapshotIT {
                                 calls, scenario.lookupFails(), nativeKey || countedAlias || acknowledged || countedNumbers && !sharedPredicate || scenario.changedPrior()
                                         || badCounted, orderedKey || orderedCount && !interrupted,
                                 widened || selectedFloat, widenDocuments,
-                                delivery ? List.of("code", "amount") : List.of("code"),
+                                duplicatedProjection ? List.of("code", "amount", "extra")
+                                        : delivery || computed ? List.of("code", "amount") : List.of("code"),
                                 withdrawals, switch (scenario) {
                                     case RECEIPT_ROLLBACK -> JoinFault.MISSING_RECEIPT;
                                     case EVICTED_KEY, EVICTED_ACK -> JoinFault.EVICT_KEY_MODEL;
@@ -1065,6 +1078,41 @@ class PreparedSrsSnapshotIT {
                             () -> signAndSubmit(open.get().orElseThrow().results(), MongoJoinResultStore.retirementContract("out"),
                                     expires, issuer, signer));
                 }
+                return;
+            }
+            if (computed || duplicatedProjection) {
+                var row = factImage(new TapCodecsRegistry(), Map.of("id", 41L, "code", 7L, "amount",
+                        computed ? BigDecimal.TEN.pow(34) : Collections.nCopies(10_000, 25)));
+                var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+                f.stores.log().store(ring, 0, new SrsLogRecord("change", Op.INSERT, 1L, null, row, 0, f.capture, 1));
+                var cold = f.stores.log().load(ring, 0).orElseThrow().after();
+                assertThat(JoinStateEncoding.encodeRow(cold).length).isLessThan(1_048_576);
+                var event = Envelope.insert(1L, "t1", cold, null).withOrder(new SourceOrder(1, 0));
+                try (load) {
+                    results.finishScan(scan);
+                    var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
+                            image -> image.get("id").toString(), () -> {});
+                    assertThatThrownBy(() -> changes.accept(event)).isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code().code()).isEqualTo(computed
+                                    ? RowValueError.DECIMAL_NOT_EXACT.code() : IoError.DOCUMENT_TOO_LARGE.code()));
+                    assertThat(results.checkpoint().prefix()).isZero();
+                    assertThat(results.pending()).isEmpty();
+                    assertThat(targetRows).isEmpty();
+                    assertThat(calls).isEmpty();
+                }
+                signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
+                var takeover = submitted.get();
+                verifyTerminal(f, plan, takeover, sinks, privateState, event, scenario);
+                var saved = takeover.prepared().results();
+                assertThat(saved.checkpoint().prefix()).isZero();
+                assertThat(saved.pending()).isEmpty();
+                assertThat(targetRows).isEmpty();
+                assertThat(calls).isEmpty();
+                org.junit.jupiter.api.Assertions.assertAll(
+                        () -> assertThat(saved.checkpoint().fact()).isNull(),
+                        () -> assertThat(saved.openEvent()).isEmpty(),
+                        () -> signAndSubmit(open.get().orElseThrow().results(), MongoJoinResultStore.retirementContract("out"),
+                                expires, issuer, signer));
                 return;
             }
             if (scenario == JoinScenario.HOT_DECIMAL || scenario == JoinScenario.HOT_DECIMAL_KEY) {
@@ -1857,6 +1905,25 @@ class PreparedSrsSnapshotIT {
                         assertThat(results.pending()).isEmpty();
                         assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
                         assertThat(targetRows).containsExactly(Map.of("code", original));
+                        if (scenario == JoinScenario.KEY_SCALE) {
+                            signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
+                            var takeover = submitted.get();
+                            var saved = takeover.prepared().results();
+                            try (var resumed = takeover.open(sinks, cleanup::add, privateState)) {
+                                assertThatThrownBy(() -> {
+                                    resumed.beginScan();
+                                    resumed.fact("41", projected.apply(replacement));
+                                }).isInstanceOfSatisfying(TapstateException.class, PreparedSrsSnapshotIT::assertKeyConflict);
+                            }
+                            assertThat(saved.pending()).isEmpty();
+                            assertThat(saved.checkpoint().prefix()).isEqualTo(prefix);
+                            assertThat(targetRows).containsExactly(Map.of("code", original));
+                            assertThat(calls).isEmpty();
+                            org.junit.jupiter.api.Assertions.assertAll(
+                                    () -> assertThat(saved.checkpoint().fact()).isNull(),
+                                    () -> signAndSubmit(open.get().orElseThrow().results(), MongoJoinResultStore.retirementContract("out"),
+                                            expires, issuer, signer));
+                        }
                         return;
                     }
                     if (orderedKey || scenario == JoinScenario.NATIVE_MAP) {
@@ -1918,12 +1985,16 @@ class PreparedSrsSnapshotIT {
                 var retainedOperation = results.pending();
                 signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
                 var takeover = submitted.get();
+                // An unissued replacement was withdrawn. Replay the original source value on retry.
+                var replay = factImage(new TapCodecsRegistry(),
+                        Map.of("id", 41L, "code", 7L, "amount", TapNumberValue.ofNumber(25L)));
                 var terminalFailure = catchThrowable(() -> verifyTerminal(f, plan, takeover, sinks, privateState,
-                        Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
-                                .withOrder(SourceOrder.snapshotRow(1)), scenario));
+                        Envelope.read(1L, "t1", replay, null).withOrder(SourceOrder.snapshotRow(1)), scenario));
                 assertThat(calls).as("target rows %s", targetRows).isEmpty();
                 assertThat(terminalFailure).isNull();
-                assertThat(takeover.prepared().results().checkpoint()).isEqualTo(retained);
+                var expected = scenario.evictedKey() ? retained
+                        : new MongoJoinResultStore.Checkpoint(retained.prefix(), retained.scan() + 1, null, false);
+                assertThat(takeover.prepared().results().checkpoint()).isEqualTo(expected);
                 assertThat(takeover.prepared().results().pending()).isEqualTo(retainedOperation);
                 assertThat(targetRows).containsExactly(Map.of("code", 25L));
                 assertThat(privateState.fact(factId)).containsEntry("amount", 25L);
@@ -2605,7 +2676,7 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field", "join-results"));
             } else if (scenario == JoinScenario.OVERSIZED || scenario == JoinScenario.OVERSIZED_CHANGE
-                    || scenario == JoinScenario.OVERSIZED_UPDATE) {
+                    || scenario == JoinScenario.OVERSIZED_UPDATE || scenario == JoinScenario.DUPLICATED) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_TOO_LARGE.code());
                 assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("id", pipeline));
             } else if (scenario.lookupFails()) {
@@ -2617,7 +2688,7 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("connector", "demo"), Map.entry("detail", "Join target operation failed"));
                 assertThat(terminal.toString()).doesNotContain("private-password", "private-target-record");
-            } else if (scenario.pendingNumber()) {
+            } else if (scenario.pendingNumber() || scenario == JoinScenario.COMPUTED) {
                 var expected = scenario.integer()
                         ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT;
                 assertThat(terminal.getString("code")).isEqualTo(expected.code());

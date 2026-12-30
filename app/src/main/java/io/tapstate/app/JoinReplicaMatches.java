@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.core.event.RowDecimals;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
@@ -350,7 +351,9 @@ final class JoinReplicaMatches {
                 } else {
                     if (logical == null) logical = logicalRows(sources);
                     value = Expressions.evaluate(field.from(), logical);
-                    row.put(field.name(), Expressions.coerce(value, field.type()));
+                    var computed = Expressions.coerce(value, field.type());
+                    // An expression can introduce significant digits absent from every source value.
+                    row.put(field.name(), computed instanceof BigDecimal decimal ? RowDecimals.requireExact(decimal) : computed);
                 }
             }
             stage.accept(new Result(List.copyOf(path), Collections.unmodifiableMap(row)));

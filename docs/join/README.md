@@ -152,6 +152,16 @@ lookup values differently, even when no digits were lost. Do not reuse their
 Join state for this guarantee. The writer does not detect or repair earlier
 precision loss. Missing digits and type information cannot be recovered.
 
+A computed decimal outside Decimal128 precision (`TS0430003`), a projected
+candidate above the 1 MiB limit (`TS0480037`), or a conflicting native key
+(`TS0060003`) can stop the first attempt before any target operation. The
+original writer discards only that attempt's temporary work when it can prove
+that every destination is still at the same boundary with no issued operation,
+settled fragment or earlier fact in this event. Existing target rows and
+confirmed contributions stay intact. The input remains unacknowledged.
+Interrupted work and incomplete evidence keep the normal recovery protections.
+Retiring an allocation still requires a signed retirement receipt.
+
 ## Prepare and upgrade a current-result target
 
 1. Before upgrading, finish interrupted work with the previous version while it

@@ -564,19 +564,7 @@ class MongoCacheSrsStoresIT {
         withFixture(f -> {
             var pipeline = f.pipeline();
             f.domain.prepareJoinResults(f.scope, ACTIVE);
-            java.util.function.Function<String, MongoJoinResultStore> acquire = destination -> {
-                var authority = new JoinTargetAllocation(issuer.getPublic(), destination);
-                var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", destination, authority, ACTIVE);
-                try {
-                    var signer = java.security.Signature.getInstance("Ed25519");
-                    signer.initSign(issuer.getPrivate());
-                    long until = Instant.now().plusSeconds(120).getEpochSecond();
-                    signer.update(store.prepare(destination, "grant", until));
-                    store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
-                            destination, Map.of("orders", "chain/1/10"));
-                } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
-                return store;
-            };
+            var acquire = joinDestinations(f, pipeline, issuer);
             var leader = acquire.apply("orders");
             var other = acquire.apply("copy");
             leader.coordinate(List.of(other));
@@ -628,6 +616,106 @@ class MongoCacheSrsStoresIT {
             assertThat(copy.openEvent()).contains(event);
             assertThat(resumed.openEvent()).contains(event);
             assertThat(copy.checkpoint().prefix()).isOne();
+        });
+    }
+
+    private static java.util.function.Function<String, MongoJoinResultStore> joinDestinations(
+            Fixture f, PreparedPipeline pipeline, java.security.KeyPair issuer) {
+        return destination -> {
+            var authority = new JoinTargetAllocation(issuer.getPublic(), destination);
+            var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", destination, authority, ACTIVE);
+            try {
+                var signer = java.security.Signature.getInstance("Ed25519");
+                signer.initSign(issuer.getPrivate());
+                long until = Instant.now().plusSeconds(120).getEpochSecond();
+                signer.update(store.prepare(destination, "grant", until));
+                store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
+                        destination, Map.of("orders", "chain/1/10"));
+            } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
+            return store;
+        };
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fresh", "pending", "settled", "restart", "takeover", "reopened", "previous", "missing"})
+    void onlyAnUnissuedFirstFactCanDiscardItsOwnPageAcrossTargets(String scenario) throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var acquire = joinDestinations(f, pipeline, issuer);
+            var leader = acquire.apply("orders");
+            var other = acquire.apply("copy");
+            leader.coordinate(List.of(other));
+            long scan = leader.startScan().scan();
+            var prior = new MongoJoinResultStore.Change("41", "original", new byte[]{1}, 1, true);
+            leader.beginFact("41", prior.row());
+            for (var store : List.of(leader, other)) {
+                store.stage(prior);
+                var effect = store.dispatch(prior);
+                store.committed(effect.operation());
+                store.settle(effect.operation());
+            }
+            leader.confirmPrivate("41", true);
+            leader.finishScan(scan);
+            var event = new MongoJoinResultStore.Event("orders", 1, 11);
+            var original = leader.checkpoint();
+            var owners = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            var live = new Document("active", true).append("fact", "41");
+            var saved = owners.find(live).into(new java.util.ArrayList<>());
+            assertThat(saved).hasSize(2);
+            assertThat(leader.beginEvent(event, 10)).isTrue();
+            if (scenario.equals("reopened")) assertThat(leader.beginEvent(event, 10)).isTrue();
+            if (scenario.equals("previous")) {
+                leader.beginFact("40", new byte[]{2});
+                leader.confirmPrivate("40", true);
+            }
+            var next = new MongoJoinResultStore.Change("41", "candidate", new byte[]{3}, 1, true);
+            var initial = leader.beginInitialFact("41", scenario.equals("missing") ? null : next.row(), null);
+            leader.stage(next);
+            other.stage(next);
+            var staged = new Document("active", false).append("fact", "41");
+            if (scenario.equals("fresh")) {
+                initial.discardUnissued();
+                assertThat(owners.countDocuments(staged)).isZero();
+                assertThat(owners.find(live).into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(saved);
+                for (var store : List.of(leader, other)) {
+                    assertThat(store.checkpoint()).isEqualTo(original);
+                    assertThat(store.openEvent()).isEmpty();
+                    assertThat(store.pending()).isEmpty();
+                }
+                assertThat(leader.beginEvent(event, 10)).isTrue();
+                leader.beginFact("41", prior.row());
+                code(initial::discardUnissued, IoError.JOIN_TARGET_UNPROVEN);
+                for (var store : List.of(leader, other)) {
+                    store.stage(prior);
+                    var effect = store.dispatch(prior);
+                    store.committed(effect.operation());
+                    store.settle(effect.operation());
+                }
+                leader.confirmPrivate("41", true);
+                leader.finishEvent(event);
+                assertThat(leader.beginEvent(event, 10)).isFalse();
+                return;
+            }
+            if (scenario.equals("pending") || scenario.equals("settled")) {
+                var effect = other.dispatch(next);
+                if (scenario.equals("settled")) {
+                    other.committed(effect.operation());
+                    other.settle(effect.operation());
+                }
+            }
+            if (scenario.equals("restart")) other.restartFact("41");
+            if (scenario.equals("takeover")) acquire.apply("copy");
+            var before = owners.find(staged).into(new java.util.ArrayList<>());
+            var checkpoint = leader.checkpoint();
+            code(initial::discardUnissued, scenario.equals("missing")
+                    ? IoError.DOCUMENT_UNREADABLE : IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(leader.checkpoint()).isEqualTo(checkpoint);
+            assertThat(leader.openEvent()).contains(event);
+            assertThat(owners.find(staged).into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(before);
+            assertThat(leader.staged()).contains(next);
+            assertThat(owners.find(live).into(new java.util.ArrayList<>())).containsAll(saved);
         });
     }
 
