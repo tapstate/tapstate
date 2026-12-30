@@ -1019,6 +1019,7 @@ class JoinReplicaMatchesTest {
         when(prepared.inputs()).thenReturn(Map.of("o", input));
         var event = new MongoJoinResultStore.Event("orders", 2, 0);
         when(store.beginEvent(event, -1)).thenReturn(true);
+        when(store.beginEvent(event, -1, false)).thenReturn(true);
         when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(4, 2, null, true));
         var state = new io.tapstate.runtime.engine.join.MapJoinStores();
         var decimal = new java.math.BigDecimal(java.math.BigInteger.TEN.pow(55), 6177);

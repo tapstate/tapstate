@@ -240,6 +240,16 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.WIDTH);
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {128, 129})
+    void missingFutureImageDoesNotOpenAWithdrawal(int position) throws Exception {
+        replicaJoin(position == 128 ? JoinScenario.MISSING_END : JoinScenario.MISSING_START);
+    }
+
+    @Test void hotDecimalKeyCanResume(@TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.HOT_DECIMAL_KEY, dir);
+    }
+
     @Test void hotInsertSurvivesExactDecimalRescalingOnTakeover() throws Exception {
         replicaJoin(JoinScenario.HOT_DECIMAL);
     }
@@ -585,7 +595,7 @@ class PreparedSrsSnapshotIT {
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK, MISSING_KEY,
         NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE, EXCESS_COUNT,
         WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR, ADJACENT,
-        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, MISSING_CHANGE, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, ZONE, WIDTH, HOT_DECIMAL,
+        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, MISSING_CHANGE, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, MISSING_END, MISSING_START,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
         MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
@@ -709,7 +719,7 @@ class PreparedSrsSnapshotIT {
         boolean full = scenario == JoinScenario.CAPACITY;
         boolean nested = scenario == JoinScenario.NESTED_KEY || scenario == JoinScenario.NESTED_OWNER;
         boolean conflict = scenario == JoinScenario.JSON_OWNER || scenario == JoinScenario.NESTED_OWNER;
-        boolean nativeKey = alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey
+        boolean nativeKey = scenario == JoinScenario.HOT_DECIMAL_KEY || alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey
                 || scenario == JoinScenario.NATIVE_KEY || scenario.evictedKey() || scenario == JoinScenario.NATIVE_MAP;
         boolean json = scenario == JoinScenario.CURRENT_NUMBER || selectedFloat || orderedKey || nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
         boolean wideKey = json || scenario == JoinScenario.WIDE_KEY;
@@ -1022,7 +1032,42 @@ class PreparedSrsSnapshotIT {
                         () -> signAndSubmit(retiring, MongoJoinResultStore.retirementContract("out"), expires, issuer, signer));
                 return;
             }
-            if (scenario == JoinScenario.HOT_DECIMAL) {
+            if (scenario == JoinScenario.MISSING_END || scenario == JoinScenario.MISSING_START) {
+                var row = Map.<String, Object>of("id", 41L, "code", 7L);
+                var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+                int position = scenario == JoinScenario.MISSING_END ? 128 : 129;
+                var log = new ArrayList<SrsLogRecord>();
+                log.add(new SrsLogRecord("delete", Op.DELETE, 1L, row, null, 0, f.capture, 1));
+                while (log.size() < position) log.add(new SrsLogRecord("insert", Op.INSERT, 1L, null,
+                        Map.of("id", 101L + log.size()), 0, f.capture, 1));
+                log.add(new SrsLogRecord("update", Op.UPDATE, 1L, Map.of("id", 43L), null, 0, f.capture, 1));
+                f.stores.log().storeAll(ring, 0, log);
+                try (load) {
+                    long nextScan = load.beginScan();
+                    assertThat(nextScan).isEqualTo(2);
+                    assertThat(load.fact("41", row)).isTrue();
+                    results.finishScan(nextScan);
+                    assertThat(results.origin("41")).isEmpty();
+                    totals.clear();
+                    var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
+                            image -> image.get("id").toString(), () -> {});
+                    var event = Envelope.delete(1L, "t1", row, null).withOrder(new SourceOrder(1, 0));
+                    var checkpoint = results.checkpoint();
+                    for (int pass = 0; pass < 2; pass++) {
+                        assertThatThrownBy(() -> changes.accept(event)).isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+                    }
+                    assertThat(results.checkpoint()).isEqualTo(checkpoint);
+                    assertThat(totals).isEmpty();
+                    assertThat(results.pending()).isEmpty();
+                    org.junit.jupiter.api.Assertions.assertAll(
+                            () -> assertThat(results.openEvent()).isEmpty(),
+                            () -> signAndSubmit(open.get().orElseThrow().results(), MongoJoinResultStore.retirementContract("out"),
+                                    expires, issuer, signer));
+                }
+                return;
+            }
+            if (scenario == JoinScenario.HOT_DECIMAL || scenario == JoinScenario.HOT_DECIMAL_KEY) {
                 var decimal = new BigDecimal(BigInteger.TEN.pow(55), 6177);
                 var row = Map.<String, Object>of("id", 41L, "code", 7L, "amount", decimal);
                 var ringName = SrsRingbuffer.ringName(f.chain(), "t1");
@@ -1056,7 +1101,12 @@ class PreparedSrsSnapshotIT {
                     resumed.beginScan();
                     changes.accept(retained);
                     assertThat(takeover.prepared().results().openEvent()).isEmpty();
-                    assertThat(privateState.fact("41").get("amount")).isEqualTo(decimal.setScale(6155));
+                    if (scenario == JoinScenario.HOT_DECIMAL_KEY) {
+                        assertThat(targetRows).containsExactly(Map.of("code", decimal));
+                        assertThat(privateState.fact("41").get("amount")).isEqualTo(decimal);
+                    } else {
+                        assertThat(privateState.fact("41").get("amount")).isEqualTo(decimal.setScale(6155));
+                    }
                 }
                 return;
             }

@@ -157,11 +157,27 @@ final class JoinReplicaChanges {
             if (!needsOriginal && !store.beginEvent(event, floor, false)) return;
             throw invalid;
         }
+        Withdrawal withdrawal = null;
+        if (fact && replacement.old != null && !replacement.old.equals(replacement.next)) {
+            var current = state.fact(replacement.old);
+            if (current != null) {
+                var origin = store.origin(replacement.old).orElse(null);
+                if (!olderThanOrigin(origin, event)) {
+                    Event successor = null;
+                    if (origin == null && store.checkpoint().scan() > 1) {
+                        if (!needsOriginal && !store.beginEvent(event, floor, false)) return;
+                        successor = retainedReplacement(input, event, replacement.old, current);
+                    }
+                    withdrawal = new Withdrawal(replacement.old, successor == null ? null : current, successor);
+                }
+            }
+        }
         if (!store.beginEvent(event, floor)) return;
         aliases.remove(factAlias);
         var matches = prepared.matches();
         matches.awaitApplied(aliases, order.seq(), guard);
-        if (fact) replaceFact(input, event, replacement);
+        if (withdrawal != null) settle(withdrawal.key(), withdrawal.image(), withdrawal.origin());
+        if (fact) replaceFact(event, replacement);
         if (!aliases.isEmpty()) matches.withSharedLookup(() -> {
             boolean indexed = matches.affected(aliases, change.before(), change.after(), state,
                     (key, row) -> settle(key, row, null));
@@ -181,7 +197,21 @@ final class JoinReplicaChanges {
         store.finishEvent(event);
     }
 
-    private record FactChange(String old, String next, Map<String, Object> row, byte[] encoded) {}
+    private record Withdrawal(String key, Map<String, Object> image, Event origin) {}
+
+    private static final class FactChange {
+        private final String old;
+        private final String next;
+        private final Map<String, Object> row;
+        private final byte[] encoded;
+
+        private FactChange(String old, String next, Map<String, Object> row, byte[] encoded) {
+            this.old = old;
+            this.next = next;
+            this.row = row;
+            this.encoded = encoded;
+        }
+    }
 
     private FactChange prepareFact(Event event, Envelope change, RowDelta delta) {
         var before = change.before();
@@ -216,22 +246,23 @@ final class JoinReplicaChanges {
         return new FactChange(old, next, row, encoded);
     }
 
-    private void replaceFact(JoinReplicaPreparation.Input input, Event event, FactChange change) {
-        var old = change.old();
-        var next = change.next();
-        if (old != null && !old.equals(next)) {
-            var current = state.fact(old);
-            if (current != null && !olderThanOrigin(old, event)) {
-                var replacement = retainedReplacement(input, event, old, current);
-                if (replacement == null) settle(old, null, null);
-                else settle(old, current, replacement);
+    private void replaceFact(Event event, FactChange change) {
+        var next = change.next;
+        if (next == null) return;
+        var origin = prepared.results().origin(next).orElse(null);
+        if (olderThanOrigin(origin, event)) return;
+        guard.run();
+        // Replaying the very insert just recovered can otherwise change a native key's scale.
+        // A different source position must still pass the ordinary replacement predicate.
+        if (event.equals(origin) && load.hasKeyedTarget()) {
+            var saved = state.fact(next);
+            if (saved != null && !saved.equals(change.row) && sameStoredValue(saved, change.row)) {
+                settle(next, saved, origin);
+                return;
             }
         }
-        if (next != null && !olderThanOrigin(next, event)) {
-            guard.run();
-            if (!load.encodedFact(next, change.row(), next.equals(old) ? null : event, change.encoded()))
-                throw unavailable();
-        }
+        if (!load.encodedFact(next, change.row, next.equals(change.old) ? null : event, change.encoded))
+            throw unavailable();
     }
 
     private boolean sameKey(Object previous, Object current) {
@@ -246,8 +277,7 @@ final class JoinReplicaChanges {
         }
     }
 
-    private boolean olderThanOrigin(String fact, Event event) {
-        var origin = prepared.results().origin(fact).orElse(null);
+    private static boolean olderThanOrigin(Event origin, Event event) {
         return origin != null && origin.stream().equals(event.stream()) && origin.sequence() > event.sequence();
     }
 
@@ -255,8 +285,6 @@ final class JoinReplicaChanges {
      * the consumer or suppressing any intervening change for a different key. */
     private Event retainedReplacement(JoinReplicaPreparation.Input input, Event event,
             String key, Map<String, Object> current) {
-        var results = prepared.results();
-        if (results.checkpoint().scan() <= 1 || results.origin(key).isPresent()) return null;
         String ring = SrsRingbuffer.ringName(input.binding().run().miningChainId(), input.table());
         long through = prepared.stores().log().bounds(ring).largestSequence();
         long cursor = event.sequence();

@@ -34,6 +34,10 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         targets.forEach(target -> target.writer.onFailure(observer));
     }
 
+    boolean hasKeyedTarget() {
+        return targets.stream().anyMatch(target -> !target.keys.isEmpty());
+    }
+
     void coordinate(List<JoinReplicaFullLoad> peers) {
         var all = new java.util.ArrayList<>(peers);
         all.add(this);
