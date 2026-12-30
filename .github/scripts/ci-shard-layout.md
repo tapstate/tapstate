@@ -71,11 +71,12 @@ counts or durations.
 
 The plan retains layout and duration-input hashes. The original capture in
 `ci-test-durations-source.json` describes the initial full-reactor weights.
-Its `fast_app_refresh` section identifies the updated map and the five PR
-runs used for App estimates. The median comes from JUnit suite times for
-whole classes and individual testcase times for selected methods. Only the
-class estimates are shared with full reactor and Nightly planning. Suite
-timers can overlap and method times exclude some fixture setup. Compare the
+Its `fast_app_refresh` section identifies the updated map. Existing App estimates
+use medians from five PR runs, with JUnit suite times for whole classes and
+testcase times for named methods. The six new methods use their first fast
+run together. Selecting fewer methods can move first-use work to another
+testcase. Only the class estimates are shared with full reactor and Nightly
+planning. Suite timers can overlap and method times exclude some fixture setup. Compare the
 actual jobs to measure wall time.
 
 Source discovery and the exact multiset assignment remain authoritative for

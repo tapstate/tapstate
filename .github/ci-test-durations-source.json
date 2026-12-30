@@ -244,8 +244,8 @@
   "fast_app_refresh": {
     "aggregation": "Median seconds across five successful first-attempt pull requests on ubuntu-22.04. Use suite time for whole classes and testcase time for selected methods. Match the App selector set at the base before sampling. Verify archive and XML hashes and the selected-verify receipt for each shard.",
     "base": "25951131a0ffce37a39fa3fbc2fb3f55b3b30bef",
-    "duration_hints_sha256": "3a123be350a1c1b802c91770f032a9455b73e3a6083e8045380f0e079364bb13",
-    "scope": "Refresh the 491 original App selectors and five newly selected methods from those same reports. The additional static map witness uses the configured fallback. Full and Nightly plans share class weights but retain their own inventories. The original capture above describes the historical input.",
+    "duration_hints_sha256": "11d8c974a026836bf9ed19f833c56990c961761cd9baf7d328ca2dcfda64a579",
+    "scope": "Refresh the 491 original App selectors from the five baseline runs. Use the separate selected-method sample below for all six new selectors. Full and Nightly plans share class weights but retain their own inventories. The original capture above describes the historical input.",
     "runs": [
       {
         "run_id": 52667602925,
@@ -327,6 +327,18 @@
           }
         ]
       }
-    ]
+    ],
+    "selected_method_sample": {
+      "aggregation": "Individual testcase seconds for the three SRS management, two validation operator and one static map methods. This first fast run executes just the new selection, so it includes first-use work previously charged to other methods.",
+      "run_id": 52680197475,
+      "source_sha": "db41f83a992fd4cf4aedbbfbbc61bc0840447c81",
+      "artifacts": [
+        {
+          "id": 18211999758,
+          "digest": "sha256:01f6d64dfeffaf54dfc7de5ad64a3a06cb75d21ced975e85c3fb1b4df4b22fac",
+          "shard": "app-1"
+        }
+      ]
+    }
   }
 }
