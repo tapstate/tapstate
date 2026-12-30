@@ -129,21 +129,23 @@ public final class RenameRules {
         return selected;
     }
 
-    /** A whole group must be unchanged or explicitly shared. One identity entry cannot bridge the two. */
+    /** Legacy bulk rules operate on physical names. One identity entry cannot bridge distinct groups. */
     public static final class DestinationClaims {
-        private boolean unchanged = true;
+        private String original;
+        private boolean sameName = true;
         private boolean explicit = true;
         private String physicalKey;
 
         public boolean add(SyncElement sync, String target, String table, String key, boolean closedPhysicalKey) {
-            unchanged &= target.equals(table);
             var rule = sync.rename();
+            if (original == null) original = table;
+            sameName &= original.equals(table) && (target.equals(table) || rule != null && rule.replace() == null);
             explicit &= rule != null && rule.replace() == null && rule.map() != null && target.equals(rule.map().get(key));
             if (closedPhysicalKey) {
                 if (physicalKey == null) physicalKey = key;
                 explicit &= physicalKey.equals(key);
             }
-            return unchanged || explicit;
+            return sameName || explicit;
         }
     }
 

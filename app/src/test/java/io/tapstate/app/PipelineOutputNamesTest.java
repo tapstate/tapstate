@@ -912,6 +912,25 @@ class PipelineOutputNamesTest {
         }
     }
 
+    @Test
+    void aPendingPatternIsNotATableName() {
+        var store = mixedSourceStore("[orders, '/customer.*/']");
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: serve\nid: shared\n"
+                + "sync: [{source: target, rename: {prefix: out_}}]"));
+        pipeline(store, "transforms: [{id: f, type: filter, from: [src.orders, '/^customers$/'], expr: 'true'}]\n"
+                + "serve: {use: shared, from: f}");
+        var service = views(store);
+        for (String name : List.of("/^customers$/", "out_customers")) {
+            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+                assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                        .satisfies(node -> assertThat(node.tableRefs()).containsExactlyInAnyOrder("out_orders", name));
+            if (name.equals("out_customers")) break;
+            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                    new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customers",
+                            List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void partialDiscoveryKeepsOnlyPendingSelectors(boolean regex) {

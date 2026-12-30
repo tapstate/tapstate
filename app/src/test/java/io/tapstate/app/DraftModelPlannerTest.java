@@ -136,6 +136,25 @@ class DraftModelPlannerTest {
     }
 
     @Test
+    void aParallelViewKeepsLegacyCaseGroupingInBothDraftReads() {
+        var store = new InMemoryStorePort();
+        seed(store, "crm", "Orders", "ORDERS");
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src", "source", "crm", null,
+                        Map.of("tables", List.of(Map.of("table", ".*", "tableKind", "regex"))), Map.of()),
+                new PipelineDraft.Node("v", "view", null, null, Map.of("primaryKey", "id"), Map.of()),
+                new PipelineDraft.Node("tgt", "target", "warehouse", null,
+                        Map.of("rename", Map.of("case", "lower")), Map.of())),
+                List.of(new PipelineDraft.Edge("in", "src", "v"), new PipelineDraft.Edge("out", "src", "tgt")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        for (var answer : savedAndCandidate(store, graph))
+            assertThat(answer.outputs()).isNotEmpty().allSatisfy(item -> {
+                assertThat(item.table()).isEqualTo("orders");
+                assertThat(item.model()).isNotNull();
+            });
+    }
+
+    @Test
     void savedAndCandidateModelsBlockOnlyTheConflictingDestination() {
         var store = new InMemoryStorePort();
         seed(store, "crm", "old_orders", "orders", "items");

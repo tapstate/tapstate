@@ -95,7 +95,8 @@ final class PipelineDagProjection {
                     var names = destinations.get(new Sink(key, sync.source()));
                     names.addAll(pending);
                     for (String table : pendingSteps) {
-                        String proposed = TableRename.apply(table, sync.rename());
+                        String proposed = table.startsWith("/") && table.endsWith("/") ? table
+                                : TableRename.apply(table, sync.rename());
                         names.add(proposed.isBlank() ? table : proposed);
                     }
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))

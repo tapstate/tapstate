@@ -970,7 +970,12 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     List<PlannedOutput> draftModelOutputs(String node, ModelBranch branch, DraftModelInputs inputs, String requestedTable) {
-        return planStreamModels(node, branch, inputs, requestedTable, true).plans().stream()
+        return draftModelOutputs(node, branch, inputs, requestedTable, true);
+    }
+
+    List<PlannedOutput> draftModelOutputs(String node, ModelBranch branch, DraftModelInputs inputs,
+            String requestedTable, boolean direct) {
+        return planStreamModels(node, branch, inputs, requestedTable, true, direct).plans().stream()
                 .map(plan -> plan.forEditor(inputs)).toList();
     }
 
@@ -1017,7 +1022,7 @@ final class StoreBackedDagSource implements DagSource {
             DraftAssemblyRows<NodeModelDerivation.StreamOutput> assemblyRows) {}
 
     private StreamModelPlans planStreamModels(String node, ModelBranch branch, DraftModelInputs inputs,
-            String requestedTable, boolean editor) {
+            String requestedTable, boolean editor, boolean direct) {
         var pipeline = PipelineInlining.inline(branch.pipeline(), inputs);
         var terminal = new FromClause.Flow(branch.outputs());
         var unresolved = new ArrayList<PipelineOutputNames.Unresolved>();
@@ -1046,7 +1051,7 @@ final class StoreBackedDagSource implements DagSource {
                 if (requestedTable == null) graph.record(invalid);
             }
         }
-        if (editor && branch.rename() != null && destinations.size() > 1) {
+        if (direct && branch.rename() != null && destinations.size() > 1) {
             // A draft branch has no writer. Scope its claims to this node and restore the terminal for Union detection.
             var sink = new SyncElement(node, node, null, branch.rename(), null);
             if (TargetModelResolver.checksDestinations(pipeline, sink)) {
@@ -1360,7 +1365,7 @@ final class StoreBackedDagSource implements DagSource {
             throw MatchFieldsRules.unavailableOutput(firstNode, null, "unresolved target input");
         }
         // All writers consume the same upstream graph. Resolve names and key choices per writer.
-        var streams = source.planStreamModels(firstNode, new ModelBranch(upstream, flow.refs(), null), inputs, null, false);
+        var streams = source.planStreamModels(firstNode, new ModelBranch(upstream, flow.refs(), null), inputs, null, false, false);
         // The old roster checks field order, but a default also applies to newly renamed tables.
         // Compare both sets of physical names while the selected streams are already being planned.
         var retainedSelections = new HashMap<String, Map<String, SinkPreparationStore.Input>>();

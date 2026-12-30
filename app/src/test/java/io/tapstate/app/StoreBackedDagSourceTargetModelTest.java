@@ -1996,16 +1996,25 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "empty", "absent", "replacement"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "empty", "absent", "replacement", "prefix", "suffix", "case"})
     void editAndWriterSelectTheSamePhysicalInputs(String mode) {
         var rename = switch (mode) {
             case "replacement" -> new RenameSpec(Map.of("other.orders", "sibling"), null, null, null,
                     new RenameSpec.Replacement("orders", "live_orders"));
             case "active" -> new RenameSpec(Map.of("other.orders", "sibling"), null, "live_", null);
+            case "prefix" -> new RenameSpec(null, null, "live_", null);
+            case "suffix" -> new RenameSpec(null, null, null, "_v1");
+            case "case" -> new RenameSpec(null, RenameCase.UPPER, null, null);
             case "empty" -> new RenameSpec(null, null, null, null);
             default -> null;
         };
-        var expected = mode.equals("active") || mode.equals("replacement") ? List.of("live_orders", "sibling") : List.of("orders");
+        var expected = switch (mode) {
+            case "active", "replacement" -> List.of("live_orders", "sibling");
+            case "prefix" -> List.of("live_orders");
+            case "suffix" -> List.of("orders_v1");
+            case "case" -> List.of("ORDERS");
+            default -> List.of("orders");
+        };
         var sink = new SyncElement("sink", "orders_dest", null, rename, null, null, null, null,
                 Map.of(expected.getFirst(), List.of("id")));
         var flow = new FromClause.Flow(List.of(FromRef.literal("orders_src.orders"), FromRef.literal("other.orders")));
