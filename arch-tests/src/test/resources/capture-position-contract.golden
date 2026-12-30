@@ -56,3 +56,4 @@ io.tapstate.spi.capture.CaptureStart$Resume :: component :: snapshotBoundary :: 
 io.tapstate.spi.capture.SourcePosition :: component :: token :: java.lang.String
 io.tapstate.spi.capture.Subscription :: method :: acknowledge(io.tapstate.spi.capture.SourcePosition) -> void
 io.tapstate.spi.capture.Subscription :: method :: close() -> void
+io.tapstate.spi.capture.Subscription :: method :: failureFact(java.lang.Throwable) -> io.tapstate.core.common.FailureFact
