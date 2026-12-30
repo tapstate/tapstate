@@ -53,7 +53,7 @@ final class JoinReplicaChanges {
         return prepared.results().openEvent().map(event -> {
             var source = source(event.stream());
             var record = retained(source, event.sequence());
-            if (record.epoch() != event.epoch()) throw unavailable();
+            if (record.epoch() != event.epoch()) throw unavailable(source, null);
             requireImages(source, record.op(), record.before(), record.after());
             // An interrupted event bypasses the normal input edges on takeover.
             prepared.inputs().forEach((alias, input) -> {
@@ -146,7 +146,7 @@ final class JoinReplicaChanges {
             // A settled duplicate no longer needs its original log entry, which may have been trimmed.
             if (!store.beginEvent(event, floor, false)) return;
             var original = retained(input, event.sequence());
-            if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
+            if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable(input, null);
             delta = original.rowDelta();
         }
         FactChange replacement;
@@ -364,7 +364,7 @@ final class JoinReplicaChanges {
     }
 
     private void verifyModel(JoinReplicaPreparation.Input input, String ring, long sequence, SrsLogRecord record) {
-        if (record == null || record.epoch() < 1 || record.captureFence() == null) throw unavailable();
+        if (record == null || record.epoch() < 1 || record.captureFence() == null) throw unavailable(input, null);
         var run = input.binding().run();
         var key = new SrsModelKey(run.miningChainId(), input.table(), run.scope().cacheIncarnation(),
                 record.epoch(), record.schemaVer());

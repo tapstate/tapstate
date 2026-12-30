@@ -396,7 +396,7 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"MISSING_CHANGE", "MISSING_DIMENSION"})
+    @EnumSource(value = JoinScenario.class, names = {"MISSING_CHANGE", "MISSING_DIMENSION", "MISSING_RECORD", "WRONG_EPOCH"})
     void missingChangeImageReachesTheTerminalCheckpoint(JoinScenario scenario) throws Exception {
         replicaJoin(scenario);
     }
@@ -624,7 +624,7 @@ class PreparedSrsSnapshotIT {
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK, MISSING_KEY,
         NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE, EXCESS_COUNT,
         WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR, ADJACENT,
-        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, KEYED_LIMIT, MISSING_CHANGE, MISSING_DIMENSION, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, HOT_DECIMAL_UPDATE, LARGE_SUCCESSOR, UPDATE_SUCCESSOR, UPDATE_GAP, UPDATE_END, INSERT_SUCCESSOR, MOVE_SUCCESSOR, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
+        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, KEYED_LIMIT, MISSING_CHANGE, MISSING_DIMENSION, MISSING_RECORD, WRONG_EPOCH, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, HOT_DECIMAL_UPDATE, LARGE_SUCCESSOR, UPDATE_SUCCESSOR, UPDATE_GAP, UPDATE_END, INSERT_SUCCESSOR, MOVE_SUCCESSOR, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
         MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
@@ -972,16 +972,37 @@ class PreparedSrsSnapshotIT {
                     .isInstanceOf(TapstateException.class);
             Mockito.verify(sinks).openPreparedJoin(config, table, table.writeKey());
             long scan = load.beginScan();
-            if (scenario == JoinScenario.MISSING_CHANGE || scenario == JoinScenario.MISSING_DIMENSION) {
-                boolean dimension = scenario == JoinScenario.MISSING_DIMENSION;
+            if (scenario == JoinScenario.MISSING_CHANGE || scenario == JoinScenario.MISSING_DIMENSION
+                    || scenario == JoinScenario.MISSING_RECORD || scenario == JoinScenario.WRONG_EPOCH) {
+                boolean dimension = scenario != JoinScenario.MISSING_CHANGE;
                 String stream = dimension ? "t2" : "t1";
-                var missing = new MongoJoinResultStore.Event(stream, 1, 0);
+                var missing = new MongoJoinResultStore.Event(stream, scenario == JoinScenario.WRONG_EPOCH ? 2 : 1, 0);
+                var distinct = new SrsConsumerRun(run.scope(), "other-fact-chain", run.sourceId(), run.membershipRevision(),
+                        run.ownerNodeId(), run.ownerBootId(), run.claimGeneration(), run.executionGeneration(), run.topologyRevision());
+                var factSource = new PipelineCaptureBindings.LoggedSource(distinct, 1, Map.of("t1", -1L));
+                var separate = Map.of("o", new JoinReplicaPreparation.Input(factSource, source, "t1", "t1"),
+                        "c", prepared.inputs().get("c"));
                 try (load) {
                     results.finishScan(scan);
                     var ring = SrsRingbuffer.ringName(f.chain(), stream);
-                    f.stores.log().store(ring, 0, dimension
+                    if (scenario != JoinScenario.MISSING_RECORD) f.stores.log().store(ring, 0, dimension
                             ? new SrsLogRecord("change", Op.DELETE, 1L, null, null, 0, f.capture, 1)
                             : new SrsLogRecord("change", Op.UPDATE, 1L, Map.of("id", 41L), null, 0, f.capture, 1));
+                    if (dimension) {
+                        var projected = Envelope.update(1L, stream, Map.of("id", 7L),
+                                Map.of("id", 7L, "nested.clock", java.time.OffsetTime.parse("07:45:12+05:45")), null)
+                                .withOrder(new SourceOrder(missing.epoch(), missing.sequence()));
+                        var live = new JoinReplicaPreparation(prepared.matches(), results, prepared.anchors(),
+                                prepared.pipeline(), separate, prepared.stores(), prepared.controls());
+                        var changes = new JoinReplicaChanges(live, load, privateState, "o", List.of("id"),
+                                image -> image.get("id").toString(), () -> {});
+                        assertThatThrownBy(() -> changes.accept(projected)).isInstanceOfSatisfying(TapstateException.class,
+                                failure -> {
+                                    assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE);
+                                    assertThat(failure.args()).containsOnly(Map.entry("chain", f.chain()));
+                                });
+                        assertThat(results.openEvent()).isEmpty();
+                    }
                     assertThat(results.beginEvent(missing, -1)).isTrue();
                 }
                 var checkpoint = results.checkpoint();
@@ -989,11 +1010,6 @@ class PreparedSrsSnapshotIT {
                 var takeover = submitted.get();
                 if (dimension) {
                     var saved = takeover.prepared();
-                    var distinct = new SrsConsumerRun(run.scope(), "other-fact-chain", run.sourceId(), run.membershipRevision(),
-                            run.ownerNodeId(), run.ownerBootId(), run.claimGeneration(), run.executionGeneration(), run.topologyRevision());
-                    var factSource = new PipelineCaptureBindings.LoggedSource(distinct, 1, Map.of("t1", -1L));
-                    var separate = Map.of("o", new JoinReplicaPreparation.Input(factSource, source, "t1", "t1"),
-                            "c", saved.inputs().get("c"));
                     takeover = new JoinReplicaPreparation.Authorized(new JoinReplicaPreparation(saved.matches(), saved.results(),
                             saved.anchors(), saved.pipeline(), separate, saved.stores(), saved.controls()), takeover.proof(), takeover.target());
                 }
@@ -2781,7 +2797,8 @@ class PreparedSrsSnapshotIT {
             states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(), failure);
             var terminal = SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first()
                     .get("terminalFailure", Document.class);
-            if (scenario == JoinScenario.MISSING_CHANGE || scenario == JoinScenario.MISSING_DIMENSION) {
+            if (scenario == JoinScenario.MISSING_CHANGE || scenario == JoinScenario.MISSING_DIMENSION
+                    || scenario == JoinScenario.MISSING_RECORD || scenario == JoinScenario.WRONG_EPOCH) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE.code());
                 assertThat(terminal.get("params", Document.class)).containsOnly(Map.entry("chain", f.chain()));
             } else if (scenario == JoinScenario.OFFSET_ASSOCIATION) {
