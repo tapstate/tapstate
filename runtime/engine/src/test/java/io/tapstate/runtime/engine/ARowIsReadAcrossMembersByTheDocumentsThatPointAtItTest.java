@@ -151,6 +151,54 @@ class ARowIsReadAcrossMembersByTheDocumentsThatPointAtItTest {
         }
     }
 
+    @org.junit.jupiter.api.Test
+    void aSharedSubtreeReachesRootOwnersOnBothMembers() throws Exception {
+        assertThat(first.getCluster().getMembers()).hasSize(2);
+        await(() -> first.getPartitionService().isClusterSafe());
+        var visits = new Embed("v", Map.of("number", "number"), EmbedAs.ARRAY,
+                "visits", List.of("visit"), null, null, true, null);
+        var patient = new Embed("p", Map.of("patient", "patient_id"), EmbedAs.OBJECT,
+                "patient", List.of("patient"), null, null, true, List.of(visits));
+        var body = new TransformBody.Nest(null, null, new NestRoot("c", List.of("site", "case"),
+                null, null, List.of(patient)));
+        var tables = Map.of("c", new NestTable("cases", List.of("site", "case")),
+                "p", new NestTable("patients", List.of("patient")), "v", new NestTable("visits", List.of("visit")));
+        var topology = NestTopology.compile("trial", "doc", body, tables::get);
+        var dag = new DAG();
+        Map<String, Vertex> byAlias = new LinkedHashMap<>();
+        var patients = Map.<String, Object>of("patient", 1, "number", 7);
+        var visit = Map.<String, Object>of("visit", 100, "number", 7);
+        var expected = new HashMap<Integer, Map<String, Object>>();
+        for (var alias : List.of("c", "p", "v")) {
+            var input = first.<Envelope>getList("input-" + alias);
+            if (alias.equals("c")) {
+                for (int i = 1; i <= 16; i++) {
+                    var root = Map.<String, Object>of("site", i, "case", 1, "patient_id", 1);
+                    input.add(Envelope.read(1, alias, root, null).withOrder(SourceOrder.snapshotRow(1)));
+                    var output = new LinkedHashMap<>(root);
+                    output.put("patient", Map.of("patient", 1, "number", 7, "visits", List.of(visit)));
+                    expected.put(i, output);
+                }
+            } else input.add(Envelope.read(1, alias, alias.equals("p") ? patients : visit, null)
+                    .withOrder(SourceOrder.snapshotRow(1)));
+            byAlias.put(alias, dag.newVertex(alias, com.hazelcast.jet.core.processor.SourceProcessors.readListP(input.getName())));
+        }
+        var binding = new NestBinding(tables::get, NestBinding.onMap(), (from, released) -> { });
+        var assembly = NestDag.attach(dag, topology, "doc", "c", "doc", alias -> List.of(byAlias.get(alias)),
+                binding, vertex -> 0, null, new NodeWidth("doc", 2, 2, null));
+        var collector = dag.newVertex("collect", ProcessorSupplier.of((SupplierEx<Processor>) Collecting::new));
+        dag.edge(Edge.from(assembly).to(collector).isolated());
+        collector.localParallelism(2);
+        job = JetJobs.submit(first, dag, "shared-subtree");
+        job.getFuture().get(60, TimeUnit.SECONDS);
+        var latest = new HashMap<Integer, Map<String, Object>>();
+        for (var document : DOCUMENTS) latest.put((Integer) document.get("site"), document);
+        assertThat(latest).containsExactlyInAnyOrderEntriesOf(expected);
+        var namespace = topology.assembler().mapName();
+        assertThat(first.getMap(namespace).localKeySet()).isNotEmpty();
+        assertThat(second.getMap(namespace).localKeySet()).isNotEmpty();
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {0, 2})
     void preparedRootsKeepTheirPartitionAndReachOneWriterPerOrder(int local) throws Exception {
