@@ -89,7 +89,7 @@ class PreviewMaterializerSinkWriterFactoryTest {
                     plan.inputFingerprint(), 1, DraftModelInputs.render(target, evidence, "a".repeat(64), List.of(stream))));
         }
         Mockito.when(snapshots.get("flow", saved.keySet())).thenReturn(saved);
-        Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull()))
+        Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull(), Mockito.eq(true)))
                 .thenReturn(plans);
         String prefix = """
                 version: tapstate/v1
@@ -145,9 +145,10 @@ class PreviewMaterializerSinkWriterFactoryTest {
                 second.inputFingerprint(), 1, orders.modelJson());
         var merged = Map.of(first.modelId(), orders, second.modelId(), other);
         Mockito.when(snapshots.get("flow", merged.keySet())).thenReturn(merged);
-        Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull()))
+        Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull(), Mockito.eq(false)))
                 .thenReturn(List.of(first, second));
-        var multiStream = DraftPreviewModels.capture(store, source, null, config, "target", request, () -> {});
+        var original = (PipelineResource) parser.parse(prefix + "view: {id: parallel, from: input, primary_key: id}\n");
+        var multiStream = DraftPreviewModels.capture(store, source, null, config, "target", request, () -> {}, original);
         assertThat(multiStream.keys())
                 .containsEntry("orders", List.of("tenant", "number"))
                 .containsEntry("other", List.of("tenant", "number"));

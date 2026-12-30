@@ -301,16 +301,19 @@ class PipelineDraftServiceTest {
         var rules = Map.of(rule, value);
         var direct = graphWithRule(rules, false);
         var filtered = graphWithRule(rules, true);
-        store.seed(direct);
-        for (Runnable edit : List.<Runnable>of(() -> service.modelCandidate("orders", 3, filtered),
-                () -> service.previewCandidate("orders", filtered), () -> service.save("orders", 3, filtered))) {
-            assertThatThrownBy(edit::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                assertThat(failure.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
-                assertThat(failure.args()).containsEntry("field", "rename");
-            });
-            assertThat(store.get("orders")).contains(direct);
-        }
         var cleared = graphWithRule(Map.of(), true);
+        for (var previous : List.of(direct, cleared, graphWithRule(Map.of("prefix", "old_"), true))) {
+            store.seed(previous);
+            for (Runnable edit : List.<Runnable>of(() -> service.modelCandidate("orders", 3, filtered),
+                    () -> service.previewCandidate("orders", filtered), () -> service.save("orders", 3, filtered))) {
+                assertThatThrownBy(edit::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                    assertThat(failure.args()).containsOnlyKeys("reason");
+                });
+                assertThat(store.get("orders")).contains(previous);
+            }
+        }
+        store.seed(direct);
         var serve = (io.tapstate.core.model.ServeBlock.Inline) service.previewCandidate("orders", cleared).serve();
         assertThat(serve.sync().getFirst().rename().map()).containsExactlyEntriesOf(Map.of("orders", "archive"));
         assertThat(service.save("orders", 3, cleared)).isEqualTo(PipelineDraftMutation.REPLACED);

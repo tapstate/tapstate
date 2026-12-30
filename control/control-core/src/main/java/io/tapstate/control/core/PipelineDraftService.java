@@ -234,13 +234,15 @@ public final class PipelineDraftService {
 
     private static void validateDraftEdit(PipelineDraft saved, PipelineDraft next) {
         validateNewWizardMarkers(saved.wizard(), next.wizard());
-        // Only the transition is restricted. Existing transformed tasks keep their legacy rules.
-        if (saved.graph() == null || next.graph() == null || hasProcessing(saved.graph()) || !hasProcessing(next.graph())) return;
+        if (next.graph() == null || !hasProcessing(next.graph())) return;
+        boolean existing = saved.graph() != null && hasProcessing(saved.graph());
         for (var node : next.graph().nodes()) {
-            if ("target".equals(node.type()) && node.config().get("rename") instanceof Map<?, ?> rules && !rules.isEmpty()) {
-                throw new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("field", "rename",
-                        REASON, "Clear table naming rules before adding a transform or view"), null);
-            }
+            if (!"target".equals(node.type()) || !(node.config().get("rename") instanceof Map<?, ?> rules) || rules.isEmpty()) continue;
+            // Keep legacy transformed drafts editable without allowing new rules on them.
+            if (existing && saved.graph().nodes().stream().anyMatch(old -> old.id().equals(node.id())
+                    && "target".equals(old.type()) && rules.equals(old.config().get("rename")))) continue;
+            throw new TapstateException(ControlError.MALFORMED_REQUEST, Map.of(REASON,
+                    "Clear table naming rules before adding a transform or view"), null);
         }
     }
 

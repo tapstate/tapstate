@@ -1915,6 +1915,24 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void selectedSyncPreviewUsesTheOriginalCopyScope() {
+        var rule = new RenameSpec(null, RenameCase.LOWER, null, null);
+        var sink = new SyncElement("a", "orders_dest", null, rule, null);
+        var store = discoveredCopy(List.of("Orders", "ORDERS"), sink);
+        List<SourceRef> refs = List.of(SourceRef.bare("orders_src"));
+        var from = FromClause.list(FromRef.literal("orders_src"));
+        var serve = new ServeBlock.Inline(null, from, List.of(sink), null, null);
+        var selected = new PipelineResource("p", null, refs, List.of(), null, serve, null, null);
+        var whole = new PipelineResource("p", null, refs, List.of(),
+                new ViewBlock.Inline("v", FromRef.literal("orders_src"), "id", null), serve, null, null);
+        var source = new StoreBackedDagSource(store);
+        assertThat(source.writeTargets(whole)).extracting(row -> row.table()).contains("orders");
+        assertThatThrownBy(() -> source.previewDag(selected, "samples", "rows", null, "direct"))
+                .isInstanceOfSatisfying(TapstateException.class, ex -> assertThat(ex.code()).isEqualTo(DslError.COMPOSITION));
+        assertThat(source.previewDag(selected, "samples", "rows", null, "parallel", null, whole)).isNotNull();
+    }
+
+    @Test
     void existingFilterKeepsItsOriginalLowercaseLanding() {
         var sink = new SyncElement("a", "orders_dest", null, new RenameSpec(null, RenameCase.LOWER, null, null), null);
         var store = discoveredCopy(List.of("Orders", "ORDERS"), sink);

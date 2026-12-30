@@ -1031,6 +1031,35 @@ class PipelineApiTest {
     }
 
     @Test
+    void bulkRuleRefusalRendersOnEveryDraftEditRoute() {
+        String auth = "Bearer " + machineToken(Scope.WRITE);
+        String path = "/api/pipelines/rule-edit/draft";
+        String body = """
+                {"pipelineId":"rule-edit","mode":"dag","name":"copy","graph":{"nodes":[
+                {"id":"src","type":"source","sourceId":"crm","table":"orders","config":{},"metadata":{}},
+                %s{"id":"dest","type":"target","sourceId":"warehouse","config":{"rename":{"prefix":"live_"}},"metadata":{}}],
+                "edges":[],"viewport":{"x":0,"y":0,"zoom":1}}}
+                """;
+        client().post().uri(path).header(HttpHeaders.AUTHORIZATION, auth).contentType(MediaType.APPLICATION_JSON)
+                .body(body.formatted("")).retrieve().toBodilessEntity();
+        String edit = body.formatted("{\"id\":\"f\",\"type\":\"filter\",\"config\":{\"expr\":\"true\"},\"metadata\":{}},");
+        String candidate = "{\"revision\":1,\"nodeIds\":[\"dest\"],\"candidate\":" + edit + "}";
+        for (String suffix : List.of("", ":preview", ":node-models")) {
+            var response = (suffix.isEmpty() ? client().put() : client().post()).uri(path + suffix)
+                    .header(HttpHeaders.AUTHORIZATION, auth).header(HttpHeaders.IF_MATCH, "\"1\"")
+                    .contentType(MediaType.APPLICATION_JSON).body(suffix.isEmpty() ? edit : candidate)
+                    .exchange((request, result) -> {
+                        assertThat(result.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                        return result.bodyTo(ApiError.class);
+                    });
+            assertThat(response.code()).isEqualTo(ControlError.MALFORMED_REQUEST.code());
+            assertThat(response.message()).contains("Clear table naming rules");
+        }
+        assertThat(client().get().uri(path).header(HttpHeaders.AUTHORIZATION, auth).retrieve()
+                .toBodilessEntity().getHeaders().getETag()).isEqualTo("\"1\"");
+    }
+
+    @Test
     void candidatePreviewCompilesUnsavedEditorStateWithoutChangingTheStoredDraft() {
         String token = machineToken(Scope.WRITE);
         String draft = """

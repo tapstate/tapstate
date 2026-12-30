@@ -1584,11 +1584,11 @@ final class StoreBackedDagSource implements DagSource {
     /** Builds the official topology with finite sources and run-scoped, no-external-write sinks. */
     DAG previewDag(PipelineResource pipeline, String sampleMap,
             String materializerMap, DagTraceBinding trace, String previewExecutionId) {
-        return previewDag(pipeline, sampleMap, materializerMap, trace, previewExecutionId, null);
+        return previewDag(pipeline, sampleMap, materializerMap, trace, previewExecutionId, null, pipeline);
     }
 
     DAG previewDag(PipelineResource pipeline, String sampleMap, String materializerMap, DagTraceBinding trace,
-            String previewExecutionId, DraftPreviewModels editModels) {
+            String previewExecutionId, DraftPreviewModels editModels, PipelineResource original) {
         Map<String, SourceVertex> vertices = sourceVertices(pipeline);
         Map<String, String> sourceKeyByTable = sourceKeyByTable(vertices);
         Map<String, List<String>> sourceKeysById = sourceKeysById(vertices);
@@ -1612,7 +1612,7 @@ final class StoreBackedDagSource implements DagSource {
             return spec;
         }, AggregateStores.ephemeral(), ReplayFloorFactory.NONE,
                 io.tapstate.runtime.engine.aggregate.AggregateProcessor.Sweep.DEFAULT);
-        Map<String, List<String>> outputKeys = editModels == null ? previewTargetKeys(pipeline, vertices,
+        Map<String, List<String>> outputKeys = editModels == null ? previewTargetKeys(pipeline, original, vertices,
                 sourceKeyByTable, sourceKeysById, stepIds, compiled) : editModels.keys();
         boolean viewOutput = pipeline.view() instanceof ViewBlock.Inline;
         Map<String, List<String>> viewKeys = viewOutput ? outputKeys : Map.of();
@@ -1674,7 +1674,7 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private Map<String, List<String>> previewTargetKeys(
-            PipelineResource pipeline,
+            PipelineResource pipeline, PipelineResource original,
             Map<String, SourceVertex> vertices,
             Map<String, String> sourceKeyByTable,
             Map<String, List<String>> sourceKeysById,
@@ -1702,7 +1702,8 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, TargetTable> assembled = assembledTargets(pipeline, sourceTargets, vertices, compiledJoins);
         TerminalTargets terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), sourceTargets,
                 assembled, vertices, this::discoveredColumns, verified);
-        Map<String, TargetTable> renamed = TargetModelResolver.syncTargets(pipeline,
+        // Output pruning can remove parallel branches. Only the full graph determines copy eligibility.
+        Map<String, TargetTable> renamed = TargetModelResolver.syncTargets(original,
                 terminal.targets(), terminal.landing(), selected, sourceIdByTable(pipeline, vertices));
         Map<String, List<String>> keys = new LinkedHashMap<>();
         for (String stream : terminal.landing()) {
