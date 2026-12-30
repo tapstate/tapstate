@@ -34,17 +34,19 @@ import org.junit.jupiter.api.Test;
  */
 class RenameRulesTest {
 
-    @Test
-    void reusableServeRejectsKnownReplacementConflictsBeforeDiscovery() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void reusableServeRejectsKnownReplacementConflictsBeforeDiscovery(boolean filtered) {
         var strip = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
         var sink = new SyncElement("a", "tgt", null, strip, null);
         for (var tables : List.of(List.of("old_orders", "orders"), List.of("old_"), List.of("old_items"))) {
             var resources = batch(tables, List.of(sink), List.of("tgt"));
             resources.removeLast();
             resources.add(new io.tapstate.core.model.ServeResource("shared", null, List.of(sink), null, null, null));
-            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
-                    new ServeBlock.Use(null, "shared", new FromClause.Flow(tables.stream()
-                            .<FromRef>map(table -> FromRef.literal("src." + table)).toList())), null, null));
+            var inputs = new FromClause.Flow(tables.stream().<FromRef>map(table -> FromRef.literal("src." + table)).toList());
+            List<Step> steps = filtered ? List.of(Step.inline("f", inputs, new TransformBody.Filter("true"), null)) : null;
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), steps, null,
+                    new ServeBlock.Use(null, "shared", filtered ? FromClause.list(FromRef.literal("f")) : inputs), null, null));
             if (tables.contains("old_items")) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
             else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
                 assertThat(error.code()).isEqualTo(tables.size() == 1 ? DslError.ILLEGAL_VALUE : DslError.COMPOSITION);

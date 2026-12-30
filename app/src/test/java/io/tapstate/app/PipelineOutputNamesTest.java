@@ -1170,6 +1170,34 @@ class PipelineOutputNamesTest {
             });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void filteredOverlappingCapturesKeepHealthyOutputs(boolean pending) {
+        var store = sources();
+        var parser = new DslParser();
+        for (String id : List.of("src", "peer")) {
+            var tables = id.equals("peer") ? "[orders]" : "[orders, src.orders, '/items/']";
+            store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
+                    + "\nconnector: mongodb\ntables: " + tables));
+        }
+        StringBuilder body = new StringBuilder("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, peer]\ntransforms:\n");
+        body.append("  - {id: s0, type: filter, expr: 'true', from: [src.orders, peer.orders")
+                .append(pending ? ", src.items" : "").append("]}\n");
+        if (!pending) {
+            body.append("  - {id: s1, type: filter, from: s0, expr: 'true'}\n");
+            for (int i = 2; i <= 45; i++)
+                body.append("  - {id: s" + i + ", type: union, from: [s" + (i - 1) + ", s" + (i - 2) + "]}\n");
+        }
+        body.append("serve: {from: " + (pending ? "s0" : "s45") + ", sync: [{id: sink, source: target, "
+                + "rename: {map: {peer.orders: sibling}, replace: {from: old_, to: ''}}}]}");
+        var pipeline = (PipelineResource) parser.parse(body.toString());
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
+            var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
+            assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactlyInAnyOrder("orders", "sibling");
+            assertThat(result.unresolved().isEmpty()).isEqualTo(!pending);
+        });
+    }
+
     @Test
     void reconvergingUnionDagIsResolvedWithoutEnumeratingEveryPath() {
         var store = sources();

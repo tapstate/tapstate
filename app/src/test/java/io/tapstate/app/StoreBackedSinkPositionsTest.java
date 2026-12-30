@@ -37,7 +37,7 @@ class StoreBackedSinkPositionsTest {
     private static final String PIPELINE = "orders-pipe";
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"sync: [{source: dest}]", "use: shared"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"sync: [{source: dest}]", "use: shared", "filtered"})
     void aDottedCaptureCannotOverwriteAQualifiedSourcePosition(String writer) {
         var artifacts = new InMemoryArtifactStore();
         var store = new InMemoryStorePort(artifacts);
@@ -48,14 +48,22 @@ class StoreBackedSinkPositionsTest {
         }
         artifacts.save(new SourceResource("fourth", null, "fake", Map.of("host", "fourth"),
                 SourceMode.CDC, null, null, null));
+        artifacts.save(new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: serve
+                id: shared
+                sync: [{source: dest, rename: {replace: {from: old_, to: ''}}}]
+                """));
         for (String extra : List.of("", ", '/^fourth[.]items$/'", ", '/^items$/'")) {
             artifacts.save(new io.tapstate.core.dsl.DslParser().parse("""
                     version: tapstate/v1
                     kind: pipeline
                     id: orders-pipe
                     source: [src, other, third%s]
-                    serve: {from: [src.orders, other.orders%s], %s}
-                    """.formatted(extra.contains("fourth") ? ", fourth" : "", extra, writer)));
+                    %s
+                    """.formatted(extra.contains("fourth") ? ", fourth" : "", writer.equals("filtered")
+                            ? "transforms: [{id: f, type: filter, expr: 'true', from: [src.orders, other.orders" + extra + "]}]\nserve: {from: f, use: shared}"
+                            : "serve: {from: [src.orders, other.orders" + extra + "], " + writer + "}")));
             assertThat(new StoreBackedSinkPositions(store).apply(PIPELINE)).containsOnly(
                     entry("src.orders", "src-position"), entry("other.orders", "other-position"),
                     entry("third.src.orders", "third-position"));

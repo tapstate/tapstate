@@ -116,7 +116,9 @@ public final class RenameRules {
             if (!(pending.removeFirst() instanceof FromRef.Literal literal) || !visited.add(literal.ref())) continue;
             var name = literal.ref();
             var step = steps.get(name);
-            if (step != null) {
+            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
+                selected.add(name);
+            } else if (step != null) {
                 pending.addAll(publishedInputs(step));
             } else if (pipeline.view() instanceof ViewBlock.Inline view && name.equals(view.id())) {
                 pending.add(view.from());
@@ -160,6 +162,12 @@ public final class RenameRules {
         };
         if (sync == null || sync.isEmpty()) return;
         if (pipeline.view() != null || pipeline.transforms() != null && !pipeline.transforms().isEmpty()) {
+            if (pipeline.serve() instanceof ServeBlock.Use use) {
+                if (sync.stream().noneMatch(sink -> sink.rename() != null && sink.rename().replace() != null)) return;
+                pipeline = new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(), pipeline.transforms(),
+                        pipeline.view(), new ServeBlock.Inline(use.id(), use.from(), sync, null, null),
+                        pipeline.settings(), pipeline.experimental());
+            }
             checkTransformed(pipeline, byId);
             return;
         }
@@ -244,7 +252,12 @@ public final class RenameRules {
         if (!affected.isEmpty()) {
             var bindings = new LinkedHashSet<>(pipeline.sourceBindings());
             var inputs = copyTables(pipeline, sources);
-            for (var ref : publishedRefs(pipeline, serve.from())) selectLiteral(ref, bindings, inputs, selected);
+            var steps = new LinkedHashSet<String>();
+            if (pipeline.transforms() != null) pipeline.transforms().forEach(transform -> steps.add(transform.id()));
+            for (var ref : publishedRefs(pipeline, serve.from())) {
+                if (steps.contains(ref)) selected.add(new Upstream(null, ref));
+                else selectLiteral(ref, bindings, inputs, selected);
+            }
         }
         // Target names already claimed on each target connection, and which sync element claimed them.
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();

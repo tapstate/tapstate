@@ -942,7 +942,7 @@ final class StoreBackedDagSource implements DagSource {
         LinkedHashSet<String> inputs = new LinkedHashSet<>();
         for (FromRef ref : refsOf(terminal)) {
             collectPreviewSourceKeys(pipeline, ref, sourceKeyByTable, sourceKeysById,
-                    vertices, steps, inputs, new HashSet<>());
+                    vertices, steps, inputs, new HashSet<>(), null);
         }
         return Set.copyOf(inputs);
     }
@@ -1731,19 +1731,23 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, SourceVertex> vertices,
             Set<String> steps,
             Set<String> into,
-            Set<String> visiting) {
-        for (String key : upstreams(ref, sourceKeyByTable, sourceKeysById, vertices, steps)) {
-            if (vertices.containsKey(key)) {
-                into.add(key);
-                continue;
-            }
-            Step step = stepOf(pipeline, key);
-            if (step != null && visiting.add(key)) {
-                for (FromRef upstream : refsOf(step.from())) {
+            Set<String> visited, Map<FromRef, TapstateException> failures) {
+        List<String> keys;
+        try {
+            keys = upstreams(ref, sourceKeyByTable, sourceKeysById, vertices, steps);
+        } catch (TapstateException failure) {
+            if (failures == null) throw failure;
+            failures.put(ref, failure);
+            return;
+        }
+        for (String key : keys) {
+            if (vertices.containsKey(key)) into.add(key);
+            else if (visited.add(key)) {
+                Step step = stepOf(pipeline, key);
+                if (step == null) continue;
+                for (FromRef upstream : refsOf(step.from()))
                     collectPreviewSourceKeys(pipeline, upstream, sourceKeyByTable,
-                            sourceKeysById, vertices, steps, into, visiting);
-                }
-                visiting.remove(key);
+                            sourceKeysById, vertices, steps, into, visited, failures);
             }
         }
     }
@@ -2544,6 +2548,14 @@ final class StoreBackedDagSource implements DagSource {
         return assignStreams(pipeline, vertices, partial == null ? null : partial.selectorFailures, editTerminal);
     }
 
+    static PipelineResource captureLabelInputs(PipelineResource pipeline, ArtifactStore artifacts) {
+        if (pipeline.serve() instanceof ServeBlock.Use use && (!stepIds(pipeline).isEmpty() || pipeline.view() != null)
+                && artifacts.get(use.use()).orElse(null) instanceof io.tapstate.core.model.ServeResource serve
+                && serve.sync() != null && serve.sync().stream().anyMatch(s -> s.rename() != null && s.rename().replace() != null))
+            return PipelineInlining.inline(pipeline, artifacts);
+        return pipeline;
+    }
+
     // Progress and recovery must use the same labels as the graph, including
     // captured dotted tables hidden behind a qualified terminal selection.
     static Map<String, Map<String, String>> captureStreams(PipelineResource pipeline,
@@ -2583,15 +2595,11 @@ final class StoreBackedDagSource implements DagSource {
             var keys = sourceKeyByTable(vertices);
             var sources = sourceKeysById(vertices);
             var selected = new HashSet<String>();
+            var visited = new HashSet<String>();
             for (var ref : refsOf(terminal)) {
-                try {
-                    var view = inlineViewNamed(pipeline, ref);
-                    collectPreviewSourceKeys(pipeline, view == null ? ref : view.from(), keys, sources,
-                            vertices, steps, selected, new HashSet<>());
-                } catch (TapstateException failure) {
-                    if (selectorFailures == null) throw failure;
-                    selectorFailures.put(ref, failure);
-                }
+                var view = inlineViewNamed(pipeline, ref);
+                collectPreviewSourceKeys(pipeline, view == null ? ref : view.from(), keys, sources,
+                        vertices, steps, selected, visited, selectorFailures);
             }
             // Keep the complete capture roster for the execution fence. An unselected
             // dotted table must not shadow the stream chosen by a qualified reference.
