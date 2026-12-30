@@ -113,6 +113,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     synchronized void reconcile(SourceResource source, CapturePreparation capture, CaptureConfig config,
             SourceModel discovered, PdkCapturePort sourcePort, Runnable requireSource) {
         requireSource.run();
+        resumePositionPauses(capture.captureId());
         var scope = bound.preparation().businessScope();
         var configured = configuration.srsReplicaSettings().configured(source.id(), capture.captureId());
         var enabled = configured.stream().filter(SrsReplicaSettingsStore.Settings::enabled).toList();
@@ -321,6 +322,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     }
 
     private void assignJob(SrsReplicaId id, SrsReplicaJob current) {
+        positionPauses.remove(id);
         var previous = running.put(id, current);
         handoffs.remove(id);
         if (previous != null && previous != current && !running.containsValue(previous)
@@ -387,6 +389,12 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     Set<String> enabledTables(String source, String capture) {
         return configuration.srsReplicaSettings().enabled(source, capture).stream()
                 .map(setting -> setting.identity().table()).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    boolean retainsLog(String source, String capture) {
+        // A disabled replica can still hold a replay anchor, even after its Source stops owning the log.
+        return !enabledTables(source, capture).isEmpty()
+                || bound.cache().hasSrsReplicaControl(bound.preparation().businessScope(), capture, active);
     }
 
     private void observePendingWrite(SrsReplicaId id, SrsReplicaControl control) {
@@ -456,7 +464,100 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
 
     synchronized void stopCapture(String capture) { stopWhere(id -> id.captureBinding().equals(capture)); }
 
+    private record PositionPause(SrsReplicaJob job, CompletableFuture<SrsReplicaControl> receipt) {}
+    private final Map<SrsReplicaId, PositionPause> positionPauses = new HashMap<>();
+
+    /** Keep every original handle until its writer has acknowledged the position-edit pause. */
+    void drainCaptureForPosition(String capture, String chain) {
+        List<SrsReplicaId> selected;
+        synchronized (this) {
+            selected = running.keySet().stream().filter(id -> id.captureBinding().equals(capture)).toList();
+        }
+        for (var id : selected) {
+            PositionPause pause;
+            synchronized (this) {
+                var job = running.get(id);
+                if (job == null) throw ThreeLayerStorePort.refused();
+                // Reconciliation attaches under this monitor and clears the failed-slot observation.
+                if (!positionPauses.containsKey(id) && !handoffs.containsKey(id) && job.failure(id.table()).isPresent()
+                        && bound.cache().srsReplicaControls(id.scope(), active).load(id)
+                                .filter(control -> control.writer() == null && control.pendingWrite() == null).isPresent()) continue;
+                pause = positionPauses.computeIfAbsent(id, ignored -> {
+                    var existing = handoffs.get(id);
+                    return new PositionPause(job, existing == null ? job.pause(id.table()) : existing);
+                });
+            }
+            try { awaitPositionPause(pause.receipt(), chain); }
+            catch (RuntimeException | Error failure) {
+                synchronized (this) {
+                    if (pause.receipt().isCompletedExceptionally()) positionPauses.remove(id, pause);
+                }
+                throw failure;
+            }
+            synchronized (this) {
+                if (running.get(id) != pause.job()) throw ThreeLayerStorePort.refused();
+            }
+        }
+        var unused = unusedPositionJobs(id -> id.captureBinding().equals(capture));
+        for (var job : unused) if (!job.job().getFuture().isDone()) job.job().cancel();
+        synchronized (this) {
+            stopWhere(id -> id.captureBinding().equals(capture), true);
+            selected.forEach(positionPauses::remove);
+        }
+    }
+
+    private synchronized Set<SrsReplicaJob> unusedPositionJobs(java.util.function.Predicate<SrsReplicaId> selected) {
+        var unused = new HashSet<SrsReplicaJob>();
+        running.forEach((id, job) -> { if (selected.test(id)) unused.add(job); });
+        homes.forEach((id, home) -> { if (selected.test(id) && jobs.get(home) != null) unused.add(jobs.get(home)); });
+        running.forEach((id, job) -> { if (!selected.test(id)) unused.remove(job); });
+        homes.forEach((id, home) -> { if (!selected.test(id)) unused.remove(jobs.get(home)); });
+        return unused;
+    }
+
+    private void resumePositionPauses(String capture) {
+        if (positionPauses.isEmpty()) return;
+        var drained = new HashSet<SrsReplicaId>();
+        var completed = new HashMap<SrsReplicaId, PositionPause>();
+        positionPauses.forEach((id, pause) -> {
+            if (!id.captureBinding().equals(capture) || !pause.receipt().isDone()) return;
+            completed.put(id, pause);
+            if (!pause.receipt().isCompletedExceptionally() && running.get(id) == pause.job()) drained.add(id);
+        });
+        if (completed.isEmpty()) return;
+        var unused = unusedPositionJobs(drained::contains);
+        // Keep the receipts and registry intact if cancellation fails, so the next reconciliation can retry.
+        for (var job : unused) if (!job.job().getFuture().isDone()) job.job().cancel();
+        jobs.values().removeIf(unused::contains);
+        completed.forEach((id, pause) -> {
+            if (drained.contains(id)) {
+                running.remove(id, pause.job());
+                homes.remove(id);
+                handoffs.remove(id);
+            }
+            positionPauses.remove(id, pause);
+        });
+    }
+
+    private static void awaitPositionPause(CompletableFuture<SrsReplicaControl> pause, String chain) {
+        try { pause.get(30, java.util.concurrent.TimeUnit.SECONDS); }
+        catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new TapstateException(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE, Map.of(), interrupted);
+        } catch (java.util.concurrent.ExecutionException failed) {
+            if (failed.getCause() instanceof TapstateException coded) throw coded;
+            if (failed.getCause() instanceof Error bug) throw bug;
+            throw new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", chain), failed.getCause());
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            throw new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", chain), timeout);
+        }
+    }
+
     private void stopWhere(java.util.function.Predicate<SrsReplicaId> filter) {
+        stopWhere(filter, false);
+    }
+
+    private void stopWhere(java.util.function.Predicate<SrsReplicaId> filter, boolean drained) {
         placementFailures.keySet().removeIf(filter);
         orphanedWrites.keySet().removeIf(filter);
         var stopped = new HashSet<>(running.keySet());
@@ -467,18 +568,19 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
             var previousHome = homes.remove(id);
             if (previousHome != null) unusedHomes.add(previousHome);
             var job = running.remove(id);
+            positionPauses.remove(id);
             handoffs.remove(id);
             if (job == null || job.job().getFuture().isDone()) continue;
             if (running.containsValue(job) || homes.values().stream().anyMatch(home -> jobs.get(home) == job)) {
-                job.pause(id.table());
-            } else {
+                if (!drained) job.pause(id.table());
+            } else if (!drained) {
                 job.job().cancel();
             }
         }
         for (String home : unusedHomes) {
             if (homes.containsValue(home)) continue;
             var job = jobs.remove(home);
-            if (job != null && !running.containsValue(job) && !job.job().getFuture().isDone()) job.job().cancel();
+            if (!drained && job != null && !running.containsValue(job) && !job.job().getFuture().isDone()) job.job().cancel();
         }
     }
 

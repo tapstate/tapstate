@@ -159,6 +159,37 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @Test void aPublishedDeclarationCanBeObservedAndTheReaderCancelledBeforeInvocation() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var invocation = new AtomicReference<CaptureListener>();
+        var stopped = new java.util.concurrent.CancellationException("fixture completed");
+        var full = new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.FULL);
+        f.capabilityProbe = (config, start) -> Map.of("orders", Map.of(Op.UPDATE, full));
+        assertThatThrownBy(() -> writer.start(f.port(writer, invocation, false, true), f.config(),
+                CaptureStart.earliest(), new CaptureHealth(), CaptureObservation.none(), () -> {
+                    assertThat(invocation).hasValue(null);
+                    assertThat(f.log.declarations).contains(
+                            new CapabilityDeclaration(f.ring("orders"), 2, FENCE, Map.of(Op.UPDATE, full)));
+                    throw stopped;
+                })).isSameAs(stopped);
+        assertThat(invocation).hasValue(null);
+    }
+
+    @Test void aFailedDeclarationNeverSignalsReaderReadiness() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var invocation = new AtomicReference<CaptureListener>();
+        var failed = new IllegalStateException("fixture declaration failure");
+        f.log.beforeDeclaration = () -> { throw failed; };
+        assertThatThrownBy(() -> writer.start(f.port(writer, invocation, false, true), f.config(),
+                CaptureStart.earliest(), new CaptureHealth(), CaptureObservation.none(),
+                () -> { throw new AssertionError("readiness must follow a successful declaration"); }))
+                .isSameAs(failed);
+        assertThat(invocation).hasValue(null);
+        assertThat(f.log.declarations).isEmpty();
+    }
+
     @Test void aTimedOutProbeCannotPublishItsLaterResultIntoTheRunningWriter() throws Exception {
         var f = new Fixture();
         var writer = f.writer();
@@ -1010,6 +1041,50 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @ParameterizedTest @EnumSource(SourceModelComparison.class)
+    void theLiveTailUsesTheStreamPolicyWhenAFieldIsReorderedOrRemoved(SourceModelComparison comparison) {
+        var f = new Fixture();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var id = new SourceField("id", "int");
+        var note = new SourceField("note", "string");
+        var observed = new HashMap<>(f.actual);
+        observed.put("orders", new SourceTable("orders", List.of(id, note), List.of("id"), List.of()));
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member)) {
+            var tail = unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.present(), writer -> {
+                f.beforeSourceStart = () -> writer.prepare(observed, comparison);
+                return f.port(writer, new AtomicReference<>(), false);
+            }, () -> {});
+            var reordered = new SourceTable("orders", List.of(note, id), List.of("id"), List.of());
+            assertThat(tail.usesSampledModels()).isEqualTo(comparison == SourceModelComparison.SAMPLED_DOCUMENT);
+            assertThat(tail.differsFrom(Map.of("orders", reordered))).isEqualTo(comparison == SourceModelComparison.DECLARED_STRUCTURE);
+            assertThat(tail.differsFrom(f.actual)).as("the note field was removed").isTrue();
+            assertThat(tail.differsFrom(Map.of("unserved", table("unserved")))).isFalse();
+        }
+    }
+
+    @Test void aLiveDocumentStreamCanPublishChangedFieldsAtAnExplicitFullCut() {
+        var f = new Fixture();
+        var writer = f.writer();
+        f.beforeSourceStart = () -> writer.prepare(f.actual, SourceModelComparison.SAMPLED_DOCUMENT);
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), false), f.config(),
+                CaptureStart.present(), new CaptureHealth())) {
+            var next = new HashMap<>(f.actual);
+            assertThat(writer.differsFrom(next)).isFalse();
+            next.put("orders", new SourceTable("orders", List.of(new SourceField("id", "long")), List.of("id"), List.of()));
+            assertThat(writer.differsFrom(next)).as("a different sample type alone keeps the live model").isFalse();
+            next.put("orders", new SourceTable("orders", List.of(
+                    new SourceField("id", "int"), new SourceField("note", "string")), List.of("id"), List.of()));
+            assertThat(writer.differsFrom(next)).as("the cleared reader discovered a new column").isTrue();
+            var refused = new TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN, Map.of("chain", f.chain), null);
+            assertThatThrownBy(() -> writer.replace(failedPublication(writer, refused, true), 3, "new-cut", next, Instant.EPOCH))
+                    .isSameAs(refused);
+            // The connector samples again at the cut and may see only the original fields.
+            assertThatThrownBy(() -> writer.replace(failedPublication(writer, refused, true), 3, "later-cut", f.actual, Instant.EPOCH))
+                    .as("the store still receives the new cut when the sparse field is absent").isSameAs(refused);
+            assertThat(writer.superseded()).isFalse();
+        }
+    }
+
     @Test void sampledRecoveryKeepsOriginalBodiesAndPublishesActualNewEpochObservations() {
         var f = new Fixture(); var refs = new TreeMap<String, SrsTableCheckpoint>();
         for (String name : f.actual.keySet()) {
@@ -1149,10 +1224,19 @@ class SrsCaptureWriterTest {
                     member, () -> {}, false, true, actual.keySet(), publish);
         }
         CapturePort port(SrsCaptureWriter writer, AtomicReference<CaptureListener> callback, boolean prepare) {
+            return port(writer, callback, prepare, false);
+        }
+        CapturePort port(SrsCaptureWriter writer, AtomicReference<CaptureListener> callback, boolean prepare,
+                boolean prepareBeforeProbe) {
             return new CapturePort() {
                 @Override public CaptureBatch snapshot(CaptureConfig config) { throw new AssertionError(); }
                 @Override public Map<String, Map<Op, CdcEventCapability>> cdcCapabilities(CaptureConfig config, CaptureStart start) {
                     return capabilityProbe.apply(config, start);
+                }
+                @Override public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener,
+                        CdcCapabilitiesObserver observer) {
+                    if (prepareBeforeProbe) writer.prepare(actual);
+                    return CapturePort.super.cdc(config, start, listener, observer);
                 }
                 @Override public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener) {
                     if (prepare) writer.prepare(actual); callback.set(listener);
@@ -1225,9 +1309,11 @@ class SrsCaptureWriterTest {
     private static final class Log implements SrsLogStore {
         final Map<String, Long> high = new ConcurrentHashMap<>(); final Map<String, Map<Long, SrsLogRecord>> rows = new ConcurrentHashMap<>();
         Runnable afterBatch = () -> {};
+        Runnable beforeDeclaration = () -> {};
         final List<CapabilityDeclaration> declarations = new ArrayList<>();
         @Override public void declareCdcCapabilities(String ring, long epoch, WorkloadClaimFence fence,
                 Map<Op, CdcEventCapability> evidence) {
+            beforeDeclaration.run();
             declarations.add(new CapabilityDeclaration(ring, epoch, fence, evidence));
         }
         @Override public void store(String ring, long seq, SrsLogRecord record) { rows.computeIfAbsent(ring, ignored -> new ConcurrentHashMap<>()).put(seq, record); high.merge(ring, seq, Math::max); }
