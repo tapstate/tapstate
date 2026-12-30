@@ -735,14 +735,16 @@ final class StoreBackedDagSource implements DagSource {
     /** Check all affected destinations before recording schemas or binding the first writer. */
     private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
-        if (pipeline.view() != null || !stepIds(pipeline).isEmpty()) return;
+        boolean direct = pipeline.view() == null && stepIds(pipeline).isEmpty();
+        boolean check = serve.sync().stream().anyMatch(sync -> TargetModelResolver.checksDestinations(pipeline, sync));
+        if (!direct && !check) return;
         // Even an affix alone can collide when two bindings publish the same physical name.
         var keys = sourceKeyByTable(vertices);
         var sources = sourceKeysById(vertices);
         var steps = stepIds(pipeline);
         var streams = streamsReaching(pipeline, serve.from(), keys, sources, vertices, steps);
-        rejectDuplicateStreams(vertices, streams, error -> { throw error; });
-        if (serve.sync().stream().noneMatch(io.tapstate.core.dsl.RenameRules::renamesTables)) return;
+        if (direct) rejectDuplicateStreams(vertices, streams, error -> { throw error; });
+        if (!check) return;
         var names = outputModelsWithoutColumns(pipeline, vertices, streams);
 
         var owners = sourceIdByTable(pipeline, vertices);
@@ -976,6 +978,11 @@ final class StoreBackedDagSource implements DagSource {
     private record StreamModelPlan(Output output, String fingerprint, String diagnostic,
             Supplier<DraftModelInputs.Materialized> derive, String physicalId, List<String> sourceTables, ModelRule rule,
             SourceVertex firstKeylessSource, String producer, String logicalStream, StageCheckpoint checkpoint) {
+        static StreamModelPlan blocked(Output output, String diagnostic) {
+            return new StreamModelPlan(output, CanonicalHash.ofText(diagnostic), diagnostic,
+                    null, null, List.of(), ModelRule.ORDERED_KEYS, null, null, null, null);
+        }
+
         PlannedOutput forEditor(DraftModelInputs inputs) {
             var plan = new PlannedOutput(output, fingerprint, diagnostic, derive == null ? null : () -> {
                 var actual = derive.get();
@@ -1030,23 +1037,33 @@ final class StoreBackedDagSource implements DagSource {
         var stepSignatures = indexStepSignatures(pipeline, branch, graph.vertices, edit);
         var ctx = new StreamPlanContext(pipeline, branch, inputs, editor, graph, edit, stepSignatures);
         var result = new ArrayList<StreamModelPlan>();
+        var destinations = new LinkedHashMap<String, TargetTable>();
         for (String arriving : streams) {
-            String table;
             try {
-                table = TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners).name();
+                var target = TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners);
+                if (requestedTable == null || requestedTable.equals(target.name())) destinations.put(arriving, target);
             } catch (TapstateException invalid) {
                 if (!editor || invalid.code() != io.tapstate.core.dsl.DslError.ILLEGAL_VALUE) throw invalid;
                 if (requestedTable == null) graph.record(invalid);
-                continue;
             }
-            if (requestedTable != null && !requestedTable.equals(table)) continue;
-            var output = new Output(node, table, arriving);
-            result.add(planArrivingStream(ctx, output, landedBy.get(arriving), lineage));
         }
+        if (editor && branch.rename() != null && destinations.size() > 1) {
+            // A draft branch has no writer. Scope its claims to this node and restore the terminal for Union detection.
+            var sink = new SyncElement(node, node, null, branch.rename(), null);
+            if (TargetModelResolver.checksDestinations(pipeline, sink)) {
+                var scope = new PipelineResource(pipeline.id(), null, pipeline.sources(), pipeline.transforms(), pipeline.view(),
+                        new ServeBlock.Inline(null, terminal, List.of(sink), null, null), null, null);
+                var conflicts = TargetModelResolver.conflictingDestinations(scope, List.of(sink), destinations.keySet(),
+                        names, owners, (ignored, stream) -> destinations.get(stream), (conflict, failure) ->
+                                result.add(StreamModelPlan.blocked(new Output(node, conflict.table(), null), failure.code().code())));
+                destinations.values().removeIf(target -> conflicts.contains(new TargetModelResolver.Destination(node, target.name())));
+            }
+        }
+        destinations.forEach((arriving, target) -> result.add(planArrivingStream(ctx,
+                new Output(node, target.name(), arriving), landedBy.get(arriving), lineage)));
         if (streams.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
-            result.add(new StreamModelPlan(new Output(node, null, null), CanonicalHash.ofText(diagnostic), diagnostic,
-                    null, null, List.of(), ModelRule.ORDERED_KEYS, null, null, null, null));
+            result.add(StreamModelPlan.blocked(new Output(node, null, null), diagnostic));
         }
         return new StreamModelPlans(List.copyOf(result), names, owners);
     }
@@ -6806,8 +6823,10 @@ final class StoreBackedDagSource implements DagSource {
         List<PipelineOutputNames.Output> outputs = new ArrayList<>();
         Map<SyncElement, Map<String, TargetTable>> resolved = new java.util.IdentityHashMap<>();
         for (SyncElement sync : serve.sync()) resolved.put(sync, partial.catalogTargets(names, streams, sync, owners));
-        var conflicts = directCopy ? TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), streams, names, owners,
-                (sync, stream) -> resolved.get(sync).get(stream), partial::record) : Set.<TargetModelResolver.Destination>of();
+        var conflicts = serve.sync().stream().anyMatch(sync -> TargetModelResolver.checksDestinations(pipeline, sync))
+                ? TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), streams, names, owners,
+                        (sync, stream) -> resolved.get(sync).get(stream), (destination, failure) -> partial.record(failure))
+                : Set.<TargetModelResolver.Destination>of();
         for (SyncElement sync : serve.sync()) {
             Map<String, String> identities = new LinkedHashMap<>();
             for (var entry : resolved.get(sync).entrySet()) {

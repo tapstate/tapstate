@@ -1892,6 +1892,16 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void retainingReplacementAfterAddingAFilterCannotMergeDiscoveredTables() {
+        var sink = stripOld();
+        var store = discoveredCopy(List.of("old_orders", "orders"), sink);
+        var filter = Step.inline("filtered", FromClause.list(FromRef.literal("orders_src")), new TransformBody.Filter("true"), null);
+        store.artifacts().save(new PipelineResource("p", null, List.of(SourceRef.bare("orders_src")), List.of(filter), null,
+                new ServeBlock.Inline(null, FromRef.literal("filtered"), List.of(sink), null, null), null, null));
+        assertRefusedBeforeBinding(store, DslError.COMPOSITION);
+    }
+
+    @Test
     void existingFilterKeepsItsOriginalLowercaseLanding() {
         var sink = new SyncElement("a", "orders_dest", null, new RenameSpec(null, RenameCase.LOWER, null, null), null);
         var store = discoveredCopy(List.of("Orders", "ORDERS"), sink);

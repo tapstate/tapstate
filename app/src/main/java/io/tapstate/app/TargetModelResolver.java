@@ -354,11 +354,17 @@ final class TargetModelResolver {
         return rename != null && (rename.caseMode() != null || rename.replace() != null);
     }
 
+    // A new replacement can survive adding a transform. Preserve legacy transformed landings.
+    static boolean checksDestinations(PipelineResource pipeline, SyncElement sync) {
+        return sync.rename() != null && (sync.rename().replace() != null || (pipeline.view() == null
+                && (pipeline.transforms() == null || pipeline.transforms().isEmpty()) && RenameRules.renamesTables(sync)));
+    }
+
     /** Recheck names that could not be enumerated when the workspace was validated. */
     static void checkDestinations(PipelineResource pipeline, List<SyncElement> sinks, Set<String> streams,
             Map<String, TargetTable> inputs, Map<String, String> owners,
             java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {
-        conflictingDestinations(pipeline, sinks, streams, inputs, owners, resolved, error -> { throw error; });
+        conflictingDestinations(pipeline, sinks, streams, inputs, owners, resolved, (destination, error) -> { throw error; });
     }
 
     record Destination(String connection, String table) {}
@@ -367,7 +373,7 @@ final class TargetModelResolver {
     static Set<Destination> conflictingDestinations(PipelineResource pipeline, List<SyncElement> sinks,
             Set<String> streams, Map<String, TargetTable> inputs, Map<String, String> owners,
             java.util.function.BiFunction<SyncElement, String, TargetTable> resolved,
-            java.util.function.Consumer<TapstateException> invalid) {
+            java.util.function.BiConsumer<Destination, TapstateException> invalid) {
         var conflicts = new LinkedHashSet<Destination>();
         record Claim(int index, boolean renames, RenameRules.DestinationClaims group) {}
         boolean union = RenameRules.servesUnion(pipeline);
@@ -392,7 +398,7 @@ final class TargetModelResolver {
                 if (!previous.renames() && !renames) continue;
                 if (previous.index() == index && (union || previous.group().add(sink, model.name(), table, key, false))) continue;
                 if (!conflicts.add(destination)) continue;
-                invalid.accept(new TapstateException(DslError.COMPOSITION,
+                invalid.accept(destination, new TapstateException(DslError.COMPOSITION,
                         Map.of("path", "serve.sync.rename",
                                 "detail", "Multiple streams would write target table '" + model.name()
                                         + "' on '" + sink.source() + "' without a shared Union"), null));
@@ -455,8 +461,7 @@ final class TargetModelResolver {
         var resolved = syncTargets(targets, streams, sync, owners);
         if (resolved.size() < 2) return resolved;
         if (!RenameRules.servesUnion(pipeline)) {
-            if (pipeline.view() == null && (pipeline.transforms() == null || pipeline.transforms().isEmpty())
-                    && RenameRules.renamesTables(sync)) {
+            if (checksDestinations(pipeline, sync)) {
                 checkDestinations(pipeline, List.of(sync), resolved.keySet(), targets, owners,
                         (sink, stream) -> resolved.get(stream));
             }

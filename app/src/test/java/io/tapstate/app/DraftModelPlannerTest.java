@@ -114,6 +114,36 @@ class DraftModelPlannerTest {
     }
 
     @Test
+    void savedAndCandidateModelsBlockOnlyTheConflictingDestination() {
+        var store = new InMemoryStorePort();
+        seed(store, "crm", "old_orders", "orders", "items");
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src", "source", "crm", null,
+                        Map.of("tables", List.of(Map.of("table", ".*", "tableKind", "regex"))), Map.of()),
+                new PipelineDraft.Node("tgt", "target", "warehouse", null,
+                        Map.of("rename", Map.of("replace", Map.of("from", "old_", "to", ""))), Map.of())),
+                List.of(new PipelineDraft.Edge("e", "src", "tgt")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("copy", 1, 1, PipelineDraft.Mode.DAG, "copy", null, graph,
+                null, null, null, null, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+        var models = new MemoryDraftModelStore();
+        var planner = new DraftModelPlanner(store);
+        var query = new io.tapstate.control.core.DraftNodeModels(() -> models, planner::plan);
+        var nodes = Set.of("tgt");
+        new io.tapstate.control.core.DraftModelRefresh(models, task -> planner.plan(task, nodes),
+                java.time.Clock.systemUTC()).refresh(draft);
+        for (var answer : List.of(query.saved(draft, nodes, null, null), query.candidate(draft, nodes, null, null))) {
+            assertThat(answer.outputs()).hasSize(2).anySatisfy(item -> {
+                assertThat(item.table()).isEqualTo("items");
+                assertThat(item.model()).isNotNull();
+            }).anySatisfy(item -> {
+                assertThat(item.table()).isEqualTo("orders");
+                assertThat(item.diagnostic()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code());
+                assertThat(item.model()).isNull();
+            });
+        }
+    }
+
+    @Test
     void missingTableOnSameSourceNodeDoesNotFailDiscoveredSiblingModel() {
         var store = new InMemoryStorePort();
         store.artifacts().save(new SourceResource("crm", null, "mysql", Map.of("host", "test"), SourceMode.CDC,
