@@ -30,6 +30,16 @@ class SrsReplicaCatchUpRecoveryIT {
 
     @Test
     void completeUpdatesCatchUpEvenWhenTheScanNeverSawTheDeletedRow() throws Exception {
+        verifyScanOverlap(0);
+    }
+
+    @Test
+    void scanOverlapCanEndWithADeletionInTheNextReplayBatch() throws Exception {
+        verifyScanOverlap(127);
+    }
+
+    private void verifyScanOverlap(int intervening) throws Exception {
+        long endSequence = intervening + 1L;
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb");
         try (var f = new SrsLogJobRecoveryIT.Fixture(); var process = f.debuggableProcess()) {
@@ -55,13 +65,19 @@ class SrsReplicaCatchUpRecoveryIT {
                 var starting = replicaControl(f, "customers");
                 assertThat(starting.get("replayAnchor", Document.class).getLong("sequence")).isEqualTo(-1L);
                 AStoppedPipelineLetsGoOfItsJoinStateIT.execute(source, "UPDATE customers SET name='changed' WHERE id=8");
+                if (intervening > 0) {
+                    var values = java.util.stream.IntStream.range(0, intervening)
+                            .mapToObj(i -> "(" + (i + 10) + ",'independent')")
+                            .collect(java.util.stream.Collectors.joining(","));
+                    AStoppedPipelineLetsGoOfItsJoinStateIT.execute(source, "INSERT INTO customers VALUES " + values);
+                }
                 AStoppedPipelineLetsGoOfItsJoinStateIT.execute(source, "DELETE FROM customers WHERE id=8");
-                Await.until("both log entries committed before opening the scan", WAIT,
-                        () -> SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), "customers") == 1,
+                Await.until("the whole overlap committed before opening the scan", WAIT,
+                        () -> SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), "customers") == endSequence,
                         () -> f.checkpoint(chain).toJson());
                 assertThat(f.events.find(new Document("_id.ring", SrsRingbuffer.ringName(chain, "customers")))
                         .sort(new Document("_id.seq", 1)).map(row -> row.getString("op")).into(new ArrayList<>()))
-                        .containsExactly("u", "d");
+                        .containsExactly(("u" + "i".repeat(intervening) + "d").split(""));
             } finally {
                 held.resume();
             }
@@ -69,12 +85,15 @@ class SrsReplicaCatchUpRecoveryIT {
                 var current = replicaControl(f, "customers");
                 var status = control.srsDetails(SOURCE, suffix("customers", capture));
                 assertThat(status.get("state")).as("replica status %s", status).isNotEqualTo("FAILED");
-                return "READY".equals(current.getString("phase")) && current.getLong("acknowledgedThrough") == 1;
+                return "READY".equals(current.getString("phase")) && current.getLong("acknowledgedThrough") == endSequence;
             }, () -> replicaControl(f, "customers").toJson());
             var end = replicaControl(f, "customers");
-            assertThat(end.getLong("catchUpThrough")).isEqualTo(1);
-            assertThat(f.cache.getCollection(end.getString("collection")).find().into(new ArrayList<>()))
-                    .singleElement().satisfies(row -> assertThat(row).containsEntry("name", "original"));
+            assertThat(end.getLong("catchUpThrough")).isEqualTo(endSequence);
+            var rows = f.cache.getCollection(end.getString("collection"));
+            assertThat(rows.countDocuments()).isEqualTo(intervening + 1);
+            assertThat(rows.find(new Document("id", 7)).first()).containsEntry("name", "original");
+            assertThat(rows.find(new Document("id", 8)).first()).isNull();
+            assertThat(rows.countDocuments(new Document("name", "independent"))).isEqualTo(intervening);
         }
     }
 

@@ -713,6 +713,106 @@ class SrsReplicaRuntimeQualificationIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"FULL", "DEFAULT"})
+    void fixedColumnReplayPatchesOneCompositeRowAndRefusesAMissingPredecessor(String identity) throws Exception {
+        RealConnectorGate.require("postgres");
+        var pg = SharedPostgres.settings("srs_fields_" + java.util.UUID.randomUUID().toString().substring(0, 8));
+        try (var connection = SharedPostgres.connect(pg); var sql = connection.createStatement();
+                var storage = PreparedNativeStore.create(); var cache = MongoClients.create(storage.cacheUri());
+                var server = Tiers.IN_PROCESS.launch(storage)) {
+            sql.execute("CREATE TABLE hospitals (patient varchar, hospital varchar, note varchar, wide text,"
+                    + " PRIMARY KEY(patient,hospital))");
+            sql.execute("ALTER TABLE hospitals ALTER COLUMN wide SET STORAGE EXTERNAL");
+            sql.execute("ALTER TABLE hospitals REPLICA IDENTITY " + identity);
+            sql.execute("INSERT INTO hospitals VALUES ('P1','H7','initial',repeat('wide',4096)),"
+                    + "('P1','H8','keep','left'),('P2','H7','keep','right')");
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector("postgres", ConnectorJars.bytesFor("postgres"));
+            control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            var config = new LinkedHashMap<>(pg);
+            config.put("user", config.remove("username"));
+            config.put("schema", "public");
+            control.apply(Map.of(SOURCE + ".tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: %s
+                    connector: postgres
+                    config: {host: %s, port: %s, database: %s, schema: public, user: %s, password: %s}
+                    mode: cdc
+                    tables: [hospitals]
+                    """.formatted(SOURCE, pg.get("host"), pg.get("port"), pg.get("database"),
+                            pg.get("username"), pg.get("password"))));
+            control.discoverSchema(SOURCE, "postgres", config);
+            var capture = (String) control.srsDetails(SOURCE, "").get("capture");
+            var path = path("hospitals", capture);
+            Await.until("capture to admit hospitals", WAIT,
+                    () -> control.sourceResponse("GET", path, null, null).statusCode() == 200,
+                    () -> control.srsDetails(SOURCE, "").toString());
+            control.sourceRequest("PUT", path, Map.of("enabled", true), null, 200);
+            var suffix = suffix("hospitals", capture);
+            var ready = Await.answered("the hospital snapshot", WAIT, () -> {
+                var status = control.srsDetails(SOURCE, suffix);
+                assertThat(status.get("failure")).isNull();
+                return "READY".equals(status.get("state")) ? java.util.Optional.of(status) : java.util.Optional.empty();
+            });
+            var database = cache.getDatabase(storage.cacheDatabase());
+            var replica = database.getCollection((String) ready.get("collection"));
+            var key = new Document("_id", new Document("patient", "P1").append("hospital", "H7"));
+            assertThat(replica.find(key).first()).containsEntry("note", "initial");
+            var writes = new Document("ns", replica.getNamespace().getFullName())
+                    .append("op", new Document("$in", List.of("update", "insert", "remove")));
+            var profile = database.getCollection("system.profile");
+            var start = applied(ready);
+            var where = " WHERE patient='P1' AND hospital='H7'";
+            database.runCommand(new Document("profile", 1).append("filter", writes));
+            try {
+                for (String value : List.of("'corrected'", "'corrected'", "NULL")) {
+                    assertThat(sql.executeUpdate("UPDATE hospitals SET note=" + value + where)).isOne();
+                    long expected = ++start;
+                    Await.until("confirmed hospital update " + expected, WAIT, () -> {
+                        var current = control.srsDetails(SOURCE, suffix);
+                        assertThat(current.get("failure")).as("status %s", current).isNull();
+                        return "READY".equals(current.get("state")) && applied(current) == expected;
+                    }, () -> control.srsDetails(SOURCE, suffix).toString());
+                    assertThat(replica.find(key).first()).containsEntry("note", value.equals("NULL") ? null : "corrected")
+                            .containsEntry("wide", "wide".repeat(4096));
+                }
+                assertThat(replica.countDocuments(new Document("note", "keep"))).isEqualTo(2);
+                assertThat(replica.countDocuments()).isEqualTo(3);
+                // An out-of-band loss must be detected before the next PDK write is issued.
+                database.runCommand(new Document("profile", 0).append("filter", "unset"));
+                assertThat(replica.deleteOne(key).getDeletedCount()).isOne();
+                database.runCommand(new Document("profile", 1).append("filter", writes));
+                assertThat(sql.executeUpdate("UPDATE hospitals SET note='missing'" + where)).isOne();
+                var stopped = Await.answered("the missing row to stop only its replica", WAIT, () -> {
+                    var status = control.srsDetails(SOURCE, suffix);
+                    return "FAILED".equals(status.get("state")) ? java.util.Optional.of(status) : java.util.Optional.empty();
+                });
+                assertThat(((Map<?, ?>) stopped.get("failure")).get("code")).isEqualTo("TS0480066");
+                assertThat(applied(stopped)).isEqualTo(start);
+                assertThat(replica.countDocuments(key)).isZero();
+            } finally {
+                database.runCommand(new Document("profile", 0).append("filter", "unset"));
+            }
+            var commands = profile.find(writes).sort(new Document("$natural", 1)).into(new java.util.ArrayList<>());
+            assertThat(commands).hasSize(3);
+            for (var row : commands) {
+                var command = row.get("command", Document.class);
+                assertThat(command.get("q")).isEqualTo(key);
+                assertThat(command.getBoolean("upsert", false)).isFalse();
+                var update = command.get("u", Document.class);
+                assertThat(update).containsOnlyKeys("$set");
+                var assigned = update.get("$set", Document.class);
+                assertThat(assigned).containsKey("note").doesNotContainKeys("_id", "patient", "hospital");
+                if ("DEFAULT".equals(identity)) assertThat(assigned).containsOnlyKeys("note");
+                assertThat(row.get("nMatched", Number.class).intValue()).isOne();
+            }
+            assertThat(commands.get(1).get("nModified", Number.class).intValue()).isZero();
+        }
+    }
+
     private static long applied(Map<String, Object> status) {
         return status.get("appliedThrough") instanceof Number position ? position.longValue() : -1;
     }

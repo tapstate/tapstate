@@ -16,9 +16,10 @@ import java.util.Set;
 
 /** BSON translation for the NEST byte port. The top-level version belongs to the stored row. */
 final class MongoNestStateDocument {
-    static final int FORMAT = 3;
+    static final int FORMAT = 5;
+    private static final Set<Integer> LEGACY_BSON = Set.of(3, 4);
     private static final JsonWriterSettings EXACT = JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build();
-    private static final Set<String> KINDS = Set.of("root", "resolver", "parked", "lookup", "references");
+    private static final Set<String> KINDS = Set.of("root", "resolver", "parked", "lookup", "references", "member", "referenceHead");
 
     private MongoNestStateDocument() {}
 
@@ -39,15 +40,20 @@ final class MongoNestStateDocument {
         if (!(version instanceof Integer number) || number < 1) throw access.unreadable("operator-state");
         if (number == 2) {
             if (state instanceof Binary binary && binary.getType() == 0 && javaObjectStream(binary.getData())) {
-                throw new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED, Map.of("pipeline", access.scope.pipelineId()), null);
+                throw rebuildRequired(access);
             }
             throw access.unreadable("operator-state");
         }
-        if (number != FORMAT) throw access.unreadable("operator-state-format-version-" + number);
+        if (number != FORMAT && !LEGACY_BSON.contains(number)) throw access.unreadable("operator-state-format-version-" + number);
         if (!(state instanceof Document document)) throw access.unreadable("operator-state");
         BsonDocument bson = document.toBsonDocument();
         validate(access, bson);
+        if (LEGACY_BSON.contains(number)) throw rebuildRequired(access);
         return bson.toJson(EXACT).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static TapstateException rebuildRequired(MongoCachePipelineAccess access) {
+        return new TapstateException(IoError.NEST_STATE_REBUILD_REQUIRED, Map.of("pipeline", access.scope.pipelineId()), null);
     }
 
     private static void validate(MongoCachePipelineAccess access, BsonDocument state) {

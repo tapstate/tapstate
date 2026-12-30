@@ -118,6 +118,24 @@ class DescCmdTest {
     }
 
     @Test
+    void legacyNestAndItsNeighborsRemainReadableWhenWorkspaceValidationFails(@TempDir Path ws) throws Exception {
+        scaffoldReuseAssembly(ws);
+        write(ws, "transform", "legacy", """
+                version: tapstate/v1
+                kind: transform
+                id: legacy
+                type: nest
+                root: { from: orders, key: [id], mode: append }
+                """);
+        for (String id : java.util.List.of("legacy", "src_crm")) {
+            var description = run("desc", id, "-o", "json", "-w", ws.toString());
+            assertThat(description.code()).isZero();
+            assertThat(description.out()).contains(id, "summary", "validation", "invalid", "TS0490045", "root.mode");
+            assertThat(description.err()).doesNotContain("Exception");
+        }
+    }
+
+    @Test
     void descTransformShowsItsType(@TempDir Path ws) throws Exception {
         scaffoldReuseAssembly(ws);
         Run r = run("desc", "mask_pii", "-w", ws.toString());
