@@ -174,7 +174,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         if (replacedPayload(value)) return refreshBox(value, path);
         if (resultSources != null && replacedPayload(resultSources.get(value)))
             return refreshBox(resultSources.get(value), path);
-        if (replacedPayload(original)) return refreshBox(original, path);
+        if (replacedPayload(link)) return refreshBox(link, path);
         if (!(value instanceof Map<?, ?> || value instanceof Collection<?> || value instanceof Object[])) return value;
         var previous = current(value);
         var latest = revisit(value);

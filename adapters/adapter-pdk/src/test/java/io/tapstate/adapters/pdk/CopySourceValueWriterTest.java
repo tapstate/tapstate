@@ -950,6 +950,96 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void aReusedRawBoxKeepsTextAndNumbers(boolean snapshot, boolean exact, @TempDir Path directory)
+            throws Exception {
+        var box = new TapRawValue();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverClock.class, (raw, type) -> {
+            box.setValue(((DriverClock) raw).value());
+            return box;
+        });
+        var number = exact ? BigInteger.TEN.pow(38) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var clock = OffsetTime.parse("07:45:12.123456789+05:45");
+        var scalar = new DriverClock(2L);
+        var values = Map.of("text", new DriverClock("first"), "number", new DriverClock(number), "last", scalar);
+        var keys = new ArrayList<>(List.of("text", "number", "last"));
+        try (var writer = writer(directory)) {
+            for (int i = 0; i < keys.size(); i++) {
+                for (var fields : List.of(keys, keys.reversed())) {
+                    var row = new LinkedHashMap<String, Object>();
+                    fields.forEach(key -> row.put(key, values.get(key)));
+                    row.put("clock", new DriverClock(clock));
+                    row.put("items", new DriverClock(List.of(2L)));
+                    row.put("again", scalar);
+                    if (exact) {
+                        write(writer, decode(snapshot, order(row), source));
+                        assertThat(lastInsert()).as("field order %s", fields)
+                                .containsEntry("text", "first").containsEntry("number", new BigDecimal(number))
+                                .containsEntry("last", 2L).containsEntry("again", 2L)
+                                .containsEntry("clock", clock).containsEntry("items", List.of(2L));
+                    } else {
+                        assertRejectedNumber(number, () -> write(writer, decode(snapshot, order(row), source)));
+                        assertThat(writes).isEmpty();
+                    }
+                }
+                java.util.Collections.rotate(keys, 1);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void aReplacedInnerPayloadReachesItsOuterFallback(boolean snapshot, boolean exact, @TempDir Path directory)
+            throws Exception {
+        var next = exact ? BigInteger.TEN.pow(37) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var inner = new TapRawValue(new DriverNumber(1L));
+        var outer = new TapRawValue();
+        outer.setOriginValue(inner);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("wrapped", outer);
+        row.put("later", new DriverGroup(1L));
+        var source = numberCodecs().registerToTapValue(DriverGroup.class, (raw, type) -> {
+            inner.setValue(next);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            if (exact) {
+                write(writer, decode(snapshot, order(row), source));
+                assertThat(lastInsert()).containsEntry("wrapped", new BigDecimal(next)).containsEntry("later", "other");
+            } else {
+                assertRejectedNumber(next, () -> write(writer, decode(snapshot, order(row), source)));
+                assertThat(writes).isEmpty();
+            }
+            assertThat(outer.getOriginValue()).isSameAs(inner);
+            assertThat(inner.getValue()).isSameAs(next);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aSharedDriverListKeepsItsCopiedResult(boolean snapshot, @TempDir Path directory) throws Exception {
+        var calls = new ArrayList<Object>();
+        var source = numberCodecs().registerToTapValue(DriverList.class, (raw, field) -> {
+            var items = (DriverList) raw;
+            calls.add(items);
+            java.util.Collections.reverse(items);
+            return new TapArrayValue(new ArrayList<>(items));
+        });
+        var list = new DriverList();
+        list.add(new DriverNumber(1L));
+        list.add(new DriverNumber(2L));
+        var row = new LinkedHashMap<String, Object>();
+        row.put("first", list);
+        row.put("second", list);
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(lastInsert()).containsEntry("first", List.of(2L, 1L)).containsEntry("second", List.of(2L, 1L));
+            assertThat(calls).containsExactly(list);
+            assertThat(list).containsExactly(new DriverNumber(2L), new DriverNumber(1L));
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void preconvertedArrayKeepsNumericOrigin(boolean snapshot, @TempDir Path directory) throws Exception {
         var value = TapNumberValue.ofNumber(9007199254740993L);
