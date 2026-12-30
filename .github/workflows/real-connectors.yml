@@ -104,10 +104,14 @@ jobs:
       artifact-prefix: ${{ steps.identity.outputs.artifact-prefix }}
     needs: connector-plan
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.connector-inputs == 'upstream' && 60 || 30 }}
     env:
       CONNECTOR_MODULES: mysql=connectors/mysql-connector,mongodb=connectors/mongodb-connector,postgres=connectors/postgres-connector,oracle=connectors/oracle-connector,sqlserver=connectors/mssql-connector,mongodb-atlas=connectors/mongodb-atlas-connector,aws-rds-mysql=connectors/aws-rds-mysql-connector
     steps:
+      - name: Start the upstream connector production budget
+        if: env.CONNECTOR_INPUT_MODE == 'upstream'
+        run: |
+          python3 -c 'import time; print("CONNECTOR_PRODUCER_DEADLINE_NS=" + str(time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 3000 * 10**9))' >> "$GITHUB_ENV"
       - name: Load verified dependency tools from the workflow revision
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         uses: actions/checkout@v4
@@ -118,6 +122,11 @@ jobs:
             .github/actions/download-maven-inputs
             .github/actions/setup-ci-java
             .github/scripts
+      - name: Preserve the budget runner across source checkouts
+        if: env.CONNECTOR_INPUT_MODE == 'upstream'
+        run: |
+          cp .github/scripts/connector-production-deadline.{py,sh} "$RUNNER_TEMP/"
+          cp .github/scripts/connector-cache-{attestation,receipt}.py "$RUNNER_TEMP/"
       - uses: ./.github/actions/download-maven-inputs
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         with:
@@ -328,18 +337,60 @@ jobs:
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         id: inputs
         run: |
-          .github/scripts/connector-cache.sh prepare --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --repo-local "$RUNNER_TEMP/connector-m2" --output "$RUNNER_TEMP/connector-inputs.json"
-          echo "key=$(.github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json")" >> "$GITHUB_OUTPUT"
-      # Reuse delays discovering faults outside the resolved source/snapshot inputs.
-      # A miss also means possible cache eviction, not necessarily an upstream change.
-      - uses: actions/cache/restore@v4
+          source "$RUNNER_TEMP/connector-production-deadline.sh"
+          printf '%s\n' 'Preparing to start connector snapshot resolution.' >&2
+          run_connector_phase prepare "$CONNECTOR_PRODUCER_DEADLINE_NS" \
+            .github/scripts/connector-cache.sh prepare --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --repo-local "$RUNNER_TEMP/connector-m2" --output "$RUNNER_TEMP/connector-inputs.json"
+          key_file="$RUNNER_TEMP/connector-input-key.txt"
+          printf '%s\n' 'Preparing to start connector cache key calculation.' >&2
+          run_connector_phase key job .github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json" > "$key_file"
+          key=
+          # A successful read stopped at a NUL. At EOF, retain the exact trailing LF.
+          if IFS= read -r -d '' key < "$key_file" || [[ ! "$key" =~ ^real-connectors-v2-[0123456789abcdef]{64}$'\n'$ ]]; then
+            echo "::error::Connector producer returned an invalid cache key."
+            exit 1
+          fi
+          printf 'key=%s\n' "${key%$'\n'}" >> "$GITHUB_OUTPUT"
+      - name: Find a trusted connector cache producer
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
+        id: prior-producer
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_KEY: ${{ steps.inputs.outputs.key }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 -B "$RUNNER_TEMP/connector-cache-attestation.py" select "$INPUT_KEY" "$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        if: env.CONNECTOR_INPUT_MODE == 'upstream' && steps.prior-producer.outputs.key != ''
         id: jars
+        continue-on-error: true
+        timeout-minutes: 4
         with:
           path: ${{ runner.temp }}/connectors
-          key: ${{ steps.inputs.outputs.key }}
+          key: ${{ steps.prior-producer.outputs.key }}
+      - name: Verify the earlier producer and its restored JARs
+        if: env.CONNECTOR_INPUT_MODE == 'upstream'
+        id: trusted-jars
+        env:
+          HIT: ${{ steps.jars.outputs.cache-hit }}
+          PRIOR_DIGEST: ${{ steps.prior-producer.outputs.digest }}
+        run: |
+          set -euo pipefail
+          jars="$RUNNER_TEMP/connectors"
+          if [[ "$HIT" == true ]] &&
+             .github/scripts/connector-cache.sh verify --manifest "$RUNNER_TEMP/connector-inputs.json" --jars "$jars" &&
+             actual=$(python3 -B "$RUNNER_TEMP/connector-cache-receipt.py" < "$jars/connector-cache-manifest.json") &&
+             [[ "$actual" == "$PRIOR_DIGEST" ]]; then
+            echo 'verified=true' >> "$GITHUB_OUTPUT"
+          else
+            if [[ "$HIT" == true ]]; then
+              echo "::warning::The earlier connector cache cannot be verified. Build a fresh generation."
+            fi
+            rm -rf -- "$jars"
+          fi
       - name: Build current connector jars on a miss
-        if: env.CONNECTOR_INPUT_MODE == 'upstream' && (steps.jars.outputs.cache-hit != 'true')
+        if: env.CONNECTOR_INPUT_MODE == 'upstream' && steps.trusted-jars.outputs.verified != 'true'
         env:
           MAVEN_ARGS: -nsu -Dmaven.repo.local=${{ runner.temp }}/connector-m2
         run: |
@@ -347,18 +398,48 @@ jobs:
           if [[ -d .connector-branch-tools ]]; then
             tools=.connector-branch-tools/$tools
           fi
-          python3 -B "$tools/nightly-maven-releases.py" prepare-oracle-protoc \
+          source "$RUNNER_TEMP/connector-production-deadline.sh"
+          printf '%s\n' 'Preparing to start connector Oracle compiler preparation.' >&2
+          run_connector_phase build "$CONNECTOR_PRODUCER_DEADLINE_NS" \
+            python3 -B "$tools/nightly-maven-releases.py" prepare-oracle-protoc \
             "$RUNNER_TEMP/connector-enterprise-source/connectors/oracle-connector/pom.xml" "$RUNNER_TEMP/connector-m2"
-          scripts/build-real-connectors.sh --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" "$RUNNER_TEMP/connectors"
-          .github/scripts/connector-cache.sh seal --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --manifest "$RUNNER_TEMP/connector-inputs.json" --repo-local "$RUNNER_TEMP/connector-m2" --jars "$RUNNER_TEMP/connectors"
+          printf '%s\n' 'Preparing to start connector JAR build.' >&2
+          run_connector_phase build "$CONNECTOR_PRODUCER_DEADLINE_NS" \
+            scripts/build-real-connectors.sh --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" "$RUNNER_TEMP/connectors"
+          printf '%s\n' 'Preparing to start connector JAR sealing.' >&2
+          run_connector_phase seal job .github/scripts/connector-cache.sh seal --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --manifest "$RUNNER_TEMP/connector-inputs.json" --repo-local "$RUNNER_TEMP/connector-m2" --jars "$RUNNER_TEMP/connectors"
       - name: Verify exact connector jar evidence
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         run: .github/scripts/connector-cache.sh verify --manifest "$RUNNER_TEMP/connector-inputs.json" --jars "$RUNNER_TEMP/connectors"
-      - uses: actions/cache/save@v4
-        if: env.CONNECTOR_INPUT_MODE == 'upstream' && (steps.jars.outputs.cache-hit != 'true')
+      - name: Record the original producer of the fresh connector generation
+        if: env.CONNECTOR_INPUT_MODE == 'upstream' && steps.trusted-jars.outputs.verified != 'true' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        id: producer-attestation
+        continue-on-error: true
+        env:
+          INPUT_KEY: ${{ steps.inputs.outputs.key }}
+        run: |
+          python3 -B "$RUNNER_TEMP/connector-cache-attestation.py" produce "$INPUT_KEY" "${NIGHTLY_LANE:-legacy}" \
+            "$RUNNER_TEMP/connector-cache-producer.json" >> "$GITHUB_OUTPUT"
+      - name: Save connector cache for future runs
+        id: save-connector-generation
+        uses: actions/cache/save@v4
+        if: env.CONNECTOR_INPUT_MODE == 'upstream' && steps.producer-attestation.outcome == 'success' && steps.producer-attestation.outputs.key != ''
+        continue-on-error: true
         with:
           path: ${{ runner.temp }}/connectors
-          key: ${{ steps.inputs.outputs.key }}
+          key: ${{ steps.producer-attestation.outputs.key }}
+      - name: Upload connector producer receipt (${{ env.NIGHTLY_LANE || 'legacy' }})
+        id: upload-producer-attestation
+        uses: actions/upload-artifact@v4
+        if: env.CONNECTOR_INPUT_MODE == 'upstream' && steps.save-connector-generation.outcome == 'success' && steps.producer-attestation.outputs.artifact != ''
+        continue-on-error: true
+        with:
+          name: ${{ steps.producer-attestation.outputs.artifact }}
+          path: ${{ runner.temp }}/connector-cache-producer.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
       - name: Cache verified remote PDK dependencies
         if: env.CONNECTOR_INPUT_MODE == 'upstream' && (steps.pdk.outputs.cache-hit != 'true')
         uses: actions/cache/save@v4
