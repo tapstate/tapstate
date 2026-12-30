@@ -62,9 +62,10 @@ class RenameRulesTest {
         }
     }
 
-    @Test
-    void aJoinCannotEraseItsQualifiedFactName() {
-        var resources = batch(List.of("orders"), List.of(), List.of("tgt"));
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"orders", "customers"})
+    void aJoinCannotEraseItsQualifiedFactName(String dimension) {
+        var resources = batch(List.of("orders", "customers"), List.of(), List.of("tgt"));
         resources.removeLast();
         resources.add(new DslParser().parse("""
                 version: tapstate/v1
@@ -72,10 +73,11 @@ class RenameRulesTest {
                 id: joined
                 source: [{id: src, as: left}, {id: src, as: right}]
                 transforms:
-                  - {id: j, from: {o: right.orders, c: left.orders}, type: join, engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                  - {id: j, from: {o: right.orders, c: left.%s}, type: join, engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
                 serve: {from: j, sync: [{source: tgt, rename: {replace: {from: right.orders, to: ''}}}]}
-                """));
-        assertThatThrownBy(() -> RenameRules.validate(resources)).isInstanceOfSatisfying(DslException.class,
+                """.formatted(dimension)));
+        if (dimension.equals("customers")) assertThatCode(() -> RenameRules.validate(resources)).doesNotThrowAnyException();
+        else assertThatThrownBy(() -> RenameRules.validate(resources)).isInstanceOfSatisfying(DslException.class,
                 failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
     }
 

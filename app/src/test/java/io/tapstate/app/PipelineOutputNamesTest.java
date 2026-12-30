@@ -1318,10 +1318,13 @@ class PipelineOutputNamesTest {
         if (rename.contains("replace:")) {
             var resources = new java.util.LinkedHashMap<String, io.tapstate.core.model.Resource>();
             store.artifacts().list().forEach(resource -> resources.put(resource.id(), resource));
-            resources.put(pipeline.id(), pipeline);
-            var output = ValidationDeclarations.inspect(pipeline, resources,
-                    ValidationDeclarations.selectedOutput(pipeline, resources, "sink"), ValidationDeclarations.Limits.defaults());
-            assertThat(ValidationSelectedDeclarations.syncTable(pipeline, output, "right", "orders", null)).isEqualTo(expected);
+            var aliases = (PipelineResource) parser.parse(yaml.replace("[left, right]", "[{id: right, as: left}, {id: right, as: right}]"));
+            for (var graph : List.of(pipeline, aliases)) {
+                resources.put(graph.id(), graph);
+                var output = ValidationDeclarations.inspect(graph, resources,
+                        ValidationDeclarations.selectedOutput(graph, resources, "sink"), ValidationDeclarations.Limits.defaults());
+                assertThat(ValidationSelectedDeclarations.syncTable(graph, output, "right", "orders", null)).isEqualTo(expected);
+            }
         }
         store.artifacts().save(pipeline);
         for (String source : List.of("left", "right")) {

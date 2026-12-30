@@ -126,7 +126,8 @@ final class ValidationOperatorCompiler {
                             .anyMatch(rule->rule instanceof FieldRule.Computed computed && !computed.celExpr().matches(
                                     "after[.][a-zA-Z_][a-zA-Z_0-9]*( *([-+*/] *[0-9]+|[-*/] *after[.][a-zA-Z_][a-zA-Z_0-9]*))?")))return null;
                 }
-                try (var replayProgram = new ValidationReplay(output, physicalFields, draft.source().table(), scope::require)) {
+                try (var replayProgram = new ValidationReplay(output, physicalFields, draft.source().table(), scope::require,
+                        java.util.Set.of(), "JSON", draft.target().table())) {
                     var writeKey = replayProgram.outputFields();
                     if (confirmed != null && (!confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList().equals(writeKey)
                             || !confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList().equals(writeKey))) return null;

@@ -256,12 +256,13 @@ public final class RenameRules {
                 var assembly = steps.get(ref);
                 if (assembly == null) selectLiteral(ref, bindings, inputs, selected);
                 else if (AggregateStepRules.bodyOf(assembly, sources) instanceof TransformBody.Join join) {
+                    var captured = new Wiring(pipeline, sources).reachingBindings(assembly.from());
                     for (var fact : publishedInputs(assembly, join)) {
                         if (!(fact instanceof FromRef.Literal literal)) continue;
                         var roots = new LinkedHashSet<Upstream>();
                         selectLiteral(literal.ref(), bindings, inputs, roots);
                         for (var root : roots) {
-                            boolean repeated = inputs.stream().anyMatch(input -> input.table().equals(root.table())
+                            boolean repeated = captured.stream().anyMatch(input -> root.table().equals(input.table())
                                     && !input.source().equals(root.source()));
                             selected.add(repeated ? new Upstream(root.source(), literal.ref()) : root);
                         }

@@ -116,11 +116,16 @@ final class ValidationSelectedDeclarations {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
         var rule = output.sync().rename();
-        if (rule != null && rule.replace() != null && step != null && step.body() instanceof TransformBody.Join
-                && output.routes().stream().anyMatch(route -> physicalTable.equals(route.table()) && !source.equals(route.source()))) {
-            for (var route : output.routes())
-                if (source.equals(route.source()) && physicalTable.equals(route.table())
-                        && route.selector() instanceof FromRef.Literal ref) published = ref.ref();
+        if (rule != null && rule.replace() != null && step != null && step.body() instanceof TransformBody.Join join
+                && step.from() instanceof FromClause.Aliases aliases) {
+            String alias = factAlias(join);
+            if (alias != null && aliases.aliases().get(alias) instanceof FromRef.Literal fact) {
+                boolean repeated = output.routes().stream().anyMatch(route ->
+                        physicalTable.equals(route.table()) && !fact.equals(route.selector()));
+                for (var route : output.routes())
+                    if (fact.equals(route.selector())) return directTable(pipeline, route, physicalTable,
+                            repeated ? fact.ref() : physicalTable, output.sync());
+            }
         }
         if (output.steps().isEmpty() || rule != null && rule.replace() != null) {
             var destinations = new LinkedHashSet<String>();
@@ -155,6 +160,14 @@ final class ValidationSelectedDeclarations {
         return TableRename.apply(TableRename.mappingKey(published, binding, sync.rename()), sync.rename());
     }
 
+    private static String factAlias(TransformBody.Join join) {
+        try {
+            return io.tapstate.core.sql.SqlFrontEnd.factSource(join.sql()).declared();
+        } catch (io.tapstate.core.sql.SqlFrontEndException unresolved) {
+            return null;
+        }
+    }
+
     private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {
         var route = nestRoute(output);
         var step = route.isEmpty() ? singleOperator(output).orElse(null) : route.get(nestStart(route));
@@ -163,11 +176,8 @@ final class ValidationSelectedDeclarations {
         if (step.body() instanceof TransformBody.Nest nest) {
             alias = nest.root().from();
         } else if (step.body() instanceof TransformBody.Join join) {
-            try {
-                alias = io.tapstate.core.sql.SqlFrontEnd.factSource(join.sql()).declared();
-            } catch (io.tapstate.core.sql.SqlFrontEndException unresolved) {
-                return;
-            }
+            alias = factAlias(join);
+            if (alias == null) return;
         } else return;
         var inputs = route.isEmpty() ? physicalAliases(output, step, List.of(step), artifacts)
                 : nestPhysicalAliases(output, step, route, artifacts);

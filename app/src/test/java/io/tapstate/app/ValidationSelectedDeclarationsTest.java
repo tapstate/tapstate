@@ -1646,6 +1646,20 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void replayUsesTheResolvedWriteKey() {
+        var scope = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms: [{id: expanded, from: input.orders, type: unwind, path: items, include_array_index: seq}]
+                serve: {from: expanded, sync: [{id: out, source: target, match_fields: [id], match_fields_by_table: {archive: [id, seq]},
+                  rename: {map: {input.orders: archive}, replace: {from: orders, to: invoices}}}]}
+                """, false), List.of(choice("orders")));
+        var mapping = scope.operatorMappings().getFirst();
+        assertThat(mapping.target().table()).isEqualTo("archive");
+        try (var replay = new ValidationReplay(scope.mapping(mapping.mappingId()), List.of("id"), mapping.source().table(),
+                () -> {}, java.util.Set.of(), "JSON", mapping.target().table())) {
+            assertThat(replay.outputFields()).containsExactly("id", "seq");
+        }
+    }
+
     @Test void anExplicitTableOverrideTakesPrecedenceOverTheDerivedOrdinalKey() {
         var key = List.of("tenant", "order_id", "seq");
         var scope = expansionScope(ValidationMethod.COUNT, "include_array_index: seq",
