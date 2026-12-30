@@ -3273,7 +3273,7 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
     @ParameterizedTest
     @ValueSource(strings = {"surviving-owner", "fenced", "missing-checkpoint", "cancelled", "source-failed",
-            "restarted", "completed", "unrelated-failure"})
+            "restarted", "completed", "unrelated-failure", "uncoded-failure", "source-and-job-failed", "owner-stop", "running"})
     void onlyTheCurrentAuthorizedLogJobCanReopenAfterATopologyChange(String scenario) throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
@@ -3293,17 +3293,40 @@ class ScopedPipelineCaptureCoordinatorTest {
             var fenced = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
             var sourceFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
             if (scenario.equals("fenced")) when(f.authorization.requireCapture(BUSINESS, fence)).thenThrow(fenced);
-            if (scenario.equals("source-failed")) held.tail().health().fail(sourceFailure);
+            var jobFailure = new IllegalStateException("private driver detail");
+            if (scenario.equals("source-failed") || scenario.equals("source-and-job-failed"))
+                held.tail().health().fail(sourceFailure);
             var resume = scenario.equals("surviving-owner") || scenario.equals("restarted")
                     ? expectSharedReopen(f, held, "saved-cut") : null;
             when(log.restarted()).thenReturn(scenario.equals("restarted"));
+            if (scenario.equals("owner-stop")) {
+                doAnswer(call -> {
+                    completion.cancel(false);
+                    Optional<?> observed = org.springframework.test.util.ReflectionTestUtils.invokeMethod(physical, "failureFact");
+                    assertThat(observed).isEmpty();
+                    return null;
+                }).when(log).stop();
+                f.coordinator.close();
+                verify(log).stop();
+                verify(held.tail()).close();
+                return;
+            }
+            var listener = held.tail().health().recording(mock(CaptureListener.class));
+            listener.onBatch(List.of(), Optional.of(new SourcePosition("saved-cut")));
+            if (scenario.equals("running")) {
+                assertThat(held.run().recoverySourcesAccepted("flow")).isTrue();
+                assertThat(held.run().captureFailure("flow")).isEmpty();
+                return;
+            }
             switch (scenario) {
                 case "cancelled" -> completion.cancel(false);
                 case "completed", "restarted" -> completion.complete(null);
                 case "unrelated-failure" -> completion.completeExceptionally(sourceFailure);
+                case "uncoded-failure", "source-and-job-failed" -> completion.completeExceptionally(jobFailure);
                 default -> completion.completeExceptionally(new com.hazelcast.jet.core.TopologyChangedException());
             }
 
+            assertThat(held.run().recoverySourcesAccepted("flow")).isFalse();
             org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
             awaitOwnerOperations(f);
             var failure = held.run().captureFailure("flow");
@@ -3320,13 +3343,148 @@ class ScopedPipelineCaptureCoordinatorTest {
                 verify(f.runtime, times(1)).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean());
                 switch (scenario) {
                     case "fenced" -> assertThat(failure).contains(fenced);
-                    case "source-failed" -> assertThat(failure).contains(sourceFailure);
+                    case "source-failed", "source-and-job-failed", "unrelated-failure" -> {
+                        assertThat(failure).contains(sourceFailure);
+                        verify(log).stop();
+                        verify(held.tail()).close();
+                    }
+                    case "cancelled", "completed", "uncoded-failure" -> {
+                        assertThat(failure).isPresent();
+                        if (scenario.equals("cancelled"))
+                            assertThat(failure.orElseThrow()).isInstanceOf(CancellationException.class);
+                        if (scenario.equals("uncoded-failure"))
+                            assertThat(failure).contains(jobFailure);
+                        var fact = held.run().captureFailureFact("flow").orElseThrow();
+                        var publicFailure = PipelineFailures.of("flow", fact.cause(), fact.diagnostic(), fact.publicFailure());
+                        assertThat(publicFailure.code()).isEqualTo(io.tapstate.runtime.engine.EngineError.JOB_FAILED.code());
+                        assertThat(publicFailure.params().get("cause")).isEqualTo("Jet log job " + completion.state().name());
+                        assertThat(publicFailure.params().toString()).doesNotContain("private driver detail");
+                        assertThat(held.run().recoverySourcesAccepted("flow")).isFalse();
+                        verify(log).stop();
+                        verify(held.tail()).close();
+                    }
                     case "missing-checkpoint" -> assertThat(failure).hasValueSatisfying(error ->
                             assertThat(error).isInstanceOfSatisfying(TapstateException.class, coded ->
                                     assertThat(coded.code()).isEqualTo(IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN)));
                     default -> assertThat(failure).isEmpty();
                 }
             }
+        }
+    }
+
+    @Test void cancellingTheLiveJetLogJobReportsTheFailureAndRejectsItsPosition() throws Exception {
+        var config = new com.hazelcast.config.Config().setClusterName("shared-log-terminal-" + UUID.randomUUID());
+        config.setProperty("hazelcast.phone.home.enabled", "false");
+        config.setProperty("hazelcast.shutdownhook.enabled", "false");
+        config.setProperty("hazelcast.operation.thread.count", "2");
+        config.setProperty("hazelcast.operation.generic.thread.count", "2");
+        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
+        config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
+        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
+        config.getJetConfig().setEnabled(true).setCooperativeThreadCount(2);
+        var member = com.hazelcast.core.Hazelcast.newHazelcastInstance(config);
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            maintenance.shutdownNow();
+            assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            f.coordinator.withLogJobs(member);
+            var held = ownedShared(f);
+            var job = member.getJet().getJob("tapstate.srs.log." + held.chain());
+            assertThat(job).isNotNull();
+            var listener = held.tail().health().recording(mock(CaptureListener.class));
+            listener.onBatch(List.of(), Optional.of(new SourcePosition("saved-cut")));
+            assertThat(held.run().recoverySourcesAccepted("flow")).isTrue();
+            assertThat(held.run().captureFailure("flow")).isEmpty();
+
+            job.cancel();
+            var cause = job.getFuture().handle((ignored, failure) -> failure).get(15, TimeUnit.SECONDS);
+            assertThat(cause).isNotNull();
+            assertThat(held.run().captureFailure("flow")).contains(cause);
+            assertThat(held.run().recoverySourcesAccepted("flow")).isFalse();
+            verify(held.tail(), atLeastOnce()).close();
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            awaitOwnerOperations(f);
+            verify(f.runtime, times(1)).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean());
+            assertThat(held.run().captureFailure("flow")).contains(cause);
+        } finally {
+            member.shutdown();
+        }
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"job-failed", "source-failed", "job-fails-during-check"})
+    void artifactHandoffReportsTheTerminalFailureBeforeWaitingForAReplacement(String outcome) throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            maintenance.shutdownNow();
+            assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f);
+            var physical = org.springframework.test.util.ReflectionTestUtils.getField(ownerOf(f, held), "physical");
+            var log = mock(SrsLogJob.class);
+            var job = mock(com.hazelcast.jet.Job.class);
+            var jobFailure = new IllegalStateException("private driver detail");
+            var sourceFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            boolean sourceFailed = outcome.equals("source-failed");
+            if (sourceFailed) held.tail().health().fail(sourceFailure);
+            when(log.job()).thenReturn(job);
+            if (outcome.equals("job-fails-during-check")) {
+                var completion = new CompletableFuture<Void>();
+                var reads = new AtomicInteger();
+                when(job.getFuture()).thenAnswer(call -> {
+                    if (reads.incrementAndGet() == 2) completion.completeExceptionally(jobFailure);
+                    return completion;
+                });
+            } else {
+                when(job.getFuture()).thenReturn(CompletableFuture.failedFuture(jobFailure));
+            }
+            org.springframework.test.util.ReflectionTestUtils.setField(physical, "logJob", log);
+            var sessions = (Map<?, ?>) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "sessions");
+            var session = sessions.get(ORIGINAL);
+            var sources = (Map<?, ?>) org.springframework.test.util.ReflectionTestUtils.getField(session, "sources");
+            var source = sources.get("input");
+            var prepared = f.sources.srs(BUSINESS, () -> {}).chains().load(held.chain()).orElseThrow();
+            assertThat(prepared.checkpoint()).isNull();
+            var expected = sourceFailed ? sourceFailure : jobFailure;
+            assertThatThrownBy(() -> org.springframework.test.util.ReflectionTestUtils
+                    .invokeMethod(f.coordinator, "finishArtifactHandoff", session, source, prepared)).isSameAs(expected);
+            var fact = held.run().openingFailureFact("flow", expected);
+            assertThat(fact.cause()).isSameAs(expected);
+            if (!sourceFailed) {
+                var publicFailure = PipelineFailures.of("flow", fact.cause(), fact.diagnostic(), fact.publicFailure());
+                assertThat(publicFailure.params().get("cause")).isEqualTo("Jet log job FAILED");
+            }
+        }
+    }
+
+    @Test void aFailedLogJobKeepsItsSourceDiagnosticWhenClosingTheTailAlsoFails() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            maintenance.shutdownNow();
+            assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            var physical = org.springframework.test.util.ReflectionTestUtils.getField(ownerOf(f, held), "physical");
+            var log = mock(SrsLogJob.class);
+            var job = mock(com.hazelcast.jet.Job.class);
+            var primary = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            var cleanup = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+            when(log.job()).thenReturn(job);
+            when(job.getFuture()).thenReturn(CompletableFuture.failedFuture(primary));
+            org.springframework.test.util.ReflectionTestUtils.setField(physical, "logJob", log);
+            doThrow(cleanup).doNothing().when(held.tail()).close();
+
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            awaitOwnerOperations(f);
+            assertThat(held.run().captureFailure("flow")).contains(primary);
+            var observed = f.coordinator.logFailure("input", held.preparation().captureId());
+            assertThat(observed).isNotNull();
+            assertThat(observed.stopped()).isTrue();
+            assertThat(observed.failure().code()).isEqualTo(IoError.STORE_UNAVAILABLE.code());
+            assertThat(primary.getSuppressed()).containsExactly(cleanup);
+            verify(log).stop();
+            verify(f.runtime, times(1)).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean());
         }
     }
 
