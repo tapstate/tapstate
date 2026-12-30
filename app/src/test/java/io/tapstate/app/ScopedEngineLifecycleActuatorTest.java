@@ -339,13 +339,20 @@ class ScopedEngineLifecycleActuatorTest {
         verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
 
         var second = new PipelineConvergencePass(intent, held.get(), views, () -> {});
+        var retirement = inOrder(captures, fixedCapture, ownership);
         stampedStartActuator(second, queue, capacity, bindings).start("p");
+        retirement.verify(captures).forRun(SCOPE, claim(2), new ExecutionFence(SCOPE, claim(2)));
+        retirement.verify(fixedCapture).stopCaptureIfPresent("p", false);
+        retirement.verify(ownership).beginExecution(SCOPE, claim(2));
         assertThat(held.get()).isEqualTo(claim(3));
         verify(capacity).release(SCOPE, claim(3), 3);
         verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
 
         var third = new PipelineConvergencePass(intent, held.get(), views, () -> {});
         stampedStartActuator(third, queue, capacity, bindings).start("p");
+        retirement.verify(captures).forRun(SCOPE, claim(3), new ExecutionFence(SCOPE, claim(3)));
+        retirement.verify(fixedCapture).stopCaptureIfPresent("p", false);
+        retirement.verify(ownership).beginExecution(SCOPE, claim(3));
         assertThat(held.get()).isEqualTo(claim(4));
         verify(engine).submitRun(eq("p"), any(), anyMap(), any(), eq(manifest(4)));
         verify(capacity).recordSubmitted(intent, claim(4), 120);
@@ -372,12 +379,14 @@ class ScopedEngineLifecycleActuatorTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void aDeferredStampedStartRetiresItsExactCaptureBeforeAnotherExecution(boolean cleanupFails) {
+    @CsvSource({"true, 4", "false, 4", "true, 5", "false, 5", "true, 0", "false, 0"})
+    void aDeferredStampedStartRetiresItsExactCaptureBeforeAnotherExecution(boolean cleanupFails, long checkpointEpoch) {
         var queue = mock(ClusterRecoveryStore.class);
         var capacity = mock(ClusterCapacityStore.class);
         var bindings = mock(PipelineConnectorExecutions.class);
         var intent = deferStampedStart(queue, capacity, bindings);
+        when(views.pipelineStates(SCOPE).read("p")).thenReturn(Optional.of(
+                new CheckpointDoc("p", "RUNNING", checkpointEpoch, Instant.EPOCH)));
         var retained = mock(PipelineCaptureCoordinator.class);
         when(retained.stopCaptureIfPresent("p", false)).thenCallRealMethod();
         var cleanup = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "retained capture close unavailable"), null);
@@ -427,7 +436,13 @@ class ScopedEngineLifecycleActuatorTest {
         when(retained.stopCaptureIfPresent("p", false)).thenCallRealMethod();
         var cause = new java.io.IOException("close failed at mongodb://operator:retirement-secret@db.test/state");
         var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", cause.getMessage()), cause);
-        doThrow(failure).when(retained).stopCapture("p", false);
+        var blocked = new AtomicBoolean(true);
+        var retired = new AtomicBoolean();
+        doAnswer(call -> {
+            if (blocked.get()) throw failure;
+            retired.set(true);
+            return null;
+        }).when(retained).stopCapture("p", false);
         doReturn(retained).when(captures).forRun(eq(SCOPE), eq(claim(2)), eq(new ExecutionFence(SCOPE, claim(2))));
         try (var consumer = new StampedStartConsumer(intent, queue, capacity, bindings)) {
             consumer.driver.reconcile();
@@ -443,7 +458,83 @@ class ScopedEngineLifecycleActuatorTest {
             assertThat(consumer.committed).hasSize(1);
             verify(ownership, never()).beginExecution(SCOPE, claim(2));
             verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+            blocked.set(false);
+            when(previous.awaitTerminal()).thenReturn(true);
+            var stopIntent = new PipelineIntentSnapshot(SCOPE, 4,
+                    new DesiredState("p", PipelineState.STOPPED, "hash", false));
+            var stopPass = new PipelineConvergencePass(stopIntent, held.get(), views, () -> {});
+            stampedStartActuator(stopPass, queue, capacity, bindings).stop("p", false);
+            assertThat(retired).as("a later Stop still reaches the deferred execution").isTrue();
         }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"attempt", "admission"})
+    void anUnsubmittedProofRequiresTheCompleteStartIdentity(String changed) {
+        var intent = new PipelineIntentSnapshot(SCOPE, 3,
+                new DesiredState("p", PipelineState.RUNNING, "hash", false, null, true, 3L));
+        submissions.deferStart(intent, claim(2));
+        var other = new PipelineIntentSnapshot(SCOPE, 3, intent.desired(),
+                changed.equals("attempt") ? PipelineRunAttempt.started(Instant.EPOCH, null) : null,
+                changed.equals("admission") ? StartAdmission.EFFECTS_POSSIBLE : null);
+        assertThat(other).isEqualTo(intent);
+        assertThat(submissions.canRetryStart(other, claim(2))).isFalse();
+        assertThat(submissions.canRetryStart(intent, claim(2))).isFalse();
+    }
+
+    @Test void theSameStartMayPublishTelemetryAndAdvanceItsAdmissionWithoutLosingItsProof() {
+        var desired = new DesiredState("p", PipelineState.RUNNING, "hash", false, null, true, 3L);
+        var attempt = PipelineRunAttempt.started(Instant.EPOCH, null);
+        var intent = new PipelineIntentSnapshot(SCOPE, 3, desired, attempt, StartAdmission.WAITING);
+        submissions.deferStart(intent, claim(2));
+        var enriched = new PipelineRunAttempt(attempt.operationId(), attempt.attemptId(), attempt.retryCount(),
+                attempt.startedAt(), attempt.stoppedAfterFailure(), new PipelineRunAttempt.Dimensions("mysql", "mysql", "sync"),
+                attempt.analyticsActorId(), attempt.tracksStartup());
+        var admitted = new PipelineIntentSnapshot(SCOPE, 3, desired, enriched, StartAdmission.EFFECTS_POSSIBLE);
+        assertThat(submissions.canRetryStart(admitted, claim(2))).isTrue();
+        assertThat(submissions.canRetryStart(admitted, claim(2))).isTrue();
+        assertThat(submissions.canRetryStart(intent, claim(2))).as("admission cannot move backwards").isFalse();
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(longs = {2, 3})
+    void aFailedStopRevokesRetryPermissionButKeepsItsExactCaptureReachable(long currentExecution) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var bindings = mock(PipelineConnectorExecutions.class);
+        var intent = deferStampedStart(queue, capacity, bindings);
+        held.set(claim(currentExecution));
+        var retained = mock(PipelineCaptureCoordinator.class);
+        when(retained.stopCaptureIfPresent("p", false)).thenCallRealMethod();
+        var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "stop unavailable"), null);
+        doThrow(unavailable).doNothing().when(retained).stopCapture("p", false);
+        doReturn(retained).when(captures).forRun(SCOPE, held.get(), new ExecutionFence(SCOPE, claim(2)));
+        clearInvocations(captures);
+        var stopIntent = new PipelineIntentSnapshot(SCOPE, 4, new DesiredState("p", PipelineState.STOPPED, "hash", false));
+        when(previous.awaitTerminal()).thenReturn(true);
+        var first = new PipelineConvergencePass(stopIntent, held.get(), views, () -> {});
+        assertThatThrownBy(() -> stampedStartActuator(first, queue, capacity, bindings).stop("p", false)).isSameAs(unavailable);
+        assertThat(submissions.canRetryStart(intent, claim(2))).isFalse();
+        var retry = new PipelineConvergencePass(stopIntent, held.get(), views, () -> {});
+        stampedStartActuator(retry, queue, capacity, bindings).stop("p", false);
+        verify(captures, times(2)).forRun(SCOPE, held.get(), new ExecutionFence(SCOPE, claim(2)));
+        verify(retained, times(2)).stopCaptureIfPresent("p", false);
+        verify(ownership, never()).beginExecution(SCOPE, claim(2));
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"operation", "attempt"})
+    void anotherStartOperationOrAttemptCannotReuseAnUnsubmittedProof(String changed) {
+        var desired = new DesiredState("p", PipelineState.RUNNING, "hash", false, null, true, 3L);
+        var attempt = PipelineRunAttempt.started(Instant.EPOCH, null);
+        var intent = new PipelineIntentSnapshot(SCOPE, 3, desired, attempt, StartAdmission.EFFECTS_POSSIBLE);
+        submissions.deferStart(intent, claim(2));
+        var replacement = new PipelineRunAttempt(changed.equals("operation") ? java.util.UUID.randomUUID() : attempt.operationId(),
+                changed.equals("attempt") ? java.util.UUID.randomUUID() : attempt.attemptId(), attempt.retryCount(),
+                attempt.startedAt(), false, attempt.dimensions());
+        var other = new PipelineIntentSnapshot(SCOPE, 3, desired, replacement, StartAdmission.EFFECTS_POSSIBLE);
+        assertThat(submissions.canRetryStart(other, claim(2))).isFalse();
     }
 
     @Test void anUnsubmittedStampedStartKeepsItsProofWhilePlanningAndCapacityArePending() {
@@ -663,7 +754,7 @@ class ScopedEngineLifecycleActuatorTest {
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
-            "scope", "intent", "desired", "claim", "owner", "boot", "execution", "topology"})
+            "scope", "intent", "desired", "claim", "owner", "boot", "execution", "topology", "attempt", "admission"})
     void aDeferredIdentityMismatchPublishesTheStartRefusalWithoutSubmitting(String changed) {
         var queue = mock(ClusterRecoveryStore.class);
         var capacity = mock(ClusterCapacityStore.class);
@@ -673,7 +764,9 @@ class ScopedEngineLifecycleActuatorTest {
         var scope = changed.equals("scope") ? new PipelineIntentScope("cluster", 1, "cache", "p", 2) : SCOPE;
         var desired = changed.equals("desired")
                 ? new DesiredState("p", PipelineState.RUNNING, "changed", false, null, true, 3L) : originalIntent.desired();
-        var intent = new PipelineIntentSnapshot(scope, changed.equals("intent") ? 4 : 3, desired);
+        var intent = new PipelineIntentSnapshot(scope, changed.equals("intent") ? 4 : 3, desired,
+                changed.equals("attempt") ? PipelineRunAttempt.started(Instant.EPOCH, null) : null,
+                changed.equals("admission") ? StartAdmission.EFFECTS_POSSIBLE : null);
         var owner = new WorkloadOwner(changed.equals("owner") ? "other" : OWNER.nodeId(),
                 changed.equals("boot") ? "other" : OWNER.bootId());
         held.set(new WorkloadClaimFence(original.key(), owner, changed.equals("claim") ? 4 : original.claimGeneration(),
@@ -728,6 +821,11 @@ class ScopedEngineLifecycleActuatorTest {
             var scope = intent.scope();
             when(views.pipelineStates(scope)).thenReturn(store);
             when(views.pipelineStates(eq(scope), any(), any())).thenAnswer(call -> {
+                call.getArgument(2, Runnable.class).run();
+                assertThat(call.getArgument(1, WorkloadClaimFence.class)).isEqualTo(held.get());
+                return store;
+            });
+            when(views.pipelineStates(eq(scope), any(), any(), any())).thenAnswer(call -> {
                 call.getArgument(2, Runnable.class).run();
                 assertThat(call.getArgument(1, WorkloadClaimFence.class)).isEqualTo(held.get());
                 return store;

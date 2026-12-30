@@ -98,18 +98,36 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     }
     /** Tracks unresolved submissions and positively unsubmitted starts in this assembly; timeouts prove no absence. */
     static final class Submissions {
-        private record UnsubmittedStart(PipelineIntentSnapshot intent, WorkloadClaimFence execution) {}
+        private record UnsubmittedStart(PipelineIntentSnapshot intent, WorkloadClaimFence execution) {
+            boolean matches(UnsubmittedStart next) {
+                var before = intent.runAttempt();
+                var after = next.intent.runAttempt();
+                boolean sameAttempt = before == null ? after == null : after != null
+                        && before.operationId().equals(after.operationId()) && before.attemptId().equals(after.attemptId());
+                var admission = intent.startAdmission();
+                var nextAdmission = next.intent.startAdmission();
+                boolean sameAdmission = Objects.equals(admission, nextAdmission)
+                        || admission != null && nextAdmission != null
+                        && admission.phase() == io.tapstate.spi.store.StartAdmission.Phase.WAITING
+                        && nextAdmission.phase() == io.tapstate.spi.store.StartAdmission.Phase.EFFECTS_POSSIBLE;
+                return intent.equals(next.intent) && execution.equals(next.execution) && sameAttempt && sameAdmission;
+            }
+        }
         private final java.util.concurrent.ConcurrentMap<String,OperatorRunManifest> pending = new java.util.concurrent.ConcurrentHashMap<>();
         private final java.util.concurrent.ConcurrentMap<String,WorkloadClaimFence> running = new java.util.concurrent.ConcurrentHashMap<>();
         private final java.util.concurrent.ConcurrentMap<String,UnsubmittedStart> unsubmitted = new java.util.concurrent.ConcurrentHashMap<>();
+        private final java.util.concurrent.ConcurrentMap<io.tapstate.spi.store.PipelineIntentScope,ExecutionFence> deferredCaptures = new java.util.concurrent.ConcurrentHashMap<>();
         void deferStart(PipelineIntentSnapshot intent, WorkloadClaimFence execution) {
             unsubmitted.put(intent.scope().pipelineId(), new UnsubmittedStart(intent, execution));
+            deferredCaptures.put(intent.scope(), new ExecutionFence(intent.scope(), execution));
         }
         boolean canRetryStart(PipelineIntentSnapshot intent, WorkloadClaimFence execution) {
             var expected = new UnsubmittedStart(intent, execution);
-            return expected.equals(unsubmitted.computeIfPresent(intent.scope().pipelineId(),
-                    (pipeline, saved) -> expected.equals(saved) ? saved : null));
+            return unsubmitted.computeIfPresent(intent.scope().pipelineId(),
+                    (pipeline, saved) -> saved.matches(expected) ? expected : null) != null;
         }
+        ExecutionFence deferredCapture(io.tapstate.spi.store.PipelineIntentScope scope) { return deferredCaptures.get(scope); }
+        void retired(ExecutionFence execution) { deferredCaptures.remove(execution.scope(), execution); }
         void forgetUnsubmitted(String pipeline) { unsubmitted.remove(pipeline); }
         void proveRunning(String pipeline, WorkloadClaimFence execution, Runnable persist) {
             if (execution.equals(running.get(pipeline))) return;
@@ -443,19 +461,26 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
 
     private boolean qualifiedStampedStart() {
         boolean unsubmitted = submissions.canRetryStart(pass.intent(), command);
+        retireDeferredCapture();
+        if (unsubmitted) {
+            stoppedForStampedStart = true;
+            return true;
+        }
         if (ports.capacity() == null || command.executionGeneration() == 0 || stoppedForStampedStart) return true;
         var intent = pass.intent().desired();
         if (intent.rebuiltAtStateEpoch() == null || !intent.reassemble() || intent.purgeState()) return true;
         if (pass.state().read(id()).filter(checkpoint -> DurableClusterRebuildAdmission.acceptedStampedStart(pass, checkpoint))
                 .isEmpty()) return true;
-        if (unsubmitted) {
-            boundCapture(new ExecutionFence(pass.scope(), command)).stopCaptureIfPresent(id(), false);
-            stoppedForStampedStart = true;
-            return true;
-        }
         var previous = ports.capacity().submitted(pass.scope(), command)
                 .orElseThrow(() -> capacityRefused("submitted-execution-unproven"));
         return !previous.intent().equals(intent) && previous.authorizationRetired();
+    }
+
+    private void retireDeferredCapture() {
+        var deferred = submissions.deferredCapture(pass.scope());
+        if (deferred == null) return;
+        boundCapture(deferred).stopCaptureIfPresent(id(), false);
+        submissions.retired(deferred);
     }
 
     private void rememberUnsubmittedStart() {
@@ -764,6 +789,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
 
     /** Failed-start cleanup uses only the handles captured by that start, even after command revocation. */
     private void cleanupFailedStart() {
+        retireDeferredCapture();
         boolean over = run == null;
         if (run != null) { run.cancel(); over = run.awaitTerminal(STOP_BUDGET); }
         if (!over || engine.isLost()) return;
@@ -777,6 +803,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
 
     private void stopOriginal(boolean trackOnStopWorker) {
         require();
+        retireDeferredCapture();
         if (ports.recovery() != null && pass.intent().desired().targetState() != PipelineState.RUNNING)
             ports.recovery().queue().cancelObsolete(pass.intent(), command);
         stoppedDelivery = Optional.empty();
