@@ -67,6 +67,18 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     void registeredContainer(Object payload, Object wrapper) {
         if (registeredContainers == null) registeredContainers = new IdentityHashMap<>();
         registeredContainers.put(payload, wrapper);
+        // A shallow list copy can forward a temporarily unboxed value. Match only
+        // the original position and object, never an equal sibling.
+        if (payload instanceof List<?> && wrapper instanceof TapValue<?, ?> tap
+                && tap.getValue() instanceof List<?> list && list != payload && replacedBoxes != null) {
+            var entries = replacedBoxes.get(payload);
+            var copy = copies == null ? null : copies.get(list);
+            if (entries != null && copy != null) entries.forEach((key, entry) -> {
+                int index = (Integer) key;
+                if (index < copy.values().size() && copy.values().get(index) == entry.value())
+                    rememberReplacedBox(list, index, entry.box(), entry.value());
+            });
+        }
     }
 
     Object registeredResult(Object value) {
@@ -259,8 +271,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     // Remember unchanged siblings too. A bare number can be the very same object as a fallback.
     Map<?, ?> beforeCodec(Object parent) {
         if (replacedBoxes == null || !replacedBoxes.containsKey(parent)) return null;
-        if (!(parent instanceof Map<?, ?> map)) return indexed(parent);
-        var snapshot = new LinkedHashMap<>(map);
+        var snapshot = parent instanceof Map<?, ?> map ? new LinkedHashMap<>(map) : indexed(parent);
         if (driverEntries == null) driverEntries = new IdentityHashMap<>();
         driverEntries.put(parent, snapshot);
         return snapshot;
