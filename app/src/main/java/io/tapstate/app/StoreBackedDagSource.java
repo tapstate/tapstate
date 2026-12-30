@@ -6920,7 +6920,8 @@ final class StoreBackedDagSource implements DagSource {
                 // An empty match against an incomplete universe is not evidence that the selector is empty.
                 if (unavailable.code() != ActuationError.FROM_REGEX_EMPTY || failures.isEmpty()) record(unavailable);
             }
-            if (pending != null && streams.isEmpty()) pending.add(ref);
+            if (pending != null && streams.isEmpty()
+                    && !(ref instanceof FromRef.Literal literal && pendingByStep.containsKey(literal.ref()))) pending.add(ref);
         }
 
         private void collectAvailable(FromRef ref, Set<String> streams, Set<String> visiting, Set<FromRef> pending) {

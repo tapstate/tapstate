@@ -703,10 +703,7 @@ class PipelineOutputNamesTest {
                     .hasMessageContaining("TS0360004");
             assertThatThrownBy(() -> resolver.validateStart(pipeline.id()))
                     .hasMessageContaining("TS0360004");
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                    new io.tapstate.spi.store.SourceModel(List.of(
-                            new io.tapstate.spi.store.SourceTable("orders", List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()),
-                            new io.tapstate.spi.store.SourceTable("customers", List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+            discoverOrdersAndCustomers(store);
             var after = resolver.outputNameResult(pipeline);
             assertThat(after.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders", "out_customers");
             assertThat(after.unresolved()).isEmpty();
@@ -1006,11 +1003,14 @@ class PipelineOutputNamesTest {
             "'[src.orders, other.customers]', /^f$/, customers",
             "'[src.orders, other.customers]', managed, customers",
             "src.orders, 'other.customers, src.orders', other.customers",
+            "reusable, 'src.orders, f', customers",
             "direct, 'src.orders, managed', managed",
             "other.customers, 'src.orders, managed', managed"})
     void pendingInputStaysVisibleAlongsideResolvedTables(String inputs, String terminals, String pending) {
         var store = sources();
         var parser = new DslParser();
+        if (inputs.equals("reusable")) store.artifacts().save(parser.parse(
+                "version: tapstate/v1\nkind: transform\nid: keep\ntype: filter\nexpr: 'true'"));
         store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\nmode: cdc\ntables: ['/cust.*/']"));
         store.artifacts().save(parser.parse("""
                 version: tapstate/v1
@@ -1020,6 +1020,7 @@ class PipelineOutputNamesTest {
                 %s
                 serve: {from: [%s], sync: [{source: target}]}
                 """.formatted(inputs.equals("direct") ? "view: {id: managed, from: other.customers, primary_key: id}"
+                        : inputs.equals("reusable") ? "transforms: [{id: f, use: keep, from: other.customers}]"
                         : "transforms: [{id: f, type: filter, from: " + inputs + ", expr: 'true'}]"
                                 + (terminals.contains("managed") ? "\nview: {id: managed, from: f, primary_key: id}" : ""), terminals)));
         var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
@@ -1270,6 +1271,24 @@ class PipelineOutputNamesTest {
         assertQualifiedJoin("", "right.orders");
         assertQualifiedJoin(", rename: {replace: {from: orders, to: invoices}}", "right.invoices");
         assertQualifiedJoin(", rename: {map: {right.orders: archive}, replace: {from: orders, to: invoices}}", "archive");
+    }
+
+    @Test
+    void aDirectOutputCanQualifyTheFactOfAnotherOutput() {
+        var store = sources();
+        discoverOrdersAndCustomers(store);
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: joined
+                source: [{id: src, as: left}, {id: src, as: right}]
+                transforms:
+                  - {id: j, from: {o: right.orders, c: left.customers}, type: join, engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                serve: {from: [j, left.orders], sync: [{source: target, rename: {replace: {from: orders, to: invoices}}}]}
+                """);
+        store.artifacts().save(pipeline);
+        assertThat(new StoreBackedPipelineWriteTargets(store).of(pipeline)).extracting(target -> target.table())
+                .containsExactlyInAnyOrder("right.invoices", "invoices");
     }
 
     @Test
@@ -2096,5 +2115,12 @@ class PipelineOutputNamesTest {
                 (config, request, listener) -> { throw new AssertionError("must not follow rows"); });
         return new ViewCatalogService(artifacts, new PipelineObservationQueryService(artifacts, store.observations()),
                 browser, new StoreBackedPipelineOutputNames(store, false), clock);
+    }
+
+    private static void discoverOrdersAndCustomers(InMemoryStorePort store) {
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new io.tapstate.spi.store.SourceTable("orders", List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()),
+                        new io.tapstate.spi.store.SourceTable("customers", List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
     }
 }

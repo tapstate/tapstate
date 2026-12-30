@@ -252,11 +252,12 @@ public final class RenameRules {
             var inputs = copyTables(pipeline, sources);
             var steps = new LinkedHashMap<String, Step>();
             if (pipeline.transforms() != null) pipeline.transforms().forEach(transform -> steps.put(transform.id(), transform));
+            Set<Upstream> captured = null;
             for (var ref : publishedRefs(pipeline, serve.from(), sources, true)) {
                 var assembly = steps.get(ref);
                 if (assembly == null) selectLiteral(ref, bindings, inputs, selected);
                 else if (AggregateStepRules.bodyOf(assembly, sources) instanceof TransformBody.Join join) {
-                    var captured = new Wiring(pipeline, sources).reachingBindings(assembly.from());
+                    if (captured == null) captured = new Wiring(pipeline, sources).reachingBindings(serve.from());
                     for (var fact : publishedInputs(assembly, join)) {
                         if (!(fact instanceof FromRef.Literal literal)) continue;
                         var roots = new LinkedHashSet<Upstream>();

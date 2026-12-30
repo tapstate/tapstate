@@ -180,6 +180,11 @@ class ValidationSelectedDeclarationsTest {
         var collision = inputs(declaration.replace("prefix: checked_", "map: {orders: joined, items: joined}"), false);
         var shared = ValidationSelectedDeclarations.preflight(collision, List.of(choice("items")));
         assertThat(shared.mapping("mapping_items").routes()).hasSize(2);
+        var qualified = inputs(declaration.replace("prefix: checked_", "map: {input.items: archive}, replace: {from: items, to: orders}"), false);
+        var split = ValidationSelectedDeclarations.preflight(qualified, List.of(choice("items"), choice("orders")));
+        assertThat(split.mapping("mapping_items").routes()).hasSize(1);
+        assertThat(split.operatorMappings()).extracting(entry -> entry.target().table()).containsExactly("archive");
+        assertThat(split.mappings()).extracting(entry -> entry.mapping().target().table()).containsExactly("orders");
     }
 
     @Test void physicalBindingsAreDerivedFromTheSelectedSnapshotBeforeAnyTaskOrModelExists(){

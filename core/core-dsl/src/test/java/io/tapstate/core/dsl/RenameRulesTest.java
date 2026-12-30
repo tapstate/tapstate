@@ -67,7 +67,7 @@ class RenameRulesTest {
     void aJoinCannotEraseItsQualifiedFactName(String dimension) {
         var resources = batch(List.of("orders", "customers"), List.of(), List.of("tgt"));
         resources.removeLast();
-        resources.add(new DslParser().parse("""
+        String yaml = """
                 version: tapstate/v1
                 kind: pipeline
                 id: joined
@@ -75,8 +75,15 @@ class RenameRulesTest {
                 transforms:
                   - {id: j, from: {o: right.orders, c: left.%s}, type: join, engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
                 serve: {from: j, sync: [{source: tgt, rename: {replace: {from: right.orders, to: ''}}}]}
-                """.formatted(dimension)));
-        if (dimension.equals("customers")) assertThatCode(() -> RenameRules.validate(resources)).doesNotThrowAnyException();
+                """.formatted(dimension);
+        resources.add(new DslParser().parse(yaml));
+        if (dimension.equals("customers")) {
+            assertThatCode(() -> RenameRules.validate(resources)).doesNotThrowAnyException();
+            resources.removeLast();
+            resources.add(new DslParser().parse(yaml.replace("from: j,", "from: [j, left.orders],")
+                    .replace("from: right.orders, to: ''", "from: orders, to: invoices")));
+            assertThatCode(() -> RenameRules.validate(resources)).doesNotThrowAnyException();
+        }
         else assertThatThrownBy(() -> RenameRules.validate(resources)).isInstanceOfSatisfying(DslException.class,
                 failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
     }

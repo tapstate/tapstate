@@ -65,6 +65,7 @@ public final class ValidationDeclarations {
 
     /** A declaration result only; even an empty pending list does not authorize a validation run. */
     public static final class Inspection {
+        private final PipelineResource pipeline;
         private final Output output;
         private final FromClause from;
         private final ViewBlock.Inline view;
@@ -77,6 +78,7 @@ public final class ValidationDeclarations {
         private final long accountedMetadataBytes;
 
         private Inspection(Inspector inspector, FromClause from, List<Route> routes, List<Pending> pending, Set<String> upstreamSourceIds) {
+            pipeline = inspector.pipeline;
             output = inspector.output;
             this.from = from;
             view = inspector.view;
@@ -89,6 +91,7 @@ public final class ValidationDeclarations {
             accountedMetadataBytes = inspector.bytes;
         }
         private Inspection(Inspection original, Route route) {
+            pipeline = original.pipeline;
             output = original.output;
             from = original.from;
             view = original.view;
@@ -113,7 +116,16 @@ public final class ValidationDeclarations {
             Route selected = null;
             var destinations = new LinkedHashSet<String>();
             for (var route : routes) {
-                if (route.table() == null || !destinations.add(TableRename.apply(route.table(), sync.rename()))) return this;
+                String name = route.table();
+                if (name == null) return this;
+                if (sync.rename() != null && sync.rename().replace() != null) {
+                    String binding = route.selector() instanceof FromRef.Literal ref && ref.ref().endsWith("." + name)
+                            ? ref.ref().substring(0, ref.ref().length() - name.length() - 1)
+                            : pipeline.sources().stream().filter(sourceRef -> sourceRef.id().equals(route.source()))
+                                    .map(sourceRef -> sourceRef.binding()).findFirst().orElse(route.source());
+                    name = TableRename.mappingKey(name, binding, sync.rename());
+                }
+                if (!destinations.add(TableRename.apply(name, sync.rename()))) return this;
                 if (route.source().equals(source) && route.table().equals(table)) selected = route;
             }
             return selected == null ? this : new Inspection(this, selected);
