@@ -331,6 +331,7 @@ public final class MongoJoinResultStore {
                 || !Objects.equals(old.get("pending"), state.get("pending"))) {
             throw refused();
         }
+        if (state.containsKey("input")) recoveryInput(state, state.get("fact"));
         old.remove("application");
         old.put("writer", expected.writer());
         old.put("allocation", receipt.allocation());
