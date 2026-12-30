@@ -14,14 +14,28 @@ final class PdkWritePolicies {
     private PdkWritePolicies() { }
 
     static Map<String,String> select(String connector,String spec,WriteMode mode) {
-        if(mode!=WriteMode.UPSERT || spec==null) return Map.of();
+        return mode == WriteMode.UPSERT ? select(connector, spec, UPSERT) : Map.of();
+    }
+
+    static Map<String, String> replica(String connector, String spec) {
+        var policy = select(connector, spec, Map.of("dml_insert_policy", "update_on_exists",
+                "dml_update_policy", "ignore_on_nonexists"));
+        if (!policy.containsKey("dml_update_policy")) {
+            throw new TapstateException(ConnectorError.WRITE_FAILED, Map.of("connector", connector,
+                    "detail", "Replica updates require dml_update_policy ignore_on_nonexists"), null);
+        }
+        return policy;
+    }
+
+    private static Map<String, String> select(String connector, String spec, Map<String, String> requested) {
+        if (spec == null) return Map.of();
         if(!(JsonReader.parse(spec) instanceof Map<?,?> root)
                 || !(root.get("configOptions") instanceof Map<?,?> options)
                 || !(options.get("capabilities") instanceof List<?> capabilities)) return Map.of();
         var selected=new LinkedHashMap<String,String>();
         for(var value:capabilities) {
             if(!(value instanceof Map<?,?> capability) || !(capability.get("id") instanceof String id)) continue;
-            var required=UPSERT.get(id);
+            var required=requested.get(id);
             if(required==null) continue;
             if(selected.containsKey(id) || !(capability.get("alternatives") instanceof List<?> alternatives)
                     || !alternatives.contains(required)) {

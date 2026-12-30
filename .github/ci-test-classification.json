@@ -2998,6 +2998,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.NestFanoutRecoveryIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: One blocked writer prevents the Nest checkpoint from passing an unconfirmed change through member loss."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.NestFrontierDoesNotOutrunDeferredEventsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aChangeHeldForAnAbsentParentOutlivesTheRunThatWasHoldingIt"
@@ -3064,6 +3070,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.NestRelationConflictsIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Distinct live identities, single-valued matches and parent-local element collisions have different delivery outcomes."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.NestReparentMovesTheChildIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aChildWhoseParentKeyChangesLeavesOneDocumentAndArrivesInTheOther"
@@ -3097,6 +3109,24 @@
       "class": "io.tapstate.e2e.NestSaysWhenItIsServedFromTheColdLayerIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aRunServedFromTheColdLayerSaysSoAndKeepsGoing"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestHpiReplicaIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Compare PostgreSQL hospital changes with shared replicas and every affected case across restart."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestSharedSubtreeIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Shared patient subtrees follow changes and cold restarts with independent SQL totals."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestSiblingRelationsIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Sibling arrays retain independent predicates when parents share values."
     },
     {
       "module": "e2e",
