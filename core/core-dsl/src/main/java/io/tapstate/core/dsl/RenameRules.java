@@ -13,7 +13,6 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.TableRename;
-import io.tapstate.core.model.ViewBlock;
 
 import io.tapstate.core.sql.SqlFrontEnd;
 import io.tapstate.core.sql.SqlFrontEndException;
@@ -56,10 +55,10 @@ public final class RenameRules {
 
     /** Only a single explicitly selected Union can own a shared physical landing. */
     public static boolean servesUnion(PipelineResource pipeline) {
-        return selectedUnion(pipeline, Map.of()) != null;
+        return selectedUnion(pipeline) != null;
     }
 
-    private static Step selectedUnion(PipelineResource pipeline, Map<String, Resource> sources) {
+    private static Step selectedUnion(PipelineResource pipeline) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve)
                 || !(serve.from() instanceof FromClause.Flow flow) || flow.refs().size() != 1
                 || !(flow.refs().getFirst() instanceof FromRef.Literal selected) || pipeline.transforms() == null) return null;
@@ -67,31 +66,34 @@ public final class RenameRules {
         pipeline.transforms().forEach(step -> steps.put(step.id(), step));
         // Removing each visited step also stops a cyclic declaration.
         var name = selected.ref();
-        Step step;
-        while ((step = steps.remove(name)) != null) {
-            var body = AggregateStepRules.bodyOf(step, sources);
-            if (body instanceof TransformBody.Union) return step;
-            if (!(body instanceof TransformBody.Filter || body instanceof TransformBody.MapProjection
-                    || body instanceof TransformBody.Unwind) || !(step.from() instanceof FromClause.Flow inputs)
+        while (steps.remove(name) instanceof Step.Inline step) {
+            if (step.body() instanceof TransformBody.Union) return step;
+            if (!preservesTable(step) || !(step.from() instanceof FromClause.Flow inputs)
                     || inputs.refs().size() != 1 || !(inputs.refs().getFirst() instanceof FromRef.Literal ref)) return null;
             name = ref.ref();
         }
         return null;
     }
 
+    private static boolean preservesTable(Step.Inline step) {
+        return step.body() instanceof TransformBody.Filter || step.body() instanceof TransformBody.MapProjection
+                || step.body() instanceof TransformBody.Unwind;
+    }
+
     /** Assemblies publish the root or fact table. Their dependencies never share its landing by implication. */
-    private static List<FromRef> publishedInputs(Step step, TransformBody body) {
-        if (step.from() instanceof FromClause.Flow inputs) {
-            if (body instanceof TransformBody.Union || body instanceof TransformBody.Filter
-                    || body instanceof TransformBody.MapProjection || body instanceof TransformBody.Js
-                    || body instanceof TransformBody.Unwind && inputs.refs().size() == 1) return inputs.refs();
+    private static List<FromRef> publishedInputs(Step step) {
+        if (!(step instanceof Step.Inline inline)) return List.of();
+        if (inline.from() instanceof FromClause.Flow inputs) {
+            if (inline.body() instanceof TransformBody.Union || inline.body() instanceof TransformBody.Filter
+                    || inline.body() instanceof TransformBody.MapProjection
+                    || inline.body() instanceof TransformBody.Unwind && inputs.refs().size() == 1) return inputs.refs();
             return List.of();
         }
-        if (!(step.from() instanceof FromClause.Aliases inputs)) return List.of();
+        if (!(inline.from() instanceof FromClause.Aliases inputs)) return List.of();
         String alias;
-        if (body instanceof TransformBody.Nest nest && nest.root() != null) {
+        if (inline.body() instanceof TransformBody.Nest nest && nest.root() != null) {
             alias = nest.root().from();
-        } else if (body instanceof TransformBody.Join join) {
+        } else if (inline.body() instanceof TransformBody.Join join) {
             try {
                 alias = SqlFrontEnd.factSource(join.sql()).declared();
             } catch (SqlFrontEndException unresolved) {
@@ -102,10 +104,11 @@ public final class RenameRules {
         return published == null ? List.of() : List.of(published);
     }
 
-    private static Set<String> publishedRefs(PipelineResource pipeline, FromClause from, Map<String, Resource> sources, boolean keepJoins) {
-        if (!(from instanceof FromClause.Flow flow)) return Set.of();
+    private static Set<String> unionTables(PipelineResource pipeline, Set<String> tables) {
+        var union = selectedUnion(pipeline);
+        if (union == null || !(union.from() instanceof FromClause.Flow flow)) return Set.of();
         var steps = new LinkedHashMap<String, Step>();
-        if (pipeline.transforms() != null) pipeline.transforms().forEach(step -> steps.put(step.id(), step));
+        pipeline.transforms().forEach(step -> steps.put(step.id(), step));
         var pending = new java.util.ArrayDeque<>(flow.refs());
         var visited = new LinkedHashSet<String>();
         var selected = new LinkedHashSet<String>();
@@ -113,16 +116,15 @@ public final class RenameRules {
             if (!(pending.removeFirst() instanceof FromRef.Literal literal) || !visited.add(literal.ref())) continue;
             var name = literal.ref();
             var step = steps.get(name);
-            var body = step == null ? null : AggregateStepRules.bodyOf(step, sources);
-            if (body instanceof TransformBody.Aggregate || keepJoins && body instanceof TransformBody.Join) {
+            if (step != null) {
+                pending.addAll(publishedInputs(step));
+            } else if (tables.contains(name)) {
                 selected.add(name);
-            } else if (step != null) {
-                pending.addAll(publishedInputs(step, body));
-            } else if (pipeline.view() instanceof ViewBlock.Inline view && name.equals(view.id())) {
-                pending.add(view.from());
-            } else if (pipeline.view() instanceof ViewBlock.Use view && name.equals(view.id())) {
-                pending.add(view.from());
-            } else selected.add(name);
+            } else {
+                for (var source : pipeline.sourceIds()) {
+                    if (name.startsWith(source + ".")) selected.add(name.substring(source.length() + 1));
+                }
+            }
         }
         return selected;
     }
@@ -160,11 +162,11 @@ public final class RenameRules {
         };
         if (sync == null || sync.isEmpty()) return;
         if (pipeline.view() != null || pipeline.transforms() != null && !pipeline.transforms().isEmpty()) {
-            if (pipeline.serve() instanceof ServeBlock.Use use) {
-                if (sync.stream().noneMatch(sink -> sink.rename() != null && sink.rename().replace() != null)) return;
-                pipeline = new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(), pipeline.transforms(),
-                        pipeline.view(), new ServeBlock.Inline(use.id(), use.from(), sync, null, null),
-                        pipeline.settings(), pipeline.experimental());
+            for (int i = 0; i < sync.size(); i++) {
+                var rename = sync.get(i).rename();
+                if (rename != null && rename.replace() != null)
+                    throw new DslException(DslError.COMPOSITION, "serve.sync[" + i + "].rename.replace", 0, 0, null,
+                            Map.of("detail", "Clear table replacement rules before adding a transform or view"));
             }
             checkTransformed(pipeline, byId);
             return;
@@ -234,55 +236,7 @@ public final class RenameRules {
             return;
         }
         Set<String> tables = declaredTables(pipeline, sources);
-        var step = selectedUnion(pipeline, sources);
-        var union = new LinkedHashSet<String>();
-        if (step != null) for (String name : publishedRefs(pipeline, step.from(), sources, false)) {
-            if (tables.contains(name)) union.add(name);
-            else for (var source : pipeline.sourceIds()) {
-                if (name.startsWith(source + ".")) union.add(name.substring(source.length() + 1));
-            }
-        }
-        var declared = tables.stream().map(name -> new Upstream(null, name)).toList();
-        var selected = new LinkedHashSet<Upstream>();
-        var affected = new LinkedHashSet<String>();
-        for (var sink : serve.sync())
-            if (sink.rename() != null && sink.rename().replace() != null) affected.add(sink.source());
-        if (!affected.isEmpty()) {
-            var bindings = new LinkedHashSet<>(pipeline.sourceBindings());
-            var inputs = copyTables(pipeline, sources);
-            var steps = new LinkedHashMap<String, Step>();
-            if (pipeline.transforms() != null) pipeline.transforms().forEach(transform -> steps.put(transform.id(), transform));
-            Set<Upstream> captured = null;
-            for (var ref : publishedRefs(pipeline, serve.from(), sources, true)) {
-                var assembly = steps.get(ref);
-                if (assembly == null) selectLiteral(ref, bindings, inputs, selected);
-                else if (AggregateStepRules.bodyOf(assembly, sources) instanceof TransformBody.Join join) {
-                    if (captured == null) {
-                        var wiring = new Wiring(pipeline, sources);
-                        captured = wiring.reachingBindings(serve.from());
-                        if (pipeline.view() != null) {
-                            var refView = pipeline.view() instanceof ViewBlock.Inline view ? view.from() : ((ViewBlock.Use) pipeline.view()).from();
-                            captured.addAll(wiring.reachingBindings(FromClause.list(refView)));
-                        }
-                    }
-                    for (var fact : publishedInputs(assembly, join)) {
-                        if (!(fact instanceof FromRef.Literal literal)) continue;
-                        var roots = new LinkedHashSet<Upstream>();
-                        selectLiteral(literal.ref(), bindings, inputs, roots);
-                        for (var root : roots) {
-                            boolean repeated = captured.stream().anyMatch(input -> root.table().equals(input.table())
-                                    && !input.source().equals(root.source()));
-                            selected.add(repeated ? new Upstream(root.source(), literal.ref()) : root);
-                        }
-                    }
-                } else {
-                    var roots = new LinkedHashSet<Upstream>();
-                    for (var root : publishedRefs(pipeline, assembly.from(), sources, false))
-                        selectLiteral(root, bindings, inputs, roots);
-                    selected.add(new Upstream(roots.size() == 1 ? roots.getFirst().source() : null, ref));
-                }
-            }
-        }
+        var union = unionTables(pipeline, tables);
         // Target names already claimed on each target connection, and which sync element claimed them.
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
         List<SyncElement> sync = serve.sync();
@@ -290,14 +244,9 @@ public final class RenameRules {
             SyncElement element = sync.get(i);
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
             var merged = new LinkedHashSet<String>();
-            // A retained replacement may only claim selected inputs. Discovery checks dynamic selectors.
-            boolean checkSelected = affected.contains(element.source());
-            for (var input : checkSelected ? selected : declared) {
-                var table = input.table();
-                String key = TableRename.mappingKey(table, input.source(), element.rename());
-                String target = TableRename.apply(key, element.rename());
-                boolean shared = checkSelected ? step != null || target.equals(table) : union.contains(table);
-                if (shared && !merged.add(target)) continue;
+            for (String table : tables) {
+                String target = TableRename.apply(table, element.rename());
+                if (union.contains(table) && !merged.add(target)) continue;
                 claim(target, table, element, i, claimed);
             }
         }

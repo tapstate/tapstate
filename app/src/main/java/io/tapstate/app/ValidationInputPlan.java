@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.adapters.pdk.PdkValidationCounts;
 import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.model.FieldRule;
+import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.WriteMode;
 import io.tapstate.core.validation.ValidationError;
@@ -85,8 +86,8 @@ final class ValidationInputPlan {
         var left = output.routes().getFirst().steps();
         var right = output.routes().getLast().steps();
         if (!left.getLast().id().equals(right.getLast().id()) || left.getFirst().id().equals(right.getFirst().id())
-                || !scope.declarations().unionTarget(output.routes().getFirst(), output.sync()).equals(mapping.target().table())
-                || !ValidationOperatorCompiler.hasOrderedUnionInputs(scope, inputs, output, confirmed, true, mapping.target().table())) return null;
+                || !TableRename.apply(mapping.source().table(), output.sync().rename()).equals(mapping.target().table())
+                || !ValidationOperatorCompiler.hasOrderedUnionInputs(scope, inputs, output, confirmed, true)) return null;
         var first = ((TransformBody.MapProjection) left.getFirst().body()).fields();
         var second = ((TransformBody.MapProjection) right.getFirst().body()).fields();
         var target = scope.operatorModel(mapping.target());
@@ -125,14 +126,14 @@ final class ValidationInputPlan {
 
         var sources = new HashSet<List<String>>();
         for (var route : output.routes()) {
-            if (!scope.declarations().unionTarget(route, output.sync()).equals(target.table())) return null;
+            if (!TableRename.apply(route.table(), output.sync().rename()).equals(target.table())) return null;
             sources.add(List.of(route.source(), route.table()));
         }
         for (var input : inputs.subList(0, branches)) {
             if (!sources.remove(List.of(input.sourceId(), input.table()))) return null;
         }
         var ordered = inputs.subList(0, count ? branches : inputs.size());
-        if (!ValidationOperatorCompiler.hasOrderedUnionInputs(scope, ordered, output, confirmed, false, target.table())) return null;
+        if (!ValidationOperatorCompiler.hasOrderedUnionInputs(scope, ordered, output, confirmed, false)) return null;
         if (required <= limit) {
             return new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
                     Map.of("node", step.id(), "resource", "branches", "required", Integer.toString(branches),

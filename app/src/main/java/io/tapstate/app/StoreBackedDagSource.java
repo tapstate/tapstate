@@ -737,7 +737,7 @@ final class StoreBackedDagSource implements DagSource {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
         boolean direct = pipeline.view() == null && stepIds(pipeline).isEmpty();
         boolean check = serve.sync().stream().anyMatch(sync -> TargetModelResolver.checksDestinations(pipeline, sync));
-        if (!direct && !check) return;
+        if (!direct) return;
         // Even an affix alone can collide when two bindings publish the same physical name.
         var keys = sourceKeyByTable(vertices);
         var sources = sourceKeysById(vertices);
@@ -1027,8 +1027,7 @@ final class StoreBackedDagSource implements DagSource {
         var graph = new PartialOutputStreams(pipeline, unresolved, terminal);
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
-        if ((pipeline.view() == null && graph.steps.isEmpty())
-                || branch.rename() != null && branch.rename().replace() != null)
+        if (pipeline.view() == null && graph.steps.isEmpty())
             rejectDuplicateStreams(graph.vertices, streams, graph::record);
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
         var landedBy = new LinkedHashMap<String, List<String>>();
@@ -2548,14 +2547,6 @@ final class StoreBackedDagSource implements DagSource {
         return assignStreams(pipeline, vertices, partial == null ? null : partial.selectorFailures, editTerminal);
     }
 
-    static PipelineResource captureLabelInputs(PipelineResource pipeline, ArtifactStore artifacts) {
-        if (pipeline.serve() instanceof ServeBlock.Use use && (!stepIds(pipeline).isEmpty() || pipeline.view() != null)
-                && artifacts.get(use.use()).orElse(null) instanceof io.tapstate.core.model.ServeResource serve
-                && serve.sync() != null && serve.sync().stream().anyMatch(s -> s.rename() != null && s.rename().replace() != null))
-            return PipelineInlining.inline(pipeline, artifacts);
-        return pipeline;
-    }
-
     // Progress and recovery must use the same labels as the graph, including
     // captured dotted tables hidden behind a qualified terminal selection.
     static Map<String, Map<String, String>> captureStreams(PipelineResource pipeline,
@@ -2588,9 +2579,7 @@ final class StoreBackedDagSource implements DagSource {
             terminal = serve.from();
         if (terminal == null && pipeline.serve() instanceof ServeBlock.Use use) terminal = use.from();
         var steps = stepIds(pipeline);
-        boolean retained = editTerminal != null || pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null
-                && serve.sync().stream().anyMatch(sink -> sink.rename() != null && sink.rename().replace() != null);
-        if (terminal != null && (retained || pipeline.view() == null && steps.isEmpty())
+        if (terminal != null && (editTerminal != null || pipeline.view() == null && steps.isEmpty())
                 && vertices.values().stream().map(SourceVertex::stream).distinct().count() < vertices.size()) {
             var keys = sourceKeyByTable(vertices);
             var sources = sourceKeysById(vertices);

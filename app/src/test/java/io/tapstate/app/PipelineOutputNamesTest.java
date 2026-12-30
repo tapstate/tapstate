@@ -2,7 +2,6 @@ package io.tapstate.app;
 
 import io.tapstate.control.core.*;
 import io.tapstate.core.dsl.DslParser;
-import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.IoError;
@@ -876,21 +875,6 @@ class PipelineOutputNamesTest {
         }
     }
 
-    @Test
-    void aPendingExceptionDoesNotLeaveABlankTarget() {
-        var store = mixedSourceStore("['/old.*/']");
-        pipeline(store, """
-                transforms: [{id: f, from: src.old_, type: filter, expr: 'true'}]
-                serve: {from: f, sync: [{source: target, rename: {map: {src.old_: archive}, replace: {from: old_, to: ''}}}]}
-                """);
-        var service = views(store);
-        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
-            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
-                    .satisfies(node -> assertThat(node.label()).isNotBlank());
-            assertThat(view.dag().edges()).isNotEmpty();
-        }
-    }
-
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void pendingSelectorsRemainWiredBesideDottedOutputsOrAfterDiscovery(boolean dotted) {
@@ -1174,34 +1158,6 @@ class PipelineOutputNamesTest {
             });
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void filteredOverlappingCapturesKeepHealthyOutputs(boolean pending) {
-        var store = sources();
-        var parser = new DslParser();
-        for (String id : List.of("src", "peer")) {
-            var tables = id.equals("peer") ? "[orders]" : "[orders, src.orders, '/items/']";
-            store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
-                    + "\nconnector: mongodb\ntables: " + tables));
-        }
-        StringBuilder body = new StringBuilder("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, peer]\ntransforms:\n");
-        body.append("  - {id: s0, type: filter, expr: 'true', from: [src.orders, peer.orders")
-                .append(pending ? ", src.items" : "").append("]}\n");
-        if (!pending) {
-            body.append("  - {id: s1, type: filter, from: s0, expr: 'true'}\n");
-            for (int i = 2; i <= 45; i++)
-                body.append("  - {id: s" + i + ", type: union, from: [s" + (i - 1) + ", s" + (i - 2) + "]}\n");
-        }
-        body.append("serve: {from: " + (pending ? "s0" : "s45") + ", sync: [{id: sink, source: target, "
-                + "rename: {map: {peer.orders: sibling}, replace: {from: old_, to: ''}}}]}");
-        var pipeline = (PipelineResource) parser.parse(body.toString());
-        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
-            var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
-            assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactlyInAnyOrder("orders", "sibling");
-            assertThat(result.unresolved().isEmpty()).isEqualTo(!pending);
-        });
-    }
-
     @Test
     void reconvergingUnionDagIsResolvedWithoutEnumeratingEveryPath() {
         var store = sources();
@@ -1271,36 +1227,6 @@ class PipelineOutputNamesTest {
     @Test
     void qualifiedJoinKeepsItsExistingDefaultWriteAddress() {
         assertQualifiedJoin("", "right.orders");
-        assertQualifiedJoin(", rename: {replace: {from: orders, to: invoices}}", "right.invoices");
-        assertQualifiedJoin(", rename: {map: {right.orders: archive}, replace: {from: orders, to: invoices}}", "archive");
-    }
-
-    @Test
-    void aDirectOutputCanQualifyTheFactOfAnotherOutput() {
-        var store = sources();
-        discoverOrdersAndCustomers(store);
-        String yaml = """
-                version: tapstate/v1
-                kind: pipeline
-                id: joined
-                source: [{id: src, as: left}, {id: src, as: right}]
-                transforms:
-                  - {id: j, from: {o: right.orders, c: left.customers}, type: join, engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
-                serve: {from: [j, left.orders], sync: [{id: sink, source: target, rename: {replace: {from: orders, to: invoices}}}]}
-                """;
-        var pipeline = (PipelineResource) new DslParser().parse(yaml);
-        store.artifacts().save(pipeline);
-        assertThat(new StoreBackedPipelineWriteTargets(store).of(pipeline)).extracting(target -> target.table())
-                .containsExactlyInAnyOrder("right.invoices", "invoices");
-        var graph = (PipelineResource) new DslParser().parse(yaml.replace("[j, left.orders]", "j")
-                + "view: {id: visible, from: left.orders, primary_key: id}\n");
-        var resources = new java.util.LinkedHashMap<String, io.tapstate.core.model.Resource>();
-        store.artifacts().list().forEach(resource -> resources.put(resource.id(), resource));
-        resources.put(graph.id(), graph);
-        assertThat(new StoreBackedPipelineWriteTargets(store).of(graph)).extracting(target -> target.table()).contains("right.invoices");
-        var output = ValidationDeclarations.inspect(graph, resources,
-                ValidationDeclarations.selectedOutput(graph, resources, "sink"), ValidationDeclarations.Limits.defaults());
-        assertThat(ValidationSelectedDeclarations.syncTable(graph, output, "src", "orders", null)).isEqualTo("right.invoices");
     }
 
     @Test
@@ -1346,17 +1272,6 @@ class PipelineOutputNamesTest {
         var pipeline = (PipelineResource) parser.parse(yaml);
         assertThat(new StoreBackedDagSource(store).outputNames(pipeline)).singleElement()
                 .satisfies(output -> assertThat(output.table()).isEqualTo(expected));
-        if (rename.contains("replace:")) {
-            var resources = new java.util.LinkedHashMap<String, io.tapstate.core.model.Resource>();
-            store.artifacts().list().forEach(resource -> resources.put(resource.id(), resource));
-            var aliases = (PipelineResource) parser.parse(yaml.replace("[left, right]", "[{id: right, as: left}, {id: right, as: right}]"));
-            for (var graph : List.of(pipeline, aliases)) {
-                resources.put(graph.id(), graph);
-                var output = ValidationDeclarations.inspect(graph, resources,
-                        ValidationDeclarations.selectedOutput(graph, resources, "sink"), ValidationDeclarations.Limits.defaults());
-                assertThat(ValidationSelectedDeclarations.syncTable(graph, output, "right", "orders", null)).isEqualTo(expected);
-            }
-        }
         store.artifacts().save(pipeline);
         for (String source : List.of("left", "right")) {
             store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(source, "mongodb", 0L,

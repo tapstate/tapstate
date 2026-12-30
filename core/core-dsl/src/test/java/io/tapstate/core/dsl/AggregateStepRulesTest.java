@@ -81,17 +81,6 @@ class AggregateStepRulesTest {
             """;
 
     @Test
-    void aReplacementCannotEraseAnAggregateName() {
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> Workspace.of(batch(BY_REGION,
-                "sync: [{id: dw, source: tgt, write_mode: upsert, on_full_load: clear,"
-                        + " rename: {replace: {from: by_region, to: ''}}}]")))
-                .isInstanceOfSatisfying(DslException.class, failure ->
-                        org.assertj.core.api.Assertions.assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
-        Workspace.of(batch(BY_REGION, "sync: [{id: dw, source: tgt, write_mode: upsert, on_full_load: clear,"
-                + " rename: {map: {src_orders.by_region: summary}, replace: {from: by_region, to: ''}}}]"));
-    }
-
-    @Test
     @DisplayName("a target that keeps its rows through a full load is refused, whether it says append or says nothing")
     void aTargetThatKeepsItsRowsIsRefused() {
         refused(() -> Workspace.of(batch(BY_REGION, "sync: [ { id: dw, source: tgt, write_mode: upsert } ]")),

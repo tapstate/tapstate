@@ -354,10 +354,9 @@ final class TargetModelResolver {
         return rename != null && (rename.caseMode() != null || rename.replace() != null);
     }
 
-    // A new replacement can survive adding a transform. Preserve legacy transformed landings.
     static boolean checksDestinations(PipelineResource pipeline, SyncElement sync) {
-        return sync.rename() != null && (sync.rename().replace() != null || (pipeline.view() == null
-                && (pipeline.transforms() == null || pipeline.transforms().isEmpty()) && RenameRules.renamesTables(sync)));
+        return pipeline.view() == null && (pipeline.transforms() == null || pipeline.transforms().isEmpty())
+                && RenameRules.renamesTables(sync);
     }
 
     /** Recheck names that could not be enumerated when the workspace was validated. */

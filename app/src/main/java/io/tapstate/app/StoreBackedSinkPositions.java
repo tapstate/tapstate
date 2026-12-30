@@ -54,7 +54,7 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
         }
         Map<String, Optional<ThreeLayerStorePort.SinkObservationRoute>> routes = new LinkedHashMap<>();
         var labels = StoreBackedDagSource.captureStreams(
-                StoreBackedDagSource.captureLabelInputs(pipeline, storePort.artifacts()), resolutions);
+                pipeline, resolutions);
         Map<String, String> positions = new LinkedHashMap<>();
         resolutions.forEach((binding, resolution) -> {
             var ref = pipeline.sourceReference(binding);

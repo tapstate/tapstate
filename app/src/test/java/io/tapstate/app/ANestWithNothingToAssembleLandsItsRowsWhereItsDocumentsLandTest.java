@@ -96,22 +96,6 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
                 FromClause.list(FromRef.literal(STEP), FromRef.literal("by_name"))), "by_name", STEP);
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void renameKeepsBothRoutesOnOneLanding(boolean replace) {
-        String expected = replace ? "clients" : "live_" + TABLE;
-        var store = seedStore(List.of(rootOnly(STEP, "id")), FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP)),
-                List.of("id"), replace ? new io.tapstate.core.model.RenameSpec(null, null, null, null,
-                        new io.tapstate.core.model.RenameSpec.Replacement(TABLE, expected))
-                        : new io.tapstate.core.model.RenameSpec(null, null, "live_", null));
-        var planned = new StoreBackedDagSource(store, capturing(new AtomicReference<>())).plannedDagFor(PIPELINE, null);
-        assertThat(planned.shape().sinkTargetsOf(SINK)).containsEntry(TABLE, new SinkTarget(expected, List.of("id")));
-        var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
-        var result = new StoreBackedPipelineOutputNames(store, false).resolve(pipeline);
-        assertThat(result.unresolved()).isEmpty();
-        assertThat(result.outputs()).extracting(output -> output.table()).containsOnly(expected);
-    }
-
     @Test
     void aStreamReachingOneSinkTwoWaysThatLandTheSameWayIsPlanned() {
         DagSource.PlannedDag planned = new StoreBackedDagSource(
@@ -271,11 +255,6 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
     }
 
     private static InMemoryStorePort seedStore(List<Step> steps, FromClause served, List<String> key) {
-        return seedStore(steps, served, key, null);
-    }
-
-    private static InMemoryStorePort seedStore(List<Step> steps, FromClause served, List<String> key,
-            io.tapstate.core.model.RenameSpec rename) {
         InMemoryArtifactStore artifacts = new InMemoryArtifactStore();
         artifacts.save(new SourceResource(SOURCE, null, "fake", Map.of("host", "h"), SourceMode.CDC,
                 List.of(TableRef.literal(TABLE)), null, null));
@@ -283,7 +262,7 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
         artifacts.save(new PipelineResource(PIPELINE, null, List.of(SourceRef.spec(SOURCE, true)), steps,
                 null,
                 new ServeBlock.Inline(null, served,
-                        List.of(new SyncElement("sync_1", DEST_ID, null, rename, null)), null, null),
+                        List.of(new SyncElement("sync_1", DEST_ID, null, null, null)), null, null),
                 new Settings(null, null, null, null, ReadMode.SNAPSHOT_AND_CDC, "earliest"), null));
 
         InMemoryStorePort store = new InMemoryStorePort(artifacts);

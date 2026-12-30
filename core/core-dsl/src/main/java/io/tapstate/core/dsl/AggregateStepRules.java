@@ -382,7 +382,7 @@ public final class AggregateStepRules {
     }
 
     /** The body a step runs, taken from the definition it names where it names one. */
-    static TransformBody bodyOf(Step step, Map<String, Resource> byId) {
+    private static TransformBody bodyOf(Step step, Map<String, Resource> byId) {
         return switch (step) {
             case Step.Inline inline -> inline.body();
             case Step.Use use -> byId.get(use.use()) instanceof TransformResource definition

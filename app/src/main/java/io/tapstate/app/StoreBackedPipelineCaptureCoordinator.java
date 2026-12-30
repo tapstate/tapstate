@@ -217,7 +217,7 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
         PipelineLoad load;
         Map<String, CaptureHandoff> buffersByRing = new LinkedHashMap<>();
         try {
-            load = PipelineLoad.of(StoreBackedDagSource.captureLabelInputs(pipeline, captured), plans, loadBegan);
+            load = PipelineLoad.of(pipeline, plans, loadBegan);
             for (SourcePlan plan : plans) {
                 CaptureRunSpec spec = plan.spec();
                 // Written by the thread reading the load and read by whoever asks how far it has got.

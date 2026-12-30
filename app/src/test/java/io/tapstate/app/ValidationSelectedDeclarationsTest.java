@@ -180,27 +180,6 @@ class ValidationSelectedDeclarationsTest {
         var collision = inputs(declaration.replace("prefix: checked_", "map: {orders: joined, items: joined}"), false);
         var shared = ValidationSelectedDeclarations.preflight(collision, List.of(choice("items")));
         assertThat(shared.mapping("mapping_items").routes()).hasSize(2);
-        var qualified = inputs(declaration.replace("prefix: checked_", "map: {input.items: archive}, replace: {from: items, to: orders}"), false);
-        var split = ValidationSelectedDeclarations.preflight(qualified, List.of(choice("items"), choice("orders")));
-        assertThat(split.mapping("mapping_items").routes()).hasSize(1);
-        assertThat(split.operatorMappings()).extracting(entry -> entry.target().table()).containsExactly("archive");
-        assertThat(split.mappings()).extracting(entry -> entry.mapping().target().table()).containsExactly("orders");
-    }
-
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"priced, right.orders", "right.orders, priced"})
-    void repeatedBindingsNeedTheSavedDestination(String refs) {
-        var inputs = inputs("""
-                transforms: [{id: priced, type: map, from: left.orders, fields: {price: $amount}}]
-                serve: {from: [%s], sync: [{id: out, source: target, rename: {map: {left.orders: archive}, replace: {from: orders, to: invoices}}}]}
-                """.formatted(refs), false, List.of(TableRef.literal("orders")), "[{id: input, as: left}, {id: input, as: right}]");
-        assertThatThrownBy(() -> ValidationSelectedDeclarations.preflight(inputs, List.of(choice("orders"))))
-                .isInstanceOf(TapstateException.class).hasMessageContaining("targetTableScope");
-        for (String target : List.of("archive", "invoices")) {
-            var choice = new ValidationSelectedDeclarations.Choice("m", "out", "input", "orders", target);
-            var selected = ValidationSelectedDeclarations.preflight(inputs, List.of(choice));
-            assertThat(selected.mapping("m").steps().isEmpty()).isEqualTo(target.equals("invoices"));
-        }
     }
 
     @Test void physicalBindingsAreDerivedFromTheSelectedSnapshotBeforeAnyTaskOrModelExists(){
@@ -267,8 +246,6 @@ class ValidationSelectedDeclarationsTest {
 
     @Test void verifiedUnionFanInExplainsTheExecutionLimitBeforeAnyReadStarts() {
         for (var method : ValidationMethod.values()) {
-            assertThat(unionPreflight(5, method, "upsert", true, "qualified").findings())
-                    .isEqualTo(unionPreflight(5, method, "upsert", true).findings());
             for (int branches : List.of(5, 6, 7)) {
                 var rejected = unionPreflight(branches, method, "upsert", true);
                 assertThat(rejected.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
@@ -343,14 +320,12 @@ class ValidationSelectedDeclarationsTest {
                     .append(", type: filter, expr: 'after.id > 0'}\n");
             return "kept_" + name;
         }).toList());
-        boolean qualified = fault.equals("qualified");
-        var rename = String.join(", ", names.stream().skip(1).map(name -> (qualified ? "input." : "") + name + ": orders").toList());
+        var rename = String.join(", ", names.stream().skip(1).map(name -> name + ": orders").toList());
         var declaration = inputs("""
                 transforms:
                 %s  - {id: merged, type: union, from: [%s]}
-                serve: {from: merged, sync: [{id: out, source: target, write_mode: %s, rename: {map: {%s}%s}}]}
-                """.formatted(filters, sources, mode, rename, qualified ? ", replace: {from: old_, to: ''}" : ""),
-                false, names.stream().map(TableRef::literal).map(TableRef.class::cast).toList());
+                serve: {from: merged, sync: [{id: out, source: target, write_mode: %s, rename: {map: {%s}}}]}
+                """.formatted(filters, sources, mode, rename), false, names.stream().map(TableRef::literal).map(TableRef.class::cast).toList());
         return evaluateUnion(declaration, names, method, complete, fault);
     }
 
@@ -1172,13 +1147,11 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"map: {items: orders}", "map: {input.items: orders}, replace: {from: old_, to: ''}"})
-    void unionCountDrainsBothBranchesAndKeepsTheOriginalReadFailure(String rule) {
+    @Test void unionCountDrainsBothBranchesAndKeepsTheOriginalReadFailure() {
         var selected = ValidationSelectedDeclarations.preflight(inputs("""
                 transforms: [{id: merged, type: union, from: [input.orders, input.items]}]
-                serve: {from: merged, sync: [{id: out, source: target, write_mode: upsert, rename: {%s}}]}
-                """.formatted(rule), false), List.of(choice("orders")));
+                serve: {from: merged, sync: [{id: out, source: target, write_mode: upsert, rename: {map: {items: orders}}}]}
+                """, false), List.of(choice("orders")));
         var id = selected.operatorMappings().getFirst().mappingId();
         var scope = Mockito.mock(NativeValidationMetadata.Scope.class);
         Mockito.when(scope.method()).thenReturn(ValidationMethod.COUNT);
@@ -1667,20 +1640,6 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
-    @Test void replayUsesTheResolvedWriteKey() {
-        var scope = ValidationSelectedDeclarations.preflight(inputs("""
-                transforms: [{id: expanded, from: input.orders, type: unwind, path: items, include_array_index: seq}]
-                serve: {from: expanded, sync: [{id: out, source: target, match_fields: [id], match_fields_by_table: {archive: [id, seq]},
-                  rename: {map: {input.orders: archive}, replace: {from: orders, to: invoices}}}]}
-                """, false), List.of(choice("orders")));
-        var mapping = scope.operatorMappings().getFirst();
-        assertThat(mapping.target().table()).isEqualTo("archive");
-        try (var replay = new ValidationReplay(scope.mapping(mapping.mappingId()), List.of("id"), mapping.source().table(),
-                () -> {}, java.util.Set.of(), "JSON", mapping.target().table())) {
-            assertThat(replay.outputFields()).containsExactly("id", "seq");
-        }
-    }
-
     @Test void anExplicitTableOverrideTakesPrecedenceOverTheDerivedOrdinalKey() {
         var key = List.of("tenant", "order_id", "seq");
         var scope = expansionScope(ValidationMethod.COUNT, "include_array_index: seq",
@@ -1981,13 +1940,10 @@ class ValidationSelectedDeclarationsTest {
         return inputs(body, extra, List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("more"),TableRef.literal("s0"),TableRef.literal("s1")));
     }
     private static ValidationTaskStore.DeclarationInputs inputs(String body,boolean extra,List<TableRef> tables){
-        return inputs(body, extra, tables, "[input]");
-    }
-    private static ValidationTaskStore.DeclarationInputs inputs(String body, boolean extra, List<TableRef> tables, String sources) {
         var input=new SourceResource("input",null,"fixture",Map.of("database","source_db","schema","source_schema","password","source-secret"),
                 SourceMode.CDC,tables,null,null);
         var target=new SourceResource("target",null,"fixture",Map.of("database","target_db","password","target-secret"),null,null,null,null);
-        var resources=new ArrayList<Resource>(List.of(input,target,new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: "+sources+"\n"+body+"\n")));
+        var resources=new ArrayList<Resource>(List.of(input,target,new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: [input]\n"+body+"\n")));
         if(extra)resources.add(new SourceResource("unrelated",null,"fixture",Map.of("password","unrelated-secret"),null,null,null,null));
         var hashes=new TreeMap<String,String>();var canonical=new TreeMap<String,String>();
         for(var resource:resources){hashes.put(resource.id(),CanonicalHash.of(resource));canonical.put(resource.id(),new CanonicalWriter().write(resource));}

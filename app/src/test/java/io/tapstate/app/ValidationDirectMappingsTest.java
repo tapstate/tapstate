@@ -53,21 +53,6 @@ class ValidationDirectMappingsTest {
     }
 
     @Test
-    void filteredValidationKeepsTheQualifiedExceptionOnRefresh() {
-        var inputs = saved("transforms: [{id: f, type: filter, from: input.orders, expr: 'true'}]\n"
-                + "serve: {from: f, sync: [{id: out, source: target, rename: {map: {input.orders: orders}, "
-                + "replace: {from: orders, to: ''}}}]}", List.of("orders"), List.of("orders"), false).original();
-        var spec = inputs.task().comparison();
-        var request = new ValidationTaskStore.DeclarationInputs(new ValidationTaskStore.Selection("flow", List.of("out")),
-                5, spec.dependencyHashes(), inputs.canonicalResources(), UUID.randomUUID());
-        for (var choice : List.of(new ValidationSelectedDeclarations.Choice("mapping0", "out", "input", "orders"),
-                ValidationSelectedDeclarations.Choice.saved(spec.mappings().getFirst()))) {
-            var scope = ValidationSelectedDeclarations.preflight(request, List.of(choice));
-            assertThat(scope.operatorMappings()).extracting(m -> m.target().table()).containsExactly("orders");
-        }
-    }
-
-    @Test
     void eitherQualifiedRouteMayOwnASavedDestination() {
         for (String refs : List.of("[left.orders, right.orders]", "[right.orders, left.orders]")) {
             var task = saved("serve: {from: " + refs + ", sync: [{id: out, source: target, rename: {map: {left.orders: archive}}}]}",

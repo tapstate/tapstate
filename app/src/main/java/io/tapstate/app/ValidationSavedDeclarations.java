@@ -67,7 +67,7 @@ final class ValidationSavedDeclarations {
                 if (!mapping.target().sourceId().equals(target.sourceId()) || !mapping.target().table().equals(target.collection())) throw invalid("configuration.targetScope");
             }
             if (saved.comparison().hasOperatorBindings())
-                inspection = inspection.independentTable(mapping.source().sourceId(), mapping.source().table(), mapping.target().table());
+                inspection = inspection.independentTable(mapping.source().sourceId(), mapping.source().table());
             mappings.put(mapping.mappingId(), inspection);
         }
         if (!required.equals(saved.comparison().dependencyHashes().keySet())) throw invalid("configuration.dependencyClosure");

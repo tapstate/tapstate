@@ -22,16 +22,14 @@ final class ValidationSelectedDeclarations {
         Choice{identifier(mappingId);identifier(outputId);identifier(sourceId);identifier(table);}
         @Override public String toString(){return "ValidationTableChoice[mapping="+mappingId+"]";}
     }
-    private final PipelineResource pipeline;
     private final ValidationTaskStore.DeclarationInputs original;
     private final ReadOnlyArtifactSnapshot artifacts;
     private final List<ValidationDirectMappings.Declared> mappings;
     private final Map<String,ValidationDeclarations.Inspection> inspections;
     private final List<ValidationTaskSpec.Mapping> operatorMappings;
-    private ValidationSelectedDeclarations(PipelineResource pipeline, ValidationTaskStore.DeclarationInputs original,ReadOnlyArtifactSnapshot artifacts,
+    private ValidationSelectedDeclarations(ValidationTaskStore.DeclarationInputs original,ReadOnlyArtifactSnapshot artifacts,
             List<ValidationDirectMappings.Declared> mappings,Map<String,ValidationDeclarations.Inspection> inspections,
             List<ValidationTaskSpec.Mapping> operatorMappings){
-        this.pipeline = pipeline;
         this.original=original;this.artifacts=artifacts;this.mappings=mappings;this.inspections=Map.copyOf(inspections);
         this.operatorMappings=List.copyOf(operatorMappings);
     }
@@ -83,7 +81,7 @@ final class ValidationSelectedDeclarations {
         }
         for(var choice:choices){
             var inspection=inspections.get(choice.outputId());
-            if (selectedOperators.contains(choice.outputId())) inspection = inspection.independentTable(choice.sourceId(), choice.table(), choice.savedTarget());
+            if (selectedOperators.contains(choice.outputId())) inspection = inspection.independentTable(choice.sourceId(),choice.table());
             byMapping.put(choice.mappingId(),inspection);
             if(!inspection.upstreamSourceIds().contains(choice.sourceId()))throw invalid("sourceScope");
             var source=StoredArtifacts.requireSource(artifacts,choice.sourceId());
@@ -110,32 +108,16 @@ final class ValidationSelectedDeclarations {
                 throw invalid("sourceTableScope");
             }
         }
-        return new ValidationSelectedDeclarations(pipeline,original,artifacts,mappings,byMapping,operators);
+        return new ValidationSelectedDeclarations(original,artifacts,mappings,byMapping,operators);
     }
     static String syncTable(PipelineResource pipeline, ValidationDeclarations.Inspection output, String source, String physicalTable, String saved) {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
-        var rule = output.sync().rename();
-        if (rule != null && rule.replace() != null && step != null && step.body() instanceof TransformBody.Join join
-                && step.from() instanceof FromClause.Aliases aliases) {
-            String alias = factAlias(join);
-            if (alias != null && aliases.aliases().get(alias) instanceof FromRef.Literal fact) {
-                boolean repeated = output.routes().stream().anyMatch(route ->
-                        physicalTable.equals(route.table()) && !fact.equals(route.selector()));
-                if (!repeated && pipeline.view() != null && fact.ref().endsWith("." + physicalTable))
-                    repeated = pipeline.sourceBindings().stream().anyMatch(binding ->
-                            !fact.ref().equals(binding + "." + physicalTable)
-                                    && PipelineTableSelection.references(pipeline, binding, physicalTable));
-                for (var route : output.routes())
-                    if (fact.equals(route.selector())) return directTable(pipeline, route, physicalTable,
-                            repeated ? fact.ref() : physicalTable, output.sync());
-            }
-        }
-        if (output.steps().isEmpty() || rule != null && rule.replace() != null) {
+        if (output.steps().isEmpty()) {
             var destinations = new LinkedHashSet<String>();
             for (var route : output.routes())
                 if (source.equals(route.source()) && (route.table() == null || route.table().equals(physicalTable)))
-                    destinations.add(directTable(pipeline, route, physicalTable, published, output.sync()));
+                    destinations.add(directTable(pipeline, route, physicalTable, output.sync()));
             if (saved != null && destinations.contains(saved)) return saved;
             if (destinations.size() > 1) throw invalid("targetTableScope");
             if (!destinations.isEmpty()) return destinations.getFirst();
@@ -143,17 +125,7 @@ final class ValidationSelectedDeclarations {
         return TableRename.apply(published, output.sync().rename());
     }
 
-    String unionTarget(ValidationDeclarations.Route route, SyncElement sync) {
-        return sync.rename() != null && sync.rename().replace() != null
-                ? directTable(pipeline, route, route.table(), sync) : TableRename.apply(route.table(), sync.rename());
-    }
-
     static String directTable(PipelineResource pipeline, ValidationDeclarations.Route route, String table, SyncElement sync) {
-        return directTable(pipeline, route, table, table, sync);
-    }
-
-    private static String directTable(PipelineResource pipeline, ValidationDeclarations.Route route,
-            String table, String published, SyncElement sync) {
         String binding = pipeline.sources().stream().filter(ref -> ref.id().equals(route.source()))
                 .map(SourceRef::binding).findFirst().orElse(route.source());
         if (route.selector() instanceof FromRef.Literal literal) {
@@ -161,15 +133,7 @@ final class ValidationSelectedDeclarations {
             if (route.table() == null) binding = ref;
             else if (ref.endsWith("." + table)) binding = ref.substring(0, ref.length() - table.length() - 1);
         }
-        return TableRename.apply(TableRename.mappingKey(published, binding, sync.rename()), sync.rename());
-    }
-
-    private static String factAlias(TransformBody.Join join) {
-        try {
-            return io.tapstate.core.sql.SqlFrontEnd.factSource(join.sql()).declared();
-        } catch (io.tapstate.core.sql.SqlFrontEndException unresolved) {
-            return null;
-        }
+        return TableRename.apply(TableRename.mappingKey(table, binding, sync.rename()), sync.rename());
     }
 
     private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {
@@ -180,8 +144,11 @@ final class ValidationSelectedDeclarations {
         if (step.body() instanceof TransformBody.Nest nest) {
             alias = nest.root().from();
         } else if (step.body() instanceof TransformBody.Join join) {
-            alias = factAlias(join);
-            if (alias == null) return;
+            try {
+                alias = io.tapstate.core.sql.SqlFrontEnd.factSource(join.sql()).declared();
+            } catch (io.tapstate.core.sql.SqlFrontEndException unresolved) {
+                return;
+            }
         } else return;
         var inputs = route.isEmpty() ? physicalAliases(output, step, List.of(step), artifacts)
                 : nestPhysicalAliases(output, step, route, artifacts);

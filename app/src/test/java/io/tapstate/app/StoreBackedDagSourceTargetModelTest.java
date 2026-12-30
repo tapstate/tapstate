@@ -1892,16 +1892,6 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
-    void retainingReplacementAfterAddingAFilterCannotMergeDiscoveredTables() {
-        var sink = stripOld();
-        var store = discoveredCopy(List.of("old_orders", "orders"), sink);
-        var filter = Step.inline("filtered", FromClause.list(FromRef.literal("orders_src")), new TransformBody.Filter("true"), null);
-        store.artifacts().save(new PipelineResource("p", null, List.of(SourceRef.bare("orders_src")), List.of(filter), null,
-                new ServeBlock.Inline(null, FromRef.literal("filtered"), List.of(sink), null, null), null, null));
-        assertRefusedBeforeBinding(store, DslError.COMPOSITION);
-    }
-
-    @Test
     void existingFilterKeepsItsOriginalLowercaseLanding() {
         var sink = new SyncElement("a", "orders_dest", null, new RenameSpec(null, RenameCase.LOWER, null, null), null);
         var store = discoveredCopy(List.of("Orders", "ORDERS"), sink);
@@ -1909,24 +1899,6 @@ class StoreBackedDagSourceTargetModelTest {
         var task = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src")), List.of(filter), null,
                 new ServeBlock.Inline(null, FromRef.literal("filtered"), List.of(sink), null, null), null, null);
         assertThat(new StoreBackedDagSource(store).writeTargets(task)).extracting(row -> row.table()).containsOnly("orders");
-    }
-
-    @Test
-    void anIndependentReplacementDoesNotChangeALegacyFilterLanding() {
-        var lower = new SyncElement("a", "orders_dest", null, new RenameSpec(null, RenameCase.LOWER, null, null), null);
-        var replacement = new SyncElement("b", "backup", null, stripOld().rename(), null);
-        var filter = Step.inline("filtered", FromClause.list(FromRef.literal("orders_src")), new TransformBody.Filter("true"), null);
-        for (var sinks : List.of(List.of(lower, replacement), List.of(replacement, lower))) {
-            var store = discoveredCopy(List.of("Orders", "ORDERS"), lower);
-            store.artifacts().save(new SourceResource("backup", null, "mongodb", Map.of("uri", "backup"), null, null, null, null));
-            var task = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src")), List.of(filter), null,
-                    new ServeBlock.Inline(null, FromRef.literal("filtered"), sinks, null, null), null, null);
-            store.artifacts().save(task);
-            new StoreBackedDagSource(store, capturingMapBinder(new LinkedHashMap<>())).dagFor("p");
-            var result = new StoreBackedPipelineOutputNames(store, false).resolve(task);
-            assertThat(result.unresolved()).isEmpty();
-            assertThat(result.outputs()).extracting(output -> output.table()).containsExactlyInAnyOrder("orders", "Orders", "ORDERS");
-        }
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -1945,11 +1917,8 @@ class StoreBackedDagSourceTargetModelTest {
 
     private static void assertAmbiguousCopy(boolean reverse, SyncElement sink) {
         var store = dottedSources(sink, reverse);
-        boolean filtered = sink.rename() != null && sink.rename().replace() != null;
-        var filter = Step.inline("filtered", FromClause.list(FromRef.regex("^(orders_src|other)[.].+$")),
-                new TransformBody.Filter("true"), null);
-        var steps = filtered ? List.<Step>of(filter) : List.<Step>of();
-        var selectedRef = filtered ? FromRef.literal("filtered") : FromRef.regex(".*");
+        var steps = List.<Step>of();
+        var selectedRef = FromRef.regex(".*");
         var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
                 steps, null, new ServeBlock.Inline(null, selectedRef, List.of(sink), null, null), null, null);
         store.artifacts().save(pipeline);
@@ -2004,22 +1973,20 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "empty", "absent", "filtered"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "empty", "absent", "replacement"})
     void editAndWriterSelectTheSamePhysicalInputs(String mode) {
         var rename = switch (mode) {
-            case "filtered" -> new RenameSpec(Map.of("other.orders", "sibling"), null, null, null,
+            case "replacement" -> new RenameSpec(Map.of("other.orders", "sibling"), null, null, null,
                     new RenameSpec.Replacement("orders", "live_orders"));
             case "active" -> new RenameSpec(Map.of("other.orders", "sibling"), null, "live_", null);
             case "empty" -> new RenameSpec(null, null, null, null);
             default -> null;
         };
-        var expected = mode.equals("active") || mode.equals("filtered") ? List.of("live_orders", "sibling") : List.of("orders");
+        var expected = mode.equals("active") || mode.equals("replacement") ? List.of("live_orders", "sibling") : List.of("orders");
         var sink = new SyncElement("sink", "orders_dest", null, rename, null, null, null, null,
                 Map.of(expected.getFirst(), List.of("id")));
         var flow = new FromClause.Flow(List.of(FromRef.literal("orders_src.orders"), FromRef.literal("other.orders")));
-        List<Step> steps = mode.equals("filtered")
-                ? List.of(Step.inline("selected", flow, new TransformBody.Filter("true"), null)) : List.of();
-        if (!steps.isEmpty()) flow = new FromClause.Flow(List.of(FromRef.literal("selected")));
+        var steps = List.<Step>of();
         var serve = new ServeBlock.Inline(null, flow, List.of(sink), null, null);
         for (boolean reverse : List.of(false, true)) {
             var store = dottedSources(sink, reverse);
