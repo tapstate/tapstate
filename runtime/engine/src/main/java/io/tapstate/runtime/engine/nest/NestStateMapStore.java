@@ -260,6 +260,8 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
 
     private static Class<?> stateType(OperatorPlacement placement) {
         String namespace = placement.namespace();
+        if ("members".equals(namespace)) return NestMember.class;
+        if ("links".equals(namespace)) return java.util.Set.class;
         if ("state".equals(namespace)) return "[]".equals(placement.pathId()) ? RootAssembly.class : ResolverState.class;
         if ("parking".equals(namespace)) return ParkedSubtree.class;
         if (namespace.startsWith("lookup:")) return Map.class;

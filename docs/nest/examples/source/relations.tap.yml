@@ -1,0 +1,12 @@
+version: tapstate/v1
+kind: source
+id: relations
+connector: mysql
+config:
+  host: 127.0.0.1
+  port: 3306
+  database: relations
+  username: reader
+  password: ${RELATIONS_PASSWORD}
+mode: cdc
+tables: [customers, accounts, transactions, cards, cases, patients, hospital_data, visits, payments, patient_ext]

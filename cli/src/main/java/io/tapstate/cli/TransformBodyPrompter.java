@@ -147,10 +147,10 @@ final class TransformBodyPrompter {
         Map<String, String> on = askOn();
         EmbedAs as = askEmbedAs();
         String path = as == EmbedAs.FLAT ? null : prompter.ask("Embed path (field under parent)", null);
-        List<String> arrayKey = as == EmbedAs.ARRAY
-                ? askKeyList("Array key (comma-separated, blank for none)")
+        List<String> childKey = as == EmbedAs.ARRAY
+                ? askKeyList("Child row key (comma-separated, blank to infer)")
                 : null;
-        return new Embed(from, on, as, path, null, arrayKey, null, null, askEmbeds());
+        return new Embed(from, on, as, path, childKey, null, null, null, askEmbeds());
     }
 
     /** The child-to-parent join field map; a blank child field ends the list. */
