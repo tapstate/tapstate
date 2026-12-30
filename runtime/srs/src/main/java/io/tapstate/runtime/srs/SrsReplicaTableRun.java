@@ -93,6 +93,25 @@ public final class SrsReplicaTableRun implements AutoCloseable {
         return cleared != null || writes.hasCompletedWrite();
     }
 
+    /** Settle only the retained local completion, without polling or sending another batch. */
+    synchronized CompletionStage<SrsReplicaControl> acknowledgeCompletedOperation() {
+        if (closed || inFlight || !hasCompletedOperation()) throw new IllegalStateException("no completed replica operation to acknowledge");
+        reload();
+        if (!hasCompletedOperation()) return CompletableFuture.completedFuture(control);
+        if (cleared != null) {
+            clearOriginal();
+            return CompletableFuture.completedFuture(control);
+        }
+        CompletionStage<SrsReplicaControl> result = pendingSnapshot != null ? scan() : replay();
+        inFlight = true;
+        return result.whenComplete((next, failure) -> {
+            synchronized (SrsReplicaTableRun.this) {
+                if (failure == null) control = next;
+                inFlight = false;
+            }
+        });
+    }
+
     // Only an empty replay can defer the next remote fence check. A new event always enters pump
     // through reload, and pause, handoff and close independently verify the original writer.
     synchronized boolean idle(long now, Runnable requireActive) {
