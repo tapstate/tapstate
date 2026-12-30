@@ -842,6 +842,58 @@ class CopySourceValueWriterTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
+    void reusedFloatingBoxesObserveOnlyTheLatestEdit(boolean snapshot, @TempDir Path directory) throws Exception {
+        var wide = new TapDoubleValue();
+        var single = new TapFloatValue();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            var number = ((DriverNumber) value).value();
+            if (number instanceof Float f) {
+                single.setValue(f.doubleValue());
+                return single;
+            }
+            wide.setValue(number.doubleValue());
+            return wide;
+        }).registerToTapValue(DriverGroup.class, (raw, field) -> {
+            single.setValue(5.25d);
+            wide.setValue(7.5d);
+            return new TapRawValue("other");
+        });
+        var row = new LinkedHashMap<String, Object>();
+        row.put("items", List.of(1.25d, 2.5f, 3.75d, 4.5f).stream().map(DriverNumber::new).toList());
+        row.put("later", new DriverGroup(1L));
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(lastInsert()).containsEntry("items", List.of(1.25d, 2.5f, 7.5d, 5.25f));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void copiedArrayForwardsTheOriginalBox(boolean snapshot, @TempDir Path directory) throws Exception {
+        var original = BigInteger.TEN.pow(38);
+        var box = new TapRawValue();
+        box.setOriginValue(original);
+        var values = new Object[]{box, original};
+        var row = new LinkedHashMap<String, Object>();
+        row.put("items", values);
+        row.put("later", new DriverGroup(1L));
+        var source = new TapCodecsRegistry().registerToTapValue(Object[].class, (raw, field) -> {
+            var array = (Object[]) raw;
+            return new TapArrayValue(List.of(array[1], array[0]));
+        }).registerToTapValue(DriverGroup.class, (raw, field) -> {
+            box.setOriginValue(BigInteger.TEN.pow(39));
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(lastInsert()).containsEntry("items", List.of(BigDecimal.TEN.pow(38), BigDecimal.TEN.pow(39)));
+            assertThat(values[0]).isSameAs(box);
+            assertThat(values[1]).isSameAs(original);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void sharedFloatingBoxesKeepEachValue(boolean snapshot, @TempDir Path directory) throws Exception {
         var doubles = new TapDoubleValue();
         var floats = new TapFloatValue();
@@ -910,6 +962,34 @@ class CopySourceValueWriterTest {
             else assertThat(result).isEqualTo(java.util.Arrays.asList(null, 2L));
             assertThat(calls).containsExactly(child, child);
             assertThat(values).containsExactly(null, child);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void latestCodecNumberObservesTheLastEdit(boolean snapshot, boolean exact, @TempDir Path directory)
+            throws Exception {
+        var next = exact ? new BigDecimal("23.50") : new BigDecimal(BigInteger.TEN.pow(34).add(BigInteger.ONE));
+        var shared = TapNumberValue.ofNumber(1L);
+        var row = new LinkedHashMap<String, Object>();
+        row.put("first", new DriverNumber(2L));
+        row.put("last", new DriverNumber(1L));
+        row.put("later", new DriverGroup(1L));
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, type) -> {
+            shared.setNumberValue(((DriverNumber) raw).value());
+            return shared;
+        }).registerToTapValue(DriverGroup.class, (raw, type) -> {
+            shared.setNumberValue(next);
+            return new TapRawValue("other");
+        });
+        try (var writer = writer(directory)) {
+            if (exact) {
+                write(writer, decode(snapshot, order(row), source));
+                assertThat(lastInsert()).containsEntry("first", 2L).containsEntry("last", next);
+            } else {
+                assertRejectedNumber(next, () -> write(writer, decode(snapshot, order(row), source)));
+                assertThat(writes).isEmpty();
+            }
         }
     }
 
@@ -998,8 +1078,9 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
-    void aCopiedListRetainsItsForwardedFallback(boolean snapshot, boolean exact, @TempDir Path directory)
+    @CsvSource({"true,true,false", "true,false,false", "false,true,false", "false,false,false",
+            "true,true,true", "true,false,true", "false,true,true", "false,false,true"})
+    void aCopiedListRetainsItsForwardedFallback(boolean snapshot, boolean exact, boolean move, @TempDir Path directory)
             throws Exception {
         var original = BigInteger.TEN.pow(38);
         var replacement = exact ? BigInteger.TEN.pow(39) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
@@ -1011,7 +1092,14 @@ class CopySourceValueWriterTest {
         row.put("data", list);
         row.put("later", new DriverGroup(1L));
         var source = numberCodecs().registerToTapValue(DriverList.class,
-                (raw, field) -> new TapArrayValue(new ArrayList<>(list)))
+                (raw, field) -> {
+                    var copy = new ArrayList<>(list);
+                    if (move) {
+                        copy.add(copy.getFirst());
+                        copy.set(0, "new");
+                    }
+                    return new TapArrayValue(copy);
+                })
                 .registerToTapValue(DriverGroup.class, (raw, field) -> {
                     box.setOriginValue(replacement);
                     return new TapRawValue("other");
@@ -1019,7 +1107,9 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             if (exact) {
                 write(writer, decode(snapshot, order(row), source));
-                assertThat(lastInsert()).containsEntry("data", List.of(new BigDecimal(replacement), new BigDecimal(original)));
+                assertThat(lastInsert()).containsEntry("data", move
+                        ? List.of("new", new BigDecimal(original), new BigDecimal(replacement))
+                        : List.of(new BigDecimal(replacement), new BigDecimal(original)));
             } else {
                 assertRejectedNumber(replacement, () -> decode(snapshot, order(row), source));
                 assertThat(writes).isEmpty();
@@ -1030,8 +1120,9 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
-    void aCopiedMapRetainsItsForwardedFallback(boolean snapshot, boolean exact, @TempDir Path directory)
+    @CsvSource({"true,true,false", "true,false,false", "false,true,false", "false,false,false",
+            "true,true,true", "true,false,true", "false,true,true", "false,false,true"})
+    void aCopiedMapRetainsItsForwardedFallback(boolean snapshot, boolean exact, boolean move, @TempDir Path directory)
             throws Exception {
         var original = BigInteger.TEN.pow(38);
         var replacement = exact ? BigInteger.TEN.pow(39) : BigInteger.TEN.pow(34).add(BigInteger.ONE);
@@ -1044,7 +1135,11 @@ class CopySourceValueWriterTest {
         row.put("data", map);
         row.put("later", new DriverGroup(1L));
         var source = numberCodecs().registerToTapValue(DriverMap.class,
-                (raw, field) -> new TapMapValue(new LinkedHashMap<>(map)))
+                (raw, field) -> {
+                    var copy = new LinkedHashMap<>(map);
+                    if (move) copy.put("renamed", copy.remove("item"));
+                    return new TapMapValue(copy);
+                })
                 .registerToTapValue(DriverGroup.class, (raw, field) -> {
                     box.setOriginValue(replacement);
                     return new TapRawValue("other");
@@ -1052,7 +1147,8 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             if (exact) {
                 write(writer, decode(snapshot, order(row), source));
-                assertThat(lastInsert()).containsEntry("data", Map.of("item", new BigDecimal(replacement), "bare", new BigDecimal(original)));
+                assertThat(lastInsert()).containsEntry("data", Map.of(
+                        move ? "renamed" : "item", new BigDecimal(replacement), "bare", new BigDecimal(original)));
             } else {
                 assertRejectedNumber(replacement, () -> decode(snapshot, order(row), source));
                 assertThat(writes).isEmpty();
@@ -1428,15 +1524,27 @@ class CopySourceValueWriterTest {
     void preconvertedArrayKeepsNumericOrigin(boolean snapshot, @TempDir Path directory) throws Exception {
         var value = TapNumberValue.ofNumber(9007199254740993L);
         value.setOriginType("driver-int64");
-        var array = new TapArrayValue(List.of(value));
+        var single = new TapFloatValue();
+        single.setValue(1.25d);
+        single.setOriginType("driver-float");
+        var wide = new TapDoubleValue();
+        wide.setValue(2.5d);
+        wide.setOriginType("driver-double");
+        var array = new TapArrayValue(List.of(value, single, wide));
         var origins = new ArrayList<String>();
         try (var writer = writer(directory, target -> target.registerFromTapValue(TapNumberValue.class, number -> {
             origins.add(number.getOriginType());
             return number.numberValue();
+        }).registerFromTapValue(TapFloatValue.class, number -> {
+            origins.add(number.getOriginType());
+            return number.getValue().floatValue();
+        }).registerFromTapValue(TapDoubleValue.class, number -> {
+            origins.add(number.getOriginType());
+            return number.getValue();
         }))) {
             write(writer, decode(snapshot, order(Map.of("items", array)), new TapCodecsRegistry()));
-            assertThat(lastInsert()).containsEntry("items", List.of(9007199254740993L));
-            assertThat(origins).containsExactly("driver-int64");
+            assertThat(lastInsert()).containsEntry("items", List.of(9007199254740993L, 1.25f, 2.5d));
+            assertThat(origins).containsExactly("driver-int64", "driver-float", "driver-double");
             assertThat(array.getValue().get(0)).isSameAs(value);
         }
     }

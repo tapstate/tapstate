@@ -221,7 +221,10 @@ final class PdkValueConversions {
             String path, ReadContext context) {
         // A detached numeric source box still declares its own type inside an array.
         boolean copiedNumber = original instanceof TapValue<?, ?> source
-                && "TapNumberValue".equals(valueKind(source)) && "TapNumberValue".equals(valueKind(tap));
+                && switch (valueKind(source)) {
+                    case "TapNumberValue", "TapFloatValue", "TapDoubleValue" -> valueKind(source).equals(valueKind(tap));
+                    case null, default -> false;
+                };
         if (tap.getOriginType() != null && (path != null || copiedNumber || !context.originals().wasConverted(tap))) {
             return tap.getOriginType();
         }

@@ -92,7 +92,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                         || traversed instanceof java.time.temporal.Temporal || box.getValue() != traversed)) {
             converted = children(box, path, filter, false, originals, false);
             // A driver codec can mutate its input and return a different container.
-            if (originals != null && registered) originals.registeredContainer(traversed, converted);
+            if (originals != null && registered) originals.registeredContainer(traversed, converted, slots);
         }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {
             return remember(tap, value, originals);
@@ -109,6 +109,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                     ? copyContainer(tap, new TapDoubleValue(), tap.getValue())
                     : copyContainer(tap, new TapFloatValue(), tap.getValue());
             originals.converted(occurrence, originals.original(tap, value));
+            if (tap != value) originals.returnedBox(tap, occurrence);
             return occurrence;
         }
         if ("TapNumberValue".equals(kind)
@@ -126,6 +127,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             occurrence.setOriginValue(tap.getOriginValue());
             // A container codec may forward a child already converted in this image.
             originals.converted(occurrence, value instanceof Number ? value : originals.original(tap, value));
+            if (tap != value) originals.returnedBox(tap, occurrence);
             return occurrence;
         }
         originals.converted(tap, value);

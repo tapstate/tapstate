@@ -64,30 +64,32 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     }
 
     // A bare reference needs its codec result. Inside the box, traverse only the payload.
-    void registeredContainer(Object payload, Object wrapper) {
+    void registeredContainer(Object payload, Object wrapper, Map<?, ?> before) {
         if (registeredContainers == null) registeredContainers = new IdentityHashMap<>();
         registeredContainers.put(payload, wrapper);
-        // A shallow copy can forward a temporarily unboxed value. Match only
-        // the original key or position and object, never an equal sibling.
+        // A shallow copy can move a temporarily unboxed value. Reserve unchanged
+        // positions first so a bare sibling sharing the exact object stays bare.
         if (replacedBoxes == null || copies == null || !(wrapper instanceof TapValue<?, ?> tap)) return;
         var result = tap.getValue();
         var entries = replacedBoxes.get(payload);
         var copy = copies.get(result);
         if (entries == null || copy == null || result == payload) return;
-        if (payload instanceof List<?> && result instanceof List<?>) {
-            entries.forEach((key, entry) -> {
-                int index = (Integer) key;
-                if (index < copy.values().size() && copy.values().get(index) == entry.value())
-                    rememberReplacedBox(result, index, entry.box(), entry.value());
-            });
-        } else if (payload instanceof Map<?, ?> && result instanceof Map<?, ?>) {
-            for (int i = 0; i < copy.keys().size(); i++) {
-                var key = copy.keys().get(i);
-                var entry = entries.get(key);
-                if (entry != null && copy.values().get(i) == entry.value())
-                    rememberReplacedBox(result, key, entry.box(), entry.value());
-            }
-        }
+        if (!(payload instanceof List<?> && result instanceof List<?>
+                || payload instanceof Map<?, ?> && result instanceof Map<?, ?>)) return;
+        var slots = copy.slots();
+        var moved = new IdentityHashMap<Object, ArrayDeque<Replacement>>();
+        entries.forEach((key, entry) -> {
+            if (slots.containsKey(key) && slots.get(key) == entry.value())
+                rememberReplacedBox(result, key, entry.box(), entry.value());
+            else moved.computeIfAbsent(entry.value(), ignored -> new ArrayDeque<>()).add(entry);
+        });
+        if (moved.isEmpty()) return;
+        slots.forEach((key, value) -> {
+            if (before.containsKey(key) && before.get(key) == value) return;
+            var matches = moved.get(value);
+            if (matches != null && !matches.isEmpty())
+                rememberReplacedBox(result, key, matches.removeFirst().box(), value);
+        });
     }
 
     Object registeredResult(Object value) {
