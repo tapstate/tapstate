@@ -74,7 +74,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         var entries = replacedBoxes.get(payload);
         var copy = copies.get(result);
         if (entries == null || copy == null || result == payload) return;
-        if (!(payload instanceof List<?> && result instanceof List<?>
+        if (!(payload instanceof List<?> && (result instanceof List<?> || result instanceof Object[])
                 || payload instanceof Map<?, ?> && result instanceof Map<?, ?>)) return;
         var slots = copy.slots();
         var moved = new IdentityHashMap<Object, ArrayDeque<Replacement>>();
@@ -231,7 +231,10 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         if (replacedPayload(value)) return refreshBox(value, path);
         if (resultSources != null && replacedPayload(resultSources.get(value)))
             return refreshBox(resultSources.get(value), path);
-        if (replacedPayload(link)) return refreshBox(link, path);
+        // A copied child of a returned container can also refer to the same box
+        // through its original slot. Only the latest occurrence follows edits.
+        if (replacedPayload(link) && (latestResults == null || !latestResults.containsKey(link)
+                || original(value, null) != link)) return refreshBox(link, path);
         if (!(value instanceof Map<?, ?> || value instanceof Collection<?> || value instanceof Object[])) return value;
         var previous = current(value);
         // Revisit checks the original. A separate converted copy still needs its own check.

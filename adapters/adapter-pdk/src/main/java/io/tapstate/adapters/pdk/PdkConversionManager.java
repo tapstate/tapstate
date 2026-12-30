@@ -160,8 +160,14 @@ final class PdkConversionManager extends TapCodecsFilterManager {
 
     private Object children(Object value, String path, EntryFilter filter, boolean customContainer,
             PdkSourceRow originals, boolean sourceBox) {
-        PdkContainerValues.Child child = (key, index, item) ->
-                to(item, PdkContainerValues.childPath(path, key, index), true, filter, originals);
+        PdkContainerValues.Child child = (key, index, item) -> {
+            var converted = to(item, PdkContainerValues.childPath(path, key, index), true, filter, originals);
+            if (!sourceBox && originals != null && item instanceof TapValue<?, ?> box
+                    && converted != item && converted instanceof TapValue<?, ?> copy
+                    && originals.original(copy, null) == item && PdkValueConversions.payloadValue(copy) instanceof Number)
+                originals.returnedBox(box, copy);
+            return converted;
+        };
         if (value instanceof Object[] array) {
             return PdkContainerValues.array(originals == null ? array : (Object[]) originals.revisit(array), child);
         }
@@ -172,8 +178,10 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                 if (originals == null || originals.wasConverted(raw)) return raw;
                 return switch (PdkValueConversions.valueKind(raw)) {
                     case "TapNumberValue", "TapFloatValue", "TapDoubleValue" -> {
+                        var occurrence = remember(raw, raw, originals);
                         if (sourceBox) originals.rememberPayload(raw);
-                        yield remember(raw, raw, originals);
+                        else if (occurrence != raw) originals.returnedBox(raw, occurrence);
+                        yield occurrence;
                     }
                     case null, default -> raw;
                 };
