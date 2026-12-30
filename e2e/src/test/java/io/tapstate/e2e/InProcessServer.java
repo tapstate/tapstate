@@ -160,6 +160,17 @@ final class InProcessServer implements ServerHandle {
 
     private static InProcessServer startPrepared(PreparedNativeStore storage, List<String> additionalArguments,
             io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics) {
+        return startPrepared(storage, additionalArguments, provider, diagnostics, null);
+    }
+
+    static InProcessServer startPreparedBeforeSharedReader(PreparedNativeStore storage, List<String> arguments,
+            Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
+        return startPrepared(storage, arguments, null, null, beforeReader);
+    }
+
+    private static InProcessServer startPrepared(PreparedNativeStore storage, List<String> additionalArguments,
+            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics,
+            Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
         var arguments = new java.util.ArrayList<String>();
         for (String value : List.of("--tapstate.cluster.id=" + storage.clusterId(),
                 "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2")) {
@@ -167,7 +178,7 @@ final class InProcessServer implements ServerHandle {
             if (additionalArguments.stream().noneMatch(argument -> argument.startsWith(key))) arguments.add(value);
         }
         arguments.addAll(additionalArguments);
-        return start(storage.configurationUri(), null, arguments, provider, diagnostics, storage.connectorDirectory());
+        return start(storage.configurationUri(), null, arguments, provider, diagnostics, storage.connectorDirectory(), beforeReader);
     }
 
     /** Boots the assembly with an explicit operator-state database. */
@@ -182,17 +193,18 @@ final class InProcessServer implements ServerHandle {
 
     static InProcessServer start(String storeUri, String operatorStateDatabase, List<String> additionalArguments,
             io.tapstate.control.core.AiProviderClient provider) {
-        return start(storeUri, operatorStateDatabase, additionalArguments, provider, null, null);
+        return start(storeUri, operatorStateDatabase, additionalArguments, provider, null, null, null);
     }
 
     private static InProcessServer start(String storeUri, String operatorStateDatabase, List<String> additionalArguments,
-            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics, Path retainedDirectory) {
+            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics, Path retainedDirectory,
+            Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
         boolean ownsStagingDirectory = retainedDirectory == null;
         Path stagingDirectory = ownsStagingDirectory ? ServerHandle.privateStagingDirectory() : retainedDirectory;
         ConfigurableApplicationContext context;
         var refreshed = new java.util.concurrent.CopyOnWriteArrayList<ConfigurableApplicationContext>();
         try {
-            context = boot(storeUri, operatorStateDatabase, stagingDirectory, additionalArguments, refreshed, provider, diagnostics);
+            context = boot(storeUri, operatorStateDatabase, stagingDirectory, additionalArguments, refreshed, provider, diagnostics, beforeReader);
         } catch (RuntimeException e) {
             // Nothing is handed back to close, so nothing else will ever clear this up. Attached rather
             // than thrown: why the assembly did not boot is the thing a reader needs.
@@ -212,7 +224,8 @@ final class InProcessServer implements ServerHandle {
     private static ConfigurableApplicationContext boot(String storeUri, String operatorStateDatabase,
             Path stagingDirectory, List<String> additionalArguments,
             java.util.concurrent.CopyOnWriteArrayList<ConfigurableApplicationContext> refreshedContexts,
-            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics) {
+            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics,
+            Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
         var arguments = new java.util.ArrayList<>(additionalArguments);
         if (arguments.stream().noneMatch(value -> value.startsWith("--server.address="))) {
             arguments.add("--server.address=127.0.0.1");
@@ -231,6 +244,9 @@ final class InProcessServer implements ServerHandle {
                         ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + E2eConnectorJar.CONNECTOR_ID));
         if (operatorStateDatabase != null) defaults.add(ServerHandle.OPERATOR_STATE_DATABASE_SETTING + "=" + operatorStateDatabase);
         var builder = new SpringApplicationBuilder(Bootstrap.class);
+        if (beforeReader != null) {
+            builder.initializers(context -> context.getBeanFactory().registerSingleton("sharedCdcBeforeReader", beforeReader));
+        }
         String advertiseSetting = "--" + MongoRenewedTopology.CONTROL_ADVERTISE_URL + "=";
         if (arguments.stream().anyMatch(argument -> argument.startsWith(advertiseSetting) && argument.endsWith(":0"))) {
             builder.listeners((ApplicationListener<WebServerInitializedEvent>) event -> {
