@@ -16,6 +16,18 @@ import textwrap
 import time
 
 
+def block_job():
+    # A leaked child must not keep the parent's output pipe open and hide the
+    # liveness assertion behind a communicate timeout.
+    with open(os.devnull, 'wb') as sink:
+        os.dup2(sink.fileno(), sys.stdout.fileno())
+        os.dup2(sink.fileno(), sys.stderr.fileno())
+    pending = Path('job.pid.tmp')
+    pending.write_text(str(os.getpid()))
+    pending.rename('job.pid')
+    os.execv('/bin/sleep', ['sleep', '30'])
+
+
 def fixture_command(command, args):
     clock = Path(os.environ['CLOCK'])
     now = int(clock.read_text())
@@ -23,11 +35,8 @@ def fixture_command(command, args):
         delay = int(args[0])
         with Path('backoffs').open('a') as log:
             print(delay, file=log)
-        if os.environ.get('CANCEL_BACKOFF') == 'true':
-            pending = Path('backoff.pid.tmp')
-            pending.write_text(str(os.getpid()))
-            pending.rename('backoff.pid')
-            os.execv('/bin/sleep', ['sleep', '30'])
+        if os.environ.get('CANCEL_JOB') == 'sleep':
+            block_job()
         clock.write_text(str(now + delay * 1000 + int(os.environ.get('BACKOFF_OVERRUN', '0'))))
         return 0
 
@@ -38,6 +47,8 @@ def fixture_command(command, args):
     limit = round(float(args[args.index('--max-time') + 1]) * 1000)
     with calls.open('a') as log:
         print(limit, file=log)
+    if os.environ.get('CANCEL_JOB') == 'curl':
+        block_job()
     delay, status, http_status, error, *headers = script[count]
     clock.write_text(str(now + delay))
     output = args[args.index('--write-out') + 1]
@@ -53,7 +64,8 @@ def fixture_command(command, args):
 
 
 def replay(step, version, transfers, expected_exit, limits, diagnostic, *, invalid=False,
-           backoff_overrun=0, cancel=None, cancel_backoff_launch=None, backoffs=None, cause=None):
+           backoff_overrun=0, cancel=None, cancel_transfer=False, cancel_backoff_launch=None,
+           backoffs=None, cause=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         fixture_home = root / f'apache-maven-{version}'
@@ -78,7 +90,7 @@ def replay(step, version, transfers, expected_exit, limits, diagnostic, *, inval
             'GITHUB_ENV': str(root / 'env'), 'MAVEN_VERSION': version,
             'MAVEN_SHA512': '0' * 128 if invalid else digest, 'TRANSFERS': json.dumps(transfers),
             'BACKOFF_OVERRUN': str(backoff_overrun),
-            'CANCEL_BACKOFF': str(bool(cancel or cancel_backoff_launch)).lower(),
+            'CANCEL_JOB': 'curl' if cancel_transfer else 'sleep' if cancel or cancel_backoff_launch else '',
             'CANCEL_BACKOFF_LAUNCH': str(int(cancel_backoff_launch)) if cancel_backoff_launch else '',
         }
         shims = r"""
@@ -106,30 +118,28 @@ fi
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
             try:
                 if cancel:
-                    ready = root / 'backoff.pid'
+                    ready = root / 'job.pid'
                     deadline = time.monotonic() + 5
                     while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
                         time.sleep(0.01)
-                    sleeper = int(ready.read_text())
+                    child = int(ready.read_text())
                     proc.send_signal(cancel)
                 output, _ = proc.communicate(timeout=8)
+                assert proc.returncode == expected_exit and diagnostic in output, (proc.returncode, output)
+                if cause is not None:
+                    assert cause in output, output
+                if cancel:
+                    try:
+                        os.kill(child, 0)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        raise AssertionError('Maven setup child survived cancellation')
             except subprocess.TimeoutExpired as error:
                 raise AssertionError(('Maven setup did not stop', error.output)) from None
             finally:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
-            assert proc.returncode == expected_exit and diagnostic in output, (proc.returncode, output)
-            if cause is not None:
-                assert cause in output, output
-            if cancel:
-                try:
-                    os.kill(sleeper, 0)
-                except ProcessLookupError:
-                    pass
-                else:
-                    with suppress(ProcessLookupError):
-                        os.kill(sleeper, signal.SIGKILL)
-                    raise AssertionError('Backoff survived cancellation')
         assert list(map(int, (root / 'calls').read_text().splitlines())) == limits
         if backoffs is not None:
             recorded = (root / 'backoffs').read_text().splitlines() if (root / 'backoffs').exists() else []
@@ -178,12 +188,15 @@ def main():
         (22, '404', 'HTTP 404'), (60, '000', 'certificate failed'),
         (23, '200', 'write failed'), (35, '000', 'wrong version number'),
     ):
-        replay(step, version, [(50, status, http_status, error)], status, [360000], error)
+        replay(step, version, [(50, status, http_status, error)], status, [360000],
+               f'Maven download failed (curl exit {status})', cause=error)
     replay(step, version, [success], 1, [360000], 'archive verification failed', invalid=True)
     for signum in (signal.SIGTERM, signal.SIGINT):
+        replay(step, version, [success], 128 + signum, [360000], 'setup cancelled',
+               cancel=signum, cancel_transfer=True, backoffs=[])
         replay(step, version, [reset], 128 + signum, [360000], 'setup cancelled', cancel=signum)
-        replay(step, version, [limited], 128 + signum, [360000], 'setup cancelled',
-               cancel=signum, backoffs=[12], cause='HTTP 429')
+        replay(step, version, [(*limited[:4], '35')], 128 + signum, [360000], 'setup cancelled',
+               cancel=signum, backoffs=[35], cause='HTTP 429')
         replay(step, version, [limited], 128 + signum, [360000], 'setup cancelled',
                cancel_backoff_launch=signum, cause='HTTP 429')
     print('Connector Maven download smoke: shared cutoff, Retry-After, archive and backoff cancellation passed.')
