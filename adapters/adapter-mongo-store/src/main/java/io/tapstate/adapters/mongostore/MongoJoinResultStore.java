@@ -385,6 +385,11 @@ public final class MongoJoinResultStore {
     }
 
     public boolean beginEvent(Event event, long floor) {
+        return beginEvent(event, floor, true);
+    }
+
+    /** Check the original order without opening work when a projected input still needs evidence. */
+    public boolean beginEvent(Event event, long floor, boolean install) {
         return boundary((target, session, state) -> {
             if (!state.getBoolean("complete") || event.epoch() < 1 || event.sequence() < 0) throw refused();
             if (state.containsKey("event")) {
@@ -400,7 +405,7 @@ public final class MongoJoinResultStore {
             }
             if (event.sequence() <= through) return false;
             if (event.sequence() != through + 1) throw refused();
-            state.put("event", event.document());
+            if (install) state.put("event", event.document());
             return true;
         });
     }

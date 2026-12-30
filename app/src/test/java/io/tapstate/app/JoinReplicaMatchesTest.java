@@ -149,7 +149,7 @@ class JoinReplicaMatchesTest {
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension), new Pages(), new SrsReplicaScan.Budget(1, 4096));
         var store = mock(MongoJoinResultStore.class);
         var prepared = shopPreparation(store, matches);
-        when(store.beginEvent(any(), anyLong())).thenReturn(true);
+        when(store.beginEvent(any(), anyLong(), eq(false))).thenReturn(true);
         var run = shopRun();
         var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("customers", -1L));
         when(prepared.inputs()).thenReturn(Map.of("c", new JoinReplicaPreparation.Input(
@@ -184,7 +184,12 @@ class JoinReplicaMatchesTest {
                         assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-association-key"));
                     });
         }
-        verifyNoInteractions(load);
+        clearInvocations(log);
+        when(store.beginEvent(any(), anyLong(), eq(false))).thenReturn(false);
+        changes.accept(sparse);
+        changes.accept(event);
+        verifyNoInteractions(log, load);
+        verify(store, never()).beginEvent(any(), anyLong());
         verify(store, never()).nextCoveredFact(any());
         verify(store, never()).finishEvent(any());
     }
@@ -951,6 +956,46 @@ class JoinReplicaMatchesTest {
                 .containsEntry("hub", null);
     }
 
+    @ParameterizedTest
+    @CsvSource({"UPDATE,false", "UPDATE,true", "INSERT,false", "INSERT,true", "DELETE,false", "DELETE,true"})
+    void missingSourceImagesCannotSettleOrReplay(Op op, boolean takeover) {
+        var store = mock(MongoJoinResultStore.class);
+        var prepared = shopPreparation(store, mock(JoinReplicaMatches.class));
+        var run = shopRun();
+        var source = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
+        when(prepared.inputs()).thenReturn(Map.of("o", new JoinReplicaPreparation.Input(
+                source, "src", "", "", "orders", "orders")));
+        var event = new MongoJoinResultStore.Event("orders", 2, 0);
+        when(store.beginEvent(event, -1, false)).thenReturn(true);
+        when(store.openEvent()).thenReturn(Optional.of(event));
+        var current = Map.<String, Object>of("id", 42L);
+        var state = new MapJoinStores();
+        state.putFact("42", current);
+        var input = switch (op) {
+            case INSERT -> TapInsertRecordEvent.create().table("orders");
+            case DELETE -> io.tapdata.entity.event.dml.TapDeleteRecordEvent.create().table("orders");
+            case UPDATE -> io.tapdata.entity.event.dml.TapUpdateRecordEvent.create().table("orders").before(current);
+            default -> throw new AssertionError();
+        };
+        var change = TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of())
+                .withOrder(new SourceOrder(2, 0));
+        var logged = new SrsLogRecord(null, op, 9L, change.before(), change.after(), 1, run.originalClaim(), 2);
+        var log = replayLog(prepared);
+        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(
+                new SrsLogBounds(0, -1), Map.of(0L, logged)));
+        var load = mock(JoinReplicaFullLoad.class);
+        var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"),
+                row -> row.get("id").toString(), () -> {});
+        Assertions.assertThatThrownBy(() -> {
+            if (takeover) changes.interrupted();
+            else changes.accept(change);
+        }).isInstanceOfSatisfying(TapstateException.class, error ->
+                assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+        verifyNoInteractions(load);
+        verify(store, never()).finishEvent(any());
+        assertThat(state.fact("42")).isEqualTo(current);
+    }
+
     @Test void retainedReplacementReadsBoundedPagesAndChecksEachModelRange() {
         var prepared = mock(JoinReplicaPreparation.class);
         var store = mock(MongoJoinResultStore.class);
@@ -976,6 +1021,7 @@ class JoinReplicaMatchesTest {
         var bounds = new io.tapstate.spi.store.SrsLogBounds(300, -1);
         when(log.bounds(anyString())).thenReturn(bounds);
         var reads = new ArrayList<Integer>();
+        var missingImage = new java.util.concurrent.atomic.AtomicLong(-1);
         when(log.readBatch(anyString(), anyLong(), anyInt())).thenAnswer(call -> {
             long start = call.getArgument(1);
             int size = call.getArgument(2);
@@ -983,7 +1029,7 @@ class JoinReplicaMatchesTest {
             var records = new LinkedHashMap<Long, SrsLogRecord>();
             for (long seq = start; seq < start + size && seq <= 300; seq++) {
                 records.put(seq, new SrsLogRecord(null, io.tapstate.core.event.Op.INSERT, 9, null,
-                        seq == 257 ? current : Map.of("id", 7), seq < 80 ? 1 : 2, run.originalClaim(), 2));
+                        seq == missingImage.get() ? null : seq == 257 ? current : Map.of("id", 7), seq < 80 ? 1 : 2, run.originalClaim(), 2));
             }
             return new io.tapstate.spi.store.SrsLogBatch(bounds, records);
         });
@@ -1005,6 +1051,15 @@ class JoinReplicaMatchesTest {
 
         clearInvocations(load, store);
         var deletion = Envelope.delete(1, "orders", Map.of("id", 42), null).withOrder(new SourceOrder(2, 0));
+        for (long bad : List.of(128L, 129L)) {
+            missingImage.set(bad);
+            Assertions.assertThatThrownBy(() -> changes.accept(deletion))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+            verifyNoInteractions(load);
+            verify(store, never()).finishEvent(any());
+        }
+        missingImage.set(-1);
         var refused = ThreeLayerStorePort.refused();
         doThrow(refused).when(models).requireEvent(second, ring, 80L, run.originalClaim());
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion)).isSameAs(refused);

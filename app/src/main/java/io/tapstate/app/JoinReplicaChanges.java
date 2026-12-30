@@ -53,6 +53,7 @@ final class JoinReplicaChanges {
             var source = source(event.stream());
             var record = retained(source, event.sequence());
             if (record.epoch() != event.epoch()) throw unavailable();
+            requireImages(record.op(), record.before(), record.after());
             // An interrupted event bypasses the normal input edges on takeover.
             prepared.inputs().forEach((alias, input) -> {
                 if (!input.stream().equals(event.stream())) return;
@@ -88,6 +89,17 @@ final class JoinReplicaChanges {
         return false;
     }
 
+    private void requireImages(Op op, Map<String, Object> before, Map<String, Object> after) {
+        // Sparse updates can omit the old image and keep the stable key in the new one.
+        boolean valid = switch (op) {
+            case INSERT -> before == null && after != null;
+            case UPDATE -> after != null;
+            case DELETE -> before != null && after == null;
+            default -> false;
+        };
+        if (!valid) throw unavailable();
+    }
+
     private void requireEventKeys(String alias, Map<String, Object> before, Map<String, Object> after, RowDelta delta) {
         prepared.matches().requireRecoveryKeys(prepared.pipeline(), alias, before);
         prepared.matches().requireRecoveryKeys(prepared.pipeline(), alias, after);
@@ -111,8 +123,7 @@ final class JoinReplicaChanges {
         var order = change.position().order();
         var event = new Event(change.src(), order.epoch(), order.seq());
         var store = prepared.results();
-        if (!store.beginEvent(event, input.binding().recoveryAfter().get(input.table()))) return;
-        if (change.op() == Op.DDL || change.op() == Op.READ) throw unavailable();
+        long floor = input.binding().recoveryAfter().get(input.table());
         var aliases = new LinkedHashSet<String>();
         prepared.inputs().forEach((name, candidate) -> {
             if (candidate.stream().equals(change.src())) aliases.add(name);
@@ -120,14 +131,24 @@ final class JoinReplicaChanges {
         var delta = change.rowDelta();
         // A projected update can omit the assignment paths. Check the original event
         // only if a dotted time with an offset could be part of a nested key.
-        if (change.op() == Op.UPDATE && delta == null && change.after() != null
+        boolean projectedClock = change.op() == Op.UPDATE && delta == null && change.after() != null
                 && change.after().entrySet().stream().anyMatch(field -> field.getKey().indexOf('.') > 0
-                        && JoinReplicaMatches.containsOffsetTime(field.getValue()))) {
+                        && JoinReplicaMatches.containsOffsetTime(field.getValue()));
+        if (projectedClock) {
+            // A settled duplicate no longer needs its original log entry, which may have been trimmed.
+            if (!store.beginEvent(event, floor, false)) return;
             var original = retained(input, event.sequence());
             if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
             delta = original.rowDelta();
         }
-        for (var alias : aliases) requireEventKeys(alias, change.before(), change.after(), delta);
+        try {
+            requireImages(change.op(), change.before(), change.after());
+            for (var alias : aliases) requireEventKeys(alias, change.before(), change.after(), delta);
+        } catch (TapstateException invalid) {
+            if (!projectedClock && !store.beginEvent(event, floor, false)) return;
+            throw invalid;
+        }
+        if (!store.beginEvent(event, floor)) return;
         boolean fact = aliases.remove(factAlias);
         var matches = prepared.matches();
         matches.awaitApplied(aliases, order.seq(), guard);
@@ -234,6 +255,7 @@ final class JoinReplicaChanges {
             while (cursor < end) {
                 var row = page.get(++cursor);
                 if (row == null) throw unavailable();
+                if (row.op() == Op.INSERT) requireImages(row.op(), row.before(), row.after());
                 boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after())) && sameStoredValue(current, row.after());
                 // Each model has one contiguous effective range. Prove both ends of every
                 // run with identical coordinates, including the exact replacement if found.

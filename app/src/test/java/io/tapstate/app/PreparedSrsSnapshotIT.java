@@ -150,6 +150,45 @@ class PreparedSrsSnapshotIT {
         });
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sharedLogCarriesReferenceArrayLeaves(boolean invalid) throws Exception {
+        withFixture(f -> {
+            var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+            var model = new SrsModelKey(f.chain(), "t1", f.run.cacheScope().cacheIncarnation(), 1, 0);
+            var shape = new SourceTable("t1", List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+            f.stores.models().publish(new SrsModel(model, ring, shape, 0), f.capture);
+            var wide = BigInteger.TEN.pow(38);
+            var clock = invalid ? java.time.LocalDateTime.MAX : java.time.LocalDateTime.parse("2026-11-01T01:30:12.123456789");
+            var binary = new byte[] {1, 2};
+            var array = new Object[] {new Object[] {wide, clock}, binary};
+            var event = TapInsertRecordEvent.create().table("t1").after(Map.of("id", 1L, "v", new TapRawValue(array)));
+            var converted = TapEventCodec.decodeChange(event, new TapCodecsRegistry(), Map.of());
+            var log = f.stores.log();
+            var consumer = f.stores.consumers();
+            var initial = consumer.progress(f.run.context());
+            var record = new SrsLogRecord("array", Op.INSERT, 1L, null, converted.after(), 0, f.capture, 1);
+            if (invalid) {
+                assertThatThrownBy(() -> log.store(ring, 0, record)).isInstanceOfSatisfying(TapstateException.class, e -> {
+                    assertThat(e.code()).isEqualTo(RowValueError.LOCAL_DATE_OUT_OF_RANGE);
+                    assertThat(e.args()).containsExactly(Map.entry("targetType", "BSON Date"));
+                });
+                assertThat(log.load(ring, 0)).isEmpty();
+                assertThat(consumer.progress(f.run.context())).isEqualTo(initial);
+                return;
+            }
+            log.store(ring, 0, record);
+            var restored = log.load(ring, 0).orElseThrow().after();
+            for (var image : List.of(converted.after(), restored)) {
+                var result = (TapInsertRecordEvent) TapEventCodec.encode(
+                        Envelope.insert(1L, "t1", image, null), new TapCodecsRegistry());
+                var delivered = (Object[]) result.getAfter().get("v");
+                assertThat((Object[]) delivered[0]).containsExactly(new BigDecimal(wide), clock);
+                assertThat(delivered[1]).isEqualTo(binary);
+            }
+        });
+    }
+
     @Test void rawClockDescriptorAndLogicalKeysSurviveTheStoredSourceLog() throws Exception {
         withFixture(f -> {
             var ring = SrsRingbuffer.ringName(f.chain(), "t1");
@@ -307,6 +346,10 @@ class PreparedSrsSnapshotIT {
 
     @Test void anUnsupportedClockAssociationStopsBeforeAnyLeftJoinOutput() throws Exception {
         replicaJoin(JoinScenario.OFFSET_ASSOCIATION);
+    }
+
+    @Test void aRejectedCdcClockLeavesTheTargetRetirable() throws Exception {
+        replicaJoin(JoinScenario.OFFSET_CHANGE);
     }
 
     @Test void aSingleOversizedRecoveryImagePreservesTheDiagnostic() throws Exception {
@@ -532,7 +575,7 @@ class PreparedSrsSnapshotIT {
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK, MISSING_KEY,
         NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE, EXCESS_COUNT,
         WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR, ADJACENT,
-        EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, ZONE, WIDTH, HOT_DECIMAL,
+        EMPTY, OVERSIZED, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, ZONE, WIDTH, HOT_DECIMAL,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
         MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
@@ -602,7 +645,7 @@ class PreparedSrsSnapshotIT {
     }
 
     private void replicaJoin(JoinScenario scenario, Path directory, AttemptDamage attemptDamage) throws Exception {
-        boolean offsetKey = scenario == JoinScenario.OFFSET_ASSOCIATION;
+        boolean offsetKey = scenario == JoinScenario.OFFSET_ASSOCIATION || scenario == JoinScenario.OFFSET_CHANGE;
         boolean alias = scenario.name().startsWith("ALIAS_");
         boolean countedAlias = scenario.name().startsWith("ALIAS_COUNT");
         boolean countedOwner = scenario == JoinScenario.ACK_COUNTED_OWNER;
@@ -867,6 +910,37 @@ class PreparedSrsSnapshotIT {
                     .isInstanceOf(TapstateException.class);
             Mockito.verify(sinks).openPreparedJoin(config, table, table.writeKey());
             long scan = load.beginScan();
+            if (scenario == JoinScenario.OFFSET_CHANGE) {
+                try (load) {
+                    results.finishScan(scan);
+                    var time = java.time.OffsetTime.parse("07:45:12.123456789+05:45");
+                    var beforeRow = Map.<String, Object>of("id", 41L);
+                    var afterRow = factImage(new TapCodecsRegistry(), Map.of("id", 41L, "code", time, "amount", 17L));
+                    var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+                    var log = f.stores.log();
+                    log.store(ring, 0, new SrsLogRecord("change", Op.UPDATE, 1L, beforeRow, afterRow, 0, f.capture, 1));
+                    var held = log.load(ring, 0).orElseThrow();
+                    var event = Envelope.update(1L, "t1", held.before(), held.after(), null).withOrder(new SourceOrder(1, 0));
+                    var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
+                            row -> row.get("id").toString(), () -> {});
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        assertThatThrownBy(() -> changes.accept(event)).isInstanceOfSatisfying(TapstateException.class,
+                                failure -> {
+                                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_INVALID);
+                                    assertThat(failure.args()).containsEntry("field", "join-association-key");
+                                });
+                    }
+                    assertPinned.run();
+                    assertThat(results.pending()).isEmpty();
+                    assertThat(totals).isEmpty();
+                }
+                var event = results.openEvent();
+                var retiring = open.get().orElseThrow().results();
+                org.junit.jupiter.api.Assertions.assertAll(
+                        () -> assertThat(event).isEmpty(),
+                        () -> signAndSubmit(retiring, MongoJoinResultStore.retirementContract("out"), expires, issuer, signer));
+                return;
+            }
             if (scenario == JoinScenario.HOT_DECIMAL) {
                 var decimal = new BigDecimal(BigInteger.TEN.pow(55), 6177);
                 var row = Map.<String, Object>of("id", 41L, "code", 7L, "amount", decimal);

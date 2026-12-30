@@ -72,6 +72,7 @@ final class RowImages {
     private static final String VALUE_KIND = "__tapstate_valueKind";
     private static final String TYPE_DESCRIPTION = "__tapstate_typeDescription";
     private static final String TEMPORAL_DESCRIPTION = "__tapstate_temporalDescription";
+    private static final String REFERENCE_ARRAY = "ReferenceArray";
     private static final String INSTANT = "__tapstate_instant";
 
     private RowImages() {
@@ -88,7 +89,7 @@ final class RowImages {
     /** One stored image back as a row, with every carrier it held put back. */
     static Map<String, Object> toRow(Document image) {
         try {
-            return decodedMap(image);
+            return decodedMap(image, false);
         } catch (java.time.format.DateTimeParseException invalid) {
             // The parser retains the original field text. The store supplies the safe record identity.
             throw new IllegalArgumentException();
@@ -148,6 +149,10 @@ final class RowImages {
             map.forEach((name, element) -> nested.append((String) name, encoded(element)));
             return nested;
         }
+        if (value instanceof Object[] array) {
+            // BSON returns ordinary arrays as lists. Retain the distinct source callback shape.
+            return new Document(CARRIED, encoded(java.util.Arrays.asList(array))).append(VALUE_KIND, REFERENCE_ARRAY);
+        }
         if (value instanceof List<?> list) {
             List<Object> elements = new ArrayList<>(list.size());
             for (Object element : list) {
@@ -176,7 +181,9 @@ final class RowImages {
         }
     }
 
-    private static Object decoded(Object value) {
+    private static Object decoded(Object value, boolean inArray) {
+        // The document codec exposes subtype zero as Binary. Unbox it only inside a marked array.
+        if (inArray && value instanceof Binary binary && binary.getType() == 0) return binary.getData();
         if (value instanceof Decimal128 decimal) {
             // Two different values arrive here as the driver's own decimal, and both leave as the portable
             // form the rest of the tree speaks. One is a portable exact decimal this module itself wrote:
@@ -207,7 +214,11 @@ final class RowImages {
             if (map.get(CARRIED) != null) {
                 String kind = (String) map.get(VALUE_KIND);
                 String description = (String) map.get(TYPE_DESCRIPTION);
-                Object stored = decoded(map.get(CARRIED));
+                Object stored = decoded(map.get(CARRIED), inArray || REFERENCE_ARRAY.equals(kind));
+                if (REFERENCE_ARRAY.equals(kind)) {
+                    if (!(stored instanceof List<?> elements)) throw new IllegalArgumentException();
+                    return elements.toArray();
+                }
                 boolean local = "LocalDateTime".equals(kind) || "LocalDate".equals(kind) || "LocalTime".equals(kind);
                 if (local && (!(stored instanceof Date) || description == null)) throw new IllegalArgumentException();
                 // A typed raw clock also retains its descriptor alongside the exact wall time.
@@ -245,21 +256,21 @@ final class RowImages {
             if (bytes instanceof byte[] data) {
                 return new Bytes((byte) 0, data);
             }
-            return decodedMap(map);
+            return decodedMap(map, inArray);
         }
         if (value instanceof List<?> list) {
             List<Object> elements = new ArrayList<>(list.size());
             for (Object element : list) {
-                elements.add(decoded(element));
+                elements.add(decoded(element, inArray));
             }
             return elements;
         }
         return value;
     }
 
-    private static Map<String, Object> decodedMap(Map<?, ?> map) {
+    private static Map<String, Object> decodedMap(Map<?, ?> map, boolean inArray) {
         Map<String, Object> out = new LinkedHashMap<>(map.size());
-        map.forEach((name, value) -> out.put(String.valueOf(name), decoded(value)));
+        map.forEach((name, value) -> out.put(String.valueOf(name), decoded(value, inArray)));
         return out;
     }
 }

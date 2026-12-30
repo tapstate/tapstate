@@ -146,8 +146,11 @@ For MySQL targets, choose a `timezone` listed by the connector. The current
 catalog offers whole-hour offsets. Applying a target with `+05:30` or `-03:30`
 returns `TS0010016` on `config.timezone` before the Join can start.
 
-Type preservation applies to newly captured values. Digits or type information
-already lost in earlier data cannot be recovered.
+Type preservation applies to newly captured values and newly initialized Join
+state. Earlier versions can identify counted rows, selected keys and nested
+lookup values differently, even when no digits were lost. Do not reuse their
+Join state for this guarantee. The writer does not detect or repair earlier
+precision loss. Missing digits and type information cannot be recovered.
 
 ## Prepare and upgrade a current-result target
 
@@ -166,7 +169,7 @@ already lost in earlier data cannot be recovered.
 4. Configure the installation with the trusted Ed25519 public key in
    `tapstate.join.target-public-key` (Base64 X.509). For each current-result node
    request and submit a fresh allocation receipt, then start normally. Check one
-   full load, a CDC update and a later restart. On an ordinary restart retain
+   full load, a CDC update and a later restart. On an ordinary restart of that new allocation retain
    state and obtain a fresh receipt after draining the former writer.
 5. Compare all projected values and occurrence counts against SQL at the same
    input positions. Try a dimension edit, a deletion and a new match. Verify

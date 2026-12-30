@@ -46,6 +46,32 @@ class RowImagesTest {
     private static final String OID = "650f1a2b3c4d5e6f70819200";
 
     @Test
+    void referenceArraysRoundTripCarriersAndBinaryLeaves() {
+        var number = new ConvertedValue(java.math.BigInteger.TEN.pow(38), null, "WideInteger", null, null);
+        var binary = new byte[] {1, 2};
+        var tagged = new Bytes((byte) 4, new byte[] {7, 8});
+        var row = overTheWire(Map.of("v", new Object[] {new Object[] {number}, binary,
+                Map.of("items", List.of(binary, tagged))}, "list", List.of(number), "tagged", tagged));
+        var array = (Object[]) row.get("v");
+        assertThat((Object[]) array[0]).containsExactly(number);
+        assertThat(array[1]).isEqualTo(binary);
+        var nested = (List<?>) ((Map<?, ?>) array[2]).get("items");
+        assertThat(nested.getFirst()).isEqualTo(binary);
+        assertThat(nested.getLast()).isEqualTo(tagged);
+        assertThat(row).containsEntry("list", List.of(number)).containsEntry("tagged", tagged);
+    }
+
+    @Test
+    void referenceArrayClocksAreCheckedBeforeBsonEncoding() {
+        var clock = new ConvertedValue(java.time.LocalDateTime.MAX, null, "LocalDateTime", null, null);
+        assertThatThrownBy(() -> RowImages.toDocument(Map.of("v", new Object[] {clock})))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(RowValueError.LOCAL_DATE_OUT_OF_RANGE);
+                    assertThat(failure.args()).containsExactly(Map.entry("targetType", "BSON Date"));
+                });
+    }
+
+    @Test
     void exactLongCoefficientsNearTheMinimumExponentFitTheBsonWire() {
         for (int sign : List.of(-1, 1)) {
             var value = new BigDecimal(java.math.BigInteger.TEN.pow(55).multiply(java.math.BigInteger.valueOf(sign)), 6177);
