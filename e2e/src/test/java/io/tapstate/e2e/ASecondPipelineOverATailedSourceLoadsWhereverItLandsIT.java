@@ -2,6 +2,7 @@ package io.tapstate.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.sun.jdi.request.EventRequest;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
@@ -55,7 +56,7 @@ class ASecondPipelineOverATailedSourceLoadsWhereverItLandsIT {
     }
 
     @Test
-    void thePipelineDrivenAwayFromTheCaptureGetsTheRowsAlreadyThereAndTheChangesAfter() {
+    void thePipelineDrivenAwayFromTheCaptureGetsTheRowsAlreadyThereAndTheChangesAfter() throws Exception {
         String run = UUID.randomUUID().toString().replace("-", "");
         String sourceUri = SharedMongo.replicaSetUrl("e2e_shared_src_" + run);
         Duration storeTimeout = Duration.ofSeconds(5);
@@ -67,7 +68,7 @@ class ASecondPipelineOverATailedSourceLoadsWhereverItLandsIT {
             // Delay the request member's convergence so the capture holder prepares the first candidate.
             // Restoring its default cadence before the retry gives it a head start on later candidates.
             try (PreparedNativeStore storage = PreparedNativeStore.create();
-                    TwoMemberCluster cluster = TwoMemberCluster.startPreparedSequentially(storage,
+                    TwoMemberCluster cluster = TwoMemberCluster.startPreparedWithClaimBreakpoints(storage,
                             List.of("--tapstate.converge.interval-ms=5000"),
                             List.of("--tapstate.converge.interval-ms=300000"));
                     var configuration = MongoConfigurationDomain.openExisting(
@@ -82,7 +83,7 @@ class ASecondPipelineOverATailedSourceLoadsWhereverItLandsIT {
                 control.discoverSchema(SOURCE_ID, CONNECTOR, Map.of("uri", sourceUri));
 
                 String first = "shared_pipe_1";
-                EndpointAddress firstTarget = startPipelineInto(control, 1, sourceUri, run);
+                EndpointAddress firstTarget = establishCaptureOnFirstMember(cluster, sourceUri, run);
                 Await.until("the first pipeline's load to cross",
                         () -> mongo.count(firstTarget, TABLE) >= SEEDED_ROWS,
                         () -> "rows at the first target = " + mongo.count(firstTarget, TABLE));
@@ -100,7 +101,7 @@ class ASecondPipelineOverATailedSourceLoadsWhereverItLandsIT {
                 Optional<LocalCandidate> localCandidate = Optional.empty();
                 for (int n = 2; n <= MOST_PIPELINES; n++) {
                     String pipeline = "shared_pipe_" + n;
-                    EndpointAddress target = startPipelineInto(remote, n, sourceUri, run);
+                    EndpointAddress target = startPipelineInto(remote, n, sourceUri, run, false);
                     String request = "pipeline=" + pipeline + ", START member=" + remoteMember + ", capture holder=" + holder;
                     Placement placement = awaitPlacement(configuration, claims, remote, pipeline, request);
                     String trace = request + ", " + placement;
@@ -133,38 +134,44 @@ class ASecondPipelineOverATailedSourceLoadsWhereverItLandsIT {
 
                     LocalCandidate recovered = localCandidate.orElseThrow();
                     // A snapshot can also deliver an inserted row if it reads the table after the write.
-                    Await.until(recovered.pipeline() + " to report STREAMING for its current run",
-                            () -> control.initialLoad(recovered.pipeline())
-                                    .filter(load -> "STREAMING".equals(load.get("phase"))).isPresent(),
-                            () -> "initial load = " + control.initialLoad(recovered.pipeline()));
+                    for (String reader : List.of(first, recovered.pipeline(), pipeline)) {
+                        Await.until(reader + " to report STREAMING for its current run",
+                                () -> control.initialLoad(reader)
+                                        .filter(load -> "STREAMING".equals(load.get("phase"))).isPresent(),
+                                () -> "initial load = " + control.initialLoad(reader));
+                    }
+                    EndpointAddress snapshot = startPipelineInto(control, MOST_PIPELINES + 1, sourceUri, run, true);
+                    assertThat(mongo.count(snapshot, TABLE)).as("the completed snapshot-only control").isEqualTo(SEEDED_ROWS);
                     long firstTargetBefore = mongo.count(firstTarget, TABLE);
                     mongo.cdc(source, TABLE, CdcOp.INSERT, 1);
-                    Await.until("a change made after " + pipeline + " started to reach its target through "
-                                    + "the tail on " + holder,
-                            () -> mongo.count(target, TABLE) >= SEEDED_ROWS + 1,
-                            () -> "rows at its target = " + mongo.count(target, TABLE) + "; it is "
-                                    + control.state(pipeline));
-                    Await.until("and the same change to reach the first pipeline's target",
-                            () -> mongo.count(firstTarget, TABLE) > firstTargetBefore,
-                            () -> "rows at the first target = " + mongo.count(firstTarget, TABLE));
+                    Map<String, Object> insertedRow = Map.of(SeedRows.ID, SEEDED_ROWS + 1);
+                    assertThat(mongo.fetch(source, TABLE, insertedRow)).as("the source insert").isPresent();
+                    Await.until("the change " + insertedRow + " to reach all three targets through the tail on " + holder,
+                            () -> mongo.count(target, TABLE) >= SEEDED_ROWS + 1
+                                    && mongo.count(firstTarget, TABLE) > firstTargetBefore
+                                    && mongo.fetch(target, TABLE, insertedRow).isPresent()
+                                    && mongo.fetch(firstTarget, TABLE, insertedRow).isPresent()
+                                    && mongo.fetch(recovered.target(), TABLE, insertedRow).isPresent(),
+                            () -> pipeline + " " + control.state(pipeline) + " " + receipt(mongo, target, insertedRow)
+                                    + ", " + first + " " + receipt(mongo, firstTarget, insertedRow)
+                                    + ", " + recovered.pipeline() + " " + receipt(mongo, recovered.target(), insertedRow));
+                    assertThat(mongo.fetch(snapshot, TABLE, insertedRow)).as("the completed snapshot did not tail").isEmpty();
                     assertThat(control.captureOwnersOf(pipeline)).as("the original capture delivered the change")
                             .isEqualTo(capture);
                     Placement afterChange = awaitPlacement(configuration, claims, remote, pipeline, request);
                     assertThat(afterChange.claim().orElseThrow().claim().owner())
                             .as("the remote member still drives the pipeline after the change, %s", afterChange)
                             .isEqualTo(placement.claim().orElseThrow().claim().owner());
-                    System.out.println("Verified remote snapshot and CDC on both targets: " + trace);
-
-                    Map<String, Object> insertedRow = Map.of(SeedRows.ID, SEEDED_ROWS + 1);
-                    Await.until("the candidate running before the member restart to deliver the inserted row",
-                            () -> mongo.fetch(recovered.target(), TABLE, insertedRow).isPresent(),
-                            () -> "row " + insertedRow + " is missing; rows at its target = "
-                                    + mongo.count(recovered.target(), TABLE));
+                    System.out.println("Verified snapshot and CDC on all three targets: " + trace);
                     return;
                 }
                 throw new AssertionError("no remote driver among " + MOST_PIPELINES + " pipelines, placements=" + placements);
             }
         }
+    }
+
+    private static String receipt(MongoEndpoints mongo, EndpointAddress target, Map<String, Object> key) {
+        return "rows=" + mongo.count(target, TABLE) + ", inserted key present=" + mongo.fetch(target, TABLE, key).isPresent();
     }
 
     private static boolean isRemoteCandidate(String driver, String holder, String remoteMember, String trace) {
@@ -197,7 +204,33 @@ class ASecondPipelineOverATailedSourceLoadsWhereverItLandsIT {
         return last.get();
     }
 
-    private static EndpointAddress startPipelineInto(ControlPlane control, int n, String sourceUri, String run) {
+    private static EndpointAddress establishCaptureOnFirstMember(TwoMemberCluster cluster, String sourceUri,
+            String run) throws Exception {
+        // The background source scan can claim the capture independently of pipeline convergence.
+        // Hold only B's scan outside the coordinator lock until A establishes the first reader.
+        var vm = cluster.processCarrying(TwoMemberCluster.NODE_B).attachDebugger();
+        try {
+            var coordinator = vm.classesByName("io.tapstate.app.ScopedPipelineCaptureCoordinator").getFirst();
+            var scan = coordinator.methodsByName("reconcileSavedSources").getFirst();
+            var request = vm.eventRequestManager().createBreakpointRequest(scan.location());
+            request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+            request.addCountFilter(1);
+            request.enable();
+            var events = vm.eventQueue().remove(Duration.ofSeconds(30).toMillis());
+            try {
+                assertThat(events).as("B reached its source scan").isNotNull()
+                        .anyMatch(event -> request.equals(event.request()));
+                return startPipelineInto(cluster.first(), 1, sourceUri, run, false);
+            } finally {
+                if (events != null) events.resume();
+            }
+        } finally {
+            vm.dispose();
+        }
+    }
+
+    private static EndpointAddress startPipelineInto(ControlPlane control, int n, String sourceUri, String run,
+            boolean snapshotOnly) {
         String targetUri = SharedMongo.replicaSetUrl("e2e_shared_tgt_" + n + "_" + run);
         String targetId = "shared_tgt_" + n;
         String pipeline = "shared_pipe_" + n;
@@ -224,18 +257,19 @@ class ASecondPipelineOverATailedSourceLoadsWhereverItLandsIT {
                 kind: pipeline
                 id: %s
                 source: %s
-                settings: { read_mode: snapshot_and_cdc }
+                settings: { read_mode: %s }
                 transforms:
                   - { id: rows_through, from: [%s], type: filter, expr: "op == 'r' || op == 'i'" }
                 serve:
                   from: rows_through
                   sync:
                     - source: %s
-                """.formatted(pipeline, SOURCE_ID, TABLE, targetId));
+                """.formatted(pipeline, SOURCE_ID, snapshotOnly ? "snapshot_only" : "snapshot_and_cdc", TABLE, targetId));
         control.apply(resources);
         control.lifecycle(pipeline, LifecycleVerb.START);
-        Await.until(pipeline + " to reach " + PipelineState.RUNNING, Duration.ofMinutes(1),
-                () -> control.state(pipeline).filter(PipelineState.RUNNING::equals).isPresent(),
+        var expected = snapshotOnly ? PipelineState.COMPLETED : PipelineState.RUNNING;
+        Await.until(pipeline + " to reach " + expected, Duration.ofMinutes(1),
+                () -> control.state(pipeline).filter(expected::equals).isPresent(),
                 () -> String.valueOf(control.state(pipeline)));
         return EndpointAddress.uri(targetUri);
     }
