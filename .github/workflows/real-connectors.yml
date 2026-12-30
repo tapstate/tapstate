@@ -227,7 +227,8 @@ jobs:
             } < "$archive.response"
             case "$status:$http_status" in
               35:*) [[ "$(< "$archive.curl-error")" == *"Connection reset by peer"* ]] && retry=true ;;
-              28:*|22:408|22:429|22:500|22:502|22:503|22:504) retry=true ;;
+              # Preserve curl's default retries for resolution errors and timeouts.
+              5:*|6:*|28:*|22:408|22:429|22:500|22:502|22:503|22:504) retry=true ;;
             esac
             if [[ "$retry" == true ]] && (( attempt < 4 )); then
               backoff=$(( 1 << (attempt - 1) ))

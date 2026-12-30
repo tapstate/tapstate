@@ -167,6 +167,10 @@ def main():
     replay(step, version, [(358000, *reset[1:])], 28, [360000], 'deadline exhausted',
            backoff_overrun=1000)
     replay(step, version, [reset] * 4, 35, [360000, 358950, 356900, 352850], 'curl exit 35')
+    for status, kind in ((5, 'proxy'), (6, 'host')):
+        failure = f'Could not resolve {kind}'
+        replay(step, version, [(50, status, '000', failure), success], 0,
+               [360000, 358950], ': OK', backoffs=[1], cause=failure)
     transient_failures = [(28, '000')] + [(22, str(code)) for code in (408, 429, 500, 502, 503, 504)]
     for status, http_status in transient_failures:
         replay(step, version, [(50, status, http_status, 'temporary error'), success],
