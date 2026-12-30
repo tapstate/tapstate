@@ -258,6 +258,21 @@ class NestDeleteReplayTest {
         f.rows.save(key, new NestMember(CHAIN, at(101), List.of("bad-pointer", List.of(), 1L, List.of()), null));
         assertThatThrownBy(f::restart).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        var attributes = new java.util.concurrent.ConcurrentHashMap<String, Object>();
+        var member = (HazelcastInstance) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{HazelcastInstance.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("getUserContext")) return attributes;
+                    throw new AssertionError(method.getName());
+                });
+        var context = new TestProcessorContext().setHazelcastInstance(member)
+                .setJobConfig(new com.hazelcast.jet.config.JobConfig().setName("p"));
+        var processor = new NestMembershipProcessor(f.tree, f.settings, f, f.aliases, null, f.chains);
+        var registry = io.tapstate.runtime.engine.JobFailureRegistry.of(member);
+        assertThatThrownBy(() -> processor.init(new TestOutbox(1), context))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(registry.get("p")).containsSame(failure);
+                });
     }
 
     @ParameterizedTest @ValueSource(strings = {"proof-before", "proof-after", "head-before", "head-after", "ready-after", "member-before", "member-after"})

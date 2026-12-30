@@ -83,14 +83,14 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
         var bound = stores.bind(context.hazelcastInstance(), JetNestStateGauge::new);
         var root = topology.assembler();
         var members = bound.forMembers(root);
-        deletions = new NestDeleteReplay(topology, members, settings, aliases, sourceChains);
+        failures = NestFailureRecording.of(context);
+        deletions = failures.recording(() -> new NestDeleteReplay(topology, members, settings, aliases, sourceChains));
         membership = new NestMembership(topology, members, bound.forLinks(root), settings, bound::forLookup)
                 .withDeleteReplay(deletions);
         floor = replayFloor.resolve(context.hazelcastInstance());
         discovery = replicas.bindSnapshot(context.hazelcastInstance(), root);
         var sources = replicas.bindRows(context.hazelcastInstance(), root);
         if (!sources.isEmpty()) membership.withRelations(new NestRelations(topology, sources));
-        failures = NestFailureRecording.of(context);
         timer = StageTimer.of(stage(), context);
     }
 
