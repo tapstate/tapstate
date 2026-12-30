@@ -28,6 +28,173 @@ class LookupRowsBatchingTest {
                     embed("customer", "customer_id", "cust_ref", EmbedAs.OBJECT, "customer", null)),
             tables()).lookups().getFirst();
 
+    private static com.hazelcast.core.HazelcastInstance member;
+
+    @org.junit.jupiter.api.BeforeAll
+    static void startReceiptMember() {
+        var config = new com.hazelcast.config.Config().setClusterName(java.util.UUID.randomUUID().toString());
+        config.setProperty("hazelcast.logging.type", "none");
+        config.setProperty("hazelcast.operation.thread.count", "2");
+        config.setProperty("hazelcast.operation.generic.thread.count", "2");
+        config.getNetworkConfig().setPort(0);
+        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
+        config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
+        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
+        member = com.hazelcast.core.Hazelcast.newHazelcastInstance(config);
+    }
+
+    private static void receiptMember(LookupProcessor processor) throws ReflectiveOperationException {
+        // Drive receipt delivery without installing Jet metrics on the ordinary test thread.
+        var field = LookupProcessor.class.getDeclaredField("snapshotMember");
+        field.setAccessible(true);
+        field.set(processor, member);
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void stopReceiptMember() { if (member != null) member.shutdown(); }
+
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> preparedOrders() {
+        var cases = new ArrayList<org.junit.jupiter.params.provider.Arguments>();
+        for (String arrival : List.of("ROWS_FIRST", "READ_FIRST", "PREPARED_FIRST")) {
+            for (boolean prepared : List.of(true, false)) {
+                for (boolean touchFirst : List.of(true, false)) {
+                    for (String projection : List.of("EMPTY", "OLD", "DELETED_LATEST")) {
+                        cases.add(org.junit.jupiter.params.provider.Arguments.of(arrival, prepared, touchFirst, projection));
+                    }
+                }
+            }
+        }
+        return cases.stream();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("preparedOrders")
+    void preparedReferencesNotifyAConcurrentLookupArrival(String arrival, boolean prepared, boolean touchFirst,
+            String projection) throws Exception {
+        var rows = new CountingStore<Map<String, Object>>();
+        var refs = new CountingStore<Set<Object>>();
+        var out = new TestOutbox(16);
+        var processor = new LookupProcessor(LOOKUP, rows, refs, 100L, null, null, prepared);
+        processor.init(out, new TestProcessorContext());
+        receiptMember(processor);
+        var old = projection.equals("EMPTY") ? Map.<String, Object>of() : row("customer_id", 7, "name", "old");
+        var latest = projection.equals("DELETED_LATEST")
+                ? Envelope.delete(2, "customer", row("customer_id", 7, "name", "old"), null).withOrder(at(2))
+                : customer(7, "Ada");
+        var fact = new NestSnapshotProcessor.Registration(List.of(7), null, "customer", null,
+                old, List.of(List.of(1L)), Map.of());
+        try (var acknowledgements = new RootMoveAcks.Inbox(member)) {
+            var ticket = acknowledgements.reserve();
+            if (arrival.equals("ROWS_FIRST")) processor.process(LookupProcessor.ROWS, new TestInbox(List.of(latest)));
+            processor.process(LookupProcessor.REGISTRATIONS, new TestInbox(List.of(
+                    Envelope.read(1, "order", row("order_id", 1L, "cust_ref", 7), null).withOrder(io.tapstate.core.event.SourceOrder.snapshotRow(1)))));
+            if (arrival.equals("READ_FIRST")) processor.process(LookupProcessor.ROWS, new TestInbox(List.of(latest)));
+            processor.process(LookupProcessor.SNAPSHOT, new TestInbox(List.of(new NestSnapshotProcessor.Delivery(ticket, fact))));
+            if (arrival.equals("PREPARED_FIRST")) processor.process(LookupProcessor.ROWS, new TestInbox(List.of(latest)));
+            assertThat(acknowledgements.take(ticket)).isTrue();
+            processor.tryProcess();
+            var topology = NestTopology.compile("p", "doc", nest("order", List.of("order_id"),
+                    embed("customer", "customer_id", "cust_ref", EmbedAs.OBJECT, "customer", null)), tables());
+            var rootOut = new TestOutbox(16);
+            var root = new AssemblerProcessor(topology.assembler(), topology.slots(), new HeapNestStore<>(),
+                    "doc", io.tapstate.runtime.engine.ChainAxes.assign(List.of("order", "customer")),
+                    Map.of(0, List.of("order"), LOOKUP.touchOrdinal(), List.of("customer")),
+                    io.tapstate.runtime.engine.ReplayFloor.NONE,
+                    NestSettings.defaults(), NestClock.SYSTEM, NestSendPolicy.everyChange(), new HeapNestStore<>(),
+                    (from, released) -> {}, Map.of(LOOKUP.mapName(), rows), false,
+                    Map.of(LOOKUP.mapName(), new LookupSnapshot(LOOKUP.touchOrdinal(), Map.of("customer", 1L))));
+            root.withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
+                @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                    return java.util.Optional.of(List.of());
+                }
+            });
+            root.init(rootOut, new TestProcessorContext());
+            var notifications = out.queue(0).stream().filter(NestTouch.class::isInstance).toList();
+            if (touchFirst) root.process(LOOKUP.touchOrdinal(), new TestInbox(notifications));
+            var event = Envelope.read(1, "order", row("order_id", 1L, "cust_ref", 7), null).withOrder(io.tapstate.core.event.SourceOrder.snapshotRow(1));
+            var tree = new NestSnapshotProcessor.Tree(java.util.UUID.randomUUID(), event.positions());
+            tree.references().put(LOOKUP.mapName(), Map.of(List.of(7), old));
+            root.process(0, new TestInbox(List.of(com.hazelcast.jet.datamodel.Tuple2.tuple2(event, tree))));
+            if (!touchFirst) root.process(LOOKUP.touchOrdinal(), new TestInbox(notifications));
+            long deadline = System.nanoTime() + java.time.Duration.ofSeconds(5).toNanos();
+            while (!root.complete()) {
+                assertThat(System.nanoTime()).as("the prepared root must finish its writes").isLessThan(deadline);
+                root.tryProcess();
+                Thread.sleep(5);
+            }
+            assertThat(rootOut.queue(0)).filteredOn(Envelope.class::isInstance).isNotEmpty();
+            var document = rootOut.queue(0).stream().filter(Envelope.class::isInstance)
+                    .map(Envelope.class::cast).reduce((first, last) -> last).orElseThrow();
+            if (projection.equals("DELETED_LATEST")) assertThat(document.after()).doesNotContainKey("customer");
+            else assertThat(document.after()).containsEntry("customer", row("customer_id", 7, "name", "Ada"));
+        }
+    }
+
+    private record PreparedReplicas(boolean preparation) implements NestBinding.ReplicaLookups {
+        @Override public NestBinding.ReplicaLookup bind(com.hazelcast.core.HazelcastInstance hz, NestLookup at) { return null; }
+        @Override public int snapshotWidth(String owner) { return preparation ? 1 : 0; }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,true", "false,false", "true,true", "true,false"})
+    void dagEnablesPreparedReadsOnlyForThePreparedRoot(boolean nested, boolean preparation) throws Exception {
+        var customer = embed("customer", "customer_id", "cust_ref", EmbedAs.OBJECT, "customer", null);
+        var tree = nested ? nest("order", List.of("order_id"),
+                embed("policy", "order_id", "order_id", EmbedAs.ARRAY, "policies", List.of("policy_no"), customer))
+                : nest("order", List.of("order_id"), customer);
+        var topology = NestTopology.compile("p", "doc", tree, tables());
+        var lookup = topology.lookups().getFirst();
+        var stores = HeapNestStores.onHeap();
+        var replicas = new PreparedReplicas(preparation);
+        var dag = new com.hazelcast.jet.core.DAG();
+        var sources = new LinkedHashMap<String, List<com.hazelcast.jet.core.Vertex>>();
+        topology.sources().keySet().forEach(alias -> sources.put(alias,
+                List.of(dag.newVertex(alias, com.hazelcast.jet.core.processor.Processors.noopP()))));
+        var ordinals = new java.util.HashMap<com.hazelcast.jet.core.Vertex, Integer>();
+        NestDag.attach(dag, topology, "doc", "order", "doc", sources::get,
+                new NestBinding(tables(), stores, (from, released) -> {}).withReplicaLookups(replicas),
+                vertex -> ordinals.merge(vertex, 1, Integer::sum) - 1, null,
+                io.tapstate.runtime.engine.NodeWidth.totalOne("doc", null));
+        stores.forLookup(lookup).save(List.of(7), row("customer_id", 7, "name", "Ada"));
+        var meta = dag.getVertex(lookup.name()).getMetaSupplier();
+        meta.init(new com.hazelcast.jet.core.test.TestProcessorMetaSupplierContext().setHazelcastInstance(member));
+        var address = member.getCluster().getLocalMember().getAddress();
+        var supplier = meta.get(List.of(address)).apply(address);
+        supplier.init(new com.hazelcast.jet.core.test.TestProcessorSupplierContext().setHazelcastInstance(member));
+        var processor = supplier.get(1).iterator().next();
+        var output = new TestOutbox(16);
+        processor.init(output, new TestProcessorContext());
+        var row = new LinkedHashMap<String, Object>();
+        lookup.referrerIdentity().forEach(field -> row.put(field, 1L));
+        lookup.referenceFields().forEach(field -> row.put(field, 7));
+        processor.process(LookupProcessor.REGISTRATIONS,
+                new TestInbox(List.of(Envelope.read(1, lookup.referrerAlias(), row, null))));
+        assertThat(output.queue(0)).filteredOn(NestTouch.class::isInstance)
+                .hasSize(preparation && !nested ? 0 : 1);
+    }
+
+    @Test
+    void preparedReferencesRejectUnsupportedKeysBeforeCreatingTheWave() {
+        var topology = NestTopology.compile("p", "doc", nest("order", List.of("order_id"),
+                embed("customer", "customer_id", "cust_ref", EmbedAs.OBJECT, "customer", null)), tables());
+        var replicas = new NestBinding.ReplicaSnapshotRows() {
+            @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                return java.util.Optional.of(List.of());
+            }
+            @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+            @Override public List<String> rowKey(int ordinal) { return List.of("customer_id"); }
+        };
+        var read = Envelope.read(1, "order", row("order_id", 1L, "cust_ref", Map.of("invalid", 1)), null)
+                .withOrder(at(1));
+        assertThatThrownBy(() -> NestSnapshotProcessor.assemble(topology, List.of(read), List.of(), replicas))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> {
+                            assertThat(failure.code()).isEqualTo(NestError.UNSUPPORTED_KEY_TYPE);
+                            assertThat(failure.args()).containsEntry("source", "order")
+                                    .containsEntry("field", "cust_ref").containsEntry("purpose", "reference link");
+                        });
+    }
+
     @Test
     void preparedRootReadsDoNotRepeatRegistrationOrReadStateBeforeThePreparedDelivery() throws Exception {
         var rows = new CountingStore<Map<String, Object>>();
