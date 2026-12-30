@@ -144,7 +144,7 @@ else:
     assert first != second, 'republished PDK did not invalidate key'
     prepare()
     call('prepare', '--checkout', checkout, '--checkout', enterprise, '--repo-local', repo, '--output', manifest, extra={'METADATA_WARNING':'1'}, ok=False)
-    for name in ('mysql', 'mongodb', 'postgres', 'oracle', 'sqlserver', 'mongodb-atlas', 'aws-rds-mysql'): (jars / f'{name}-connector-v1-202612291731.jar').write_bytes(b'connector')
+    for name in ('mysql', 'mongodb', 'postgres', 'oracle', 'sqlserver', 'mongodb-atlas', 'aws-rds-mysql'): (jars / f'{name}-connector-v1.jar').write_bytes(b'connector')
     # Locally installed prerequisites have no remote timestamp metadata; their source
     # revisions bind them instead. They must not poison the remote snapshot stamp.
     local = repo / 'io/tapdata/sql-core/1.0-SNAPSHOT'
@@ -165,14 +165,19 @@ else:
     verify = dedent(verify_step.split('        run: |\n', 1)[1])
     runner = root / 'readback'
     restored = runner / 'connectors'
-    copytree(jars, restored)
-    stamp = restored / 'connector-cache-manifest.json'
-    good = json.loads(stamp.read_text())
     producer_step = workflow.split('      - name: Open the bounded prewarm cache check\n', 1)[1]
     producer = dedent(producer_step.split('        run: |\n', 1)[1].split('      - name:', 1)[0])
     producer_runner = root / 'producer'
     producer_runner.mkdir()
-    copytree(jars, producer_runner / 'connectors')
+    producer_jars = producer_runner / 'connectors'
+    copytree(jars, producer_jars)
+    for path in producer_jars.glob('*.jar'):
+        path.rename(path.with_name(f'{path.stem}-202612291731.jar'))
+    call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest,
+         '--repo-local', repo, '--jars', producer_jars)
+    copytree(producer_jars, restored)
+    stamp = restored / 'connector-cache-manifest.json'
+    good = json.loads(stamp.read_text())
     (producer_runner / 'connector-inputs.json').write_bytes(manifest.read_bytes())
     producer_output = producer_runner / 'output'
     subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', producer],
@@ -226,7 +231,7 @@ else:
     for path in restored.glob('*.jar'):
         path.rename(path.with_name(path.name.replace('-202612301731.jar', '-202612291731.jar')))
     (restored / 'mysql-connector-v1-202612291731.jar').write_bytes(b'connector')
-    stamp.write_bytes((jars / stamp.name).read_bytes())
+    stamp.write_bytes((producer_jars / stamp.name).read_bytes())
     failed_digest = bin_dir / 'python3'
     failed_digest.write_text(
         '#!/bin/bash\n'
@@ -304,12 +309,12 @@ else:
     assert not (runner / 'connector-inputs.json').exists(), 'readback wrote a derived manifest'
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', default_probe, '--repo-local', repo, '--jars', jars, ok=False)
     for name in ('mongodb-atlas', 'aws-rds-mysql'):
-        (jars / f'{name}-connector-v1-202612291731.jar').unlink()
+        (jars / f'{name}-connector-v1.jar').unlink()
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', default_probe, '--repo-local', repo, '--jars', jars)
     call('verify', '--manifest', default_probe, '--jars', jars)
     call('verify', '--manifest', manifest, '--jars', jars, ok=False)
     for name in ('mongodb-atlas', 'aws-rds-mysql'):
-        (jars / f'{name}-connector-v1-202612291731.jar').write_bytes(b'connector')
+        (jars / f'{name}-connector-v1.jar').write_bytes(b'connector')
     call('verify', '--manifest', default_probe, '--jars', jars, ok=False)
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest, '--repo-local', repo, '--jars', jars)
     malformed_probe = root / 'malformed.json'
@@ -317,7 +322,7 @@ else:
     call('key', '--manifest', malformed_probe, ok=False)
     call('verify', '--manifest', malformed_probe, '--jars', jars, ok=False)
     for name in ('mongodb-atlas', 'aws-rds-mysql'):
-        managed_jar = jars / f'{name}-connector-v1-202612291731.jar'
+        managed_jar = jars / f'{name}-connector-v1.jar'
         managed_jar.unlink()
         call('verify', '--manifest', manifest, '--jars', jars, ok=False)
         managed_jar.write_bytes(b'connector')
@@ -334,7 +339,7 @@ else:
     (checkout / 'pom.xml').write_text('<project>changed</project>')
     call('seal', '--checkout', checkout, '--checkout', enterprise, '--manifest', manifest, '--repo-local', repo, '--jars', jars, ok=False)
     (checkout / 'pom.xml').write_text('<project/>')
-    jar = jars / 'mysql-connector-v1-202612291731.jar'
+    jar = jars / 'mysql-connector-v1.jar'
     jar.write_bytes(b'changed')
     call('verify', '--manifest', manifest, '--jars', jars, ok=False)
     jar.write_bytes(b'connector')
