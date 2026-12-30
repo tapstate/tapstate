@@ -221,7 +221,7 @@ public final class PipelineDraftService {
         if (current.revision() != expectedRevision) {
             return new WriteResult(PipelineDraftMutation.REVISION_CONFLICT, null);
         }
-        validateNewWizardMarkers(current.wizard(), replacement.wizard());
+        validateDraftEdit(current, replacement);
         validateSourceNodeConfigs(replacement);
         PipelineDraft serverOwned = new PipelineDraft(pipelineId, replacement.schemaVersion(),
                 expectedRevision + 1, current.mode(), replacement.name(), replacement.description(),
@@ -230,6 +230,22 @@ public final class PipelineDraftService {
                 Instant.now(clock), requirePrincipal(principal), editorSettings(current, replacement, settingsProvided));
         PipelineDraftMutation outcome = store.replace(pipelineId, expectedRevision, serverOwned);
         return new WriteResult(outcome, outcome == PipelineDraftMutation.REPLACED ? serverOwned : null);
+    }
+
+    private static void validateDraftEdit(PipelineDraft saved, PipelineDraft next) {
+        validateNewWizardMarkers(saved.wizard(), next.wizard());
+        // Only the transition is restricted. Existing transformed tasks keep their legacy rules.
+        if (saved.graph() == null || next.graph() == null || hasProcessing(saved.graph()) || !hasProcessing(next.graph())) return;
+        for (var node : next.graph().nodes()) {
+            if ("target".equals(node.type()) && node.config().get("rename") instanceof Map<?, ?> rules && !rules.isEmpty()) {
+                throw new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("field", "rename",
+                        REASON, "Clear table naming rules before adding a transform or view"), null);
+            }
+        }
+    }
+
+    private static boolean hasProcessing(PipelineDraft.Graph graph) {
+        return graph.nodes().stream().anyMatch(node -> !"source".equals(node.type()) && !"target".equals(node.type()));
     }
 
     private record WizardMarker(String nodeId, String stepId, String column) { }
@@ -385,7 +401,7 @@ public final class PipelineDraftService {
         if (!id.equals(candidate.pipelineId()) || candidate.mode() != saved.mode()) {
             throw new TapstateException(PipelineDraftError.MODE_CONFLICT, Map.of("id", id), null);
         }
-        validateNewWizardMarkers(saved.wizard(), candidate.wizard());
+        validateDraftEdit(saved, candidate);
         var settings = editorSettings(saved, candidate, settingsProvided);
         return new PipelineDraft(id, saved.schemaVersion(), saved.revision(), saved.mode(), candidate.name(),
                 candidate.description(), candidate.graph(), candidate.wizard(), saved.baseArtifactHash(),
