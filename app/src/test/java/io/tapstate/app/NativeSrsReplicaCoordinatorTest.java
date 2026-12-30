@@ -40,6 +40,375 @@ class NativeSrsReplicaCoordinatorTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @SuppressWarnings("unchecked")
+    void aFailedReplicaSlotDrainsOnlyWithCurrentReleasedControl(boolean sharedJob) {
+        var f = new Fixture();
+        var job = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "running");
+        var retained = new SrsReplicaId(CACHE.businessScope(), SOURCE, "other-capture", "db", "", TABLE);
+        if (sharedJob) running.put(retained, job);
+        var failure = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null);
+        var refused = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        when(job.failure(TABLE)).thenReturn(java.util.Optional.of(failure));
+        when(job.pause(TABLE)).thenReturn(java.util.concurrent.CompletableFuture.failedFuture(refused));
+        var drained = new SrsReplicaControl(ID, ID.shortName(0), 4, 1, 1,
+                SrsReplicaControl.Phase.READY, null, null, ANCHOR, 0L, 2, HOME);
+        var writer = drained.resume("writer", 1);
+        for (var unavailable : List.of(java.util.Optional.<SrsReplicaControl>empty(), java.util.Optional.of(writer),
+                java.util.Optional.of(writer.beginWrite("writer", new SrsReplicaControl.Write("pending", 3))))) {
+            when(f.controls.load(ID)).thenReturn(unavailable);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN))
+                    .isSameAs(refused);
+            assertThat(running).containsEntry(ID, job);
+            verify(live, never()).cancel();
+        }
+        when(f.controls.load(ID)).thenReturn(java.util.Optional.of(drained));
+        when(job.failure(TABLE)).thenReturn(java.util.Optional.empty());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN))
+                .isSameAs(refused);
+        verify(job, times(4)).pause(TABLE);
+        when(job.failure(TABLE)).thenReturn(java.util.Optional.of(failure));
+        f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN);
+        assertThat(running).doesNotContainKey(ID);
+        verify(f.controls, times(4)).load(ID);
+        verify(job, times(4)).pause(TABLE);
+        verify(job, never()).attach(anyString(), any());
+        if (sharedJob) {
+            assertThat(running).containsEntry(retained, job);
+            verify(live, never()).cancel();
+        } else verify(live).cancel();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @SuppressWarnings("unchecked")
+    void aCompletedPositionPauseCannotParkAnUnusedJobBeforeAdmission(boolean legacyWriter) {
+        var f = new Fixture();
+        var job = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var jobs = (Map<String, io.tapstate.runtime.srs.SrsReplicaJob>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "jobs");
+        var homes = (Map<SrsReplicaId, String>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "homes");
+        var handoffs = (Map<SrsReplicaId, java.util.concurrent.CompletableFuture<SrsReplicaControl>>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "handoffs");
+        jobs.put(HOME.homeJob(), job);
+        homes.put(ID, HOME.homeJob());
+        if (legacyWriter) handoffs.put(ID, java.util.concurrent.CompletableFuture.completedFuture(null));
+        when(job.pause(TABLE)).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "cancel"), null);
+        doThrow(failure).doNothing().when(live).cancel();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN))
+                .isSameAs(failure);
+        if (legacyWriter) {
+            f.held(new SrsReplicaControl(ID, ID.shortName(0), 1, 1, 1,
+                    SrsReplicaControl.Phase.READY, "legacy", null, ANCHOR, 0L, 2));
+            f.reconcile();
+        } else {
+            f.held(new SrsReplicaControl(ID, ID.shortName(0), 4, 1, 1,
+                    SrsReplicaControl.Phase.READY, null, null, ANCHOR, 0L, 2, HOME));
+            var config = new CaptureConfig("mongodb", f.source.config(), List.of(TABLE), new PipelineNode("flow", SOURCE), null);
+            f.coordinator.reconcile(f.source, f.capture, config, new SourceModel(List.of()), f.sourcePort, ACTIVE);
+        }
+        verify(live, times(2)).cancel();
+        assertThat(jobs).doesNotContainKey(HOME.homeJob());
+        assertThat(homes).doesNotContainKey(ID);
+        assertThat(handoffs).doesNotContainKey(ID);
+        verify(job, times(legacyWriter ? 0 : 1)).pause(TABLE);
+        verifyNoInteractions(f.member);
+    }
+
+    @Test @SuppressWarnings("unchecked")
+    void aLatePositionPauseRetainsItsJobUntilCancellationCanFinish() throws Exception {
+        var f = new Fixture();
+        var job = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "running");
+        var jobs = (Map<String, io.tapstate.runtime.srs.SrsReplicaJob>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "jobs");
+        var homes = (Map<SrsReplicaId, String>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "homes");
+        jobs.put(HOME.homeJob(), job);
+        homes.put(ID, HOME.homeJob());
+        f.held(new SrsReplicaControl(ID, ID.shortName(0), 4, 1, 1,
+                SrsReplicaControl.Phase.READY, null, null, ANCHOR, 0L, 2, HOME));
+        var paused = new java.util.concurrent.CompletableFuture<SrsReplicaControl>();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        when(job.pause(TABLE)).thenAnswer(call -> { entered.countDown(); return paused; });
+        var result = new java.util.concurrent.CompletableFuture<Throwable>();
+        Thread waiter = new Thread(() -> {
+            try { f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN); }
+            catch (RuntimeException failed) { result.complete(failed); }
+        });
+        try {
+            waiter.start();
+            assertThat(entered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            waiter.interrupt();
+            assertThat(result.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                    .isInstanceOf(TapstateException.class).hasCauseInstanceOf(InterruptedException.class);
+            var config = new CaptureConfig("mongodb", f.source.config(), List.of(TABLE), new PipelineNode("flow", SOURCE), null);
+            Runnable reconcile = () -> f.coordinator.reconcile(f.source, f.capture, config,
+                    new SourceModel(List.of()), f.sourcePort, ACTIVE);
+            reconcile.run();
+            assertThat(running).containsEntry(ID, job);
+            verify(live, never()).cancel();
+            verify(job, never()).attach(anyString(), any());
+            paused.complete(null);
+            var cleanup = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "cancel"), null);
+            doThrow(cleanup).doNothing().when(live).cancel();
+            org.assertj.core.api.Assertions.assertThatThrownBy(reconcile::run).isSameAs(cleanup);
+            assertThat(running).containsEntry(ID, job);
+            assertThat(jobs).containsEntry(HOME.homeJob(), job);
+            assertThat(homes).containsEntry(ID, HOME.homeJob());
+            reconcile.run();
+            assertThat(running).doesNotContainKey(ID);
+            assertThat(jobs).doesNotContainKey(HOME.homeJob());
+            assertThat(homes).doesNotContainKey(ID);
+            verify(live, times(2)).cancel();
+            verify(job).pause(TABLE);
+        } finally { paused.complete(null); waiter.interrupt(); waiter.join(3000); }
+    }
+
+    @Test @SuppressWarnings("unchecked")
+    void aPauseCompletingDuringAnotherJobsCancellationKeepsItsReceipt() throws Exception {
+        var f = new Fixture();
+        var first = f.runningJob();
+        var second = mock(io.tapstate.runtime.srs.SrsReplicaJob.class);
+        var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "running");
+        var other = new SrsReplicaId(CACHE.businessScope(), SOURCE, CAPTURE, "db", "", "customers");
+        running.put(other, second);
+        var pauses = (Map<SrsReplicaId, ?>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "positionPauses");
+        var pending = new java.util.concurrent.CompletableFuture<SrsReplicaControl>();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        var completed = new java.util.concurrent.atomic.AtomicReference<io.tapstate.runtime.srs.SrsReplicaJob>();
+        for (var job : List.of(first, second)) {
+            var live = mock(com.hazelcast.jet.Job.class);
+            when(job.job()).thenReturn(live);
+            when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+            when(job.pause(anyString())).thenAnswer(call -> {
+                if (requests.incrementAndGet() == 1) {
+                    completed.set(job);
+                    return java.util.concurrent.CompletableFuture.completedFuture(null);
+                }
+                entered.countDown();
+                return pending;
+            });
+            doAnswer(call -> { pending.complete(null); return null; }).when(live).cancel();
+        }
+        var result = new java.util.concurrent.CompletableFuture<Throwable>();
+        Thread waiter = new Thread(() -> {
+            try { f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN); }
+            catch (RuntimeException failed) { result.complete(failed); }
+        });
+        try {
+            waiter.start();
+            assertThat(entered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            waiter.interrupt();
+            assertThat(result.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                    .isInstanceOf(TapstateException.class).hasCauseInstanceOf(InterruptedException.class);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "resumePositionPauses", CAPTURE);
+            assertThat(pending).isCompleted();
+            var delayed = completed.get() == first ? second : first;
+            assertThat(running).containsValue(delayed).hasSize(1);
+            assertThat(pauses).hasSize(1);
+            verify(completed.get().job()).cancel();
+            verify(delayed.job(), never()).cancel();
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "resumePositionPauses", CAPTURE);
+            assertThat(running).isEmpty();
+            assertThat(pauses).isEmpty();
+            verify(delayed.job()).cancel();
+        } finally { pending.complete(null); waiter.interrupt(); waiter.join(3000); }
+    }
+
+    @Test @SuppressWarnings("unchecked")
+    void recoveryAfterAPartialPositionPauseReattachesOnlyItsDrainedTable() {
+        var f = new Fixture();
+        var job = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "running");
+        var jobs = (Map<String, io.tapstate.runtime.srs.SrsReplicaJob>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "jobs");
+        var homes = (Map<SrsReplicaId, String>)
+                org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "homes");
+        var other = new SrsReplicaId(CACHE.businessScope(), SOURCE, CAPTURE, "db", "", "customers");
+        running.put(other, job);
+        jobs.put(HOME.homeJob(), job);
+        homes.put(ID, HOME.homeJob());
+        homes.put(other, HOME.homeJob());
+        var calls = new java.util.ArrayList<String>();
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "pause"), null);
+        when(job.pause(anyString())).thenAnswer(call -> {
+            calls.add(call.getArgument(0));
+            return calls.size() == 1 ? java.util.concurrent.CompletableFuture.completedFuture(null)
+                    : java.util.concurrent.CompletableFuture.failedFuture(failure);
+        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN))
+                .isSameAs(failure);
+        String paused = calls.getFirst();
+        var settings = new java.util.ArrayList<SrsReplicaSettingsStore.Settings>();
+        var controls = new java.util.HashMap<SrsReplicaId, SrsReplicaControl>();
+        var checkpoints = new java.util.HashMap<String, SrsTableCheckpoint>();
+        var models = new java.util.ArrayList<SourceTable>();
+        for (var id : List.of(ID, other)) {
+            var identity = new SrsReplicaSettingsStore.Identity(SOURCE, CAPTURE, "db", "", id.table());
+            var key = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("_id"));
+            settings.add(new SrsReplicaSettingsStore.Settings(identity, true, key, 1));
+            var anchor = new SrsTableCheckpoint(new SrsModelKey(CHAIN, id.table(), "cache", 1, 1), 0);
+            checkpoints.put(id.table(), anchor);
+            controls.put(id, new SrsReplicaControl(id, id.shortName(0), 4, 1, 1, SrsReplicaControl.Phase.READY,
+                    id.table().equals(paused) ? null : "existing", null, anchor, 0L, 2, HOME));
+            models.add(new SourceTable(id.table(), List.of(new SourceField("_id", "objectId")), List.of("_id"), List.of()));
+        }
+        when(f.settings.configured(SOURCE, CAPTURE)).thenReturn(settings);
+        when(f.controls.loadAll(anyList())).thenReturn(controls);
+        when(f.log.bounds(anyString())).thenReturn(new SrsLogBounds(8, -1));
+        var chain = mock(SrsChainState.class);
+        when(chain.captureId()).thenReturn(CAPTURE);
+        when(chain.servingTables()).thenReturn(checkpoints.keySet());
+        when(chain.epoch()).thenReturn(1L);
+        when(chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(
+                new io.tapstate.core.event.SourceOrder(1, 0), "offset"), checkpoints));
+        when(f.chains.load(CHAIN)).thenReturn(java.util.Optional.of(chain));
+        var config = new CaptureConfig("mongodb", f.source.config(), List.of(TABLE, "customers"), new PipelineNode("flow", SOURCE), null);
+        f.coordinator.reconcile(f.source, f.capture, config, new SourceModel(models), f.sourcePort, ACTIVE);
+        verify(job).attach(eq(paused), any());
+        verify(job, times(1)).attach(anyString(), any());
+        verify(live, never()).cancel();
+        assertThat(running).hasSize(2);
+        assertThat(calls).hasSize(2);
+    }
+
+    @Test
+    void positionRetirementRetriesTheOriginalReplicaAfterAPauseFailure() {
+        var f = new Fixture();
+        var job = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "pause receipt"), null);
+        when(job.pause(TABLE)).thenThrow(failure).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN)).isSameAs(failure);
+        f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN);
+        verify(job, times(2)).pause(TABLE);
+    }
+
+    @Test
+    void positionRetirementWaitsOutsideTheRegistryForItsOriginalPause() throws Exception {
+        var f = new Fixture();
+        var job = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var paused = new java.util.concurrent.CompletableFuture<SrsReplicaControl>();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        when(job.pause(TABLE)).thenAnswer(call -> { entered.countDown(); return paused; });
+        try (var calls = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var stopping = calls.submit(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN));
+            try {
+                assertThat(entered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThat(stopping).isNotDone();
+                calls.submit(() -> f.coordinator.stopCapture("unrelated-capture")).get(3, java.util.concurrent.TimeUnit.SECONDS);
+                verify(live, never()).cancel();
+            } finally { paused.complete(null); }
+            stopping.get(3, java.util.concurrent.TimeUnit.SECONDS);
+            verify(live).cancel();
+            verify(job).pause(TABLE);
+        }
+    }
+
+    @Test
+    void positionRetirementContinuesTheSameReceiptAfterInterruption() throws Exception {
+        var f = new Fixture();
+        var job = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var paused = new java.util.concurrent.CompletableFuture<SrsReplicaControl>();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        when(job.pause(TABLE)).thenAnswer(call -> { entered.countDown(); return paused; });
+        var failure = new java.util.concurrent.CompletableFuture<RuntimeException>();
+        var interrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread waiter = new Thread(() -> {
+            try { f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN); }
+            catch (RuntimeException caught) { interrupted.set(Thread.currentThread().isInterrupted()); failure.complete(caught); }
+        });
+        try {
+            waiter.start();
+            assertThat(entered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            waiter.interrupt();
+            assertThat(failure.get(3, java.util.concurrent.TimeUnit.SECONDS)).isInstanceOfSatisfying(TapstateException.class, caught -> {
+                assertThat(caught.code()).isEqualTo(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE);
+                assertThat(caught.getCause()).isInstanceOf(InterruptedException.class);
+            });
+            assertThat(interrupted).isTrue();
+            assertThat(paused).isNotDone();
+            paused.complete(null);
+            f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN);
+            verify(job).pause(TABLE);
+        } finally { paused.complete(null); waiter.interrupt(); waiter.join(3000); }
+    }
+
+    @Test @SuppressWarnings("unchecked")
+    void aPartiallyPausedCaptureRetriesOnlyItsUnacknowledgedTable() {
+        var f = new Fixture();
+        var job = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "running");
+        running.put(new SrsReplicaId(CACHE.businessScope(), SOURCE, CAPTURE, "db", "", "customers"), job);
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "pause receipt"), null);
+        when(job.pause(anyString())).thenAnswer(call -> requests.incrementAndGet() == 2
+                ? java.util.concurrent.CompletableFuture.failedFuture(failure) : java.util.concurrent.CompletableFuture.completedFuture(null));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN)).isSameAs(failure);
+        assertThat(running).hasSize(2);
+        f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN);
+        assertThat(requests).hasValue(3);
+        assertThat(running).isEmpty();
+    }
+
+    @Test @SuppressWarnings("unchecked")
+    void ordinaryRecoveryDiscardsAPausedHandleBeforeTheReplacementJob() {
+        var f = new Fixture();
+        var former = f.runningJob();
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(former.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "cancel"), null);
+        when(former.pause(TABLE)).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
+        doThrow(failure).doNothing().when(live).cancel();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN)).isSameAs(failure);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "resumePositionPauses", CAPTURE);
+        var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "running");
+        assertThat(running).doesNotContainKey(ID);
+        var replacement = f.runningJob();
+        var next = mock(com.hazelcast.jet.Job.class);
+        when(replacement.job()).thenReturn(next);
+        when(next.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        when(replacement.pause(TABLE)).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "assignJob", ID, replacement);
+        f.coordinator.drainCaptureForPosition(CAPTURE, CHAIN);
+        verify(replacement).pause(TABLE);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void requestEnablesMissingAndDisabledReplicasForACdcSource(boolean configured) {
         var f = new Fixture();
         var table = new SourceTable(TABLE, List.of(new SourceField("_id", "objectId")), List.of("_id"), List.of());
