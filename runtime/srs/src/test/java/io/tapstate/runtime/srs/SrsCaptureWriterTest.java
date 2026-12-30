@@ -605,10 +605,34 @@ class SrsCaptureWriterTest {
 
     @Test void aRestartCompletionCannotFenceThePendingFirstOpening() {
         var opening = new SrsLogJob.Opening(() -> { throw new AssertionError("unexpected read"); });
-        assertThat(opening.takeSource()).isNotNull();
-        assertThat(opening.takeSource()).isNull();
+        opening.initialized(1);
+        assertThat(opening.takeSource(1)).isNotNull();
+        opening.initialized(2);
+        assertThat(opening.takeSource(2)).isNull();
         opening.jobCompleted(null);
         assertThat(opening.started).isNotDone();
+        opening.executionClosed(2);
+        assertThat(opening.started).isNotDone();
+        opening.executionClosed(1);
+        assertThatThrownBy(opening.started::join).cause()
+                .satisfies(error -> code(error, IoError.WORKLOAD_CLAIM_FENCED));
+    }
+
+    @Test void anOldExecutionCannotClaimOrMarkTheOpeningAfterItsSuccessorStarts() {
+        var factory = (java.util.function.Supplier<NativeSrsCaptureRunUnit.Tail>) () -> {
+            throw new AssertionError("the test observes admission without opening a reader");
+        };
+        var opening = new SrsLogJob.Opening(factory);
+        opening.initialized(1);
+        opening.initialized(2);
+        assertThat(opening.takeSource(2)).isSameAs(factory);
+        assertThat(opening.takeSource(1)).isNull();
+        assertThat(opening.takeSource(2)).isNull();
+        opening.executionClosed(1);
+        assertThat(opening.started).isNotDone();
+        opening.jobCompleted(null);
+        assertThatThrownBy(opening.started::join).cause()
+                .satisfies(error -> code(error, IoError.WORKLOAD_CLAIM_FENCED));
     }
 
     @Test void restartingDuringTheFirstOpeningPreservesItsResultAndClosesTheReader() throws Exception {

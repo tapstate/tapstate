@@ -3786,7 +3786,7 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
     @ParameterizedTest
     @ValueSource(strings = {"surviving-owner", "fenced", "missing-checkpoint", "cancelled", "source-failed",
-            "restarted", "completed", "unrelated-failure", "uncoded-failure", "source-and-job-failed", "owner-stop", "running"})
+            "restarted", "completed", "unrelated-failure", "uncoded-failure", "source-and-job-failed", "owner-stop", "running", "restart-running", "restart-cancelled"})
     void onlyTheCurrentAuthorizedLogJobCanReopenAfterATopologyChange(String scenario) throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
@@ -3809,9 +3809,9 @@ class ScopedPipelineCaptureCoordinatorTest {
             var jobFailure = new IllegalStateException("private driver detail");
             if (scenario.equals("source-failed") || scenario.equals("source-and-job-failed"))
                 held.tail().health().fail(sourceFailure);
-            var resume = scenario.equals("surviving-owner") || scenario.equals("restarted")
+            var resume = scenario.equals("surviving-owner") || scenario.equals("restarted") || scenario.equals("restart-running")
                     ? expectSharedReopen(f, held, "saved-cut") : null;
-            when(log.restarted()).thenReturn(scenario.equals("restarted"));
+            when(log.restarted()).thenReturn(scenario.startsWith("restart"));
             if (scenario.equals("owner-stop")) {
                 doAnswer(call -> {
                     completion.cancel(false);
@@ -3832,7 +3832,8 @@ class ScopedPipelineCaptureCoordinatorTest {
                 return;
             }
             switch (scenario) {
-                case "cancelled" -> completion.cancel(false);
+                case "cancelled", "restart-cancelled" -> completion.cancel(false);
+                case "restart-running" -> { }
                 case "completed", "restarted" -> completion.complete(null);
                 case "unrelated-failure" -> completion.completeExceptionally(sourceFailure);
                 case "uncoded-failure", "source-and-job-failed" -> completion.completeExceptionally(jobFailure);
@@ -3865,7 +3866,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                         verify(log).stop();
                         verify(held.tail()).close();
                     }
-                    case "cancelled", "completed", "uncoded-failure" ->
+                    case "cancelled", "completed", "uncoded-failure", "restart-cancelled" ->
                             assertUnexpectedLogTermination(scenario, completion, jobFailure, held, log, failure);
                     case "missing-checkpoint" -> assertThat(failure).hasValueSatisfying(error ->
                             assertThat(error).isInstanceOfSatisfying(TapstateException.class, coded ->
@@ -3879,7 +3880,7 @@ class ScopedPipelineCaptureCoordinatorTest {
     private static void assertUnexpectedLogTermination(String scenario, CompletableFuture<Void> completion,
             Throwable jobFailure, OwnedShared held, SrsLogJob log, Optional<Throwable> failure) {
         assertThat(failure).isPresent();
-        if (scenario.equals("cancelled"))
+        if (scenario.endsWith("cancelled"))
             assertThat(failure.orElseThrow()).isInstanceOf(CancellationException.class);
         if (scenario.equals("uncoded-failure"))
             assertThat(failure).contains(jobFailure);
@@ -3989,7 +3990,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @ParameterizedTest @ValueSource(strings = {"job-failed", "source-failed", "job-fails-during-check"})
+    @ParameterizedTest @ValueSource(strings = {"job-failed", "source-failed", "job-fails-during-check", "retired-job"})
     void artifactHandoffReportsTheTerminalFailureBeforeWaitingForAReplacement(String outcome) throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
@@ -4023,6 +4024,10 @@ class ScopedPipelineCaptureCoordinatorTest {
             var prepared = f.sources.srs(BUSINESS, () -> {}).chains().load(held.chain()).orElseThrow();
             assertThat(prepared.checkpoint()).isNull();
             var expected = sourceFailed ? sourceFailure : jobFailure;
+            if (outcome.equals("retired-job")) {
+                assertThat(held.run().captureFailure("flow")).contains(expected);
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(physical, "closeIo");
+            }
             assertThatThrownBy(() -> org.springframework.test.util.ReflectionTestUtils
                     .invokeMethod(f.coordinator, "finishArtifactHandoff", session, source, prepared)).isSameAs(expected);
             var fact = held.run().openingFailureFact("flow", expected);
@@ -4063,6 +4068,25 @@ class ScopedPipelineCaptureCoordinatorTest {
             assertThat(primary.getSuppressed()).containsExactly(cleanup);
             verify(log).stop();
             verify(f.runtime, times(1)).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean());
+        }
+    }
+
+    @Test void expectedHandoffFencingDoesNotBecomeASuppressedCleanupFailure() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            maintenance.shutdownNow();
+            assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f);
+            var owner = ownerOf(f, held);
+            var primary = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            var fenced = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            var fact = new io.tapstate.core.common.FailureFact(primary);
+            org.springframework.test.util.ReflectionTestUtils.setField(owner, "handingOff", true);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "retireAfterMaintenanceFailure",
+                    owner, fenced, fact, null);
+            assertThat(primary.getSuppressed()).isEmpty();
+            verify(held.tail(), never()).close();
         }
     }
 
