@@ -1722,9 +1722,12 @@ class ScopedPipelineCaptureCoordinatorTest {
 
     @Test void combinedBoundedMeasurementsKeepStoredPositionsAndRetainedCountsSeparate() throws Exception {
         try (var f = new Fixture()) {
+            var physical = observeBoundedReader(f);
             var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
             run.startCapture("flow", f.snapshot(), f.models());
-            verify(f.snapshots, timeout(3000)).recordCount("input", "orders", 1, 1);
+            assertThat(physical.get().awaitLoaded(Duration.ofSeconds(3))).isTrue();
+            assertThat(physical.get().failure()).isEmpty();
+            verify(f.snapshots).recordCount("input", "orders", 1, 1);
             when(f.snapshots.count("input", "orders", 1)).thenReturn(OptionalLong.of(20));
             when(f.boundedLoads.complete(ORIGINAL)).thenReturn(true);
             clearInvocations(f.boundedLoads);
@@ -3968,14 +3971,19 @@ class ScopedPipelineCaptureCoordinatorTest {
             assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
             f.coordinator.withLogJobs(member);
             var held = ownedShared(f);
-            var job = member.getJet().getJob("tapstate.srs.log." + held.chain());
+            var physical = org.springframework.test.util.ReflectionTestUtils.getField(ownerOf(f, held), "physical");
+            var log = (SrsLogJob) org.springframework.test.util.ReflectionTestUtils.getField(physical, "logJob");
+            var job = log.job();
+            // Each Jet proxy observes job completion on its own future. Wait on the owner's proxy.
+            var cancelling = member.getJet().getJob(job.getId());
+            assertThat(cancelling).isNotNull();
             assertThat(job).isNotNull();
             var listener = held.tail().health().recording(mock(CaptureListener.class));
             listener.onBatch(List.of(), Optional.of(new SourcePosition("saved-cut")));
             assertThat(held.run().recoverySourcesAccepted("flow")).isTrue();
             assertThat(held.run().captureFailure("flow")).isEmpty();
 
-            job.cancel();
+            cancelling.cancel();
             var cause = job.getFuture().handle((ignored, failure) -> failure).get(15, TimeUnit.SECONDS);
             assertThat(cause).isNotNull();
             assertThat(held.run().captureFailure("flow")).contains(cause);
