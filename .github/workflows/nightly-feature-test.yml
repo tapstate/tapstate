@@ -1,7 +1,7 @@
 name: Nightly Feature Test
 run-name: >-
   ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-      && !inputs.connector-only && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release'
+      && !inputs.reverify-run-id && !inputs.reverify-attempt && !inputs.reverify-artifact-id && !inputs.connector-only && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release'
       && format('Full Nightly Feature Test @ {0}', inputs.source-sha || github.sha)
       || 'Nightly Feature Test (partial)' }}
 
@@ -29,6 +29,18 @@ on:
         required: false
   workflow_dispatch:
     inputs:
+      reverify-run-id:
+        description: Verify-only. Original diagnostic producer run; reuse its OCI without rebuilding.
+        type: string
+        default: ''
+      reverify-attempt:
+        description: Verify-only. Exact original producer attempt.
+        type: string
+        default: ''
+      reverify-artifact-id:
+        description: Verify-only. Exact original server-image Actions artifact ID.
+        type: string
+        default: ''
       source-sha:
         description: Run the full suite against this exact default-branch commit
         type: string
@@ -45,6 +57,14 @@ on:
         description: Build the on-prem release artifacts only, using this exact Web commit
         type: string
         default: ''
+      candidate-op-runtime-sha:
+        description: Diagnostic candidate only. Exact supported historical Runtime commit.
+        type: string
+        default: ''
+      candidate-op-verifier-sha:
+        description: Diagnostic candidate only. Exact trusted Web verifier commit without release acceptance.
+        type: string
+        default: ''
       connector-inputs:
         description: Connector input policy
         type: choice
@@ -56,9 +76,11 @@ permissions:
 
 jobs:
   source:
+    if: ${{ !inputs.reverify-run-id && !inputs.reverify-attempt && !inputs.reverify-artifact-id }}
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
+      candidate-version: ${{ steps.pin.outputs.candidate-version }}
       eligible: ${{ steps.pin.outputs.eligible }}
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +92,7 @@ jobs:
         env:
           NIGHTLY_LANE: feature
           NIGHTLY_BATCH_SOURCE: ${{ inputs.batch-source }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/nightly-source.py
       - name: Retain this attempt's actual tested source
         if: steps.pin.outputs.eligible == 'true'
@@ -80,14 +103,138 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  reverify-archive:
+    if: ${{ inputs.reverify-run-id != '' || inputs.reverify-attempt != '' || inputs.reverify-artifact-id != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SUITE: nightly
+      VERIFICATION_MODE: verify-only
+      DIAGNOSTIC_CANDIDATE: 'true'
+      VERIFIER_SHA: ${{ inputs.candidate-op-verifier-sha }}
+      ORIGIN_RUN: ${{ inputs.reverify-run-id }}
+      ORIGIN_ATTEMPT: ${{ inputs.reverify-attempt }}
+      ORIGIN_ARTIFACT: ${{ inputs.reverify-artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify archive provenance rejection cases before transfer
+        run: python3 -B .github/scripts/reverify-web-archive-test.py
+      - name: Admit the isolated manual request before resolving any archive
+        run: python3 -B .github/scripts/reverify-web-archive.py --admit-only
+      - uses: actions/checkout@v4
+        with:
+          repository: tapstate/tapstate-web
+          ref: ${{ inputs.candidate-op-verifier-sha }}
+          token: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+          path: tapstate-web-verifier
+          persist-credentials: false
+      - name: Require the exact verifier before the large inbound transfer
+        run: |
+          set -euo pipefail
+          test "$(git -C tapstate-web-verifier rev-parse HEAD)" = "$VERIFIER_SHA"
+          for file in e2e/scripts/run-live.ts e2e/scripts/import-op.py e2e/support/op/policy.ts; do
+            test -s "tapstate-web-verifier/$file"
+          done
+      - name: Validate the original diagnostic producer and download its archive once
+        id: original
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/reverify-web-archive.py --output "$RUNNER_TEMP/web-reverify"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.original.outputs.runtime }}
+          path: original-runtime
+          persist-credentials: false
+      - name: Bind the original archive and the current verifier inputs
+        run: |
+          set -euo pipefail
+          test "$(git -C original-runtime rev-parse HEAD)" = '${{ steps.original.outputs.runtime }}'
+          {
+            echo 'SOURCE_SHA=${{ steps.original.outputs.runtime }}'
+            echo 'WEB_SHA=${{ steps.original.outputs.web }}'
+            echo 'RELEASE_VERSION=${{ steps.original.outputs.version }}'
+            echo 'WEB_FILES_SHA256=${{ steps.original.outputs.files }}'
+            echo 'SERVER_ARTIFACT_ID=${{ steps.original.outputs.artifact }}'
+            echo 'ORIGIN_ZIP_SHA256=${{ steps.original.outputs.origin-zip }}'
+          } >> "$GITHUB_ENV"
+      - name: Select the current verify-only compatibility admission
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+        run: |
+          python3 -B .github/scripts/web-artifact-verification.py contract --suite nightly --mode verify-only \
+            --runtime-root original-runtime --policy .github/web-browser-compatibility.json \
+            --output "$RUNNER_TEMP/web-reverify/web-browser-contract.json"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install the exact independent verifier
+        working-directory: tapstate-web-verifier
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VERIFIER_SHA"
+          corepack enable
+          pnpm --filter @tapstate-web/e2e install --frozen-lockfile
+          pnpm --filter @tapstate-web/e2e exec playwright install --only-shell --with-deps chromium
+      - name: Reverify the same original OCI with complete Nightly browser scenarios
+        working-directory: tapstate-web-verifier/e2e
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          docker info >/dev/null
+          test "$(docker info --format '{{.Architecture}}')" = x86_64 || \
+            test "$(docker info --format '{{.Architecture}}')" = amd64
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          import { images } from './scripts/setup.ts'
+          for (const [kind, image] of Object.entries(images)) {
+            if (kind === 'server') continue
+            try { execFileSync('docker', ['image', 'inspect', image], { stdio: 'ignore' }) }
+            catch { execFileSync('docker', ['pull', image], { stdio: 'inherit', timeout: 240000 }) }
+          }
+          NODE
+          contract=$(jq -r .contract "$RUNNER_TEMP/web-reverify/web-browser-contract.json")
+          pnpm live:op --target disposable --suite nightly --verification-mode verify-only \
+            --compatibility-contract "$contract" --archive "$RUNNER_TEMP/web-reverify/server-image.tar" \
+            --receipt "$RUNNER_TEMP/web-reverify/web-browser-receipt.json"
+      - name: Verify original source evidence and the new run report together
+        run: |
+          set -euo pipefail
+          export COMPATIBILITY_CONTRACT
+          COMPATIBILITY_CONTRACT=$(jq -r .contract "$RUNNER_TEMP/web-reverify/web-browser-contract.json")
+          python3 -B .github/scripts/web-artifact-verification.py verify --suite nightly \
+            --receipt "$RUNNER_TEMP/web-reverify/web-browser-receipt.json" \
+            --reports tapstate-web-verifier/e2e/.worktrees/live \
+            --output "$RUNNER_TEMP/web-reverify/web-browser-result.json" \
+            --source-checks "$RUNNER_TEMP/web-reverify/web-source-checks.json" \
+            --source-browser "$RUNNER_TEMP/web-reverify/web-source-browser.json" \
+            --admission "$RUNNER_TEMP/web-reverify/web-browser-contract.json"
+          echo 'Original OCI reverified without rebuilding, uploading it again, publication or formal acceptance.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain only small origin and reverification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaged-web-archive-reverify-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/web-reverify/*.json
+            tapstate-web-verifier/e2e/.worktrees/live/*/report.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
+
   maven-inputs:
-    if: ${{ needs.source.outputs.eligible == 'true' && !inputs.candidate-op-web-sha }}
+    if: ${{ needs.source.outputs.eligible == 'true' && (!inputs.candidate-op-web-sha || inputs.candidate-op-runtime-sha != '') }}
     needs: source
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/nightly-maven.yml
     with:
+      image-only: ${{ inputs.candidate-op-runtime-sha != '' }}
       artifact-lane: ${{ (inputs.batch-source || inputs.connector-only) && 'feature' || '' }}
       source-sha: ${{ needs.source.outputs.sha }}
       existing-artifact-id: ${{ inputs.batch-maven-input-id }}
@@ -113,6 +260,7 @@ jobs:
     outputs:
       source-sha: ${{ needs.source.outputs.sha }}
       web-sha: ${{ steps.inputs.outputs.web-sha }}
+      web-verifier-sha: ${{ steps.inputs.outputs.web-verifier-sha }}
       version: ${{ steps.inputs.outputs.version }}
     steps:
       - name: Require the default branch for the Cloud build environment
@@ -129,18 +277,29 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
           CANDIDATE_OP_WEB_SHA: ${{ inputs.candidate-op-web-sha }}
+          CANDIDATE_OP_VERIFIER_SHA: ${{ inputs.candidate-op-verifier-sha }}
+          CANDIDATE_VERSION: ${{ needs.source.outputs.candidate-version }}
         run: |
           set -euo pipefail
           web_sha="$CANDIDATE_OP_WEB_SHA"
-          if [[ -z "$web_sha" ]]; then
-            web_branch="$(gh api repos/tapstate/tapstate-web --jq .default_branch)"
-            web_sha="$(gh api "repos/tapstate/tapstate-web/git/ref/heads/$web_branch" --jq .object.sha)"
+          web_branch="$(gh api repos/tapstate/tapstate-web --jq .default_branch)"
+          verifier_sha="$(gh api "repos/tapstate/tapstate-web/git/ref/heads/$web_branch" --jq .object.sha)"
+          if [[ -n "$CANDIDATE_OP_VERIFIER_SHA" ]]; then
+            test -n "$CANDIDATE_OP_WEB_SHA" || { echo '::error::A verifier override requires an explicit diagnostic candidate.'; exit 1; }
+            [[ "$CANDIDATE_OP_VERIFIER_SHA" =~ ^[0-9a-f]{40}$ ]]
+            verifier_sha="$(gh api "repos/tapstate/tapstate-web/commits/$CANDIDATE_OP_VERIFIER_SHA" --jq .sha)"
+            test "$verifier_sha" = "$CANDIDATE_OP_VERIFIER_SHA"
           fi
-          [[ "$web_sha" =~ ^[0-9a-f]{40}$ ]]
-          version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
+          if [[ -z "$web_sha" ]]; then web_sha="$verifier_sha"; fi
+          [[ "$web_sha" =~ ^[0-9a-f]{40}$ && "$verifier_sha" =~ ^[0-9a-f]{40}$ ]]
+          version="$CANDIDATE_VERSION"
+          if [ -z "$version" ]; then
+            version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
+          fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           {
             echo "web-sha=$web_sha"
+            echo "web-verifier-sha=$verifier_sha"
             echo "version=$version"
           } >> "$GITHUB_OUTPUT"
 
@@ -189,13 +348,17 @@ jobs:
       release-version: ${{ needs.prepare.outputs.version }}
 
   release-images:
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (inputs.candidate-op-web-sha != '' || needs.maven-inputs.result == 'success') }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (inputs.candidate-op-web-sha != '' || needs.maven-inputs.result == 'success') && (inputs.candidate-op-runtime-sha == '' || needs.maven-inputs.result == 'success') }}
     needs: [prepare, maven-inputs]
     permissions:
       contents: read
       actions: write
     uses: ./.github/workflows/release-images.yml
     with:
+      web-verification-suite: nightly
+      web-verification-mode: ${{ inputs.candidate-op-web-sha != '' && 'verify-only' || 'formal' }}
+      diagnostic-candidate: ${{ inputs.candidate-op-web-sha != '' }}
+      web-verifier-sha: ${{ needs.prepare.outputs.web-verifier-sha }}
       maven-input-id: ${{ needs.maven-inputs.outputs.artifact-id }}
       source-sha: ${{ needs.prepare.outputs.source-sha }}
       web-sha: ${{ needs.prepare.outputs.web-sha }}
@@ -256,7 +419,7 @@ jobs:
   verify-full-feature:
     if: >-
       ${{ !cancelled() && needs.source.outputs.eligible == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-          && !inputs.connector-only && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release' }}
+          && !inputs.reverify-run-id && !inputs.reverify-attempt && !inputs.reverify-artifact-id && !inputs.connector-only && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release' }}
     needs: [source, prepare, maven-inputs, reactor-regression, real-connectors, cli-native, release-images, gate-selftests, distribution]
     runs-on: ubuntu-latest
     permissions: {}
