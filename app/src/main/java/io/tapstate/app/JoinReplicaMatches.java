@@ -4,7 +4,6 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
-import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
@@ -37,7 +36,6 @@ final class JoinReplicaMatches {
             var held = controls.load(table.id()).orElseThrow(this::unavailable);
             if (held.generation() != table.generation() || held.keyVersion() != table.keyVersion()
                     || Thread.currentThread().isInterrupted()) throw unavailable();
-            table.requireCompatible(held);
             return held;
         }
 
@@ -90,31 +88,8 @@ final class JoinReplicaMatches {
         collect(plan.from(), dimensions);
     }
 
-    // Projection can coerce away the source marker. Check only the inputs of selected
-    // result columns, before evaluating even a nested expression.
-    static List<String> selectedInputs(JoinPlan plan, List<String> keys, String alias) {
-        var columns = new LinkedHashSet<String>();
-        for (var field : plan.outputFields()) {
-            if (keys.contains(field.name())) collectInputs(field.from(), alias, columns);
-        }
-        return List.copyOf(columns);
-    }
-
-    private static void collectInputs(Expr expression, String alias, Set<String> columns) {
-        if (expression instanceof Expr.Column column && column.ref().source().equals(alias)) {
-            columns.add(column.ref().column());
-        } else if (expression instanceof Expr.Call call) {
-            for (var argument : call.arguments()) collectInputs(argument, alias, columns);
-        }
-    }
-
-    List<String> selectedFactInputs(List<String> keys) {
-        return selectedInputs(plan, keys, plan.factSource().name());
-    }
-
     void requireRecoveryKeys(String pipeline, String alias, Map<String, Object> row) {
         var keys = recoveryKeys.get(alias);
-        io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
         if (row == null || keys == null) return;
         // RowKeyV1 has no time-with-offset representation. Do not discard the offset
         // or wait until installing a reverse reference after a target transaction.
@@ -124,7 +99,7 @@ final class JoinReplicaMatches {
         }
     }
 
-    private static boolean containsOffsetTime(Object value) {
+    static boolean containsOffsetTime(Object value) {
         while (value instanceof ConvertedValue carrier) value = carrier.value();
         if (value instanceof java.time.OffsetTime) return true;
         if (value instanceof Map<?, ?> map) value = map.values();
@@ -136,11 +111,6 @@ final class JoinReplicaMatches {
 
     void requireFactAssociations(String pipeline, Map<String, Object> row) {
         requireRecoveryKeys(pipeline, plan.factSource().name(), row);
-    }
-
-    void requireRecoveryFact(String pipeline, List<String> factKeys, Map<String, Object> row) {
-        io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys(pipeline, factKeys, row);
-        requireFactAssociations(pipeline, row);
     }
 
     private void collect(JoinTree node, Map<String, Dimension> dimensions) {
@@ -163,21 +133,6 @@ final class JoinReplicaMatches {
         indexes.add(index);
         indexes.add(new Index(dimension.table(), List.of()));
         alias.branches().add(new Branch(source.name(), join.on(), index));
-    }
-
-    // All destinations have the same anchors. The first reader must enforce every
-    // destination's numeric key requirements, including on subsequent snapshots.
-    void includeRequirements(List<JoinReplicaMatches> peers) {
-        var dimensions = new LinkedHashMap<String, Dimension>();
-        for (var alias : aliases) dimensions.put(alias.name(), alias.dimension());
-        for (var peer : peers) {
-            for (var alias : peer.aliases) {
-                if (alias.dimension().table().numericKey()) dimensions.put(alias.name(), alias.dimension());
-            }
-        }
-        aliases.clear();
-        indexes.clear();
-        collect(plan.from(), dimensions);
     }
 
     boolean prepare() {

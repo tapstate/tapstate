@@ -65,45 +65,6 @@ class JoinReplicaMatchesTest {
         return matches;
     }
 
-    @ParameterizedTest
-    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
-    void selectedOutputChecksItsInputBeforeProjectionOrRecovery(boolean recovery, boolean nested) {
-        var fields = new ArrayList<>(COLUMNS);
-        fields.add(new SourceColumn("amount", nested ? TapstateType.JSON : TapstateType.DECIMAL, false));
-        var plan = SqlFrontEnd.derive("SELECT o.amount AS projected, o.label FROM orders o JOIN customers c ON o.code=c.code",
-                List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
-        var matches = preparedCustomers(plan);
-        var old = new ConvertedValue(9_007_199_254_740_992d, null, "TapNumberValue", null, null);
-        var fact = Map.<String, Object>of("id", 41L, "code", "C8", "label", "stable",
-                "amount", nested ? Map.of("qty", List.of(old)) : old);
-        var store = mock(MongoJoinResultStore.class);
-        var writer = mock(PdkJoinWriter.class);
-        var state = new MapJoinStores();
-        var load = new JoinReplicaFullLoad("shop", matches, store, List.of("projected"), writer, Runnable::run, state);
-        when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 1, "41", false));
-        when(store.startScan()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 2, null, false));
-        when(store.recoveryInput("41")).thenReturn(JoinStateEncoding.encodeRow(fact));
-        var failure = Assertions.catchThrowable(() -> {
-            if (recovery) load.beginScan(List.of("id"), row -> row.get("id").toString());
-            else load.fact("41", fact);
-        });
-        assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
-            assertThat(error.code().code()).isEqualTo("TS0480070");
-            assertThat(error.args()).containsExactly(Map.entry("pipeline", "shop"));
-        });
-        verifyNoInteractions(writer);
-        verify(store, never()).beginFact(any(), any(), any());
-        verify(store, never()).restartFact(any());
-        verify(store, never()).stage(any());
-        verify(store, never()).confirmPrivate(any(), anyBoolean());
-        assertThat(state.fact("41")).isNull();
-
-        var other = new JoinReplicaFullLoad("shop", matches, store, List.of("label"), writer, Runnable::run, state);
-        assertThat(other.fact("41", fact)).isTrue();
-        verify(store).stage(any());
-        verify(store).confirmPrivate("41", true);
-    }
-
     @Test void aDirectIntegerRenameSeparatesDeliveryImagesWithoutChangingSelectedKeys() {
         var plan = SqlFrontEnd.derive("SELECT o.id AS renamed FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = preparedCustomers(plan);
@@ -172,49 +133,6 @@ class JoinReplicaMatchesTest {
         }
     }
 
-    @ParameterizedTest
-    @CsvSource({"DELETE,false", "UPDATE,false", "DELETE,true", "UPDATE,true"})
-    void selectedBeforeImageIsCheckedBeforeLiveDispatchAndOnTakeover(Op op, boolean replay) {
-        var plan = SqlFrontEnd.derive("SELECT o.id, o.hub AS projected FROM orders o LEFT JOIN customers c ON o.code=c.code", TABLES);
-        var matches = preparedCustomers(plan);
-        var store = mock(MongoJoinResultStore.class);
-        var prepared = shopPreparation(store, matches);
-        var event = new MongoJoinResultStore.Event("orders", 2, 0);
-        when(store.beginEvent(event, -1)).thenReturn(true);
-        when(store.openEvent()).thenReturn(Optional.of(event));
-        when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 1, "1", true));
-        var run = shopRun();
-        var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
-        when(prepared.inputs()).thenReturn(Map.of("o", new JoinReplicaPreparation.Input(binding, "src", "", "", "orders", "orders")));
-        var log = replayLog(prepared);
-        var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
-        var before = Map.<String, Object>of("id", 1L, "code", "C8", "hub", old);
-        var clean = Map.<String, Object>of("id", 1L, "code", "C8", "hub", 25L);
-        var change = (op == Op.DELETE ? Envelope.delete(9, "orders", before, null)
-                : Envelope.update(9, "orders", before, clean, null)).withOrder(new SourceOrder(2, 0));
-        var logged = new SrsLogRecord(null, op, 9, before, change.after(), 1, run.originalClaim(), 2, null);
-        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(
-                new SrsLogBounds(0, -1), Map.of(0L, logged)));
-        var state = new MapJoinStores();
-        matches.persist(state, "1", clean);
-        var writer = mock(PdkJoinWriter.class);
-        var load = new JoinReplicaFullLoad("shop", matches, store, List.of("projected"), writer, Runnable::run, state);
-        var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"),
-                row -> row.get("id").toString(), () -> {});
-        Assertions.assertThatThrownBy(() -> {
-            if (replay) changes.interrupted(null);
-            else changes.accept(change);
-        }).isInstanceOfSatisfying(TapstateException.class, failure -> {
-            assertThat(failure.code().code()).isEqualTo("TS0480070");
-            assertThat(failure.args()).containsExactly(Map.entry("pipeline", "shop"));
-        });
-        assertThat(state.fact("1")).isEqualTo(clean);
-        verifyNoInteractions(writer);
-        verify(store, never()).beginFact(any(), any(), any());
-        verify(store, never()).confirmPrivate(any(), anyBoolean());
-        verify(store, never()).finishEvent(any());
-    }
-
     @Test void aNestedOffsetTimeCannotEnterADimensionReferenceDuringReplay() {
         var fields = List.of(new SourceColumn("id", TapstateType.INT64, false),
                 new SourceColumn("code", TapstateType.JSON, true));
@@ -256,9 +174,11 @@ class JoinReplicaMatchesTest {
         when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(
                 new SrsLogBounds(0, -1), Map.of(0L, logged)));
         when(store.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event("customers", 2, 0)));
-        for (Runnable attempt : List.<Runnable>of(() -> changes.interrupted(null), () -> changes.accept(sparse.withRowDelta(evidence)),
+        var scenarios = List.of("interrupted", "with source delta", "projected without delta").iterator();
+        for (Runnable attempt : List.<Runnable>of(changes::interrupted, () -> changes.accept(sparse.withRowDelta(evidence)),
                 () -> changes.accept(sparse))) {
-            Assertions.assertThatThrownBy(attempt::run)
+            var label = scenarios.next();
+            Assertions.assertThatThrownBy(attempt::run, label)
                     .isInstanceOfSatisfying(TapstateException.class, failure -> {
                         assertThat(failure.code().code()).isEqualTo("TS0480006");
                         assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-association-key"));
@@ -267,150 +187,6 @@ class JoinReplicaMatchesTest {
         verifyNoInteractions(load);
         verify(store, never()).nextCoveredFact(any());
         verify(store, never()).finishEvent(any());
-    }
-
-    @Test void interruptedEventsCheckBothImagesAndAllAliasesBeforeResumingTheOpenFact() {
-        var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code "
-                + "JOIN customers c2 ON o.hub=c2.hub", TABLES);
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers"), "c2", dimension("customers")),
-                new Pages(), new SrsReplicaScan.Budget(1, 4096));
-        var store = mock(MongoJoinResultStore.class);
-        var prepared = shopPreparation(store, matches);
-        var run = shopRun();
-        var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L, "customers", -1L));
-        var customers = new JoinReplicaPreparation.Input(binding, "src", "", "", "customers", "customers");
-        var orders = new JoinReplicaPreparation.Input(binding, "src", "", "", "orders", "orders");
-        when(prepared.inputs()).thenReturn(Map.of("o", orders, "c", customers, "c2", customers));
-        var log = replayLog(prepared);
-        var load = mock(JoinReplicaFullLoad.class);
-        var changes = new JoinReplicaChanges(prepared, load, new MapJoinStores(),
-                "o", List.of("id"), Object::toString, () -> {});
-        var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
-        for (String field : List.of("id", "code", "hub", "note")) {
-            var stream = field.equals("hub") ? "customers" : "orders";
-            when(store.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event(stream, 2, 0)));
-            var image = Map.<String, Object>of(field, old);
-            var logged = new SrsLogRecord(null, Op.UPDATE, 9,
-                    field.equals("id") ? image : Map.of(), field.equals("id") ? Map.of() : image, 1,
-                    run.originalClaim(), 2, null);
-            when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(
-                    new SrsLogBounds(0, -1), Map.of(0L, logged)));
-            if (field.equals("note")) {
-                assertThat(changes.interrupted(null)).isPresent();
-            } else {
-                Assertions.assertThatThrownBy(() -> changes.interrupted(null))
-                        .isInstanceOfSatisfying(TapstateException.class, failure ->
-                                assertThat(failure.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED));
-            }
-        }
-        verify(load).requireSelectedFact(Map.of("note", old));
-        verifyNoMoreInteractions(load);
-        verify(store, never()).finishEvent(any());
-    }
-
-    @Test void recoveryAcceptsBothSidesOfAMoveAndFactsAffectedThroughAnAlias() {
-        var store = mock(MongoJoinResultStore.class);
-        var prepared = shopPreparation(store, mock(JoinReplicaMatches.class));
-        var run = shopRun();
-        var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
-        var orders = new JoinReplicaPreparation.Input(binding, "src", "", "", "orders", "orders");
-        when(prepared.inputs()).thenReturn(Map.of("o", orders));
-        var log = replayLog(prepared);
-        var load = mock(JoinReplicaFullLoad.class);
-        var changes = new JoinReplicaChanges(prepared, load, new MapJoinStores(), "o", List.of("id"),
-                row -> row.get("id").toString(), () -> {});
-        var trigger = new MongoJoinResultStore.Event("orders", 2, 0);
-        when(store.openEvent()).thenReturn(Optional.of(trigger));
-        var old = Map.<String, Object>of("id", 41L);
-        var next = Map.<String, Object>of("id", 42L);
-        var bounds = new SrsLogBounds(0, -1);
-        var move = new SrsLogRecord(null, Op.UPDATE, 9, old, next, 1, run.originalClaim(), 2);
-        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(bounds, Map.of(0L, move)));
-        when(store.recoveryInput("41")).thenReturn(new byte[0]);
-        when(store.recoveryInput("42")).thenReturn(JoinStateEncoding.encodeRow(next));
-        when(store.recoveryInput("43")).thenReturn(JoinStateEncoding.encodeRow(Map.of("id", 43L)));
-        when(store.recoveryOrigin("42")).thenReturn(Optional.of(trigger));
-        assertThat(changes.interrupted("41")).isPresent();
-        assertThat(changes.interrupted("42")).isPresent();
-        Assertions.assertThatThrownBy(() -> changes.interrupted("43"))
-                .isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                    assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-recovery-input"));
-                });
-        var sparse = new SrsLogRecord(null, Op.UPDATE, 9, old, Map.of(), 1, run.originalClaim(), 2);
-        var delete = new SrsLogRecord(null, Op.DELETE, 9, old, null, 1, run.originalClaim(), 2);
-        var same = new SrsLogRecord(null, Op.UPDATE, 9, old, old, 1, run.originalClaim(), 2);
-        for (var record : List.of(sparse, same, delete)) {
-            when(store.recoveryInput("41")).thenReturn(record == delete ? new byte[0] : JoinStateEncoding.encodeRow(old));
-            when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(bounds, Map.of(0L, record)));
-            assertThat(changes.interrupted("41")).isPresent();
-        }
-        var inserted = new SrsLogRecord(null, Op.INSERT, 10, null, old, 1, run.originalClaim(), 2);
-        when(log.readBatch(anyString(), eq(1L), eq(1))).thenReturn(new SrsLogBatch(new SrsLogBounds(1, -1), Map.of(1L, inserted)));
-        when(store.recoveryOrigin("41")).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 1)));
-        when(store.recoveryInput("41")).thenReturn(JoinStateEncoding.encodeRow(old));
-        assertThat(changes.interrupted("41")).isPresent();
-        when(prepared.inputs()).thenReturn(Map.of("o", orders, "manager", orders));
-        assertThat(changes.interrupted("43")).isPresent();
-        verify(store, never()).finishEvent(any());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"aliasInsert", "aliasWithdrawal", "legacy", "changed", "unchanged", "reordered", "insert"})
-    void anInterruptedInsertionNeedsItsOriginalImage(String edit) {
-        var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        var store = mock(MongoJoinResultStore.class);
-        var prepared = shopPreparation(store, matches);
-        var run = shopRun();
-        var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
-        var orders = new JoinReplicaPreparation.Input(binding, "src", "", "", "orders", "orders");
-        boolean alias = edit.startsWith("alias");
-        when(prepared.inputs()).thenReturn(alias ? Map.of("o", orders, "c", orders) : Map.of("o", orders));
-        var log = replayLog(prepared);
-        var load = mock(JoinReplicaFullLoad.class);
-        var changes = new JoinReplicaChanges(prepared, load, new MapJoinStores(), "o", List.of("id"),
-                row -> row.get("id").toString(), () -> {});
-        var trigger = new MongoJoinResultStore.Event("orders", 2, 0);
-        when(store.openEvent()).thenReturn(Optional.of(trigger));
-        var row = new LinkedHashMap<String, Object>();
-        row.put("id", 41L);
-        row.put("code", "C7");
-        row.put("data", edit.equals("reordered") ? "text" : new byte[]{1, 2});
-        boolean withdrawal = edit.equals("aliasWithdrawal");
-        boolean inserted = edit.equals("insert");
-        var original = withdrawal || inserted ? new SrsLogRecord(null, Op.INSERT, 9, null, row, 1, run.originalClaim(), 2)
-                : new SrsLogRecord(null, Op.DELETE, 9, row, null, 1, run.originalClaim(), 2);
-        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new SrsLogBatch(new SrsLogBounds(1, -1), Map.of(0L, original)));
-        when(store.recoveryInput("41")).thenReturn(withdrawal ? new byte[0] : JoinStateEncoding.encodeRow(row));
-        if (!withdrawal) when(store.recoveryOrigin("41")).thenReturn(Optional.of(
-                alias || inserted ? trigger : new MongoJoinResultStore.Event("orders", 2, 1)));
-        if (!alias && !inserted) {
-            Object code = switch (edit) {
-                case "legacy" -> new ConvertedValue(7d, null, "TapNumberValue", null, null);
-                case "changed" -> "C8";
-                default -> "C7";
-            };
-            var after = new LinkedHashMap<>(edit.equals("reordered") ? row.reversed() : row);
-            after.put("code", code);
-            if (!edit.equals("reordered")) after.put("data", new byte[]{1, 2});
-            var later = new SrsLogRecord(null, Op.INSERT, 10, null, after, 1, run.originalClaim(), 2);
-            when(log.readBatch(anyString(), eq(1L), eq(1))).thenReturn(new SrsLogBatch(new SrsLogBounds(1, -1), Map.of(1L, later)));
-        }
-        if (inserted || edit.equals("unchanged") || edit.equals("reordered")) assertThat(changes.interrupted("41")).isPresent();
-        else Assertions.assertThatThrownBy(() -> changes.interrupted("41")).isInstanceOfSatisfying(
-                TapstateException.class, failure -> {
-                    if (edit.equals("legacy")) {
-                        assertThat(failure.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED);
-                        assertThat(failure.args()).containsEntry("pipeline", "shop");
-                    } else {
-                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                        assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-recovery-input"));
-                    }
-                });
-        verify(store, never()).finishEvent(any());
-        verify(load, never()).beginScan();
     }
 
     private static JoinReplicaPreparation shopPreparation(MongoJoinResultStore store, JoinReplicaMatches matches) {
@@ -433,34 +209,6 @@ class JoinReplicaMatchesTest {
         when(stores.log()).thenReturn(log);
         when(stores.models()).thenReturn(mock(SrsModelStore.class));
         return log;
-    }
-
-    @Test void ambiguousOpenFactCannotReconcileEvenAnAlreadyPendingEffect() {
-        var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
-        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
-                new SrsReplicaScan.Budget(1, 4096));
-        var store = mock(MongoJoinResultStore.class);
-        var writer = mock(PdkJoinWriter.class);
-        var state = new MapJoinStores();
-        var load = new JoinReplicaFullLoad("shop", matches, store, List.of("target_only"), writer, Runnable::run, state);
-        var row = JoinStateEncoding.encodeRow(Map.of("target_only", 41L));
-        var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
-        when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 1, "41", false));
-        when(store.pending()).thenReturn(Optional.of(new MongoJoinResultStore.Effect("op", "41", "key", row, 1, true)));
-        for (var saved : List.of(Map.<String, Object>of("id", 41L, "code", old),
-                Map.<String, Object>of("id", old, "code", "C8"))) {
-            when(store.recoveryInput("41")).thenReturn(JoinStateEncoding.encodeRow(saved));
-            var failure = Assertions.catchThrowable(() -> load.beginScan(List.of("id"), image -> image.get("id").toString()));
-            verifyNoInteractions(writer);
-            assertThat(failure).isInstanceOfSatisfying(TapstateException.class, problem -> {
-                assertThat(problem.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED);
-                assertThat(problem.args()).containsEntry("pipeline", "shop");
-            });
-        }
-        verify(store, never()).restartFact(any());
-        verify(store, never()).confirmPrivate(any(), anyBoolean());
-        verify(store, never()).startScan();
-        assertThat(state.fact("41")).isNull();
     }
 
     @Test void directAlternativeColumnsReachTheCallbackWithTheirSourceWidths() {
@@ -1124,27 +872,13 @@ class JoinReplicaMatchesTest {
                         error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void sparseUpdatesCannotInstallAnAmbiguousNestedKey(boolean interrupted) {
-        applyFactUpdate(interrupted, true, false, true);
-    }
-
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({
             "false,false,false", "true,false,false", "false,true,false", "true,true,false",
             "false,false,true", "true,false,true"
     })
     void factCdcUsesOnlyVerifiedOriginalAssignmentsBeforeAck(boolean interrupted, boolean widerKey, boolean invalid) {
-        applyFactUpdate(interrupted, widerKey, invalid, false);
-    }
-
-    private void applyFactUpdate(boolean interrupted, boolean widerKey, boolean invalid, boolean legacy) {
-        var fields = new ArrayList<>(COLUMNS);
-        fields.add(new SourceColumn("profile", TapstateType.JSON, true));
-        var plan = SqlFrontEnd.derive("SELECT o.id, o.hub FROM orders o JOIN customers c ON "
-                        + (legacy ? "o.profile=c.profile" : "o.code=c.code"),
-                List.of(new SourceTable("orders", fields), new SourceTable("customers", fields)));
+        var plan = SqlFrontEnd.derive("SELECT o.id, o.hub FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
                 new SrsReplicaScan.Budget(1, 4096));
         assertThat(matches.prepare()).isTrue();
@@ -1162,7 +896,6 @@ class JoinReplicaMatchesTest {
         var store = mock(MongoJoinResultStore.class);
         when(prepared.results()).thenReturn(store);
         when(prepared.matches()).thenReturn(matches);
-        when(prepared.pipeline()).thenReturn("shop");
         var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "shop", 1);
         var run = new io.tapstate.spi.store.SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
         var source = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
@@ -1171,8 +904,7 @@ class JoinReplicaMatchesTest {
         var event = new MongoJoinResultStore.Event("orders", 2, 0);
         when(store.beginEvent(event, -1)).thenReturn(true);
         Object incomingId = widerKey ? (Object) 1L : 1;
-        var row = Map.<String, Object>of("id", incomingId, "code", "C9", "profile.address.city",
-                legacy ? new ConvertedValue(25d, null, "TapNumberValue", null, null) : "Paris");
+        var row = Map.<String, Object>of("id", incomingId, "code", "C9", "profile.address.city", "Paris");
         assertThat(identity.apply(row)).isEqualTo(one);
         var delta = invalid ? new RowDelta("id", List.of("payload.nested"), List.of("hub"))
                 : new RowDelta("id", widerKey ? List.of("profile.address.city") : List.of(),
@@ -1190,23 +922,7 @@ class JoinReplicaMatchesTest {
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
                 mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run, state);
         var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"), identity, () -> {});
-        if (legacy) {
-            var prior = state.fact(one);
-            var failure = Assertions.catchThrowable(() -> {
-                if (interrupted) changes.interrupted(null);
-                else changes.accept(Envelope.update(9, "orders", Map.of(), row, null).withOrder(new SourceOrder(2, 0)));
-            });
-            assertThat(failure).isInstanceOfSatisfying(TapstateException.class, problem -> {
-                assertThat(problem.code().code()).isEqualTo("TS0480070");
-                assertThat(problem.args()).containsExactly(Map.entry("pipeline", "shop"));
-            });
-            assertThat(state.fact(one)).isEqualTo(prior);
-            verify(store, never()).stage(any());
-            verify(store, never()).confirmPrivate(any(), anyBoolean());
-            verify(store, never()).finishEvent(any());
-            return;
-        }
-        var incoming = interrupted ? changes.interrupted(null).orElseThrow()
+        var incoming = interrupted ? changes.interrupted().orElseThrow()
                 : Envelope.update(9, "orders", Map.of(), row, null).withOrder(new SourceOrder(2, 0));
         if (invalid) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(incoming))
@@ -1292,64 +1008,16 @@ class JoinReplicaMatchesTest {
         var refused = ThreeLayerStorePort.refused();
         doThrow(refused).when(models).requireEvent(second, ring, 80L, run.originalClaim());
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion)).isSameAs(refused);
-        verify(load).requireSelectedFact(deletion.before());
-        verify(load, times(80)).requireSelectedFact(Map.of("id", 7));
-        verifyNoMoreInteractions(load);
+        verifyNoInteractions(load);
         verify(store, never()).finishEvent(any());
 
-        clearInvocations(load);
-        when(prepared.pipeline()).thenReturn("orders-copy");
-        var legacy = Map.<String, Object>of("id", 42, "label", new ConvertedValue(25d, null, "TapNumberValue", null, null));
-        var candidate = new SrsLogRecord(null, Op.INSERT, 9, null, legacy, 1, run.originalClaim(), 2);
-        doReturn(new SrsLogBatch(bounds, Map.of(1L, candidate)))
-                .when(log).readBatch(anyString(), eq(1L), anyInt());
-        when(log.bounds(anyString())).thenReturn(new SrsLogBounds(1, -1));
-        doAnswer(call -> {
-            JoinStateEncoding.requireCompatibleKeys("orders-copy", List.of("label"), legacy);
-            return null;
-        }).when(load).requireSelectedFact(legacy);
-        Assertions.assertThatThrownBy(() -> changes.accept(deletion))
-                .isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    assertThat(failure.code().code()).isEqualTo("TS0480070");
-                    assertThat(failure.args()).containsOnly(Map.entry("pipeline", "orders-copy"));
-                });
-        verify(load, never()).fact(any(), any(), any());
-        verify(store, never()).beginEvent(any(), anyLong());
-        verify(store, never()).finishEvent(any());
-        assertThat(state.fact("42")).isEqualTo(current);
-
-        clearInvocations(load);
-        var incomplete = new SrsLogRecord(null, Op.INSERT, 9, null,
-                null, 1, run.originalClaim(), 2);
-        doReturn(new SrsLogBatch(bounds, Map.of(1L, incomplete)))
-                .when(log).readBatch(anyString(), eq(1L), anyInt());
-        Assertions.assertThatThrownBy(() -> changes.accept(deletion))
-                .isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                    assertThat(failure.args()).containsOnly(Map.entry("id", "orders-copy"),
-                            Map.entry("field", "join-recovery-input"));
-                });
-        verify(load).requireSelectedFact(deletion.before());
-        verifyNoMoreInteractions(load);
-        verify(store, never()).finishEvent(any());
-        assertThat(state.fact("42")).isEqualTo(current);
-
-        clearInvocations(load);
         doReturn(new io.tapstate.spi.store.SrsLogBatch(bounds, Map.of()))
                 .when(log).readBatch(anyString(), eq(1L), anyInt());
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
-        verify(load).requireSelectedFact(deletion.before());
-        verifyNoMoreInteractions(load);
+        verifyNoInteractions(load);
         verify(store, never()).finishEvent(any());
-
-        // A duplicate may arrive after the original source evidence has expired.
-        when(store.alreadySettled(event, -1)).thenReturn(true);
-        changes.accept(deletion);
-        verify(store, never()).beginEvent(any(), anyLong());
-        verify(store, never()).finishEvent(any());
-        verify(load, never()).fact(any(), any(), any());
     }
 
     private static JoinReplicaMatches.Dimension dimension(String table) {

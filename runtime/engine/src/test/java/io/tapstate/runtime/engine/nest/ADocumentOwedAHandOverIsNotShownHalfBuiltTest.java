@@ -62,7 +62,8 @@ class ADocumentOwedAHandOverIsNotShownHalfBuiltTest {
         AssemblerProcessor losing = assembler();
         AssemblerProcessor gaining = assembler();
         customer(losing, "C1");
-        policies(losing, "C1", 2);
+        policies(losing, "C1", 3);
+        policies(gaining, "C2", 2);
 
         List<Object> emitted = feed(gaining, OWN_ROWS, renamed("C1", "C2"));
 
@@ -77,7 +78,8 @@ class ADocumentOwedAHandOverIsNotShownHalfBuiltTest {
         AssemblerProcessor losing = assembler();
         AssemblerProcessor gaining = assembler();
         customer(losing, "C1");
-        policies(losing, "C1", 2);
+        policies(losing, "C1", 3);
+        policies(gaining, "C2", 2);
         feed(gaining, OWN_ROWS, renamed("C1", "C2"));
 
         feed(losing, DEPARTURES, renamed("C1", "C2"));
@@ -150,7 +152,8 @@ class ADocumentOwedAHandOverIsNotShownHalfBuiltTest {
         AssemblerProcessor losing = assembler();
         AssemblerProcessor gaining = windowed();
         customer(losing, "C1");
-        policies(losing, "C1", 2);
+        policies(losing, "C1", 3);
+        policies(gaining, "C2", 2);
         // C2 exists and is being written to, so its window is open with a version folded into it.
         feed(gaining, OWN_ROWS, customerAt(1, "C2"));
         feed(gaining, OWN_ROWS, customerAt(2, "C2"));
@@ -177,7 +180,8 @@ class ADocumentOwedAHandOverIsNotShownHalfBuiltTest {
         AssemblerProcessor losing = assembler();
         AssemblerProcessor gaining = windowed();
         customer(losing, "C1");
-        policies(losing, "C1", 2);
+        policies(losing, "C1", 3);
+        policies(gaining, "C2", 2);
         feed(gaining, OWN_ROWS, customerAt(1, "C2"));
         feed(gaining, OWN_ROWS, customerAt(2, "C2"));
         feed(gaining, OWN_ROWS, renamed("C1", "C2"));
@@ -260,7 +264,7 @@ class ADocumentOwedAHandOverIsNotShownHalfBuiltTest {
     private void policies(AssemblerProcessor processor, String customerId, int count) {
         for (int i = 0; i < count; i++) {
             feed(processor, POLICIES, Envelope.insert(2, "policy",
-                    row("policy_id", "P" + i, "customer_id", customerId, "policy_no", "PN-" + i), null)
+                    row("policy_id", customerId + "-P" + i, "customer_id", customerId, "policy_no", customerId + "-PN-" + i), null)
                     .withOrder(at(2 + i)));
         }
     }

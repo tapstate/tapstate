@@ -132,10 +132,10 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                 complete = checkpoint.complete();
                 changes = new JoinReplicaChanges(prepared, candidate, state, plan.factSource().name(),
                         factKeys, this::identity, guard);
-                var interrupted = complete ? changes.interrupted(checkpoint.fact()) : Optional.<Envelope>empty();
+                var interrupted = complete ? changes.interrupted() : Optional.<Envelope>empty();
                 if (complete && checkpoint.fact() != null && interrupted.isEmpty())
                     throw NativeJoinTargetApplications.refused(prepared.pipeline());
-                scan = candidate.beginScan(factKeys, this::identity);
+                scan = candidate.beginScan();
                 interrupted.ifPresent(changes::accept);
                 load = candidate;
             } catch (RuntimeException | Error failed) {
@@ -154,7 +154,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
         }
 
         private static final Set<TapstateErrorCode> REFUSALS = Set.of(
-                IoError.JOIN_RESULT_KEY_CONFLICT, IoError.JOIN_STATE_REBUILD_REQUIRED, IoError.JOIN_REPLICA_REBUILD_REQUIRED,
+                IoError.JOIN_RESULT_KEY_CONFLICT,
                 IoError.JOIN_TARGET_UNPROVEN, IoError.JOIN_STAGING_CAPACITY, IoError.DOCUMENT_TOO_LARGE,
                 IoError.DOCUMENT_UNREADABLE, IoError.DOCUMENT_INVALID,
                 RowValueError.INTEGER_NOT_EXACT, RowValueError.DECIMAL_NOT_EXACT);

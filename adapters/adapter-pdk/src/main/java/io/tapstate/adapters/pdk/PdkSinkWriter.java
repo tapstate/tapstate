@@ -259,9 +259,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     }
 
     private boolean replicaWriteEvidence;
+    private PdkValueConversions replicaConversions;
+    private Map<String, String> replicaAlternatives;
 
     PdkSinkWriter withReplicaWriteEvidence() {
         replicaWriteEvidence = connector.verifiedMongoArtifact();
+        replicaConversions = new PdkValueConversions(connector.codecs(), true);
         return this;
     }
 
@@ -1040,7 +1043,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         }
         // A connector may report the batch in several flushes, one callback each; accumulate.
         // The frozen PDK API stores alternatives by the current thread name.
-        writeAlternatives.forEach(connector.context().getConnectorCapabilities()::alternative);
+        var alternatives = writeAlternatives;
+        if (replicaConversions != null && rows.stream().anyMatch(TapUpdateRecordEvent.class::isInstance)) {
+            if (replicaAlternatives == null) replicaAlternatives = connector.replicaAlternatives();
+            alternatives = replicaAlternatives;
+        }
+        alternatives.forEach(connector.context().getConnectorCapabilities()::alternative);
         connector.requireActive();
         var outcome = new BatchOutcome();
         try {
@@ -1140,12 +1148,13 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         }
         var fields = models == null ? Map.<String, io.tapdata.entity.schema.TapField>of()
                 : models.write().getNameFieldMap();
+        var conversions = replicaConversions == null ? connector.conversions() : replicaConversions;
         if (models != null && models.deferredDecimal()) {
-            return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(),
+            return (TapRecordEvent) TapEventCodec.encode(env, conversions,
                     PdkDeferredDecimal.fields(target, fields, env.before()),
                     PdkDeferredDecimal.fields(target, fields, env.after()));
         }
-        return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(), fields);
+        return (TapRecordEvent) TapEventCodec.encode(env, conversions, fields);
     }
 
     private void requireNativeDocumentId(TargetTable target, Map<String, Object> before, Map<String, Object> after) {

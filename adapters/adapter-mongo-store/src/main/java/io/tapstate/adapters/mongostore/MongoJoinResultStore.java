@@ -3,14 +3,6 @@ package io.tapstate.adapters.mongostore;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
-import io.tapstate.core.common.JsonReader;
-import io.tapstate.core.lifecycle.PipelineState;
-import io.tapstate.core.lifecycle.StateJson;
-import io.tapstate.spi.store.CacheBusinessScope;
-import io.tapstate.spi.store.PipelineIntentScope;
-import io.tapstate.spi.store.SrsReplicaId;
-import io.tapstate.spi.store.WorkloadClaimKey;
-import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
 import org.bson.Document;
@@ -34,8 +26,6 @@ import static io.tapstate.adapters.mongostore.SystemCollections.*;
  * may be in flight. A confirmed fragment hands recovery to its contribution before reusing space.
  */
 public final class MongoJoinResultStore {
-    private static final String KEYED_CONTRACT = "keyed-v3/";
-    private static final String COUNTED_CONTRACT = "counted-v3/";
     private static final int PAGE_BYTES = 1024 * 1024;
     // A BSON document has at least a length and a trailing zero.
     private static final int MIN_DOCUMENT_BYTES = Integer.BYTES + 1;
@@ -181,7 +171,7 @@ public final class MongoJoinResultStore {
             var owner = owner(session);
             var current = challenge(owner);
             if (contract.startsWith("retire/") && (owner == null || current.pending() != null
-                    || !retirable(session, access.database, owner, access.scope, true))) throw refused();
+                    || !settled(session, access.database, owner))) throw refused();
             if ((expected != null && !expected.equals(current)) || expiresAt <= java.time.Instant.now().getEpochSecond()
                     || allocation.isBlank() || contract.isBlank() || writer != null) throw refused();
             var pending = application(owner);
@@ -220,7 +210,7 @@ public final class MongoJoinResultStore {
             var values = new Document("application.signature", new Binary(signature));
             if (contract.startsWith("retire/")) {
                 long accepted = java.time.Instant.now().getEpochSecond();
-                if (accepted >= receipt.expiresAt() || !retirable(session, access.database, owner, access.scope, true)) throw refused();
+                if (accepted >= receipt.expiresAt() || !settled(session, access.database, owner)) throw refused();
                 // The old writer is permanently withdrawn at submission. A delayed rebuild
                 // must still verify that same receipt, even after its submission window closes.
                 values.put("application.withdrawnAt", accepted);
@@ -307,17 +297,10 @@ public final class MongoJoinResultStore {
         }
         var saved = write(session -> {
             Checkpoint checkpoint = null;
-            Document primary = null;
             for (var entry : roster) {
-                var state = entry.store().admit(session, entry.challenge(), entry.receipt(), entry.contract(), entry.anchors());
-                var next = checkpoint(state);
-                if (primary == null) {
-                    primary = state;
-                    checkpoint = next;
-                } else if (!checkpoint.equals(next)) throw refused();
-                else if (!Objects.equals(primary.get("input"), state.get("input"))
-                        || !Objects.equals(primary.get("event"), state.get("event")))
-                    throw access.unreadable("join-recovery-input");
+                var next = entry.store().admit(session, entry.challenge(), entry.receipt(), entry.contract(), entry.anchors());
+                if (checkpoint == null) checkpoint = next;
+                else if (!checkpoint.equals(next)) throw refused();
             }
             return checkpoint;
         });
@@ -326,79 +309,33 @@ public final class MongoJoinResultStore {
         return saved;
     }
 
-    // A replica can have pending target effects even before the first mirror row exists.
-    static void requireCompatibleProgress(ClientSession session, MongoCachePipelineAccess access) {
-        var filter = new Document("_id.scope", MongoPipelinePreparationFacts.scope(access.scope));
-        try (var rows = CACHE_JOIN_PROGRESS.on(access.database).find(session, filter)
-                .projection(new Document("contract", 1)).iterator()) {
-            while (rows.hasNext()) requireCurrentContract(access, rows.next());
-        }
-    }
-
-    private static void requireCurrentContract(MongoCachePipelineAccess access, Document state) {
-        if (!(state.get("contract") instanceof String contract)) throw access.unreadable("join-results");
-        if (!contract.startsWith(KEYED_CONTRACT) && !contract.startsWith(COUNTED_CONTRACT))
-            throw new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED,
-                    Map.of("pipeline", access.scope.pipelineId()), null);
-    }
-
-    private Document admit(ClientSession session, Challenge expected, JoinTargetAllocation.Receipt receipt,
+    private Checkpoint admit(ClientSession session, Challenge expected, JoinTargetAllocation.Receipt receipt,
             String contract, Map<String, String> anchors) {
         var old = owner(session);
         var pending = application(old);
         if (contract.startsWith("retire/") || pending == null || writer != null || !challenge(old).equals(expected)
                 || expected.writer().equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()) throw refused();
         verify(expected, contract, pending, receipt);
-        // Sign the unchanged target contract. Fence the private contribution format in
-        // the persisted comparison so older writers cannot admit the new representation.
-        String storedContract = (countedIdentity == null ? KEYED_CONTRACT : COUNTED_CONTRACT) + contract;
         var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
                 .map(e -> new Document("source", e.getKey()).append("position", e.getValue())).toList();
         var state = progress.find(session, new Document("_id", run)).first();
-        if (state != null) requireCurrentContract(access, state);
         if (expected.previous() == null) {
             if (state != null || old.containsKey("allocation") || old.containsKey("pending")
                     || expected.revision() != 0) throw refused();
-            state = new Document("_id", run).append("version", 1).append("contract", storedContract)
+            state = new Document("_id", run).append("version", 1).append("contract", contract)
                     .append("anchors", pin).append("prefix", 0L).append("scan", 0L).append("fragment", 0L)
                     .append("items", 0L).append("bytes", 0L).append("complete", false);
             progress.insertOne(session, state);
         } else if (!receipt.allocation().equals(old.get("allocation")) || state == null
-                || !storedContract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
+                || !contract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
                 || !Objects.equals(old.get("pending"), state.get("pending"))) {
             throw refused();
-        }
-        // A coordinated scan reads its input from the primary. Check each destination's
-        // own retained owner while the admission transaction still holds its progress.
-        // Both writer modes retain an input for every open fact, including a zero-byte deletion.
-        boolean writerBound = countedIdentity != null || checkReplacement != null;
-        if (state.containsKey("input") || writerBound && (state.containsKey("fact") || state.containsKey("pending")))
-            recoveryInput(state, state.get("fact"));
-        if (state.containsKey("fact")) attempt(state);
-        else if (fragment(state) != 0) throw access.unreadable("join-results");
-        if ((state.containsKey("fact") || state.containsKey("event"))
-                && !Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
-            throw access.unreadable("join-recovery-input");
-        // Only replica preparation supplies structured snapshot pins. Other store
-        // callers bind opaque positions by exact equality above.
-        boolean snapshotPins = anchors.values().stream().anyMatch(position -> position.startsWith("["));
-        if (!validPositions(state, snapshotPins) || (state.containsKey("fact") || state.containsKey("event")
-                || state.containsKey("stage")) && !stageMatches(state))
-            throw access.unreadable("join-recovery-input");
-        // With no pending effect, replay cannot check the preceding receipt before writing.
-        if (state.containsKey("input") && !state.containsKey("pending") && fragment(state) > 0) {
-            var key = new Document("run", run).append("batch", state.getLong("prefix") + 1)
-                    .append("fragment", state.get("fragment"));
-            var settled = replay.find(session, key).first();
-            if (settled == null || !confirmedFragment(session, access.database, state, settled))
-                throw access.unreadable("join-results");
-            checkCountedIdentity(settled);
         }
         old.remove("application");
         old.put("writer", expected.writer());
         old.put("allocation", receipt.allocation());
         saveOwner(session, old);
-        return state;
+        return checkpoint(state);
     }
 
     public Checkpoint checkpoint() {
@@ -453,38 +390,18 @@ public final class MongoJoinResultStore {
                 if (!event.document().equals(state.get("event"))) throw refused();
                 return true;
             }
-            if (settledThrough(state, event, floor)) return false;
-            state.put("event", event.document());
-            state.put("stage", stage(state));
-            return true;
-        });
-    }
-
-    /** Called only on a rejected preflight. Never create an event to test for a duplicate. */
-    public boolean alreadySettled(Event event, long floor) {
-        return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
-            if (event.epoch() < 1 || event.sequence() < 0) throw refused();
-            for (var target : destinations) {
-                target.requireWriter(session);
-                var state = target.state(session);
-                if (!state.getBoolean("complete") || state.containsKey("event")
-                        || !target.settledThrough(state, event, floor)) return false;
+            long through = floor;
+            for (var row : state.getList("settledThrough", Document.class, java.util.List.of())) {
+                var last = Event.read(row);
+                if (!last.stream().equals(event.stream())) continue;
+                if (last.sequence() == event.sequence() && last.epoch() != event.epoch()) throw refused();
+                through = Math.max(through, last.sequence());
             }
+            if (event.sequence() <= through) return false;
+            if (event.sequence() != through + 1) throw refused();
+            state.put("event", event.document());
             return true;
         });
-    }
-
-    private boolean settledThrough(Document state, Event event, long floor) {
-        long through = floor;
-        for (var row : state.getList("settledThrough", Document.class, java.util.List.of())) {
-            var last = Event.read(row);
-            if (!last.stream().equals(event.stream())) continue;
-            if (last.sequence() == event.sequence() && last.epoch() != event.epoch()) throw refused();
-            through = Math.max(through, last.sequence());
-        }
-        if (event.sequence() <= through) return true;
-        if (event.sequence() != through + 1) throw refused();
-        return false;
     }
 
     public void finishEvent(Event event) {
@@ -496,7 +413,6 @@ public final class MongoJoinResultStore {
             positions.add(event.document());
             state.put("settledThrough", positions);
             state.remove("event");
-            state.remove("stage");
             return null;
         });
     }
@@ -542,7 +458,6 @@ public final class MongoJoinResultStore {
             }
             state.put("fact", Objects.requireNonNull(fact));
             state.put("attempt", UUID.randomUUID().toString());
-            state.put("stage", stage(state));
             return null;
         });
     }
@@ -564,20 +479,6 @@ public final class MongoJoinResultStore {
         if (!state.containsKey("pending") && fragment(state) > 0)
             requireBudget(state, 2, inputBytes + MIN_DOCUMENT_BYTES, "join-results");
         return image;
-    }
-
-    /** The insertion that produced the open input can differ from the last confirmed coverage. */
-    public Optional<Event> recoveryOrigin(String fact) {
-        return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
-            requireWriter(session);
-            var state = state(session);
-            recoveryInput(state, fact);
-            var input = state.get("input", Document.class);
-            if (!input.containsKey("origin")) return Optional.empty();
-            if (!(state.get("event") instanceof Document trigger) || !validOrigin(trigger, input, state.getLong("scan")))
-                throw access.unreadable("join-recovery-input");
-            return Optional.of(Event.read(input.get("origin", Document.class)));
-        });
     }
 
     public enum Stage { ACCEPTED, FULL }
@@ -709,7 +610,6 @@ public final class MongoJoinResultStore {
                 if (ids.size() < 256) {
                     clearCandidateBudget(state);
                     state.put("attempt", UUID.randomUUID().toString());
-                    if (state.get("stage") instanceof Document proof) proof.put("attempt", state.get("attempt"));
                 }
                 return ids.size() == 256;
             });
@@ -751,8 +651,6 @@ public final class MongoJoinResultStore {
             reserve(session, state, intent);
             replay.insertOne(session, intent);
             state.put("pending", operation);
-            if (state.get("stage") instanceof Document proof)
-                proof.append("phase", "issued").append("operation", operation);
             var owner = requireWriter(session);
             owner.put("pending", operation);
             saveOwner(session, owner);
@@ -963,6 +861,41 @@ public final class MongoJoinResultStore {
         if (!(row.get("size") instanceof Long size) || size > PAGE_BYTES || size != encodedSize(row))
             throw access.unreadable(field);
         return size;
+    }
+
+    // Even after withdrawal the receipt must agree with that image and all remaining owners.
+    private boolean matchesCountedTotal(ClientSession session, MongoDatabase database,
+            Document state, Document receipt) {
+        if (checkPeer == null) return true;
+        var image = receipt.get("row", Binary.class);
+        var value = receipt.getString("value");
+        long remaining = receipt.getLong("desired");
+        var group = new Document("run", state.get("_id")).append("value", value).append("active", true);
+        try (var rows = CACHE_JOIN_RESULTS.on(database).find(session, group).batchSize(1).iterator()) {
+            while (rows.hasNext()) {
+                var row = rows.next();
+                if (!validOwner(row, state, state.get("_id")) || row.getLong("count") > remaining
+                        || row.getBoolean("keyed") || !sameCountedRow(image, row)) return false;
+                remaining -= row.getLong("count");
+            }
+        }
+        return remaining == 0;
+    }
+
+    // Settlement changes this one key atomically with the last receipt. Restarting
+    // the open fact can change the attempt without changing that contribution.
+    private static boolean matchesContribution(ClientSession session, MongoDatabase database,
+            Document state, Document receipt) {
+        var id = new Document("run", state.get("_id")).append("fact", receipt.get("fact"))
+                .append("value", receipt.get("value"));
+        var live = CACHE_JOIN_RESULTS.on(database).find(session, new Document("_id", id)).first();
+        if (receipt.getLong("count") == 0) return live == null;
+        return live != null && Integer.valueOf(1).equals(live.get("version")) && Boolean.TRUE.equals(live.get("active"))
+                && id.get("run").equals(live.get("run")) && receipt.get("fact").equals(live.get("fact"))
+                && receipt.get("value").equals(live.get("value")) && receipt.get("row").equals(live.get("row"))
+                && receipt.get("count").equals(live.get("count")) && receipt.get("keyed").equals(live.get("keyed"))
+                && receipt.get("batch").equals(live.get("revision"))
+                && validUuid(live.get("attempt")) && state.get("scan") instanceof Long scan && scan.equals(live.get("scan"));
     }
 
     private long priorDebit(ClientSession session, Document state, Document head, boolean remove) {
@@ -1411,8 +1344,6 @@ public final class MongoJoinResultStore {
             state.remove("attempt");
             state.put("prefix", state.getLong("prefix") + 1);
             state.put("fragment", 0L);
-            if (state.containsKey("event")) state.put("stage", stage(state));
-            else state.remove("stage");
             return checkpoint(state);
         });
     }
@@ -1526,292 +1457,18 @@ public final class MongoJoinResultStore {
                 state.getBoolean("complete"));
     }
 
-    private static boolean retirable(ClientSession session, MongoDatabase database, Document owner,
-            PipelineIntentScope scope, boolean clearing) {
+    private static boolean settled(ClientSession session, com.mongodb.client.MongoDatabase database, Document owner) {
         if (owner.containsKey("pending")) return false;
         var state = CACHE_JOIN_PROGRESS.on(database).find(session, new Document("_id", owner.get("run"))).first();
         if (state == null) return !owner.containsKey("writer") && owner.getLong("revision") == 0;
-        if (!Integer.valueOf(1).equals(state.get("version")) || state.containsKey("pending")
-                || !validPositions(state, true)) return false;
-        if (!(state.get("prefix") instanceof Long prefix) || prefix < 0 || prefix == Long.MAX_VALUE
-                || !(state.get("fragment") instanceof Long fragment) || fragment < 0 || fragment == Long.MAX_VALUE)
-            return false;
-        var later = new Document("run", owner.get("run")).append("batch", new Document("$gt", prefix));
-        var replay = CACHE_JOIN_REPLAY.on(database);
-        if (prefix > 0 && !confirmedWindow(session, replay, owner.get("run"), prefix)) return false;
-        if (!state.containsKey("event") && !state.containsKey("fact") && !state.containsKey("stage")) {
-            return fragment == 0 && !state.containsKey("input") && !state.containsKey("attempt")
-                    && !state.containsKey("candidateItems") && !state.containsKey("candidateBytes")
-                    && replay.find(session, later).projection(new Document("_id", 1)).first() == null;
-        }
-        if (!clearing || !(owner.get("writer") instanceof String writer) || writer.isBlank()
-                || !(owner.get("revision") instanceof Long revision) || revision < 1
-                || !(owner.get("allocation") instanceof String allocation) || allocation.isBlank()
-                || !safeBoundary(database, state)) return false;
-        if (fragment == 0) {
-            if (replay.find(session, later).projection(new Document("_id", 1)).first() != null) return false;
-        } else {
-            // One settled receipt survives until private confirmation. A second row
-            // above the prefix, even in another batch, disproves this boundary.
-            var rows = replay.find(session, later).limit(2).into(new java.util.ArrayList<>());
-            if (rows.size() != 1 || !confirmedFragment(session, database, state, rows.getFirst())) return false;
-        }
-        return stoppedForReplica(session, database, scope, state);
-    }
-
-    // Private confirmation can advance several batches before asynchronous reclamation.
-    // Only receipts still in this run's bounded window can contradict that progress.
-    private static boolean confirmedWindow(ClientSession session, MongoCollection<Document> replay,
-            Object run, long prefix) {
-        var retained = new Document("run", run).append("batch", new Document("$lte", prefix));
-        var flags = new Document("_id", 0).append("batch", 1).append("target", 1).append("settled", 1);
-        try (var rows = replay.find(session, retained).hintString("join_fragment").projection(flags)
-                .limit(WINDOW_ITEMS + 1).batchSize(256).iterator()) {
-            boolean boundary = false;
-            int count = 0;
-            while (rows.hasNext()) {
-                var row = rows.next();
-                if (++count > WINDOW_ITEMS || !Boolean.TRUE.equals(row.get("target"))
-                        || !Boolean.TRUE.equals(row.get("settled"))) return false;
-                if (Long.valueOf(prefix).equals(row.get("batch"))) {
-                    if (boundary) return false;
-                    boundary = true;
-                }
-            }
-        }
-        return true;
-    }
-
-    private static boolean confirmedFragment(ClientSession session, MongoDatabase database,
-            Document state, Document receipt) {
-        return state.get("stage") instanceof Document proof && proof.get("operation") instanceof String operation
-                && operation.equals(receipt.get("_id"))
-                && Long.valueOf(state.getLong("prefix") + 1).equals(receipt.get("batch"))
-                && state.get("fragment").equals(receipt.get("fragment"))
-                && settledReceipt(receipt, state, state.getString("contract").startsWith(KEYED_CONTRACT))
-                && receipt.get("size") instanceof Long size && size <= PAGE_BYTES && size == encodedSize(receipt, database)
-                && validBudget(state, 2, size + state.get("input", Document.class).getLong("size"))
-                && matchesContribution(session, database, state, receipt)
-                && matchesCountedTotal(session, database, state, receipt);
-    }
-
-    // Counted delivery identities end in the digest of the exact bytes sent to the target.
-    // Even after withdrawal the receipt must agree with that image and all remaining owners.
-    private static boolean matchesCountedTotal(ClientSession session, MongoDatabase database,
-            Document state, Document receipt) {
-        if (!state.getString("contract").startsWith(COUNTED_CONTRACT)) return true;
-        var image = receipt.get("row", Binary.class);
-        var value = receipt.getString("value");
-        if (value.length() != 129 || !value.substring(0, 64).matches("[0-9a-f]{64}")
-                || !value.endsWith(":" + java.util.HexFormat.of().formatHex(digest(image))))
-            return false;
-        long remaining = receipt.getLong("desired");
-        var group = new Document("run", state.get("_id")).append("value", value).append("active", true);
-        try (var rows = CACHE_JOIN_RESULTS.on(database).find(session, group).batchSize(1).iterator()) {
-            while (rows.hasNext()) {
-                var row = rows.next();
-                if (!validOwner(row, state, state.get("_id")) || row.getLong("count") > remaining
-                        || row.getBoolean("keyed") || !sameCountedRow(image, row)) return false;
-                remaining -= row.getLong("count");
-            }
-        }
-        return remaining == 0;
-    }
-
-    private static byte[] digest(Binary image) {
-        try {
-            return java.security.MessageDigest.getInstance("SHA-256").digest(image.getData());
-        } catch (java.security.NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException(impossible);
-        }
-    }
-
-    // Settlement changes this one key atomically with the last receipt. Restarting
-    // the open fact can change the attempt without changing that contribution.
-    private static boolean matchesContribution(ClientSession session, MongoDatabase database,
-            Document state, Document receipt) {
-        var id = new Document("run", state.get("_id")).append("fact", receipt.get("fact"))
-                .append("value", receipt.get("value"));
-        var live = CACHE_JOIN_RESULTS.on(database).find(session, new Document("_id", id)).first();
-        if (receipt.getLong("count") == 0) return live == null;
-        return live != null && Integer.valueOf(1).equals(live.get("version")) && Boolean.TRUE.equals(live.get("active"))
-                && id.get("run").equals(live.get("run")) && receipt.get("fact").equals(live.get("fact"))
-                && receipt.get("value").equals(live.get("value")) && receipt.get("row").equals(live.get("row"))
-                && receipt.get("count").equals(live.get("count")) && receipt.get("keyed").equals(live.get("keyed"))
-                && receipt.get("batch").equals(live.get("revision"))
-                && validUuid(live.get("attempt")) && state.get("scan") instanceof Long scan && scan.equals(live.get("scan"));
-    }
-
-    // Record the triggering event separately from the optional insertion origin.
-    // A same-key update or a dimension refresh must not invent a new origin.
-    private static Document stage(Document state) {
-        var phase = state.containsKey("fact") ? "beforeDispatch" : "betweenFacts";
-        var proof = new Document("phase", phase).append("scan", state.get("scan")).append("prefix", state.get("prefix"));
-        if (state.containsKey("event")) proof.put("trigger", state.get("event"));
-        if (state.containsKey("fact")) {
-            proof.put("fact", state.get("fact"));
-            proof.put("attempt", state.get("attempt"));
-            if (state.get("input") instanceof Document input) {
-                if (input.containsKey("origin")) proof.put("origin", input.get("origin"));
-                if (input.get("image") instanceof Binary image)
-                    proof.put("imageDigest", new Binary(digest(image)));
-            }
-        }
-        return proof;
-    }
-
-    private static boolean stageMatches(Document state) {
-        if (!(state.get("stage") instanceof Document proof)) return false;
-        var expected = stage(state);
-        if (state.containsKey("pending") || !Long.valueOf(0).equals(state.get("fragment"))) {
-            if (!(proof.get("operation") instanceof String operation) || operation.isBlank()) return false;
-            expected.append("phase", "issued").append("operation", state.getOrDefault("pending", operation));
-        }
-        return expected.equals(proof);
-    }
-
-    // The snapshot floor supplies the first position. After settlement, each
-    // stream has one predecessor immediately before its open event.
-    private static boolean validPositions(Document state, boolean verifyFloor) {
-        if (!(state.getOrDefault("settledThrough", java.util.List.of()) instanceof java.util.List<?> positions))
-            return false;
-        if (state.containsKey("event") && !validPosition(state.get("event"))) return false;
-        if (!positions.isEmpty() && !Boolean.TRUE.equals(state.get("complete"))) return false;
-        var event = state.get("event", Document.class);
-        var seen = new java.util.HashSet<String>();
-        for (var position : positions) {
-            if (!validPosition(position)) return false;
-            var row = (Document) position;
-            if (!seen.add(row.getString("stream")) || verifyFloor && !matchesSnapshot(state, row, false))
-                return false;
-            if (event != null && event.get("stream").equals(row.get("stream"))
-                    && (row.getLong("sequence") != event.getLong("sequence") - 1
-                    || row.getLong("epoch") > event.getLong("epoch"))) return false;
-        }
-        return !verifyFloor || event == null || seen.contains(event.getString("stream"))
-                || matchesSnapshot(state, event, true);
-    }
-
-    // Prepared replica writers pin the initial floor by table. Check it once on
-    // recovery, not on every active write. A table may be qualified by source.
-    private static boolean matchesSnapshot(Document state, Document event, boolean first) {
-        if (!(state.get("anchors") instanceof java.util.List<?> anchors)) return false;
-        var stream = event.getString("stream");
-        boolean matched = false;
-        try {
-            for (var entry : anchors) {
-                if (!(entry instanceof Document anchor) || !(anchor.get("position") instanceof String position)
-                        || !(JsonReader.parseUnique(position) instanceof java.util.List<?> pin) || pin.size() != 13)
-                    return false;
-                if (!stream.equals(pin.get(4)) && !stream.equals(pin.get(0) + "." + pin.get(4))) continue;
-                if (!(pin.get(10) instanceof Long floor) || floor >= event.getLong("sequence")
-                        || first && floor != event.getLong("sequence") - 1) return false;
-                matched = true;
-            }
-            return matched;
-        } catch (IllegalArgumentException invalid) {
-            return false;
-        }
-    }
-
-    private static boolean validPosition(Object value) {
-        return value instanceof Document row && row.get("stream") instanceof String stream && !stream.isBlank()
-                && row.get("epoch") instanceof Long epoch && epoch > 0
-                && row.get("sequence") instanceof Long sequence && sequence >= 0;
-    }
-
-    private static boolean safeBoundary(MongoDatabase database, Document state) {
-        if (!(state.get("contract") instanceof String contract)
-                || !(contract.startsWith(KEYED_CONTRACT) || contract.startsWith(COUNTED_CONTRACT))
-                || !(state.get("complete") instanceof Boolean complete) || complete != state.containsKey("event")
-                || !stageMatches(state)
-                || !(state.get("scan") instanceof Long scan) || scan <= 0) return false;
-        if (!state.containsKey("fact"))
-            return complete && state.getLong("fragment") == 0 && !state.containsKey("attempt") && !state.containsKey("input")
-                    && !state.containsKey("candidateItems") && !state.containsKey("candidateBytes")
-                    && validBudget(state, 0, 0);
-        if (!(state.get("fact") instanceof String fact) || fact.isBlank()
-                || !(state.get("attempt") instanceof String attempt)
-                || !(state.get("input") instanceof Document input) || !fact.equals(input.get("fact"))
-                || input.containsKey("origin") && (!complete || !validOrigin(state.get("event", Document.class), input, scan))
-                || !(input.get("image") instanceof Binary image)
-                // A withdrawal can start during a scan or an event. Each destination must independently
-                // prove it has not dispatched anything or present its last settled receipt.
-                || image.length() == 0 && input.containsKey("origin")
-                || !(input.get("size") instanceof Long size) || size > PAGE_BYTES
-                || !validBudget(state, 1, size)) return false;
-        try {
-            return UUID.fromString(attempt).toString().equals(attempt) && size == encodedSize(input, database);
-        } catch (IllegalArgumentException invalid) {
-            return false;
-        }
-    }
-
-    private static boolean validOrigin(Document trigger, Document input, long scan) {
-        if (!(input.get("origin") instanceof Document origin)) return false;
-        // The retained rescan can identify a later insertion in this same ring.
-        return trigger.equals(origin) || scan > 1 && trigger.get("stream").equals(origin.get("stream"))
-                && origin.get("epoch") instanceof Long epoch && epoch >= trigger.getLong("epoch")
-                && origin.get("sequence") instanceof Long sequence && sequence > trigger.getLong("sequence");
-    }
-
-    private static boolean stoppedForReplica(ClientSession session, MongoDatabase database,
-            PipelineIntentScope scope, Document state) {
-        var physical = MongoPipelinePreparationFacts.scope(scope);
-        var stopped = CACHE_PIPELINE_STATE.on(database).find(session, new Document("_id", scope.pipelineId())
-                .append("scope", physical).append("stateJson", StateJson.of(PipelineState.STOPPED))
-                .append(MongoStopReservation.RESERVATION, new Document("$exists", false))).first();
-        if (stopped == null || !(stopped.get("epoch") instanceof Long epoch) || epoch < 1
-                || !(state.get("anchors") instanceof java.util.List<?> anchors)) return false;
-        var key = new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
-        var claim = CACHE_WORKLOAD_CLAIMS.on(database).find(session, new Document("_id", MongoWorkloadClaimStore.id(key))
-                .append("pipelineScope", physical).append("pipelinePreparation.phase", "PREPARED"))
-                .projection(new Document("executionGeneration", 1).append("claimGeneration", 1)).first();
-        if (claim == null || !(claim.get("executionGeneration") instanceof Long execution) || execution < 1
-                || !(claim.get("claimGeneration") instanceof Long)) return false;
-        var failure = MongoTerminalFailure.read(stopped, claim, epoch);
-        if (failure == null || !IoError.JOIN_REPLICA_REBUILD_REQUIRED.code().equals(failure.code())
-                || !failure.params().keySet().equals(java.util.Set.of("source", "table"))
-                || failure.params().values().stream().anyMatch(s -> s.isBlank() || s.endsWith(" \u2026")
-                        || MongoTerminalFailure.possiblyClippedReplicaName(s) || s.equals("[diagnostic unavailable]")))
-            return false;
-        var cache = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
-        try {
-            java.util.List<?> selected = null;
-            for (var entry : anchors) {
-                if (!(entry instanceof Document anchor) || !(anchor.get("position") instanceof String position)
-                        || !(JsonReader.parseUnique(position) instanceof java.util.List<?> pin) || pin.size() != 13)
-                    return false;
-                if (!failure.params().get("source").equals(pin.get(0)) || !failure.params().get("table").equals(pin.get(4))
-                        || Long.valueOf(0).equals(pin.get(11))) continue;
-                if (selected != null && !selected.equals(pin)) return false;
-                selected = pin;
-            }
-            if (selected == null || !(selected.get(1) instanceof String binding)
-                    || !(selected.get(2) instanceof String db) || !(selected.get(3) instanceof String schema)
-                    || !(selected.get(10) instanceof Long floor) || !(selected.get(11) instanceof Long generation)
-                    || !(selected.get(12) instanceof Long keyVersion)) return false;
-            var id = new SrsReplicaId(cache, failure.params().get("source"), binding, db, schema, failure.params().get("table"));
-            var control = MongoSrsReplicaControlStore.load(session, SRS_REPLICA_CONTROL.on(database), id);
-            return control != null && control.numericVersion() == 0 && control.pendingWrite() == null
-                    && control.canRead(generation, keyVersion, floor)
-                    && control.replayAnchor().model().miningChainId().equals(selected.get(5))
-                    && control.replayAnchor().model().table().equals(id.table());
-        } catch (IllegalArgumentException invalid) {
-            return false;
-        }
-    }
-
-    static void retirement(ClientSession session, MongoDatabase database, PipelineIntentScope scope,
-            Function<String, java.security.PublicKey> trust, boolean release) {
-        // The read-only check precedes CLEAR. A direct release here is a deletion,
-        // which still requires every event to have finished normally.
-        retirement(session, database, scope, trust, release, !release);
+        return Integer.valueOf(1).equals(state.get("version")) && !state.containsKey("pending")
+                && !state.containsKey("event") && !state.containsKey("fact");
     }
 
     /** Called inside the same CACHE transaction that fences this generation. */
-    static void retirement(ClientSession session, MongoDatabase database, PipelineIntentScope scope,
-            Function<String, java.security.PublicKey> trust, boolean release, boolean clearing) {
+    static void retirement(ClientSession session, com.mongodb.client.MongoDatabase database,
+            io.tapstate.spi.store.PipelineIntentScope scope, Function<String, java.security.PublicKey> trust,
+            boolean release) {
         var owners = CACHE_JOIN_TARGET_OWNERS.on(database);
         var filter = new Document("run.scope", MongoPipelinePreparationFacts.scope(scope));
         var id = scope.pipelineId();
@@ -1823,7 +1480,7 @@ public final class MongoJoinResultStore {
                         || !(app.get("signature") instanceof Binary signature)
                         || !(app.get("contract") instanceof String contract) || !contract.startsWith("retire/")
                         || !(app.get("principal") instanceof String principal) || trust == null
-                        || !Integer.valueOf(1).equals(owner.get("version")) || !retirable(session, database, owner, scope, clearing))
+                        || !Integer.valueOf(1).equals(owner.get("version")) || !settled(session, database, owner))
                     throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", id), null);
                 var run = owner.get("run", Document.class);
                 var challenge = new Challenge(owner.getString("_id"), app.getString("writer"),
@@ -1864,7 +1521,6 @@ public final class MongoJoinResultStore {
 
     private Document state(ClientSession session) {
         var state = checked(progress.find(session, new Document("_id", run)).first());
-        if (!validPositions(state, false)) throw access.unreadable("join-recovery-input");
         if (state.containsKey("fact")) attempt(state);
         return state;
     }

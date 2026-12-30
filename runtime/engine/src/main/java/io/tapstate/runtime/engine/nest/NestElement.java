@@ -44,7 +44,13 @@ public record NestElement(
         SourceOrder order,
         Map<String, ChainPosition> positions,
         ElementRef movedFrom,
-        boolean departed) implements Serializable {
+        boolean departed,
+        boolean selection) implements Serializable {
+
+    public NestElement(ElementRef ref, Map<String, Object> fields, SourceOrder order,
+            Map<String, ChainPosition> positions, ElementRef movedFrom, boolean departed) {
+        this(ref, fields, order, positions, movedFrom, departed, false);
+    }
 
     public NestElement {
         Objects.requireNonNull(ref, "ref");

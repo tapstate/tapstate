@@ -89,8 +89,6 @@ public final class JoinDriver {
     private final JoinPlan plan;
     private final JoinStores stores;
     private final String outputStream;
-    private final String pipelineId;
-    private final Map<String, List<String>> retainedKeys;
     private final String factSource;
     private final List<String> factKeyColumns;
     /**
@@ -215,13 +213,6 @@ public final class JoinDriver {
             JoinStores stores, int keysPerRead, JoinGauge gauge,
             Map<String, List<String>> dimensionRowKeyColumns,
             DimensionRowDisplacedAlert displaced) {
-        this(plan, factKeyColumns, outputStream, stores, keysPerRead, gauge, dimensionRowKeyColumns, displaced, outputStream);
-    }
-
-    JoinDriver(JoinPlan plan, List<String> factKeyColumns, String outputStream,
-            JoinStores stores, int keysPerRead, JoinGauge gauge, Map<String, List<String>> dimensionRowKeyColumns,
-            DimensionRowDisplacedAlert displaced, String pipelineId) {
-        this.pipelineId = pipelineId;
         this.gauge = Objects.requireNonNull(gauge, "gauge");
         this.displaced = Objects.requireNonNull(displaced, "displaced");
         if (keysPerRead < 1) {
@@ -239,7 +230,6 @@ public final class JoinDriver {
         this.factReadColumns = List.copyOf(plan.readColumns().getOrDefault(this.factSource, List.of()));
         this.dimensions = compile(plan,
                 Objects.requireNonNull(dimensionRowKeyColumns, "dimensionRowKeyColumns"));
-        this.retainedKeys = JoinDag.inputKeyColumns(plan, this.factKeyColumns, dimensionRowKeyColumns);
     }
 
     /** Which source the rows are driven from: the one a change to any other source reaches through. */
@@ -275,9 +265,6 @@ public final class JoinDriver {
      * inside {@link #apply}, which is why the caller that needs to tell them apart is given both.
      */
     public void absorb(List<SourceChange> changes) {
-        for (var change : changes) {
-            JoinKeys.requireCompatible(pipelineId, change.event(), retainedKeys.get(change.source()));
-        }
         batch++;
         mirroredThisBatch = false;
         prime(changes);

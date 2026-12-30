@@ -96,13 +96,14 @@
       "entry": "Verify the original mapping, generation and target ACK. Continue from the first unconfirmed sequence if contents and replay are valid. Otherwise clear the original collection through PDK after old writes have ended, then rescan and replay.",
       "prerequisites": [
         "The full identity, short name and writer authority must be provable before access.",
+        "For keyed updates, require a proven old identity, event assignments and the existing row in the fenced batch. Preserve absent columns and apply only explicit removals. A key move requires the complete result and a free destination. Before publication, a proven later deletion or move within the original scan can cover a missing update. A ready replica can recognize a repeated physical key move only across the capture restart boundary. Require the continuous acknowledged suffix, matching replayed changes and the exact final row at the new key. Keep the original confirmation order and refuse missing evidence.",
         "Rebuilding requires the source table and a continuous retained replay range that covers the scan boundary.",
         "Do not clear or allocate a replacement when original ownership or a late write is unresolved."
       ]
     },
     "srs-replica-control": {
       "goal": "Restore the exact replica mapping and effective authority and keep unrelated replicas available.",
-      "entry": "Read the current control record, its Job placement and durable target ACK. A reserved mapping without an installed first generation waits for a verified retained checkpoint on its original capture and then starts at that checkpoint. Rebuild in the same collection only after proving ownership and ending older writes. A transferred table resumes from the next sequence in its recorded active Job. A settled connector result proving no writes for the entire pending operation permits removing only that intent while retaining the ACK. A running table vertex can retry one settled replay rejection at the same generation and ACK after the old writer releases its authority. A second rejection at that position remains visible for manual recovery. Partial, timed-out and unknown outcomes retain their intent. Version 1 records remain readable. Enable version 2 only after legacy replica writers drain under the CACHE version gate. Roll back only to a binary that supports version 2. Numeric Join associations require proof from a fresh generation. Legacy controls remain readable without proof. Stop linked tasks and explicitly rebuild the shared table before reloading the affected Join. Restart or placement alone never certifies data.",
+      "entry": "Read the current control record, its Job placement and durable target ACK. A reserved mapping without an installed first generation waits for a verified retained checkpoint on its original capture and then starts at that checkpoint. Rebuild in the same collection only after proving ownership and ending older writes. A transferred table resumes from the next sequence in its recorded active Job. A settled connector result proving no writes for the entire pending operation permits removing only that intent while retaining the ACK. A running table vertex can retry one settled replay rejection at the same generation and ACK after the old writer releases its authority. A second rejection at that position remains visible for manual recovery. Partial, timed-out and unknown outcomes retain their intent. Version 1 records remain readable. Enable version 2 only after legacy replica writers drain under the CACHE version gate. Roll back only to a binary that supports version 2.",
       "prerequisites": [
         "The control record belongs to the original CACHE instance and resolved Source, capture binding and table.",
         "Resume requires the corresponding confirmed target progress and source or log evidence."
@@ -181,7 +182,7 @@
       "goal": "Resume the original Join epoch without losing a match, reusing a target key or recounting a replayed contribution. A state reset does not erase target rows.",
       "entry": "Validate scope and versions before startup, takeover and cold reads. Reopen the unfinished fact table at its original handoff, settle inherited effects before normal CDC, then resume each pinned consumer after its durable contiguous position.",
       "prerequisites": [
-        "Require the original CACHE identity, placement, generation, model and complete control and payload records. Preserve the operator key and distinguish an ordinary miss from missing required state. Older Join placements or progress contracts require STOP, explicit CLEAR and a full rebuild. Retire signed writers before clearing. Never infer a cache version from a source event. Unknown versions or malformed state fail closed without deletion.",
+        "Require the original CACHE identity, placement, generation, model and complete control and payload records. Preserve the operator key and distinguish an ordinary miss from missing required state. Recognized legacy Java rows require explicit stopped clear and full rebuild. Unknown versions or malformed state fail closed without deletion.",
         "For replica reads require the original capture binding, qualified table, key version, replica generation, declared index and applied floor. A changed or incomplete read cannot authorize a negative match. Retain log coverage from each original consumer position.",
         "Before a current-result write prove target identity, effective saved mode and ordered fields, exclusive write authority and retirement of earlier writes. Reconcile each pending effect, including zero counts and absent facts. Preserve evidence and stop at the last safe position if ownership, coverage or outcome cannot be resolved.",
         "Reconstruction requires explicit recovery with prior writers isolated, complete source inputs, a compatible prepared target with stale effects removed and a new generation. Never infer authority from missing CACHE data or reset another consumer or the shared replica."
@@ -1114,13 +1115,13 @@
     },
     "cache-nest-missing-objects-v1": {
       "goal": "Continue only from complete original durable Nest state, including responsibility for missing object references; otherwise require explicitly scoped recovery.",
-      "entry": "Original runtime restart using its stored RootAssembly, matching lookup rows, reverse references and original source positions in the same admitted CACHE placement; for explicit keys verify original scheme and covered positions, including unfinished handovers. Unknown historical keys require verified common-cutoff initialization or a separate full rebuild. Keep unresolved CONFIG intervals protected regardless of CACHE success. Storage recovery via storage.recovery.plan/confirm remains the only admitted rebuild entry. Ordinary selected-key root deletion replay requires the original target binding, root position and a persisted first-delete receipt. Original document identity is read from the primary. Conditional deletion uses the original MongoDB ObjectId and historical key. An ambiguous legacy tombstone or missing ownership stops before progress.",
+      "entry": "Original runtime restart using its stored RootAssembly, matching lookup rows, reverse references and original source positions in the same admitted CACHE placement; for explicit keys verify original scheme and covered positions, including unfinished handovers. Unknown historical keys require verified common-cutoff initialization or a separate full rebuild. Keep unresolved CONFIG intervals protected regardless of CACHE success. For incompatible Nest records the operator must stop and clear pipeline state, then rerun to build a fresh cache. Recovery of lost storage still requires storage.recovery.plan/confirm. Ordinary selected-key root deletion replay requires the original target binding, root position and a persisted first-delete receipt. Original document identity is read from the primary. Conditional deletion uses the original MongoDB ObjectId and historical key. An ambiguous legacy tombstone or missing ownership stops before progress.",
       "prerequisites": [
         "Original CACHE identity, membership, full claim/fence and model/checkpoint closure are intact for continuation.",
         "Loss does not mint creation rights; isolate old writers and confirm source, model, target and scope before rebuilding.",
         "Each sparse missing-reference entry contains its stable slot path, lookup namespace and composite key, stored alongside the root emitted state.",
         "Snapshot completion is scoped to the source generation and all producers and lookup partitions; an old generation cannot settle a new load.",
-        "Older serialized RootAssembly bytes without this optional field mean pending re-determination; no reset, forced reload or automatic creation substitutes for compatible recovery."
+        "Only ordinary format 5 payloads may resume. Formats 3 and 4 require an explicit state reset and rebuild. Reserved binary target delete receipts retain their independent format. Incompatible cache detection does not alter the DSL, checkpoint or target."
       ]
     },
     "legacy-observation-retained-v2": {
@@ -1652,11 +1653,11 @@
     },
     "srs-replica-rows": {
       "atomicDomain": "CACHE",
-      "fencing": "An authorized Jet replica writer uses PDK. The PDK commit and durable CACHE acknowledgement are separate. Advance the continuous ACK only after all writes for the batch or key move are confirmed. Serve reads only for the effective generation and sufficient applied position."
+      "fencing": "An authorized Jet replica writer uses PDK. Stable-key updates use non-inserting field updates against the physical identity, with ordered batch-local presence checks. Check the remaining updated identities inside the existing CACHE acknowledgement transaction because connector mutation counts alone do not establish a match. The PDK commit and durable CACHE acknowledgement are separate. Advance the continuous ACK only after all writes for the batch or key move are confirmed. Serve reads only for the effective generation and sufficient applied position."
     },
     "srs-replica-control": {
       "atomicDomain": "CACHE",
-      "fencing": "Reserve the unique short name before opening the physical table. Conditionally commit generation changes, active logical Job and writer handoff in CACHE against identity, current authority and the final durable ACK. Assign a Source's initial Job placements in one transaction after verifying its legacy replica writers are drained. For an unwritten reserved mapping, serialize with prefix trimming on the capture root and pin the current verified table checkpoint before committing the first generation. Leave the original record and capture fence unchanged when the current checkpoint cannot yet prove a continuous replay window. Revoking an unapplied intent matches the exact owner and pending operation against a settled no-write result and does not advance the ACK. CONFIG and PDK writes remain outside those transactions. Install number conversion evidence only with a new generation. A replay containing an ambiguous legacy number invalidates that evidence with the same confirmed write as the durable ACK. Fence numeric Join reads against the captured and current controls. Pending writes are never readable."
+      "fencing": "Reserve the unique short name before opening the physical table. Conditionally commit generation changes, active logical Job and writer handoff in CACHE against identity, current authority and the final durable ACK. Assign a Source's initial Job placements in one transaction after verifying its legacy replica writers are drained. For an unwritten reserved mapping, serialize with prefix trimming on the capture root and pin the current verified table checkpoint before committing the first generation. Leave the original record and capture fence unchanged when the current checkpoint cannot yet prove a continuous replay window. Revoking an unapplied intent matches the exact owner and pending operation against a settled no-write result and does not advance the ACK. CONFIG and PDK writes remain outside those transactions."
     },
     "srs-batch-checkpoints": {
       "atomicDomain": "CACHE",
@@ -2090,14 +2091,14 @@
     {
       "id": "mongo.cache.srs_replica_rows",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "sr_*"
       ],
-      "responsibility": "Store the complete current rows for one Source, resolved capture binding and qualified table in a fixed short collection.",
+      "responsibility": "Store the complete current rows for one Source, resolved capture binding and qualified table in a fixed short collection. A source-marked zero date or datetime retains its original text in the replica.",
       "writers": [
         "io.tapstate.runtime.srs.SrsReplicaJob"
       ],
@@ -2108,21 +2109,28 @@
       "consistency": "srs-replica-rows",
       "growth": "One collection per replica named with sr_ and 26 lowercase Base32 characters. Capacity scales with complete rows, row identities and indexes for declared lookups. Rebuild reuses the same collection.",
       "evidence": [
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaRowsTest.java",
+        "app/src/test/java/io/tapstate/app/NativeSrsReplicaCoordinatorTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/SrsReplicaRuntimeQualificationIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/NestRollupFieldsCdcIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "runtime/srs/src/main/java/io/tapstate/runtime/srs/SrsReplicaMoveReplay.java",
+        "e2e/src/test/java/io/tapstate/e2e/DefaultKeyMoveRecoveryIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java"
       ]
     },
     {
       "id": "mongo.cache.srs_replica_control",
-      "resourceVersion": 3,
-      "proposalVersion": 6,
+      "resourceVersion": 2,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_replica_control"
       ],
-      "responsibility": "Persist the original short name, generation, build readiness, logical Job placement, number conversion version and writer authority for each CACHE replica.",
+      "responsibility": "Persist the original short name, generation, build readiness, logical Job placement and writer authority for each CACHE replica.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsReplicaControlStore"
       ],
@@ -2131,10 +2139,8 @@
       ],
       "recovery": "srs-replica-control",
       "consistency": "srs-replica-control",
-      "growth": "One bounded control record per replica including its original mapping and current scan, readiness and handoff facts. Store the home and active logical Job identities as two fixed-size values. A generation can carry one bounded numeric conversion version. Formats 1 and 2 still distinguish placement. A missing conversion version supplies no proof. Upgrade all readers and writers before rebuilding because earlier readers reject additional fields. A retry or generation change does not create another mapping or keep per-attempt history.",
+      "growth": "One bounded control record per replica including its original mapping and current scan, readiness and handoff facts. Store the home and active logical Job identities as two fixed-size values. A retry or generation change does not create another mapping or keep per-attempt history.",
       "evidence": [
-        "app/src/test/java/io/tapstate/app/PreparedSrsSnapshotIT.java",
-        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaWriterTest.java",
         "app/src/test/java/io/tapstate/app/NativeSrsReplicaCoordinatorTest.java",
         "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaTableRunTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -4189,14 +4195,14 @@
     {
       "id": "mongo.cache.srs_consumers",
       "resourceVersion": 2,
-      "proposalVersion": 7,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_consumers"
       ],
-      "responsibility": "Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline. Version 2 records the original saved Source ID and creation UUID from a verified execution binding for retention. Version 1 retains its existing read format. A missing or conflicting source identity never authorizes time trimming. Stop old writers before version 2 writes and use a version 2 reader for binary rollback afterwards. After an exact keeping Stop closes the original execution, disposition of an unpublished candidate proves the current Pipeline claim and the original candidate membership. A same-generation rebuild-protected snapshot retains its original attached membership; an unprotected candidate follows the ordinary fenced detach path. Explicit clearing still owns removal through its rebuild. The subsequent CONFIG settlement is a separate fenced transaction. Only a proven unopened first shared CDC window refusal can remove the original claim, epoch-zero chain, sole initial membership and empty offset together with a matching cancellation receipt. Later claims advance past the cancelled generation.",
+      "responsibility": "A finite Nest load shares the original table replica but has its own Pipeline consumer. Completion does not retire other consumers or the replica. Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline. Version 2 records the original saved Source ID and creation UUID from a verified execution binding for retention. Version 1 retains its existing read format. A missing or conflicting source identity never authorizes time trimming. Stop old writers before version 2 writes and use a version 2 reader for binary rollback afterwards. After an exact keeping Stop closes the original execution, disposition of an unpublished candidate proves the current Pipeline claim and the original candidate membership. A same-generation rebuild-protected snapshot retains its original attached membership; an unprotected candidate follows the ordinary fenced detach path. Explicit clearing still owns removal through its rebuild. The subsequent CONFIG settlement is a separate fenced transaction. Only a proven unopened first shared CDC window refusal can remove the original claim, epoch-zero chain, sole initial membership and empty offset together with a matching cancellation receipt. Later claims advance past the cancelled generation.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsConsumerStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -4218,14 +4224,14 @@
     {
       "id": "mongo.cache.srs_consumer_offsets",
       "resourceVersion": 1,
-      "proposalVersion": 9,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_consumer_offsets"
       ],
-      "responsibility": "Per-consumer durable read, target ACK, snapshot pin and writer facts. A change of physical chain bases its start on that Pipeline's durable sink-acknowledged source token, with the old chain order used solely to choose a safe bound. Each new physical chain has its own read sequence. On a verified direct-to-shared handoff, the exact latest direct checkpoint resolves the agreed start sequence of every selected table. The existing shared progress record resumes from that boundary, or from its later target-confirmed position after a restart. Initialize or advance the equivalent shared start position in the same CACHE transaction as effective route publication, under the same Pipeline state generation, after verifying exact binding, coverage, retained range and target-confirmed boundary. Reads must still verify the surviving prefix. The original confirmation ledger advances only through its ordinary write-before-acknowledgement contract. An unpublished candidate with a proven same-generation rebuild and snapshot, and no registered Pipeline writer, retains its exact pin and progress through a keeping Stop. CACHE verifies the original relation, capture identity, claim and rebuild before reporting retention; CONFIG separately binds the retained connector identity to the Stop revision. No cursor format or write authority is added. Only a proven unopened first shared CDC window refusal can remove the original claim, epoch-zero chain, sole initial membership and empty offset together with a matching cancellation receipt. Later claims advance past the cancelled generation.",
+      "responsibility": "A finite Nest reader consumes only the pinned snapshot. Its target writers prove delivery at the load boundary without advancing through subsequent log entries. Per-consumer durable read, target ACK, snapshot pin and writer facts. A change of physical chain bases its start on that Pipeline's durable sink-acknowledged source token, with the old chain order used solely to choose a safe bound. Each new physical chain has its own read sequence. On a verified direct-to-shared handoff, the exact latest direct checkpoint resolves the agreed start sequence of every selected table. The existing shared progress record resumes from that boundary, or from its later target-confirmed position after a restart. Initialize or advance the equivalent shared start position in the same CACHE transaction as effective route publication, under the same Pipeline state generation, after verifying exact binding, coverage, retained range and target-confirmed boundary. Reads must still verify the surviving prefix. The original confirmation ledger advances only through its ordinary write-before-acknowledgement contract. An unpublished candidate with a proven same-generation rebuild and snapshot, and no registered Pipeline writer, retains its exact pin and progress through a keeping Stop. CACHE verifies the original relation, capture identity, claim and rebuild before reporting retention; CONFIG separately binds the retained connector identity to the Stop revision. No cursor format or write authority is added. Only a proven unopened first shared CDC window refusal can remove the original claim, epoch-zero chain, sole initial membership and empty offset together with a matching cancellation receipt. Later claims advance past the cancelled generation.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsConsumerStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -4297,20 +4303,19 @@
     {
       "id": "mongo.cache.pipeline_state",
       "resourceVersion": 4,
-      "proposalVersion": 8,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "pipeline_state"
       ],
-      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. Atomically commit FAILED and the optional terminalFailure with the existing epoch compare-and-set and full execution claim proof in the same CACHE client and session. Recovery reads the original failure code, safe named parameters and optional redacted technical detail from the already-read checkpoint without reporting a new failure. List reads omit the technical detail. The existing private resume metric handoff still follows the pipeline-resume-metric-continuation profile: freeze at PAUSE, bind at the rebuilding RESUME and update the successor in the existing allocator transaction. A qualifying PAUSE adds at most one find by full observation key. Jet termination, capture admission and Job submission stay outside those transactions. An optional terminal analytics facet captures the accepted run attempt (including its optional 24-hex consented Cloud analyticsActorId) under the terminal checkpoint and original execution claim, so owner replay cannot attach a later run to the old failure or completion. Older readers ignore this optional field. An explicit Stop or a replacement that must close its predecessor reserves work through the checkpoint epoch fence while preserving the preceding actual state and its attached evidence. The reservation binds the original physical scope, Jet job and execution identity, intent revision, rebuild stamp and completion token. A false terminal wait retains the reservation. After the original job and applicable capture subscription have closed, completion checks scope, checkpoint epoch, token and live execution claim in one CACHE client and session transaction. The matching CONFIG permit orders completion with intent replacement. Restart or takeover reads the original reservation to settle the old execution under current authority, retaining any owed rebuild and existing metric continuation rules. Superseded work may only clean up its original execution. Keeping Stop retains the position and clearing Stop uses the existing generation replacement path. The data version gate excludes older binaries before reservation writes. The terminal writer copies only matching engine evidence into terminalRunAnalytics. It records failurePhase and optional startedRunningMillis for replay. Missing legacy proof never establishes a startup failure. When a failed replica Join stops for loss of numeric proof, retain only its bounded source and table failure summary under the completed Stop epoch and original execution. It is not a reported failure on STOPPED and grants no authority on its own.",
+      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. Atomically commit FAILED and the optional terminalFailure with the existing epoch compare-and-set and full execution claim proof in the same CACHE client and session. Recovery reads the original failure code, safe named parameters and optional redacted technical detail from the already-read checkpoint without reporting a new failure. List reads omit the technical detail. The existing private resume metric handoff still follows the pipeline-resume-metric-continuation profile: freeze at PAUSE, bind at the rebuilding RESUME and update the successor in the existing allocator transaction. A qualifying PAUSE adds at most one find by full observation key. Jet termination, capture admission and Job submission stay outside those transactions. An optional terminal analytics facet captures the accepted run attempt (including its optional 24-hex consented Cloud analyticsActorId) under the terminal checkpoint and original execution claim, so owner replay cannot attach a later run to the old failure or completion. Older readers ignore this optional field. An explicit Stop or a replacement that must close its predecessor reserves work through the checkpoint epoch fence while preserving the preceding actual state and its attached evidence. The reservation binds the original physical scope, Jet job and execution identity, intent revision, rebuild stamp and completion token. A false terminal wait retains the reservation. After the original job and applicable capture subscription have closed, completion checks scope, checkpoint epoch, token and live execution claim in one CACHE client and session transaction. The matching CONFIG permit orders completion with intent replacement. Restart or takeover reads the original reservation to settle the old execution under current authority, retaining any owed rebuild and existing metric continuation rules. Superseded work may only clean up its original execution. Keeping Stop retains the position and clearing Stop uses the existing generation replacement path. The data version gate excludes older binaries before reservation writes. The terminal writer copies only matching engine evidence into terminalRunAnalytics. It records failurePhase and optional startedRunningMillis for replay. Missing legacy proof never establishes a startup failure.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineStateStore",
         "io.tapstate.adapters.mongostore.MongoCacheWorkloadClaimStore"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoJoinResultStore",
         "io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore",
         "io.tapstate.adapters.mongostore.MongoCachePipelineStateStore",
         "io.tapstate.adapters.mongostore.MongoCachePipelineObservationStore",
@@ -4318,9 +4323,8 @@
       ],
       "recovery": "pipeline-terminal-failure",
       "consistency": "cache",
-      "growth": "At most one terminal failure per existing Pipeline checkpoint, at most 256 KiB complete BSON including identity and optional technical detail, with at most 8 KiB for the summary and identity. Drop optional detail first and bound safe parameter values while retaining the primary error code and committing the state. Preserve the independent one MiB combined BSON limit and metric cardinality bounds for one resume metric baseline and pause candidate. Clear obsolete terminal failure on transition, except for the stopped retirement summary bound to its exact epoch. No new collection, index, attempt history or cleanup task. One optional fixed-size pair of UUIDs, retry count, acceptance time, up to three bounded type categories and an optional 24-character hexadecimal analyticsActorId (at most 40 bytes BSON) per terminal checkpoint, with its epoch and claim generations. At most one Stop reservation per checkpoint, limited to 4096 bytes of encoded BSON. No new collection, index or attempt history. The terminal facet adds a tracksStartup boolean, one bounded phase and at most one millisecond timestamp.",
+      "growth": "At most one terminal failure per existing Pipeline checkpoint, at most 256 KiB complete BSON including identity and optional technical detail, with at most 8 KiB for the summary and identity. Drop optional detail first and bound safe parameter values while retaining the primary error code and committing the state. Preserve the independent one MiB combined BSON limit and metric cardinality bounds for one resume metric baseline and pause candidate. Clear obsolete terminal failure on the next lifecycle transition. No new collection, index, attempt history or cleanup task. One optional fixed-size pair of UUIDs, retry count, acceptance time, up to three bounded type categories and an optional 24-character hexadecimal analyticsActorId (at most 40 bytes BSON) per terminal checkpoint, with its epoch and claim generations. At most one Stop reservation per checkpoint, limited to 4096 bytes of encoded BSON. No new collection, index or attempt history. The terminal facet adds a tracksStartup boolean, one bounded phase and at most one millisecond timestamp.",
       "evidence": [
-        "app/src/test/java/io/tapstate/app/PreparedSrsSnapshotIT.java",
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
         "app/src/test/java/io/tapstate/app/ScopedResumeMetricsTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineStoresIT.java",
@@ -4591,15 +4595,15 @@
     },
     {
       "id": "mongo.cache.nest_state",
-      "resourceVersion": 2,
-      "proposalVersion": 9,
+      "resourceVersion": 3,
+      "proposalVersion": 14,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "nest_state"
       ],
-      "responsibility": "Write-through Nest payload state. Outer format 3 retains the existing placement and key identity and carries a state document with kind, payloadVersion and payload. Supported shapes are root assembly, resolver state, parked subtree fragments, lookup rows and reverse-reference buckets. Preserve release routing, pending markers and target output history. Keep an optional versioned delete receipt on a root tombstone for explicit unique outputs. Persist the original projected key and owner values with the original root order and covered positions before dispatch. An exact unconfirmed replay must check its target binding and owner. Refuse ambiguous or missing evidence without acknowledging the event. Retire the receipt with the tombstone or on replacement of the root. The first BSON stage preserves full private images and ordered append assembly. Proven legacy state is retained for explicit reset and full rebuild; absence, corruption and unsupported formats are distinct. Direct leaf departures stay at the original root address during handover and retain each slot, its order and covered source orders. Roots written before this optional field load with no recorded departures. For new deletes retain the previous per-target output history and exact input positions with the covered positions. The optional root deletion proof is distinct from legacy BSON before-images. Retain UID 2 stream compatibility. Keep the original native target identifier as a reserved binary companion under the same root placement. A replay missing the required proof fails closed.",
+      "responsibility": "Relationship-only Nest state. Outer format 5 retains the existing placement and key identity and carries a state document with kind, payloadVersion and payload. Supported shapes are root assembly, resolver state, parked subtree fragments, lookup identities, paged reverse-reference buckets, per-stream row ownership and version records, and bidirectional membership pages keyed by structural path and typed tuple. The same scoped single writers register both sides before notifying parents. Replay from the original input under existing writer fences and watermarks. A page is never an independent acknowledgement. Preserve release routing, pending markers and target output history. Keep an optional versioned delete receipt on a root tombstone for explicit unique outputs. Persist the original projected key and owner values with the original root order and covered positions before dispatch. An exact unconfirmed replay must check its target binding and owner. Refuse ambiguous or missing evidence without acknowledging the event. Retire the receipt with the tombstone or on replacement of the root. Roots, members, waiting and release entries, handovers and lookup selections retain only physical and effective identities, relation fields, typed tuples, ordering, coverage and target-key proof. Assemble missing fields from the original healthy table replica at or past the consumer floor, checking generation and key version. Never use current values as historical ownership. Reject recognized Java v2 and BSON v3 or v4 payloads before startup and retain them until an explicit state reset and rerun; absence, corruption and unsupported formats are distinct. Direct leaf departures stay at the original root address during handover and retain each slot, its order and covered source orders. Roots written before this optional field load with no recorded departures. For new deletes retain the previous per-target output history and exact input positions with the covered positions. The optional root deletion proof is distinct from legacy BSON before-images. Keep the original native target identifier as a reserved binary companion under the same root placement. A replay missing the required proof fails closed. Sparse DELETE input missing required prior relationship columns retains an event-scoped withdrawal proof before the only live membership can be overwritten. Reuse the existing format 5 NestMember encoding and scoped state namespace. Disjoint internal keys identify the original source table, alias, structural path, original event chain, source order and typed effective row identity. Proofs retain only the old identity and relationship columns required for complete equality predicates and ancestor routing, never copied business rows. Independent later same-key registration cannot replace an earlier proof. Durable bounded queue heads and links make each proof and interrupted retirement reachable after restart. Published record and cursor persistence precedes relationship withdrawal or output. Reclaim only when the matching original chain replay floor strictly exceeds the original event; unknown and equal floors retain the proof. The normal source and placement claims, generation and original table binding remain mandatory. Index member tombstones before deleting or renaming an input. Reuse the withdrawal queue for sparse deletes. Complete deletes and old keys of tracked moves use a separate key-only retirement queue in the same member namespace and encoding. After restart finish an interrupted retirement first. Remove only an empty relation at the same member address, chain and exact order once its durable replay floor has strictly advanced. Never infer a withdrawal proof from a retirement entry. Preserve unindexed historical tombstones until explicit rebuild or replacement.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4608,7 +4612,7 @@
       ],
       "recovery": "cache-nest-missing-objects-v1",
       "consistency": "cache-nest-single-root-v1",
-      "growth": "Existing Nest state growth and storage limits are retained. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run history. Count BSON payloads including at most one outstanding deletion image per deleted root against the same root, handover and batch bounds. Remove redundant images only where the deployed replica read path proves it can recover them. Direct leaf departures have a separate per-root budget of 20,000 distinct slots, using the default live document width as the count basis. Keep at most one record per slot and store keys and orders without row payloads. Retain the records at addresses that can receive root handovers, including after root deletion, because a future move can bring an older live row. Else reclaim only when the child chain's combined input frontier and durable replay floor are both strictly past the record. Stop with a capacity diagnostic if safe reclamation cannot restore the budget, including under sustained distinct-slot churn on roots that can receive handovers. Keep one bounded companion receipt per root and physical target. Retire receipts with the root after the durable replay floor strictly passes the delete or on state-generation retirement.",
+      "growth": "Bound membership and reverse-reference pages by row count and payload. Retain one version per input identity and direct registrations per edge, including unmatched rows, without copying descendant membership per root. Use the existing fan-out and root limits. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no general per-event or per-run history beyond pending withdrawal proofs and member retirement keys. Count BSON payloads including at most one outstanding deletion image per deleted root against the same root, handover and batch bounds. Business payload width must not affect private state size. Bound temporary assembly reads by identity count and bytes and release rows after the batch. Direct leaf departures have a separate per-root budget of 20,000 distinct slots, using the default live document width as the count basis. Keep at most one record per slot and store keys and orders without row payloads. Retain the records at addresses that can receive root handovers, including after root deletion, because a future move can bring an older live row. Else reclaim only when the child chain's combined input frontier and durable replay floor are both strictly past the record. Stop with a capacity diagnostic if safe reclamation cannot restore the budget, including under sustained distinct-slot churn on roots that can receive handovers. Keep one bounded companion receipt per root and physical target. Retire receipts with the root after the durable replay floor strictly passes the delete or on state-generation retirement. Withdrawal storage grows only with sparse DELETE events still inside the original safe replay window and their key widths. Several aliases, paths or rows at the same SourceOrder have separate identities. Retain fixed-size queue metadata per compiled table/path/chain and one bounded key-only record per protected event. Apply the existing pending capacity limit before append, retain cleanup intent durably across an interrupted delete, and reclaim in bounded scheduling batches using the slowest-writer ReplayFloor. Continue another bounded batch while retirement makes progress; use the existing one-second reclamation backoff only without progress, including idle operation. Cache only bounded cursor metadata; do not enumerate the collection or scan all pending proofs into memory. Apply the same pending limit per retirement queue and share the bounded sweep budget across both queue types. Business payload width does not affect proof or retirement size.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/RootAssembly.java",
@@ -4616,21 +4620,27 @@
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/AMissingObjectReferenceKeepsTheRootDocumentTest.java",
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/ADocumentGoesOutAtOnceAndThenOnceAWindowTest.java",
         "e2e/src/test/java/io/tapstate/e2e/DefaultKeyMoveRecoveryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AQuietNestTableResumesAfterRestartIT.java",
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/AssemblerRetainsTrackedLeafDeparturesTest.java",
-        "arch-tests/src/test/java/io/tapstate/archtests/NestStateSerialFormGatesTest.java"
+        "arch-tests/src/test/java/io/tapstate/archtests/NestStateSerialFormGatesTest.java",
+        "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/NestMembership.java",
+        "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/NestMembershipProcessor.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/NestKeyOnlyDeleteReplayTest.java",
+        "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/NestDeleteReplay.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/NestDeleteReplayTest.java"
       ]
     },
     {
       "id": "mongo.cache.nest_full_load_progress",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "nest_full_load_progress"
       ],
-      "responsibility": "Hold the root table full-load settlement prefix and batch inventory. One versioned record per pipeline state generation, NEST step, snapshot epoch and source-qualified root table retains the capture bindings and table cutoffs, registered and settled batch ordinals, bounded pending batch identities and digests, and revision. The replay record uses the same identity prefix followed by a monotonic ordinal. The coordinator publishes table completion through the existing snapshot boundary after the table read ends and all confirmations settle.",
+      "responsibility": "Pin the observed replica generations and key versions for each participating capture. A finite Nest run closes at snapshot delivery. Hold the root table full-load settlement prefix and batch inventory. One versioned record per pipeline state generation, NEST step, snapshot epoch and source-qualified root table retains the capture bindings and table cutoffs, registered and settled batch ordinals, bounded pending batch identities and digests, and revision. The replay record uses the same identity prefix followed by a monotonic ordinal. The coordinator publishes table completion through the existing snapshot boundary after the table read ends and all confirmations settle.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoNestFullLoadStore"
       ],
@@ -4675,14 +4685,14 @@
     {
       "id": "mongo.cache.join_facts",
       "resourceVersion": 2,
-      "proposalVersion": 4,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_facts"
       ],
-      "responsibility": "BSON formatVersion 4 with typed state kind and payloadVersion 1. Refuse prior placement versions before startup, takeover or cold reads. Fact identity and typed fields for matching, projection, reverse maintenance and replay. Keep writer and batch stamps outside the business row. At startup and takeover, require a rebuild if fact identity and foreign keys contain an old TapNumberValue whose Double view cannot prove the original number. Inspect only the registered placement and the compiled key columns. New standard numeric payloads distinguish exact values from known Double values in the existing carrier.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Fact identity and typed fields for matching, projection, reverse maintenance and replay. Keep writer and batch stamps outside the business row.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4694,21 +4704,20 @@
       "growth": "One live fact per placement and retained fact identity. Project only fields required for recomputation after switching to replica reads.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
-        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java",
-        "e2e/src/test/java/io/tapstate/e2e/AJoinResumesAfterItsTargetConfirmsIT.java"
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_dimensions",
       "resourceVersion": 2,
-      "proposalVersion": 4,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_dimensions"
       ],
-      "responsibility": "BSON formatVersion 4 with typed state kind and payloadVersion 1. Refuse prior placement versions before startup, takeover or cold reads. Private dimension match row with its ordered retained identity and typed values. Retire private rows after the replica cutover by scoped reset, never clear shared rows. At startup and takeover, require a rebuild if dimension lookup and identity keys contain an old TapNumberValue whose Double view cannot prove the original number. Inspect only the registered placement and the compiled key columns. New standard numeric payloads distinguish exact values from known Double values in the existing carrier.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Private dimension match row with its ordered retained identity and typed values. Retire private rows after the replica cutover by scoped reset, never clear shared rows.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4720,21 +4729,20 @@
       "growth": "One row per private dimension lookup key during the private-read stage. No second complete mirror in replica mode.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
-        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinStateMapStoreTest.java",
-        "e2e/src/test/java/io/tapstate/e2e/AJoinResumesAfterItsTargetConfirmsIT.java"
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinStateMapStoreTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_indexes",
       "resourceVersion": 2,
-      "proposalVersion": 3,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_indexes"
       ],
-      "responsibility": "BSON formatVersion 4 with typed state kind and payloadVersion 1. Refuse prior placement versions before startup, takeover or cold reads. Reverse bucket keyed by alias, predicate branch, normalized non-null equality tuple and page. Keep ordered fact handles and the head page hint. Recheck the current fact on lookup.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Reverse bucket keyed by alias, predicate branch, normalized non-null equality tuple and page. Keep ordered fact handles and the head page hint. Recheck the current fact on lookup.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4752,14 +4760,14 @@
     {
       "id": "mongo.cache.join_writers",
       "resourceVersion": 2,
-      "proposalVersion": 3,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_writers"
       ],
-      "responsibility": "BSON formatVersion 4 with typed state kind and payloadVersion 1. Refuse prior placement versions before startup, takeover or cold reads. Last fully indexed batch number per participating fact writer. Preserve the batch stamp relation across restart. This is not a target receipt or a consumer ACK.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Last fully indexed batch number per participating fact writer. Preserve the batch stamp relation across restart. This is not a target receipt or a consumer ACK.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4784,7 +4792,7 @@
       "physicalNames": [
         "join_results"
       ],
-      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Retain the optional original table, capture epoch and insert sequence of a replacement fact on its coverage entry. A prior marker without that position still denotes the pinned snapshot. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers. Counted projections use a logical digest prefix and a distinct digest of the typed delivery image. Keep each representation separately even for one fact and confirm full bytes within one digest. Check logical values across representations before rebuilding the group. Selected keys use the same logical numeric leaves across scalar and nested positions. Keep the complete delivery image independent of the ownership digest. Require the matching versioned progress contract before replay.",
+      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Retain the optional original table, capture epoch and insert sequence of a replacement fact on its coverage entry. A prior marker without that position still denotes the pinned snapshot. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers. Counted projections use a logical digest prefix and a distinct digest of the typed delivery image. Keep each representation separately even for one fact and confirm full bytes within one digest. Check logical values across representations before rebuilding the group. Selected keys use the same logical numeric leaves across scalar and nested positions. Keep the complete delivery image independent of the ownership digest.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4804,14 +4812,14 @@
     {
       "id": "mongo.cache.join_progress",
       "resourceVersion": 1,
-      "proposalVersion": 12,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_progress"
       ],
-      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement. Before replaying a pending target operation, verify the saved fact and both images of the interrupted event against source identity and Join keys for the affected aliases. Require a rebuild on ambiguous legacy numbers without advancing the stored head. Prefix the private contract with keyed-v3/ or counted-v3/ at first admission. In the selected result identity a Float shares its exact Double expansion, including in nested values. Earlier private contracts require a full rebuild. Check the generation at start and takeover and compare the complete contract before any signed replay. Older readers cannot resume these contracts. Do not change the signed destination binding. Bind the current snapshot or event stage to the scan, settled prefix, triggering coordinate and open input identity, image digest and origin where present. A rescan may select a later insertion on the triggering stream. Retain the last issued operation identifier until private confirmation. After STOP for loss of the pinned numeric proof, signed retirement requires a boundary between facts, an undispatched fact or one matching settled receipt at the current fragment with no outstanding operation. Check the replay frontier before releasing a settled allocation. Retain the existing refusal for incomplete or conflicting evidence. Preserve the event, input, settled prefix and consumer position until explicit generation replacement.",
+      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4820,12 +4828,11 @@
       ],
       "recovery": "join-state-v2",
       "consistency": "join-state-v2",
-      "growth": "One control per active epoch plus one position per input and bounded pending descriptors, including one 32-byte image digest and at most one operation UUID. Cap pending and cleanup debt together at 16384 items or 64 MiB per pipeline generation. Reserve head and cleanup capacity before admitting later work. Optional candidate item and BSON byte counters bound one page before dispatch. Restart clears unissued candidates and resets the attempt without losing settled effects.",
+      "growth": "One control per active epoch plus one position per input and bounded pending descriptors. Cap pending and cleanup debt together at 16384 items or 64 MiB per pipeline generation. Reserve head and cleanup capacity before admitting later work. Optional candidate item and BSON byte counters bound one page before dispatch. Restart clears unissued candidates and resets the attempt without losing settled effects.",
       "evidence": [
         "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java",
-        "app/src/test/java/io/tapstate/app/PreparedSrsSnapshotIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java"
       ]
     },
     {
@@ -4838,7 +4845,7 @@
       "physicalNames": [
         "join_replay"
       ],
-      "responsibility": "Independently addressable versioned write intent per batch or source position, fragment and target effect. Include original writer, fact incarnation, old/new contributions or keys, projection including zero totals, operation revision and receipts. A rescan cannot erase missing facts. A counted intent holds the proposed quantity for one typed representation. Until that effect settles, the other committed representations of the logical group remain frozen. Reconstruct their counts and original images again during replay, including after a target receipt is lost. Never infer widths or zones from target readback. A replay intent is valid only within the current private progress contract.",
+      "responsibility": "Independently addressable versioned write intent per batch or source position, fragment and target effect. Include original writer, fact incarnation, old/new contributions or keys, projection including zero totals, operation revision and receipts. A rescan cannot erase missing facts. A counted intent holds the proposed quantity for one typed representation. Until that effect settles, the other committed representations of the logical group remain frozen. Reconstruct their counts and original images again during replay, including after a target receipt is lost. Never infer widths or zones from target readback.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4857,14 +4864,14 @@
     {
       "id": "mongo.cache.join_target_owners",
       "resourceVersion": 1,
-      "proposalVersion": 6,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_target_owners"
       ],
-      "responsibility": "Exclusive current-result admission receipt keyed by canonical physical destination across tasks and aliases. Bind pipeline generation, step, target proof, writer epoch, outstanding operation and revision. Require independently established destination exclusion and drained earlier writes. Persist a single offline application bound to the previous dispatch, destination and scoped contract before startup. A pending application suspends dispatch. Before first start only the stopped authoring scope and its node fence may persist the application and signature. A prepared scope requires the original pipeline claim. Index pending receipts by scope, step and resolved target contract. Verify the signature against installation trust both on submission and on consumption. Consume the verified receipt and install its writer atomically with the protected progress record. CACHE alone cannot fence external transactions. A separate signed retirement contract binds the prior owner and generation. Explicit clearing must verify all retired destinations with no open effects before releasing their reservations. An admission receipt cannot authorize retirement. Only explicit signed retirement for a clearing Stop can release an open, undispatched fact after the pinned replica loses numeric proof. Recheck the stopped execution, failure summary, matching degraded generation, saved input and absence of outstanding dispatches at application, signature and clearing. Do not advance the event, release on deletion or repair target data.",
+      "responsibility": "Exclusive current-result admission receipt keyed by canonical physical destination across tasks and aliases. Bind pipeline generation, step, target proof, writer epoch, outstanding operation and revision. Require independently established destination exclusion and drained earlier writes. Persist a single offline application bound to the previous dispatch, destination and scoped contract before startup. A pending application suspends dispatch. Before first start only the stopped authoring scope and its node fence may persist the application and signature. A prepared scope requires the original pipeline claim. Index pending receipts by scope, step and resolved target contract. Verify the signature against installation trust both on submission and on consumption. Consume the verified receipt and install its writer atomically with the protected progress record. CACHE alone cannot fence external transactions. A separate signed retirement contract binds the prior owner and generation. Explicit clearing must verify all retired destinations with no open effects before releasing their reservations. An admission receipt cannot authorize retirement.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4875,7 +4882,6 @@
       "consistency": "join-state-v2",
       "growth": "One receipt and at most one expiring pending application per reserved physical target, with one active serialized operation. Retain through stop and recovery. Release only after retirement, settlement and verified writer exit.",
       "evidence": [
-        "app/src/test/java/io/tapstate/app/PreparedSrsSnapshotIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java",
         "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
       ]
@@ -4985,14 +4991,14 @@
     {
       "id": "mongo.config.capture_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 7,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "capture_preparations"
       ],
-      "responsibility": "One-time CONFIG authority for original capture state creation. An optional connector artifact hash records the exact verified JAR of a version-partitioned shared capture. The canonical source identity still identifies the authored source. A transfer can use a deterministic independent physical capture when a shared candidate cannot prove coverage. An explicitly enabled saved Source with a verified current binding and artifact can issue the same shared physical birth without a business Pipeline. Reuse the existing retained birth and original authorization; reject missing CACHE facts for a recorded birth. Read the original saved Source authorization, identity and CONFIG binding in the same CONFIG transaction that reserves the canonical shared capture and associated notes. Contend with Source edits on the original configuration revision. The exact existing CACHE first-creation authorization is used in a separate CACHE transaction. For a new shared CDC capture after a clearing Stop, CONFIG verifies a start-point-only change against the completed operation, original closure and current intent before issuing the single-use grant. This does not confer recovery or replacement authority. Only a proven unopened first shared CDC window refusal can cancel the exact original reservation. CONFIG fences its empty CHAIN namespace and finalizes only against the matching CACHE deletion receipt. The next grant and note generation cannot reuse cancelled authority.",
+      "responsibility": "Finite Nest loads with relationships use the shared capture identity and require shared access. Other finite captures keep their own snapshot identity. One-time CONFIG authority for original capture state creation. An optional connector artifact hash records the exact verified JAR of a version-partitioned shared capture. The canonical source identity still identifies the authored source. A transfer can use a deterministic independent physical capture when a shared candidate cannot prove coverage. An explicitly enabled saved Source with a verified current binding and artifact can issue the same shared physical birth without a business Pipeline. Reuse the existing retained birth and original authorization; reject missing CACHE facts for a recorded birth. Read the original saved Source authorization, identity and CONFIG binding in the same CONFIG transaction that reserves the canonical shared capture and associated notes. Contend with Source edits on the original configuration revision. The exact existing CACHE first-creation authorization is used in a separate CACHE transaction. For a new shared CDC capture after a clearing Stop, CONFIG verifies a start-point-only change against the completed operation, original closure and current intent before issuing the single-use grant. This does not confer recovery or replacement authority. Only a proven unopened first shared CDC window refusal can cancel the exact original reservation. CONFIG fences its empty CHAIN namespace and finalizes only against the matching CACHE deletion receipt. The next grant and note generation cannot reuse cancelled authority.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCaptureStatePreparations"
       ],

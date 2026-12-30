@@ -551,64 +551,29 @@ class MongoCacheSrsStoresIT {
     }
 
     @Test void bothJoinDestinationsKeepTheSameInputUntilTheLastTargetConfirms() throws Exception {
-        for (String input : List.of("valid", "conflict", "missing")) checkCoordinatedInput(input);
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"truncated", "oversized", "items", "bytes", "items-high", "bytes-high",
-            "peer-image", "peer-event", "peer-valid"})
-    void coordinatedInputKeepsItsOriginalReservation(String input) throws Exception {
-        checkCoordinatedInput(input);
-    }
-
-    private void checkCoordinatedInput(String input) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         withFixture(f -> {
             var pipeline = f.pipeline();
             f.domain.prepareJoinResults(f.scope, ACTIVE);
-            java.util.function.Function<String, MongoJoinResultStore.Admission> request = destination -> {
+            java.util.function.Function<String, MongoJoinResultStore> acquire = destination -> {
                 var authority = new JoinTargetAllocation(issuer.getPublic(), destination);
                 var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", destination, authority, ACTIVE);
-                store.checkKeyedReplacements((previous, next) -> { throw new AssertionError(); });
                 try {
                     var signer = java.security.Signature.getInstance("Ed25519");
                     signer.initSign(issuer.getPrivate());
                     long until = Instant.now().plusSeconds(120).getEpochSecond();
                     signer.update(store.prepare(destination, "grant", until));
-                    return new MongoJoinResultStore.Admission(store, store.challenge(),
-                            new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
+                    store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
                             destination, Map.of("orders", "chain/1/10"));
                 } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
-            };
-            java.util.function.Function<String, MongoJoinResultStore> acquire = destination -> {
-                var ticket = request.apply(destination);
-                ticket.store().admitTogether(List.of(ticket));
-                return ticket.store();
+                return store;
             };
             var leader = acquire.apply("orders");
             var other = acquire.apply("copy");
             leader.coordinate(List.of(other));
             long scan = leader.startScan().scan();
-            if (input.startsWith("peer-")) {
-                leader.finishScan(scan);
-                assertThat(leader.beginEvent(new MongoJoinResultStore.Event("orders", 1, 11), 10)).isTrue();
-            }
             var row = new byte[]{1};
             leader.beginFact("41", row);
-            if (input.startsWith("items") || input.startsWith("bytes")) {
-                var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
-                var peer = new Document("_id.destination", "copy");
-                var edit = new Document(input.replace("-high", ""), input.endsWith("-high") ? Long.MAX_VALUE : 0L);
-                assertThat(progress.updateOne(peer, new Document("$set", edit)).getModifiedCount()).isOne();
-                var retained = progress.find(peer).first();
-                assertThatThrownBy(() -> acquire.apply("copy")).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                    assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
-                            Map.entry("field", "join-recovery-input"));
-                });
-                assertThat(progress.find(peer).first()).isEqualTo(retained);
-                return;
-            }
             var change = new MongoJoinResultStore.Change("41", "shared", row, 1, true);
             var first = leader.dispatch(change);
             leader.committed(first.operation());
@@ -617,54 +582,7 @@ class MongoCacheSrsStoresIT {
             code(() -> leader.confirmPrivate("41", true), IoError.JOIN_TARGET_UNPROVEN);
             assertThat(leader.checkpoint().prefix()).isZero();
             assertThat(other.checkpoint()).isEqualTo(leader.checkpoint());
-            if (input.startsWith("peer-")) {
-                var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
-                var peer = new Document("_id.destination", "copy");
-                var primary = request.apply("orders");
-                var secondary = request.apply("copy");
-                var roster = List.of(primary, secondary);
-                if (input.equals("peer-valid")) {
-                    assertThat(primary.store().admitTogether(roster).fact()).isEqualTo("41");
-                    assertThat(secondary.store().pending()).contains(pending);
-                    return;
-                }
-                var edit = input.equals("peer-image")
-                        ? new Document("input.image", new org.bson.types.Binary(new byte[]{2}))
-                        : new Document("event.sequence", 12L).append("stage.trigger.sequence", 12L);
-                assertThat(progress.updateOne(peer, new Document("$set", edit)).getModifiedCount()).isOne();
-                var retained = progress.find(peer).first();
-                assertThatThrownBy(() -> primary.store().admitTogether(roster))
-                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
-                            assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                            assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
-                                    Map.entry("field", "join-recovery-input"));
-                        });
-                assertThat(progress.find(peer).first()).isEqualTo(retained);
-                for (var entry : roster) assertThat(entry.store().challenge()).isEqualTo(entry.challenge());
-                return;
-            }
             var resumed = acquire.apply("orders");
-            if (!input.equals("valid")) {
-                var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
-                var peer = new Document("_id.destination", "copy").append("pending", pending.operation());
-                var edit = switch (input) {
-                    case "missing" -> new Document("$unset", new Document("input", 1));
-                    case "truncated" -> new Document("$set", new Document("input.image", new org.bson.types.Binary(new byte[0])));
-                    case "oversized" -> new Document("$set", new Document("input.size", Long.MAX_VALUE));
-                    default -> new Document("$set", new Document("input.fact", "42"));
-                };
-                assertThat(progress.updateOne(peer, edit)
-                        .getModifiedCount()).isOne();
-                var retained = progress.find(peer).first();
-                assertThatThrownBy(() -> acquire.apply("copy")).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                    assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
-                            Map.entry("field", "join-recovery-input"));
-                });
-                assertThat(progress.find(peer).first()).isEqualTo(retained);
-                assertThat(resumed.checkpoint().prefix()).isZero();
-                return;
-            }
             var copy = acquire.apply("copy");
             resumed.coordinate(List.of(copy));
             assertThat(copy.pending().orElseThrow().operation()).isEqualTo(pending.operation());
@@ -764,62 +682,6 @@ class MongoCacheSrsStoresIT {
             store.committed(stale.operation());
             store.settle(stale.operation());
             assertThat(store.confirmPrivate("order", true).prefix()).isOne();
-        });
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"truncated", "array", "missing-input", "valid"})
-    void onlyValidOpenAttemptsCanConsumeAnAdmission(String edit) throws Exception {
-        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
-        withFixture(f -> {
-            var pipeline = f.pipeline();
-            f.domain.prepareJoinResults(f.scope, ACTIVE);
-            var store = joinAcquisition(f, pipeline, issuer, authority).get();
-            store.startScan();
-            store.beginFact("order", new byte[]{1});
-            boolean missing = edit.equals("missing-input");
-            if (missing) {
-                store.stage(new MongoJoinResultStore.Change("order", "red", new byte[]{2}, 1, true));
-                store.dispatch(store.staged().orElseThrow());
-            }
-            var next = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", "physical", authority, ACTIVE);
-            next.checkKeyedReplacements((prior, current) -> { throw new AssertionError(); });
-            long until = Instant.now().plusSeconds(120).getEpochSecond();
-            byte[] signature;
-            try {
-                var signer = java.security.Signature.getInstance("Ed25519");
-                signer.initSign(issuer.getPrivate());
-                signer.update(next.prepare("contract", "grant", until));
-                signature = signer.sign();
-            } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
-            next.submit("contract", signature);
-            var challenge = next.challenge();
-            var receipt = new JoinTargetAllocation.Receipt("grant", until, signature);
-            var owners = SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(f.database);
-            var anchors = Map.of("orders", "chain/1/10");
-            if (edit.equals("valid")) {
-                next.admit(challenge, receipt, "contract", anchors);
-                assertThat(next.recoveryInput("order")).containsExactly(1);
-                assertThat(owners.find().first()).doesNotContainKey("application");
-                return;
-            }
-            var owner = owners.find().first();
-            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
-            var attempt = progress.find().first().getString("attempt");
-            var damage = new Document("attempt", edit.equals("array") ? List.of(attempt) : attempt.substring(1));
-            var update = missing ? new Document("$unset", new Document("fact", 1).append("input", 1))
-                    : new Document("$set", damage);
-            assertThat(progress.updateOne(new Document(), update).getModifiedCount()).isOne();
-            var before = progress.find().first();
-            var error = org.assertj.core.api.Assertions.catchThrowable(() -> next.admit(challenge, receipt, "contract", anchors));
-            assertThat(owners.find().first().equals(owner)).as("original writer and application").isTrue();
-            assertThat(progress.find().first()).isEqualTo(before);
-            assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
-                        Map.entry("field", missing ? "join-recovery-input" : "join-results"));
-            });
         });
     }
 
@@ -1133,37 +995,6 @@ class MongoCacheSrsStoresIT {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void anOpenEventCannotBecomeAScanBetweenFacts(boolean confirmed) throws Exception {
-        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
-        withFixture(f -> {
-            var pipeline = f.pipeline();
-            f.domain.prepareJoinResults(f.scope, ACTIVE);
-            var acquire = joinAcquisition(f, pipeline, issuer, authority);
-            var first = acquire.get();
-            first.finishScan(first.startScan().scan());
-            assertThat(first.beginEvent(new MongoJoinResultStore.Event("orders", 1, 11), 10)).isTrue();
-            if (confirmed) {
-                first.beginFact("order", new byte[]{1});
-                first.confirmPrivate("order", true);
-            }
-            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
-            var filter = new Document("stage.phase", "betweenFacts").append("complete", true);
-            assertThat(progress.updateOne(filter, new Document("$set", new Document("complete", false)))
-                    .getModifiedCount()).isOne();
-            var retained = progress.find().first();
-            assertThatThrownBy(acquire::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
-                        Map.entry("field", "join-recovery-input"));
-            });
-            assertThat(first.pendingRequest()).isPresent();
-            assertThat(progress.find().first()).isEqualTo(retained);
-        });
-    }
-
-    @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"true,valid", "false,valid", "true,revision", "false,revision",
             "true,items", "false,items", "true,bytes", "false,bytes", "true,debit", "false,debit",
             "true,open", "false,open", "true,target", "false,target",
@@ -1440,11 +1271,7 @@ class MongoCacheSrsStoresIT {
             var pipeline = f.pipeline();
             var scope = pipeline.scope();
             f.domain.prepareJoinResults(f.scope, ACTIVE);
-            var anchors = Map.of(
-                    "orders", io.tapstate.core.common.JsonWriter.write(List.of(
-                            "source", "capture", "", "", "orders", "chain", 1L, 0L, 1L, "snapshot", 10L, 0L, 0L)),
-                    "customers", io.tapstate.core.common.JsonWriter.write(List.of(
-                            "source", "capture", "", "", "customers", "chain", 1L, 0L, 1L, "snapshot", 20L, 1L, 1L)));
+            var anchors = Map.of("orders", "chain/1/10", "customers", "chain/1/20");
             java.util.function.Supplier<MongoJoinResultStore> open = () -> f.domain.joinResults(scope,
                     pipeline.fence(), "join", "physical-target", authority, ACTIVE);
             java.util.function.Function<MongoJoinResultStore.Challenge, JoinTargetAllocation.Receipt> sign = challenge -> {
@@ -1581,24 +1408,6 @@ class MongoCacheSrsStoresIT {
             var inserted = second.dispatch(second.staged().orElseThrow());
             second.committed(inserted.operation());
             second.settle(inserted.operation());
-            second.checkKeyedReplacements((before, after) -> assertThat(before).isNotEqualTo(after));
-            byte[] priorImage = keyed.row();
-            for (var bytes : List.of(new byte[]{4}, keyed.row())) {
-                second.restartFact("41@2");
-                var changed = second.dispatch(new MongoJoinResultStore.Change("41@2", "new-key", bytes, 1, true));
-                var pendingPrior = second.keyedBeforeImage(changed.operation()).orElseThrow();
-                assertThat(pendingPrior.row()).isEqualTo(priorImage);
-                assertThat(pendingPrior.acknowledged()).isFalse();
-                assertThat(second.keyedBeforeImage(changed.operation())).contains(pendingPrior);
-                second.committed(changed.operation());
-                var acknowledged = second.pending().orElseThrow();
-                var confirmedPrior = second.keyedBeforeImage(acknowledged.operation()).orElseThrow();
-                assertThat(confirmedPrior.row()).isEqualTo(priorImage);
-                assertThat(confirmedPrior.acknowledged()).isTrue();
-                assertThat(confirmedPrior).isNotEqualTo(pendingPrior);
-                priorImage = bytes;
-                second.settle(acknowledged.operation());
-            }
             second.restartFact("41@2");
             var staleKey = second.dispatch(second.stale().orElseThrow());
             assertThat(staleKey.desired()).isZero();
@@ -1614,7 +1423,6 @@ class MongoCacheSrsStoresIT {
             var order = new MongoJoinResultStore.Event("orders", 2, 11);
             var dimension = new MongoJoinResultStore.Event("customers", 2, 21);
             assertThat(second.beginEvent(order, 10)).isTrue();
-            assertThat(second.alreadySettled(order, 10)).isFalse();
             second.beginFact("41@2", row, order);
             var write = second.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, 1, false));
             assertThat(write.desired()).isEqualTo(2);
@@ -1636,7 +1444,6 @@ class MongoCacheSrsStoresIT {
             assertThat(third.origin("41@2")).contains(order);
             third.finishEvent(order);
             assertThat(third.openEvent()).isEmpty();
-            assertThat(third.alreadySettled(order, 10)).isTrue();
             assertThat(third.beginEvent(order, 10)).isFalse();
             assertThatThrownBy(() -> third.beginEvent(new MongoJoinResultStore.Event("orders", 2, 13), 10))
                     .isInstanceOf(TapstateException.class);
@@ -1689,15 +1496,6 @@ class MongoCacheSrsStoresIT {
             code(() -> f.domain.requireJoinRetirement(scope, ACTIVE), IoError.JOIN_TARGET_UNPROVEN);
             var retire = open.get();
             var purpose = MongoJoinResultStore.retirementContract("out");
-            var saved = progress.find().first();
-            var progressKey = new Document("_id", saved.get("_id"));
-            var opaque = List.of(new Document("source", "orders").append("position", "chain/1/10"),
-                    new Document("source", "customers").append("position", "chain/1/20"));
-            assertThat(progress.updateOne(progressKey, new Document("$set", new Document("anchors", opaque)))
-                    .getModifiedCount()).isOne();
-            code(() -> retire.prepare(purpose, "lease", Instant.now().plusSeconds(90).getEpochSecond()),
-                    IoError.JOIN_TARGET_UNPROVEN);
-            assertThat(progress.replaceOne(progressKey, saved).getModifiedCount()).isOne();
             var statement = retire.prepare(purpose, "lease", Instant.now().plusSeconds(90).getEpochSecond());
             try {
                 var signer = java.security.Signature.getInstance("Ed25519");
@@ -1864,6 +1662,14 @@ class MongoCacheSrsStoresIT {
             assertThat(lookup.matching(id, readable.generation(), 1, required, byId, firstRow)).isEmpty();
 
             var applied = pending.confirmWrite("job", write);
+            assertThatThrownBy(() -> store.confirmUpdates(pending, List.of("a", "lost-after-check")))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsEntry("field", "replicaUpdateMatch");
+                    });
+            assertThat(store.load(id)).contains(pending);
+            assertThat(store.confirmUpdates(pending, List.of("a"))).isTrue();
+            assertThat(store.confirmUpdates(pending, List.of("a"))).isTrue();
             assertThat(store.replace(pending, applied)).isTrue();
             assertThat(store.load(id)).contains(applied);
             assertThat(applied.generation()).isEqualTo(readable.generation());

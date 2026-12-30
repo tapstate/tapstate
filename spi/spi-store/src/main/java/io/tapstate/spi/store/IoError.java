@@ -94,7 +94,6 @@ public enum IoError implements TapstateErrorCode {
 
     /** Issued first-state authority has incomplete or inconsistent CACHE history; no counters may be recreated. */
     PIPELINE_STATE_REBUILD_REQUIRED(IoErrorDefinitions.PIPELINE_STATE_REBUILD_REQUIRED),
-    JOIN_REPLICA_REBUILD_REQUIRED(IoErrorDefinitions.JOIN_REPLICA_REBUILD_REQUIRED),
     JOIN_RESULT_KEY_CONFLICT(IoErrorDefinitions.JOIN_RESULT_KEY_CONFLICT),
     JOIN_STAGING_CAPACITY(IoErrorDefinitions.JOIN_STAGING_CAPACITY),
     JOIN_TARGET_UNPROVEN(IoErrorDefinitions.JOIN_TARGET_UNPROVEN),
@@ -224,7 +223,10 @@ public enum IoError implements TapstateErrorCode {
     SYNC_MATCH_CHANGE_UNVERIFIED(IoErrorDefinitions.SYNC_MATCH_CHANGE_UNVERIFIED),
 
     /** Stopped Nest root replacement exceeds its bounded root-count or byte budget. */
-    NEST_REPLACEMENT_CAPACITY(IoErrorDefinitions.NEST_REPLACEMENT_CAPACITY);
+    NEST_REPLACEMENT_CAPACITY(IoErrorDefinitions.NEST_REPLACEMENT_CAPACITY),
+
+    /** A previous Nest cache format cannot be resumed by this runtime. */
+    NEST_STATE_REBUILD_REQUIRED(IoErrorDefinitions.NEST_STATE_REBUILD_REQUIRED);
 
     private final ProductErrorDefinition definition;
 

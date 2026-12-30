@@ -20,8 +20,6 @@ import io.tapstate.core.dsl.DslError;
 import io.tapstate.messages.MessageCatalog;
 import io.tapstate.spi.store.IoError;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -232,44 +230,21 @@ class ApiExceptionHandlerTest {
         }
     }
 
-    @Test void anUnprovenDimensionRequiresAnExplicitSharedRebuildBeforeReloadingTheJoin() {
-        var response = handler.handle(new TapstateException(IoError.JOIN_REPLICA_REBUILD_REQUIRED,
-                Map.of("source", "inventory", "table", "parts"), null));
+    @Test void nestUpgradeExplainsHowToClearStateAndRebuildTheCache() {
+        var response = handler.handle(new TapstateException(IoError.NEST_STATE_REBUILD_REQUIRED, Map.of("pipeline", "flow"), null));
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(response.getBody().code()).isEqualTo("TS0480074");
-        assertThat(response.getBody().message()).contains("inventory", "parts", "numeric key precision");
-        assertThat(response.getBody().solution()).containsSubsequence("Stop all linked pipelines",
-                "STOPPED", "signed retirement", "CLEAR", "keep the state",
-                "Manually rebuild the shared replica", "ready", "STOP",
-                "Retire any signed allocation", "CLEAR", "target rows", "full load");
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"zh-CN", "zh-TW"})
-    void settledJoinsAlsoRequireRetirementInBothChineseLocales(String language) {
-        RequestAttributes previous = RequestContextHolder.getRequestAttributes();
-        try {
-            var request = new MockHttpServletRequest();
-            request.addHeader("Accept-Language", language);
-            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
-            var response = handler.handle(new TapstateException(IoError.JOIN_REPLICA_REBUILD_REQUIRED,
-                    Map.of("source", "inventory", "table", "parts"), null));
-            assertThat(response.getBody().solution()).containsSubsequence("STOPPED", "\u9000\u5f79", "CLEAR",
-                    language.equals("zh-CN") ? "\u5c31\u7eea" : "\u5c31\u7dd2", "STOP", "\u9000\u5f79", "CLEAR");
-        } finally {
-            if (previous == null) RequestContextHolder.resetRequestAttributes();
-            else RequestContextHolder.setRequestAttributes(previous);
-        }
+        assertThat(response.getBody().message()).contains("flow", "Nest cache", "older");
+        assertThat(response.getBody().solution()).containsSubsequence("stop flow", "without", "--keep-state",
+                "confirm clearing the pipeline state", "start flow", "rebuild");
     }
 
     @Test void joinUpgradeExplainsTheExplicitRecoveryWithoutChangingTheTarget() {
         var response = handler.handle(new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", "flow"), null));
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(response.getBody().code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
-        assertThat(response.getBody().message()).contains("flow", "Join", "older format", "numeric precision");
-        assertThat(response.getBody().solution()).containsSubsequence("settle pending writes with the original version",
-                "STOP", "Retire any signed allocation", "SRS", "fresh snapshot", "same event will fail again",
-                "CLEAR", "full load", "keeps target data");
+        assertThat(response.getBody().message()).contains("flow", "Join", "older format");
+        assertThat(response.getBody().solution()).contains("Stop", "clear", "full load", "keeps target data");
     }
 
     @Test void aKnownPipelineRequiringAnExplicitStateRebuildIsAStateConflict() {
@@ -592,6 +567,7 @@ class ApiExceptionHandlerTest {
                 io.tapstate.core.common.NestErrorDefinitions.KEY_AMBIGUOUS,
                 io.tapstate.core.common.NestErrorDefinitions.REFERENCED_LEVEL_CARRIES_EMBEDS,
                 io.tapstate.core.common.NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
+                io.tapstate.core.common.NestErrorDefinitions.APPEND_MODE_REMOVED,
                 io.tapstate.core.common.NestErrorDefinitions.OR_ON_NOT_A_REFERENCE,
                 io.tapstate.core.common.NestErrorDefinitions.ROLLUP_ON_REFERENCE_EMBED,
                 io.tapstate.core.common.NestErrorDefinitions.ROLLUP_FIELD_CONFLICT)) {

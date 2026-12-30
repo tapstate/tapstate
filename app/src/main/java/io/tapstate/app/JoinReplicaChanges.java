@@ -8,7 +8,6 @@ import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.RowDelta;
 import io.tapstate.core.event.SourceOrder;
-import io.tapstate.runtime.engine.join.JoinStateEncoding;
 import io.tapstate.runtime.engine.join.JoinStores;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SrsReplicaRows;
@@ -49,7 +48,7 @@ final class JoinReplicaChanges {
     }
 
     /** Verify the original retained record before even attempting the interrupted target effect. */
-    java.util.Optional<Envelope> interrupted(String savedFact) {
+    java.util.Optional<Envelope> interrupted() {
         return prepared.results().openEvent().map(event -> {
             var source = source(event.stream());
             var record = retained(source, event.sequence());
@@ -60,66 +59,9 @@ final class JoinReplicaChanges {
                 requireEventKeys(alias, record.before(), record.after(), record.rowDelta());
             });
             var at = new ChainPosition(new SourceOrder(record.epoch(), event.sequence()), record.srcToken());
-            var change = new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
+            return new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
                     null, Map.of(event.stream(), at)).withRowDelta(record.rowDelta());
-            if (savedFact != null && prepared.inputs().get(factAlias).stream().equals(event.stream())
-                    && !matchesInput(savedFact, event, change)) {
-                throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
-                        Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), null);
-            }
-            return change;
         });
-    }
-
-    private boolean matchesInput(String fact, Event event, Envelope record) {
-        var store = prepared.results();
-        var origin = store.recoveryOrigin(fact);
-        var input = store.recoveryInput(fact);
-        boolean withdrawal = input.length == 0;
-        boolean before = hasKey(record.before()) && fact.equals(identity.apply(record.before()));
-        boolean after = hasKey(record.after()) && fact.equals(identity.apply(record.after()));
-        // A dimension alias can refresh another fact, or a later incarnation already covered.
-        boolean refresh = !withdrawal && origin.isEmpty()
-                && prepared.inputs().values().stream().filter(i -> i.stream().equals(event.stream())).count() > 1;
-        if (!before && !after) return refresh;
-        if (refresh && olderThanOrigin(fact, event)) return true;
-        // A sparse update with only one key keeps the existing identity.
-        if (record.op() == Op.UPDATE && (before && after || !hasKey(record.before()) || !hasKey(record.after())))
-            return !withdrawal && origin.isEmpty() && matchesPostimage(input, record);
-        // A refresh following the insertion retains its origin in confirmed coverage.
-        if (after) return !withdrawal && (origin.filter(event::equals).isPresent()
-                || refresh && store.origin(fact).filter(event::equals).isPresent()) && matchesPostimage(input, record);
-        if (withdrawal) return origin.isEmpty();
-        // Only a later insertion found during a rescan can keep the old side alive.
-        if (origin.isEmpty() || event.equals(origin.get())) return false;
-        var replacement = retained(source(event.stream()), origin.get().sequence());
-        if (replacement.epoch() != origin.get().epoch() || replacement.op() != Op.INSERT) return false;
-        requireRecoveryKeys(factAlias, replacement.after());
-        return hasKey(replacement.after()) && fact.equals(identity.apply(replacement.after()))
-                && sameImage(input, replacement.after());
-    }
-
-    private boolean matchesPostimage(byte[] input, Envelope change) {
-        var delta = change.rowDelta();
-        if (change.op() == Op.INSERT || delta != null && delta.completeImages())
-            return sameImage(input, change.after());
-        var saved = JoinReplicaFullLoad.decode(prepared.pipeline(), input, "join-recovery-input");
-        // Unmarked updates replace only supplied top-level fields, including explicit nulls.
-        if (delta == null) return change.after().entrySet().stream().allMatch(field ->
-                saved.containsKey(field.getKey()) && sameStoredValue(saved.get(field.getKey()), field.getValue()));
-        if (!sameKey(saved.get(delta.stableKey()), change.after().get(delta.stableKey()))) return false;
-        // The staged postimage must already contain every attested change.
-        try {
-            return sameStoredValue(saved, SrsReplicaRows.applyVerifiedDelta(saved, change, delta));
-        } catch (SrsReplicaRows.Failure invalid) {
-            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
-                    Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), invalid);
-        }
-    }
-
-    private boolean sameImage(byte[] input, Map<String, Object> after) {
-        return java.util.Arrays.equals(input, JoinStateEncoding.encodeRow(after))
-                || sameStoredValue(JoinReplicaFullLoad.decode(prepared.pipeline(), input, "join-recovery-input"), after);
     }
 
     // A hot row can retain trailing zeros that the durable Decimal128 image cannot encode.
@@ -146,41 +88,16 @@ final class JoinReplicaChanges {
         return false;
     }
 
-    private boolean hasKey(Map<String, Object> image) {
-        return image != null && factKeys.stream().allMatch(key ->
-                io.tapstate.core.event.ConvertedValue.unwrap(image.get(key)) != null);
-    }
-
-    private void requireImage(Op op, Map<String, Object> before, Map<String, Object> after) {
-        boolean invalid = switch (op) {
-            case INSERT -> before != null || after == null;
-            case DELETE -> before == null || after != null;
-            case UPDATE -> after == null;
-            case READ, DDL -> true;
-        };
-        if (invalid)
-            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
-                    Map.of("id", prepared.pipeline(), "field", "join-recovery-input"), null);
-    }
-
     private void requireEventKeys(String alias, Map<String, Object> before, Map<String, Object> after, RowDelta delta) {
-        requireRecoveryKeys(alias, before);
-        requireRecoveryKeys(alias, after);
+        prepared.matches().requireRecoveryKeys(prepared.pipeline(), alias, before);
+        prepared.matches().requireRecoveryKeys(prepared.pipeline(), alias, after);
         // Only attested assignments give dotted names their nested-path meaning.
         if (delta == null || delta.completeImages() || after == null) return;
         for (var path : delta.assignments()) {
             int dot = path.indexOf('.');
             var value = after.get(path);
-            if (dot > 0 && value != null) requireRecoveryKeys(alias, Map.of(path.substring(0, dot), value));
+            if (dot > 0 && value != null) prepared.matches().requireRecoveryKeys(prepared.pipeline(), alias, Map.of(path.substring(0, dot), value));
         }
-    }
-
-    private void requireRecoveryKeys(String alias, Map<String, Object> row) {
-        if (row == null || row.isEmpty()) return;
-        if (alias.equals(factAlias)) {
-            prepared.matches().requireRecoveryFact(prepared.pipeline(), factKeys, row);
-            load.requireSelectedFact(row);
-        } else prepared.matches().requireRecoveryKeys(prepared.pipeline(), alias, row);
     }
 
     private JoinReplicaPreparation.Input source(String stream) {
@@ -191,30 +108,30 @@ final class JoinReplicaChanges {
     void accept(Envelope change) {
         guard.run();
         var input = source(change.src());
-        requireImage(change.op(), change.before(), change.after());
         var order = change.position().order();
         var event = new Event(change.src(), order.epoch(), order.seq());
         var store = prepared.results();
-        long floor = input.binding().recoveryAfter().get(input.table());
+        if (!store.beginEvent(event, input.binding().recoveryAfter().get(input.table()))) return;
+        if (change.op() == Op.DDL || change.op() == Op.READ) throw unavailable();
         var aliases = new LinkedHashSet<String>();
         prepared.inputs().forEach((name, candidate) -> {
             if (candidate.stream().equals(change.src())) aliases.add(name);
         });
+        var delta = change.rowDelta();
+        // A projected update can omit the assignment paths. Check the original event
+        // only if a dotted time with an offset could be part of a nested key.
+        if (change.op() == Op.UPDATE && delta == null && change.after() != null
+                && change.after().entrySet().stream().anyMatch(field -> field.getKey().indexOf('.') > 0
+                        && JoinReplicaMatches.containsOffsetTime(field.getValue()))) {
+            var original = retained(input, event.sequence());
+            if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
+            delta = original.rowDelta();
+        }
+        for (var alias : aliases) requireEventKeys(alias, change.before(), change.after(), delta);
         boolean fact = aliases.remove(factAlias);
         var matches = prepared.matches();
-        // A refused input must not create an open event that would block signed retirement.
-        Runnable apply;
-        try {
-            apply = prepare(input, event, change, aliases, fact);
-        } catch (TapstateException refused) {
-            // A duplicate can outlive its retained source image. Only durable settlement
-            // lets us ignore a failed preflight, never the absence of a pending write.
-            if (!store.alreadySettled(event, floor)) throw refused;
-            guard.run();
-            return;
-        }
-        if (!store.beginEvent(event, floor)) return;
-        apply.run();
+        matches.awaitApplied(aliases, order.seq(), guard);
+        if (fact) replaceFact(input, event, change, delta);
         if (!aliases.isEmpty()) matches.withSharedLookup(() -> {
             boolean indexed = matches.affected(aliases, change.before(), change.after(), state,
                     (key, row) -> settle(key, row, null));
@@ -234,25 +151,8 @@ final class JoinReplicaChanges {
         store.finishEvent(event);
     }
 
-    private Runnable prepare(JoinReplicaPreparation.Input input, Event event, Envelope change,
-            java.util.Set<String> aliases, boolean fact) {
-        var delta = change.rowDelta();
-        if (delta == null && change.op() == Op.UPDATE
-                && (fact || change.after().keySet().stream().anyMatch(path -> path.indexOf('.') > 0))) {
-            // The source projection can omit assignment evidence. Read the exact retained event once.
-            var original = retained(input, event.sequence());
-            if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
-            delta = original.rowDelta();
-        }
-        for (var alias : aliases) requireEventKeys(alias, change.before(), change.after(), delta);
-        prepared.matches().awaitApplied(aliases, event.sequence(), guard);
-        return fact ? prepareFact(input, event, change, delta) : () -> {};
-    }
-
-    private Runnable prepareFact(JoinReplicaPreparation.Input input, Event event, Envelope change, RowDelta delta) {
+    private void replaceFact(JoinReplicaPreparation.Input input, Event event, Envelope change, RowDelta delta) {
         var before = change.before();
-        // A move or deletion can retract the old projection before the new row is considered.
-        requireRecoveryKeys(factAlias, before);
         var row = change.after();
         // Updates without an old key refer to the mirrored row under the current key.
         if (change.op() == Op.UPDATE && (before == null || factKeys.stream()
@@ -261,6 +161,13 @@ final class JoinReplicaChanges {
         String old = before == null ? null : identity.apply(before);
         if (change.op() == Op.UPDATE && old != null) {
             var base = state.fact(old);
+            if (delta == null) {
+                // The generic source projection can omit assignment evidence. Consult the exact
+                // retained event, never a later source lookup or a different consumer's cursor.
+                var original = retained(input, event.sequence());
+                if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
+                delta = original.rowDelta();
+            }
             if (delta != null && !delta.completeImages()) {
                 if (base == null || !sameKey(base.get(delta.stableKey()), row.get(delta.stableKey())))
                     throw unavailable();
@@ -276,18 +183,20 @@ final class JoinReplicaChanges {
                 row = merged;
             }
         }
-        // Check the final image before settling either side of a key move.
-        requireRecoveryKeys(factAlias, row);
+        prepared.matches().requireFactAssociations(prepared.pipeline(), row);
         String next = row == null ? null : identity.apply(row);
         if (old == null && next == null) throw unavailable();
-        var current = old != null && !old.equals(next) ? state.fact(old) : null;
-        boolean withdraw = current != null && !olderThanOrigin(old, event);
-        var replacement = withdraw ? retainedReplacement(input, event, old, current) : null;
-        var image = row;
-        return () -> {
-            if (withdraw) settle(old, replacement == null ? null : current, replacement);
-            if (next != null && !olderThanOrigin(next, event)) settle(next, image, next.equals(old) ? null : event);
-        };
+        if (old != null && !old.equals(next)) {
+            var current = state.fact(old);
+            if (current != null && !olderThanOrigin(old, event)) {
+                var replacement = retainedReplacement(input, event, old, current);
+                if (replacement == null) settle(old, null, null);
+                else settle(old, current, replacement);
+            }
+        }
+        if (next != null && !olderThanOrigin(next, event)) {
+            settle(next, row, next.equals(old) ? null : event);
+        }
     }
 
     private boolean sameKey(Object previous, Object current) {
@@ -325,10 +234,7 @@ final class JoinReplicaChanges {
             while (cursor < end) {
                 var row = page.get(++cursor);
                 if (row == null) throw unavailable();
-                requireImage(row.op(), row.before(), row.after());
-                if (row.op() == Op.INSERT) requireRecoveryKeys(factAlias, row.after());
-                boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after()))
-                        && sameStoredValue(current, row.after());
+                boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after())) && sameStoredValue(current, row.after());
                 // Each model has one contiguous effective range. Prove both ends of every
                 // run with identical coordinates, including the exact replacement if found.
                 if (cursor == first) verifyModel(input, ring, cursor, row);
@@ -352,7 +258,6 @@ final class JoinReplicaChanges {
         String ring = SrsRingbuffer.ringName(run.miningChainId(), input.table());
         var record = prepared.stores().log().readBatch(ring, sequence, 1).records().get(sequence);
         verifyModel(input, ring, sequence, record);
-        requireImage(record.op(), record.before(), record.after());
         return record;
     }
 

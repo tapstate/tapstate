@@ -214,6 +214,52 @@ class MongoCacheOperatorStateStoreIT {
         });
     }
 
+    @Test void membershipAndSplitBucketsReopenAsTypedVersionFourDocuments() {
+        withFixture(f -> {
+            f.domain.nestShapes(SCOPE, f.database.getName(), WorkloadClaimFence.from(f.claim), ACTIVE)
+                    .recordIfAbsent("doc", Set.of("[]"));
+            var member = new OperatorPlacement(SCOPE, f.database.getName(), OperatorPlacement.Resource.NEST_STATE,
+                    "doc", "[]", "members");
+            var links = new OperatorPlacement(SCOPE, f.database.getName(), OperatorPlacement.Resource.NEST_STATE,
+                    "doc", "[]", "links");
+            var order = new Document("epoch", 1L).append("sequence", 41L);
+            var payload = new Document("chain", "payments").append("order", order)
+                    .append("owner", List.of(11)).append("relation", new Document("type", "map")
+                            .append("value", List.of(List.of("id", 11), List.of("number", 7))));
+            var state = new Document("kind", "member").append("payloadVersion", 1).append("payload", payload);
+            var page = new Document("kind", "referenceHead").append("payloadVersion", 1)
+                    .append("payload", new Document("members", List.of(List.of(1, "B"))));
+            var format = org.bson.json.JsonWriterSettings.builder().outputMode(org.bson.json.JsonMode.EXTENDED).build();
+            for (var entry : Map.of(member, state, links, page).entrySet()) {
+                var at = entry.getKey();
+                var bytes = entry.getValue().toJson(format).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                f.writer(at).save(at.mapName(), "key", bytes);
+                assertThat(f.writer(at).load(at.mapName(), "key").orElseThrow()).isEqualTo(bytes);
+            }
+            var table = SystemCollections.CACHE_NEST_STATE.on(f.database);
+            assertThat(table.countDocuments(new Document("formatVersion", 5))).isEqualTo(2);
+            f.stop(7);
+            assertThatCode(() -> f.domain.startCheckpoint(SCOPE, ACTIVE, true)).doesNotThrowAnyException();
+        });
+    }
+
+    @Test void aRetainedBsonNestCacheBlocksStartupBeforeAnyStateIsChanged() {
+        withFixture(f -> {
+            var at = f.at(OperatorPlacement.Resource.NEST_STATE);
+            f.writer(at).save(at.mapName(), "root", nestState(1, 2));
+            f.stop(7);
+            var table = SystemCollections.CACHE_NEST_STATE.on(f.database);
+            table.updateOne(new Document(), new Document("$set", new Document("formatVersion", 3)));
+            var before = f.snapshot();
+            assertThatThrownBy(() -> f.domain.startCheckpoint(SCOPE, ACTIVE, true))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code().code()).isEqualTo("TS0480074");
+                        assertThat(failure.args()).containsEntry("pipeline", SCOPE.pipelineId());
+                    });
+            assertThat(f.snapshot()).isEqualTo(before);
+        });
+    }
+
     @Test void aCurrentRowCannotHideLegacyStateInTheSamePlacement() {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);
@@ -228,12 +274,15 @@ class MongoCacheOperatorStateStoreIT {
             var id = rows.getLast().get("_id");
             var legacy = new Document("_id", id).append("formatVersion", 2).append("state", new Binary(javaObject()));
             var malformed = new Document(legacy).append("state", new Binary(new byte[]{1}));
-            var unknown = new Document(rows.getLast()).append("formatVersion", 4);
-            for (var witness : List.of(legacy, malformed, unknown)) {
+            var oldBson = new Document(rows.getLast()).append("formatVersion", 3);
+            var unknown = new Document(rows.getLast()).append("formatVersion", 6);
+            var interim = new Document(rows.getLast()).append("formatVersion", 4);
+            for (var witness : List.of(interim, legacy, oldBson, malformed, unknown)) {
                 table.replaceOne(new Document("_id", id), witness);
-                assertThat(table.find().hintString("operator_placement").first().getInteger("formatVersion")).isEqualTo(3);
+                assertThat(table.find().hintString("operator_placement").first().getInteger("formatVersion")).isEqualTo(5);
                 var before = f.snapshot();
-                var expected = witness.equals(legacy) ? IoError.PIPELINE_STATE_REBUILD_REQUIRED : IoError.DOCUMENT_UNREADABLE;
+                var expected = witness.equals(interim) || witness.equals(legacy) || witness.equals(oldBson)
+                        ? IoError.NEST_STATE_REBUILD_REQUIRED : IoError.DOCUMENT_UNREADABLE;
                 code(() -> f.domain.startCheckpoint(SCOPE, ACTIVE, true), expected);
                 code(() -> f.domain.prepareOperatorDatabase(SCOPE, f.database.getName(),
                         WorkloadClaimFence.from(f.claim), UUID.randomUUID().toString(), ACTIVE), expected);
@@ -250,19 +299,23 @@ class MongoCacheOperatorStateStoreIT {
             f.stop(7);
             var table = SystemCollections.CACHE_NEST_STATE.on(f.database);
             var current = table.find().first();
-            assertThat(current.getInteger("formatVersion")).isEqualTo(3);
+            assertThat(current.getInteger("formatVersion")).isEqualTo(5);
             assertThat(current.get("state", Document.class).getInteger("payloadVersion")).isEqualTo(1);
             assertThat(writer.load(at.mapName(), "missing")).isEmpty();
 
             var legacy = new Document(current).append("formatVersion", 2).append("state", new Binary(javaObject()));
-            var unknown = new Document(current).append("formatVersion", 4);
+            var oldBson = new Document(current).append("formatVersion", 3);
+            var interim = new Document(current).append("formatVersion", 4);
+            var damagedBson = new Document(oldBson).append("state", new Document("kind", "root"));
+            var unknown = new Document(current).append("formatVersion", 6);
             var malformed = new Document(current).append("formatVersion", 2).append("state", new Binary(new byte[]{1}));
             var unknownPayload = new Document(current).append("state",
                     new Document(current.get("state", Document.class)).append("payloadVersion", 2));
-            for (var row : List.of(legacy, unknown, malformed, unknownPayload)) {
+            for (var row : List.of(legacy, oldBson, interim, damagedBson, unknown, malformed, unknownPayload)) {
                 table.replaceOne(new Document("_id", current.get("_id")), row);
                 var before = f.snapshot();
-                var expected = row.equals(legacy) ? IoError.PIPELINE_STATE_REBUILD_REQUIRED : IoError.DOCUMENT_UNREADABLE;
+                var expected = row.equals(interim) || row.equals(legacy) || row.equals(oldBson)
+                        ? IoError.NEST_STATE_REBUILD_REQUIRED : IoError.DOCUMENT_UNREADABLE;
                 code(() -> writer.load(at.mapName(), "key"), expected);
                 code(() -> writer.loadAll(at.mapName(), List.of("key")), expected);
                 code(() -> f.inspect(7, (placement, key, bytes, pending) -> fail("unreadable state was returned")), expected);
@@ -990,60 +1043,6 @@ class MongoCacheOperatorStateStoreIT {
         });
     }
 
-    @Test void aLegacyJoinPlacementCannotHideBehindACurrentRow() {
-        withFixture(f -> {
-            for (var kind : List.of(OperatorPlacement.Resource.JOIN_FACTS, OperatorPlacement.Resource.JOIN_DIMENSIONS,
-                    OperatorPlacement.Resource.JOIN_INDEXES, OperatorPlacement.Resource.JOIN_WRITERS)) {
-                var at = f.at(kind);
-                var writer = f.writer(at);
-                writer.save(at.mapName(), "first", MongoJoinStateFixture.payload(kind, 1));
-                writer.save(at.mapName(), "second", MongoJoinStateFixture.payload(kind, 2));
-                var rows = MongoCacheOperatorStateStore.table(kind).on(f.database);
-                var old = new Document("_id.key", OperatorStateText.encode("second"));
-                rows.updateOne(old, new Document("$set", new Document("formatVersion", 3)));
-                var before = f.snapshot();
-                var saved = rows.find(old).first();
-                code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE), IoError.JOIN_STATE_REBUILD_REQUIRED);
-                code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE,
-                        ignored -> { throw new AssertionError("unexpected schema lookup"); },
-                        (columns, row) -> { throw new AssertionError("unexpected row decode"); }),
-                        IoError.JOIN_STATE_REBUILD_REQUIRED);
-                code(() -> writer.load(at.mapName(), "second"), IoError.JOIN_STATE_REBUILD_REQUIRED);
-                assertThat(f.snapshot()).isEqualTo(before);
-                assertThat(rows.find(old).first()).isEqualTo(saved);
-                for (Object invalid : List.of(4L, 4.0, List.of(4))) {
-                    rows.updateOne(old, new Document("$set", new Document("formatVersion", invalid)));
-                    var invalidSnapshot = f.snapshot();
-                    unreadableJoinVersion(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE));
-                    unreadableJoinVersion(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE,
-                            ignored -> { throw new AssertionError("unexpected schema lookup"); },
-                            (columns, row) -> { throw new AssertionError("unexpected row decode"); }));
-                    assertThat(f.snapshot()).isEqualTo(invalidSnapshot);
-                    assertThat(rows.find(old).first()).containsEntry("formatVersion", invalid);
-                }
-                writer.save(at.mapName(), "second", MongoJoinStateFixture.payload(kind, 2));
-                f.domain.requireCompatibleJoin(SCOPE, ACTIVE);
-            }
-        });
-    }
-
-    @Test void legacyReplicaProgressAloneRequiresARebuildInItsOwnGeneration() {
-        withFixture(f -> {
-            var rows = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
-            var id = new Document("scope", MongoPipelinePreparationFacts.scope(SCOPE))
-                    .append("step", "join").append("destination", "physical");
-            var old = new Document("_id", id).append("version", 1).append("contract", "old").append("prefix", 7L);
-            var other = new PipelineIntentScope("cluster-a", 1, "cache-a", "other", 1);
-            var foreign = new Document(old).append("_id", new Document(id)
-                    .append("scope", MongoPipelinePreparationFacts.scope(other)));
-            rows.insertOne(foreign);
-            f.domain.requireCompatibleJoin(SCOPE, ACTIVE);
-            rows.insertOne(old);
-            code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE), IoError.JOIN_STATE_REBUILD_REQUIRED);
-            assertThat(rows.find(new Document("_id", id)).first()).isEqualTo(old);
-        });
-    }
-
     @Test void joinDocumentsPreserveVersionedStateAndRefuseLegacyWithoutChangingProgress() {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.JOIN_FACTS);
@@ -1052,7 +1051,7 @@ class MongoCacheOperatorStateStoreIT {
             writer.saveAll(name, Map.of("first", MongoJoinStateFixture.fact(42), "second", MongoJoinStateFixture.fact(43)));
             var table = SystemCollections.CACHE_JOIN_FACTS.on(f.database);
             var saved = table.find().first();
-            assertThat(saved.get("formatVersion")).isEqualTo(4);
+            assertThat(saved.get("formatVersion")).isEqualTo(3);
             assertThat(saved.get("state", Document.class)).containsEntry("kind", "fact").containsEntry("payloadVersion", 1);
             f.domain.requireCompatibleJoin(SCOPE, ACTIVE);
             assertThat(writer.loadAll(name, List.of("first", "second", "absent"))).containsOnlyKeys("first", "second");
@@ -1069,10 +1068,9 @@ class MongoCacheOperatorStateStoreIT {
             assertThat(f.snapshot()).isEqualTo(before);
             assertThat(table.countDocuments(new Document("formatVersion", 1))).isEqualTo(2);
 
-            for (var change : List.of(new Document("formatVersion", 2), new Document("formatVersion", 12),
-                    new Document("formatVersion", 3).append("state.payloadVersion", 99), new Document("state.payloadVersion", 99),
+            for (var change : List.of(new Document("formatVersion", 12), new Document("state.payloadVersion", 99),
                     new Document("state.kind", "dimension"), new Document("state.payload", "bad"))) {
-                table.updateMany(new Document(), new Document("$set", new Document("formatVersion", 4)
+                table.updateMany(new Document(), new Document("$set", new Document("formatVersion", 3)
                         .append("state", saved.get("state"))));
                 table.updateMany(new Document(), new Document("$set", change));
                 code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE), IoError.DOCUMENT_UNREADABLE);
@@ -1623,14 +1621,6 @@ class MongoCacheOperatorStateStoreIT {
         .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl())).addCommandListener(listener).build()); }
     private static void await(CountDownLatch latch) { try { if (!latch.await(15,TimeUnit.SECONDS)) throw new AssertionError("test barrier did not open"); }
         catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new AssertionError(e); } }
-    private static void unreadableJoinVersion(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
-        assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class, error -> {
-            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-            assertThat(error.getCause()).isNull();
-            assertThat(error.args()).containsOnly(Map.entry("id", SCOPE.pipelineId()), Map.entry("field", "join-state-version"));
-        });
-    }
-
     private static void code(org.assertj.core.api.ThrowableAssert.ThrowingCallable action, IoError code) {
         assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class,e -> {
             assertThat(e.code()).isEqualTo(code); assertThat(e.getCause()).isNull(); assertThat(e.args().toString()).doesNotContain("private-sentinel");

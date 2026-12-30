@@ -38,11 +38,11 @@ class IoDiagnosticContractTest {
         assertThat(nestReplacementCapacity.placeholders())
                 .containsExactlyInAnyOrder("pipeline", "target", "roots", "maxRoots", "bytes", "maxBytes");
         var codesWithoutHistoricalAliases = Set.of(
+                IoError.NEST_STATE_REBUILD_REQUIRED,
                 IoError.JOIN_RESULT_KEY_CONFLICT, IoError.JOIN_STAGING_CAPACITY, IoError.JOIN_TARGET_UNPROVEN, IoError.JOIN_STATE_REBUILD_REQUIRED, commitOutcomeUnknown, keyMoveUncertain,
                 IoError.KEY_MOVE_NOT_INSTALLED, clearUnproven, captureConflict, clearedStartVersionConflict,
                 clearingInputConflict, sharedCdcStartCheckpointUnproven, matchChange, nestReplacementCapacity);
         var srsCodesWithoutHistoricalAliases = Set.of(
-                srsDiagnostic(IoError.JOIN_REPLICA_REBUILD_REQUIRED, "TS0480074", "source", "table"),
                 srsDiagnostic(IoError.DIRECT_TO_SRS_UNPROVEN, "TS0480067", "pipeline", "source", "reason"),
                 srsDiagnostic(IoError.SRS_TO_DIRECT_UNPROVEN, "TS0480068", "pipeline", "source", "reason"),
                 srsDiagnostic(IoError.DIRECT_TO_SRS_WINDOW_EXPIRED, "TS0480069",
@@ -72,6 +72,11 @@ class IoDiagnosticContractTest {
         var codes = List.of(IoError.values());
         assertThat(codes).hasSize(74).extracting(IoError::code).doesNotHaveDuplicates();
         var catalog = MessageCatalog.bundled();
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var upgrade = catalog.render(IoError.NEST_STATE_REBUILD_REQUIRED.code(), Map.of("pipeline", "orders"), locale);
+            assertThat(upgrade.message()).contains("orders", "Nest");
+            assertThat(upgrade.solution()).containsSubsequence("stop orders", "--keep-state", "start orders");
+        }
         var rootLimitRendered = catalog.render(nestReplacementCapacity.code(), Map.of(
                 "pipeline", "flow", "target", "ns_root",
                 "roots", 50001L, "maxRoots", 50000L,
@@ -96,9 +101,6 @@ class IoDiagnosticContractTest {
                 var text = catalog.render(code.code(), params, locale);
                 assertThat(text.message()).isNotBlank().doesNotContain(code.code());
                 assertThat(text.solution()).isNotBlank();
-                if (code == IoError.JOIN_STATE_REBUILD_REQUIRED || code == IoError.JOIN_REPLICA_REBUILD_REQUIRED)
-                    assertThat(text.solution()).containsSubsequence("STOP", "CLEAR");
-                if (code == IoError.JOIN_STATE_REBUILD_REQUIRED) assertThat(text.solution()).contains("SRS");
                 messages.add(text.message());
                 code.placeholders().forEach(name -> assertThat(text.message() + text.solution()).contains("value-" + name));
             }

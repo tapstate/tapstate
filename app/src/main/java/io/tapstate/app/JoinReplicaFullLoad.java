@@ -25,7 +25,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private final JoinReplicaMatches matches;
     private final MongoJoinResultStore store;
     private final List<String> keys;
-    private final List<String> selectedFactInputs;
     private final PdkJoinWriter writer;
     private final Executor cleanup;
     private final JoinStores privateState;
@@ -40,7 +39,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         all.add(this);
         var coordinated = List.copyOf(all);
         store.coordinate(peers.stream().map(peer -> peer.store).toList());
-        if (!peers.isEmpty()) matches.includeRequirements(peers.stream().map(peer -> peer.matches).toList());
         targets = coordinated;
     }
 
@@ -51,7 +49,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         this.matches = matches;
         this.store = store;
         this.keys = List.copyOf(keys);
-        this.selectedFactInputs = keys.isEmpty() ? List.of() : matches.selectedFactInputs(keys);
         if (keys.isEmpty()) store.useCountedIdentity(bytes -> identityImage(resultRow(bytes), bytes),
                 (identity, bytes) -> requireIdentity(identity, countedKey(resultRow(bytes), bytes)));
         else store.checkKeyedReplacements((prior, next) -> {
@@ -64,15 +61,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         this.cleanup = cleanup;
     }
 
-    void requireSelectedFact(Map<String, Object> image) {
-        for (var target : targets)
-            JoinStateEncoding.requireCompatibleKeys(pipeline, target.selectedFactInputs, image);
-    }
-
     /** On recovery, finish the original open fact before the next scan. A null image requires
      * independent proof of deletion at the retained position, including any source-key reuse. */
     boolean resume(String instance, Map<String, Object> image) {
-        requireSelectedFact(image);
         for (var target : targets) {
             target.store.pending().ifPresent(effect -> target.apply(effect, Delivery.REPLAY));
             target.store.restartFact(instance);
@@ -82,20 +73,11 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     /** Finish the interrupted head before the new traversal can consume its first input. */
     long beginScan() {
-        return beginScan(List.of(), null);
-    }
-
-    long beginScan(List<String> factKeys, java.util.function.Function<Map<String, Object>, String> identity) {
         var saved = store.checkpoint();
         if (saved.fact() != null) {
             var input = store.recoveryInput(saved.fact());
             var image = input.length == 0 ? null : decode(pipeline, input, "join-recovery-input");
-            // The head may predate the private mirror. Validate source identity and
-            // foreign keys before replaying even the first target's pending operation.
-            matches.requireRecoveryFact(pipeline, factKeys, image);
-            if (image != null && identity != null && !saved.fact().equals(identity.apply(image)))
-                throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
-                        Map.of("id", pipeline, "field", "join-recovery-input"), null);
+            matches.requireFactAssociations(pipeline, image);
             if (!resume(saved.fact(), image)) throw refused();
         }
         if (saved.complete()) {
@@ -111,7 +93,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     boolean fact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin) {
         matches.requireFactAssociations(pipeline, image);
-        requireSelectedFact(image);
         store.beginFact(instance, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image), origin);
         return replace(instance, image);
     }
@@ -249,7 +230,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private String selectedIdentity(Map<String, Object> row) {
-        JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
         var selected = new LinkedHashMap<String, Object>();
         for (var key : keys) {
             if (row.get(key) == null)
@@ -277,7 +257,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return row;
     }
 
-    static Map<String, Object> decode(String pipeline, byte[] bytes, String field) {
+    private static Map<String, Object> decode(String pipeline, byte[] bytes, String field) {
         try {
             return JoinStateEncoding.decodeRow(bytes);
         } catch (TapstateException failure) {

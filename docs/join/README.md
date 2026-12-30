@@ -146,97 +146,8 @@ For MySQL targets, choose a `timezone` listed by the connector. The current
 catalog offers whole-hour offsets. Applying a target with `+05:30` or `-03:30`
 returns `TS0010016` on `config.timezone` before the Join can start.
 
-## Restart after the Join cache format changes
-
-A private Join cache from an earlier format cannot resume. This applies to
-ordinary and partitioned Joins and to replica Joins with or without a selected
-key. The new format compares equivalent numbers in selected keys, including
-nested JSON values, independently of the original values delivered to the target.
-An older cache can assign two owners to the same key.
-
-If you see `TS0480070`, keep the old state until you have checked the target.
-For signed targets, use the original version to settle outstanding writes before
-upgrading. Verify that every writer has stopped and obtain the retirement
-receipt described below. A pending transaction blocks retirement.
-
-The same error can identify a retained SRS event whose key may have lost
-numeric precision before capture. Clearing private state cannot restore those
-digits. In that case use a fresh snapshot and capture changes with the upgraded
-version. Replaying the same ambiguous event will fail again. Do not delete a
-shared log to resolve a private Join failure.
-
-Use **STOP** and explicitly **CLEAR** the affected pipeline state, then run a
-full load against a prepared target. Clearing leaves existing target data in
-place. Check for stale rows before reloading. Keep the shared source log and
-replicas unless the separate precision check below requires a replica rebuild.
-A compatible cache can resume normally after a restart.
-
-### Check numeric keys in a shared dimension
-
-Upgrade all capture workers, replica workers and readers before creating or
-rebuilding replicas. Drain older writers first. A new replica generation records
-the number conversion version in its control record. Older binaries reject the
-extra field, including after a replay invalidates the proof. Do not roll back
-to a binary that cannot read this field or remove it to bypass the check.
-
-An older connector value can leave two adjacent integers indistinguishable in a
-physical dimension. A restart, a Job handoff or an index rebuild cannot recover
-the lost digits. A Join checks the configured replica row key, every alternative
-association and the dimension columns used to compute a selected result key.
-A rounded row key can overwrite another row even when their text labels differ.
-An older generation remains usable when all these keys exclude numbers, for
-example when a strict model declares only text or dates. A document sample
-cannot exclude numbers in other rows. Sampled models, numeric keys and keys
-whose type cannot rule out numbers require a verified generation.
-
-If you see `TS0480074`, stop **all** linked pipelines. Check for a signed
-Join with an interrupted scan or event **before rebuilding the shared replica**. A withdrawal
-may have succeeded even when there is no pending write. Restarting cannot
-restore lost precision or resume the event against a different generation.
-
-If replay invalidated numeric proof during a snapshot or an open change,
-an administrator can retire a stopped allocation at a recorded safe boundary.
-This includes a snapshot fact, an insert, a same-key update or a dimension
-refresh before its first dispatch. It also includes the interval after opening
-a change or settling a withdrawal and before starting the next fact.
-A rescan may have identified a later replacement on the same input stream.
-For a partially delivered fact, the last fragment must have a matching,
-settled target receipt with no other operation above the settled prefix.
-A target acknowledgement alone is insufficient.
-
-1. Use **STOP** without clearing and wait for **STOPPED**. Verify that all
-   writers have exited and all previously issued writes have settled.
-2. Obtain and submit a signed retirement for each destination as described
-   below. If the failure occurred before startup admission, the original
-   startup request may still be outstanding. **STOP** does not cancel it.
-   If retirement returns `TS0480071`, check the original request. Wait until
-   its `expiresAt` (Unix seconds), then request retirement again with a new
-   deadline and sign the new statement. Never reuse the startup signature.
-   Use **CLEAR** and wait for the new stopped generation before
-   rebuilding the shared replica. The saved failure, the original degraded
-   replica and the absence of outstanding writes are checked again. Neither
-   retirement nor clearing completes the event or changes the target rows.
-3. Check the target for incomplete changes, including withdrawals. Manually
-   rebuild the replica, wait for **READY**, prepare the target and start a
-   full load. No automatic target repair or restart takes place.
-
-If any check fails, keep the state and contact support. Older records may lack
-the processing stage, triggering event or required failure evidence. A pending
-transaction, a different failure or a replaced replica cannot be resolved
-by signing this retirement. Do not delete internal records.
-
-For a settled Join, take these steps.
-
-1. Stop all pipelines linked to that shared table, including paused pipelines.
-   Settle outstanding writes with the original version before upgrading.
-2. Manually rebuild the affected shared replica and wait for **READY**.
-   Keep the source log. Rebuilding the replica takes a fresh snapshot. If an
-   older capture later supplies a number with ambiguous precision, applying it
-   invalidates the proof again. Verify the capture version before rebuilding.
-3. For each affected Join, use **STOP**, retire any signed allocation as
-   described below, then **CLEAR** and restart with a full load. Check the
-   target first because clearing private state leaves existing rows in place.
-   The precision check never clears or rebuilds shared data automatically.
+Type preservation applies to newly captured values. Digits or type information
+already lost in earlier data cannot be recovered.
 
 ## Prepare and upgrade a current-result target
 
@@ -251,8 +162,7 @@ For a settled Join, take these steps.
    check on each one.
 3. For incompatible old state (`TS0480070`), explicitly clear private state once
    while stopped. For an existing signed allocation first obtain the retirement
-   receipt below. Clearing state leaves target rows intact. Handle any shared replica precision
-   failure separately and check for ambiguous retained events as described above.
+   receipt below. Clearing state leaves target rows intact. Keep shared replicas.
 4. Configure the installation with the trusted Ed25519 public key in
    `tapstate.join.target-public-key` (Base64 X.509). For each current-result node
    request and submit a fresh allocation receipt, then start normally. Check one

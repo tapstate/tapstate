@@ -327,10 +327,6 @@ class NativePipelineCatalogBudgetIT {
         }
         var commands = profile.find(new org.bson.Document("ns", owners.getNamespace().getFullName()))
                 .into(new java.util.ArrayList<>());
-        // Catalog inspection can list indexes without reading any pipeline's owner document.
-        commands.removeIf(entry -> "command".equals(entry.get("op"))
-                && owners.getNamespace().getCollectionName().equals(
-                        entry.get("command", org.bson.Document.class).get("listIndexes")));
         assertThat(commands).singleElement().satisfies(command -> {
             assertThat(command.getString("op")).isEqualTo("query");
             assertThat(command.get("command", org.bson.Document.class).get("filter", org.bson.Document.class))

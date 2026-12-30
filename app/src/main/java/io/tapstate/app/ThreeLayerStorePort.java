@@ -42,18 +42,7 @@ final class ThreeLayerStorePort implements StorePort {
         if (pipeline.transforms() != null && pipeline.transforms().stream().anyMatch(step ->
                 step instanceof io.tapstate.core.model.Step.Use || step instanceof io.tapstate.core.model.Step.Inline inline
                         && inline.body() instanceof io.tapstate.core.model.TransformBody.Join)) {
-            var compiled = new LinkedHashMap<String, StoreBackedDagSource.CompiledJoin>();
-            bound.cache().requireCompatibleJoin(scope, this::active, placement -> {
-                if (compiled.isEmpty()) compiled.putAll(new StoreBackedDagSource(this).compiledJoinsOf(scope.pipelineId()));
-                var join = compiled.get(placement.stepId());
-                if (join == null) return List.of();
-                var columns = io.tapstate.runtime.engine.join.JoinDag.retainedKeyColumns(
-                        join.plan(), join.factKeyColumns(), join.dimensionRowKeyColumns());
-                String source = placement.resource() == OperatorPlacement.Resource.JOIN_FACTS
-                        ? join.plan().factSource().name() : placement.namespace();
-                return columns.getOrDefault(source, List.of());
-            }, (columns, row) -> io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys(
-                    scope.pipelineId(), columns, row));
+            bound.cache().requireCompatibleJoin(scope, this::active);
         }
     }
 
@@ -136,6 +125,17 @@ final class ThreeLayerStorePort implements StorePort {
         active();
         return bound.cache().srsReplicaLookup(business(), this::active);
     }
+    Map<String, String> nestCaptureBindings(PipelineIntentScope scope) {
+        active();
+        var result = new java.util.LinkedHashMap<String, String>();
+        configuration.intents().connectorBindings().load(scope).ifPresent(bindings -> {
+            for (var binding : bindings.effective()) {
+                if (binding.purpose() == io.tapstate.core.model.PipelineNode.Purpose.CAPTURE && binding.captureId() != null) result.put(binding.nodeId(), binding.captureId());
+            }
+        });
+        return result;
+    }
+
     Map<SrsReplicaSettingsStore.Identity, SrsReplicaSettingsStore.Settings> replicaSettings(
             List<SrsReplicaSettingsStore.Identity> identities) {
         active();

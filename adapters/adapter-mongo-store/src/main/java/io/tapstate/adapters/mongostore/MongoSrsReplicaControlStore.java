@@ -369,7 +369,7 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
 
     @Override
     public boolean replace(SrsReplicaControl original, SrsReplicaControl replacement) {
-        return replace(original, replacement, false);
+        return replace(original, replacement, false, List.of());
     }
 
     @Override
@@ -416,16 +416,22 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
         if (replacement.generation() != original.generation() + 1 || replacement.replayAnchor() == null) {
             throw new IllegalArgumentException("replica build must install its next generation and replay anchor");
         }
-        return replace(original, replacement, true);
+        return replace(original, replacement, true, List.of());
     }
 
-    private boolean replace(SrsReplicaControl original, SrsReplicaControl replacement, boolean protectAnchor) {
+    @Override
+    public boolean confirmUpdates(SrsReplicaControl pending, List<Object> physicalKeys) {
+        if (physicalKeys.isEmpty() || pending.pendingWrite() == null || pending.pendingWrite().through() < 0) {
+            throw new IllegalArgumentException("update confirmation requires a pending replay and physical identities");
+        }
+        var confirmed = pending.confirmWrite(pending.writer(), pending.pendingWrite());
+        return replace(pending, confirmed, false, physicalKeys.stream().map(SrsReplicaBson::queryValue).toList());
+    }
+
+    private boolean replace(SrsReplicaControl original, SrsReplicaControl replacement, boolean protectAnchor,
+            List<Object> updatedKeys) {
         if (!original.id().equals(replacement.id()) || !original.collection().equals(replacement.collection())
                 || replacement.revision() != original.revision() + 1
-                || replacement.numericVersion() > original.numericVersion()
-                        && (replacement.generation() != original.generation() + 1
-                        || replacement.phase() != SrsReplicaControl.Phase.BUILDING
-                        && replacement.phase() != SrsReplicaControl.Phase.CLEARING)
                 || original.placement() != null && (replacement.placement() == null
                         || !original.placement().homeJob().equals(replacement.placement().homeJob()))
                 || original.placement() == null && replacement.placement() != null
@@ -437,6 +443,14 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
             if (replacement.equals(held)) return true;
             if (!original.equals(held)) return false;
             if (protectAnchor) protectAnchor(session, replacement);
+            if (!updatedKeys.isEmpty()) {
+                var filter = new Document(ID, new Document("$in", updatedKeys));
+                var options = new com.mongodb.client.model.CountOptions().hint(new Document(ID, 1));
+                var rows = SystemCollections.replicaRowsOn(database, original);
+                if (rows.countDocuments(session, filter, options) != updatedKeys.size()) {
+                    throw unreadable(original.id(), "replicaUpdateMatch", null);
+                }
+            }
             return install(session, original, replacement);
         }));
     }
@@ -521,10 +535,6 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     }
 
     private SrsReplicaControl load(ClientSession session, SrsReplicaId replica) {
-        return load(session, controls, replica);
-    }
-
-    static SrsReplicaControl load(ClientSession session, MongoCollection<Document> controls, SrsReplicaId replica) {
         Document key = id(replica);
         Document row = controls.find(session, new Document(ID, key)).first();
         return row == null ? null : decode(replica, key, row);
@@ -533,15 +543,9 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     private static SrsReplicaControl decode(SrsReplicaId replica, Document key, Document row) {
         try {
             boolean assigned = Integer.valueOf(2).equals(row.get("formatVersion"));
-            boolean versioned = row.containsKey("numericVersion");
-            var fields = assigned ? TOPOLOGY_FIELDS : FIELDS;
-            if (!row.keySet().containsAll(fields) || row.size() != fields.size() + (versioned ? 1 : 0)
+            if (!row.keySet().equals(assigned ? TOPOLOGY_FIELDS : FIELDS)
                     || !assigned && !Integer.valueOf(1).equals(row.get("formatVersion"))
                     || !key.equals(row.get(ID))) throw unreadable(replica, "control", null);
-            if (versioned && (!(row.get("numericVersion") instanceof Integer version)
-                    || version < 0 || version > SrsReplicaControl.EXACT_NUMBERS)) {
-                throw unreadable(replica, "numericVersion", null);
-            }
             var write = row.get("write", Document.class);
             var anchor = row.get("replayAnchor", Document.class);
             return new SrsReplicaControl(replica, row.getString(COLLECTION), row.getLong(REVISION),
@@ -550,8 +554,7 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
                     write == null ? null : new SrsReplicaControl.Write(write.getString("operation"), write.getLong("through")),
                     anchor == null ? null : checkpoint(anchor), row.getLong("catchUpThrough"),
                     row.getLong("acknowledgedThrough"),
-                    assigned ? new SrsReplicaControl.Placement(row.getString("homeJob"), row.getString("activeJob")) : null,
-                    versioned ? row.getInteger("numericVersion") : SrsReplicaControl.LEGACY_NUMBERS);
+                    assigned ? new SrsReplicaControl.Placement(row.getString("homeJob"), row.getString("activeJob")) : null);
         } catch (IllegalArgumentException | ClassCastException | NullPointerException bad) {
             throw unreadable(replica, "control", bad);
         }
@@ -569,8 +572,6 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
                         .append("through", pending.through()))
                 .append("replayAnchor", anchor == null ? null : checkpoint(anchor))
                 .append("catchUpThrough", value.catchUpThrough()).append("acknowledgedThrough", value.acknowledgedThrough());
-        if (value.numericVersion() != SrsReplicaControl.LEGACY_NUMBERS)
-            row.append("numericVersion", value.numericVersion());
         if (topology != null) row.append("homeJob", topology.homeJob()).append("activeJob", topology.activeJob());
         return row;
     }

@@ -80,7 +80,6 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationReportsIT", "method": "fullTaskCloseCannotSealAnActiveIncrementalAdmission"},
   {"module": "app", "class": "io.tapstate.app.PreparedSrsSnapshotIT", "method": "aNestWatermarkDoesNotPreventRecoveryOfAnEmptyTableLog"},
   {"module": "app", "class": "io.tapstate.app.PreparedSrsSnapshotIT", "method": "replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts"},
-  {"module": "app", "class": "io.tapstate.app.PreparedSrsSnapshotIT", "method": "aKeyedOpenEventNeedsCompleteEvidenceBeforeSignedRetirement"},
   {"module": "app", "class": "io.tapstate.app.PreparedSrsSnapshotIT", "method": "aReadyChildAtNinetyCannotSupplyTheRootPinnedAtOneHundred"},
   {"module": "app", "class": "io.tapstate.app.PreparedSrsSnapshotIT", "method": "expiryAfterAnotherConsumerAdvancesRefusesTheOriginalWindowWithoutRetiringEvidence"},
   {"module": "app", "class": "io.tapstate.app.PreparedSrsSnapshotIT", "method": "nativeSnapshotPublishesAndPinsItsActualModelsBeforeCdcUsesItsOwnSessionReceipt"},

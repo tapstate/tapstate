@@ -1,7 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
 import io.tapstate.core.lifecycle.ObservationFailure;
-import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import org.bson.Document;
 
@@ -16,7 +15,6 @@ final class MongoTerminalFailure {
     private static final String PARAMS = "params";
     private static final String DIAGNOSTIC = "diagnostic";
     private static final int MAX_SUMMARY_BYTES = 8 * 1024;
-    private static final int FIRST_CLIP_LENGTH = 256;
     private static final int MAX_RECORD_BYTES = 256 * 1024;
 
     private MongoTerminalFailure() { }
@@ -26,7 +24,7 @@ final class MongoTerminalFailure {
                 .append(CLAIM_GENERATION, claim.claimGeneration()).append(EXECUTION_GENERATION, claim.executionGeneration())
                 .append("code", failure.code()).append(PARAMS, new Document(new LinkedHashMap<>(failure.params())));
         if (size(value) > MAX_SUMMARY_BYTES) {
-            for (int characters = FIRST_CLIP_LENGTH; characters > 0 && size(value) > MAX_SUMMARY_BYTES; characters /= 2) {
+            for (int characters = 256; characters > 0 && size(value) > MAX_SUMMARY_BYTES; characters /= 2) {
                 var params = new Document();
                 for (var entry : failure.params().entrySet()) params.put(entry.getKey(), clip(entry.getValue(), characters));
                 value.put(PARAMS, params);
@@ -38,20 +36,6 @@ final class MongoTerminalFailure {
             if (size(value) > MAX_RECORD_BYTES) value.remove(DIAGNOSTIC);
         }
         return value;
-    }
-
-    static boolean replicaLoss(Document state) {
-        return state.get(FIELD) instanceof Document value
-                && IoError.JOIN_REPLICA_REBUILD_REQUIRED.code().equals(value.get("code"));
-    }
-
-    static Document stoppedSummary(Document state, long epoch) {
-        var value = state.get(FIELD, Document.class);
-        if (!Long.valueOf(epoch).equals(value.get("epoch")) || !(value.get(PARAMS) instanceof Document params)
-                || !params.keySet().equals(java.util.Set.of("source", "table"))) return null;
-        var summary = new Document(value);
-        summary.remove(DIAGNOSTIC);
-        return summary.append("epoch", epoch + 1);
     }
 
     static ObservationFailure read(Document state, Document claim, long epoch) {
@@ -85,11 +69,6 @@ final class MongoTerminalFailure {
 
     private static int size(Document value) {
         return MongoConnectionDiagnostic.bsonSize(new Document(FIELD, value));
-    }
-
-    // With just source and table the first clipping pass always fits the summary.
-    static boolean possiblyClippedReplicaName(String text) {
-        return text.endsWith("...") && text.codePointCount(0, text.length()) == FIRST_CLIP_LENGTH + 3;
     }
 
     private static String clip(String text, int characters) {

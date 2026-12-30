@@ -1,7 +1,6 @@
 package io.tapstate.runtime.srs;
 
 import io.tapstate.core.common.TapstateException;
-import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.sink.SinkWriter;
@@ -12,7 +11,6 @@ import io.tapstate.spi.store.SrsModelKey;
 import io.tapstate.spi.store.SrsReplicaControl;
 import io.tapstate.spi.store.SrsReplicaControlStore;
 import io.tapstate.spi.store.SrsReplicaId;
-import io.tapstate.spi.store.SrsReplicaScan;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 import org.junit.jupiter.api.Test;
 
@@ -206,35 +204,41 @@ class SrsReplicaWriterTest {
     }
 
     @Test
-    void aRetriedReplayCommitsTheNumericProofWithTheAck() {
-        for (String kind : List.of("TapNumberValue", "ExactNumber")) {
-            var store = new Control(catchingUp());
-            var target = new Target(store);
-            var writer = new SrsReplicaWriter(store, target, OWNER);
-            var value = new ConvertedValue(9_007_199_254_740_992d, null, kind, null, null);
-            var event = Envelope.insert(1, "orders", Map.of("id", 3L, "detail", List.of(Map.of("price", value))), null);
-            var rows = new SrsReplicaRows("replica", List.of("id"), "_id", "saved");
-            var batch = List.of(rows.replay(event, SrsReplicaRows.Evidence.complete(1, 5)));
-            var completion = writer.replay(store.current, 5, batch).toCompletableFuture();
-            store.failNextReplacement = true;
-            target.replies.getFirst().complete(new WriteResult(1));
-            assertThatThrownBy(completion::join).hasCauseInstanceOf(TapstateException.class);
-            assertThat(store.current.acknowledgedThrough()).isEqualTo(4);
-            var numeric = new SrsReplicaScan.Table(ID, 1, 1, 5, true);
-            assertThat(numeric.readable(store.current)).isFalse();
+    void aSuccessfulCallbackAloneCannotConfirmAnUpdateThatNoLongerMatches() {
+        var store = new Control(catchingUp());
+        var target = new Target(store);
+        var writer = new SrsReplicaWriter(store, target, OWNER);
+        var update = Envelope.update(1, "orders", Map.of("_id", 7), Map.of("_id", 7, "note", "same"), null);
+        var applied = writer.replay(store.current, 5, List.of(List.of(update))).toCompletableFuture();
+        var pending = store.current;
+        target.replies.getFirst().complete(new WriteResult(0, 1));
+        assertThatThrownBy(applied::join).hasCauseInstanceOf(TapstateException.class);
+        assertThat(store.current).isEqualTo(pending);
+        assertThat(store.checked).containsExactly(List.of(7));
+        assertThat(store.current.acknowledgedThrough()).isEqualTo(4);
+        assertThat(store.current.pendingWrite()).isNotNull();
+    }
 
-            var ready = writer.replay(store.current, 5, batch).toCompletableFuture().join().publishReady(OWNER);
-            assertThat(target.calls).containsExactlyElementsOf(batch);
-            var resumed = ready.transfer(OWNER, "second", 5).release("second").resume("third", 1);
-            assertThat(new SrsReplicaScan.Table(ID, 1, 1, 5).readable(resumed)).isTrue();
-            if (kind.equals("ExactNumber")) {
-                assertThat(numeric.readable(resumed)).isTrue();
-            } else {
-                assertThat(resumed.numericVersion()).isZero();
-                assertThatThrownBy(() -> numeric.readable(resumed)).isInstanceOfSatisfying(TapstateException.class,
-                        error -> assertThat(error.code().code()).isEqualTo("TS0480074"));
-            }
-        }
+    @Test
+    void aLostUpdateAckRetriesTheExactReceiptWithoutReissuingPatchesOrRequiringDeletedKeys() {
+        var store = new Control(catchingUp());
+        var target = new Target(store);
+        var writer = new SrsReplicaWriter(store, target, OWNER);
+        var first = Envelope.update(1, "orders", Map.of("_id", 7), Map.of("_id", 7, "note", "first"), null);
+        var second = Envelope.update(2, "orders", Map.of("_id", 7), Map.of("_id", 7, "other", 3), null);
+        var last = Envelope.update(3, "orders", Map.of("_id", 8), Map.of("_id", 8, "note", "gone"), null);
+        var delete = Envelope.delete(4, "orders", Map.of("_id", 8), null);
+        var batch = List.of(List.of(first), List.of(second), List.of(last), List.of(delete));
+        var reply = writer.replay(store.current, 5, batch).toCompletableFuture();
+        store.present = List.of(7);
+        store.failNextReplacement = true;
+        target.replies.getFirst().complete(new WriteResult(4));
+        assertThatThrownBy(reply::join).hasCauseInstanceOf(TapstateException.class);
+        assertThat(store.current.acknowledgedThrough()).isEqualTo(4);
+        assertThat(store.current.pendingWrite()).isNotNull();
+        assertThat(writer.replay(store.current, 5, batch).toCompletableFuture().join().acknowledgedThrough()).isEqualTo(8);
+        assertThat(target.calls).containsExactly(List.of(first, second, last, delete));
+        assertThat(store.checked).containsExactly(List.of(7), List.of(7));
     }
 
     private static SrsReplicaControl catchingUp() {
@@ -266,6 +270,13 @@ class SrsReplicaWriterTest {
     private static final class Control implements SrsReplicaControlStore {
         private SrsReplicaControl current;
         private boolean failNextReplacement;
+        private List<Object> present = List.of();
+        private final List<List<Object>> checked = new ArrayList<>();
+
+        @Override public boolean confirmUpdates(SrsReplicaControl pending, List<Object> keys) {
+            checked.add(keys);
+            return present.equals(keys) && replace(pending, pending.confirmWrite(OWNER, pending.pendingWrite()));
+        }
 
         private Control(SrsReplicaControl current) {
             this.current = current;

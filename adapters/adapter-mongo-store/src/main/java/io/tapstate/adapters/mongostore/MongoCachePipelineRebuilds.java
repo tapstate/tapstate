@@ -302,8 +302,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         long writeFence = state.getLong(RUNTIME_WRITE_FENCE) + 1;
         var receipt = new Receipt(this, original, ctx.currentNode(), nextClaim, epoch, writeFence);
         new MongoCacheDerivedSchemaStore(stores.access()).retireInTransaction(session, false);
-        MongoJoinResultStore.retirement(session, database, old, joinTrust, true,
-                request.intent().desired().purgeState());
+        MongoJoinResultStore.retirement(session, database, old, joinTrust, true);
         MongoOperatorInventory.retire(session, database, original, snapshot.row());
         Document expected = new Document(snapshot.filter()).append(PIPELINE_SCOPE, MongoPipelinePreparationFacts.scope(old))
                 .append(PIPELINE_PREPARATION, snapshot.row().get(PIPELINE_PREPARATION));
@@ -321,7 +320,6 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         var checkpoint = new Document(SCOPE, MongoPipelinePreparationFacts.scope(target))
                 .append(STATE_JSON, StateJson.of(PipelineState.STOPPED)).append(EPOCH, epoch)
                 .append(RUNTIME_WRITE_FENCE, writeFence).append("touchMillis", ctx.touchTime().toEpochMilli());
-        if (MongoTerminalFailure.replicaLoss(state)) checkpoint.put(MongoTerminalFailure.FIELD, null);
         if (!MongoCachePipelineStateStore.update(database, session, state, new Document("$set", checkpoint))) throw fenced();
         if (MongoCacheClusterRecoveryPreparation.published(snapshot.schema())) {
             new MongoCacheClusterHistory(database).seedPipeline(session, target, original.preparationId());

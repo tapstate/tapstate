@@ -99,7 +99,7 @@ class NewRecipeShapesTest {
                         order_id: id
                       as: array
                       path: shipments
-                      arrayKey: [id]
+                      key: [id]
             view:
               id: orders_state
               from: assemble
@@ -325,7 +325,7 @@ class NewRecipeShapesTest {
         assertThat(ws.resolve("source/shipments_src.tap.yml")).doesNotExist();
         assertThat(r.out()).startsWith("Workspace: " + ws + "\n"
                 + "  source/orders_src.tap.yml  source orders_src: mysql, cdc\n"
-                + "  pipeline/orders_sync.tap.yml  pipeline orders_sync: 1 source, view — assumed arrayKey: [id];");
+                + "  pipeline/orders_sync.tap.yml  pipeline orders_sync: 1 source, view — assumed key: [id];");
     }
 
     /**
@@ -417,7 +417,7 @@ class NewRecipeShapesTest {
                             order_id: order_no
                           as: array
                           path: shipments
-                          arrayKey: [id]
+                          key: [id]
                         - from: invoices
                           on:
                             order_id: order_no
@@ -530,7 +530,7 @@ class NewRecipeShapesTest {
                 .contains("\"kind\": \"pipeline\"")
                 .contains("\"kind\": \"env\"")
                 .contains("\"kind\": \"gitignore\"")
-                .contains("\"assumed\": \"arrayKey: [id]\"")
+                .contains("\"assumed\": \"key: [id]\"")
                 .doesNotContain("Workspace:");
     }
 
