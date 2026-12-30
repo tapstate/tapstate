@@ -4269,6 +4269,112 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void changedDemandDuringAnEmptyProofReadDefersTheReader() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            prepareSampledChange(f, held);
+            var consumers = f.sources.srs(BUSINESS, () -> {}).consumers();
+            clearInvocations(consumers);
+            var owner = ownerOf(f, held);
+            when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenAnswer(call -> {
+                synchronized (f.coordinator) {
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(owner, "sourceDemandRemoved");
+                }
+                return Optional.empty();
+            });
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+            verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
+            verify(held.tail(), never()).replaceOnPublication(any());
+        }
+    }
+
+    @Test void aTopologyFailureDuringTheClearLookupDefersTheSampledReader() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            prepareSampledChange(f, held);
+            var consumers = f.sources.srs(BUSINESS, () -> {}).consumers();
+            clearInvocations(consumers);
+            var physical = org.springframework.test.util.ReflectionTestUtils.getField(ownerOf(f, held), "physical");
+            var log = mock(SrsLogJob.class);
+            var job = mock(com.hazelcast.jet.Job.class);
+            var completion = new CompletableFuture<Void>();
+            when(log.job()).thenReturn(job);
+            when(job.getFuture()).thenReturn(completion);
+            org.springframework.test.util.ReflectionTestUtils.setField(physical, "logJob", log);
+            when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenAnswer(call -> {
+                completion.completeExceptionally(new com.hazelcast.jet.core.TopologyChangedException());
+                doThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null))
+                        .when(held.tail()).usesSampledModels();
+                return Optional.empty();
+            });
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+            assertThat(completion).isCompletedExceptionally();
+            verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
+            verify(held.tail(), never()).replaceOnPublication(any());
+            verify(f.runtime, never()).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), any(), any(), any());
+        }
+    }
+
+    private static PipelineCaptureCoordinator startIndependentPipeline(Fixture f) {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "peer", 11);
+        var claim = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                "peer"), OWNER, 5, 6, 1);
+        var peer = new ExecutionFence(scope, claim);
+        when(f.authorization.require(peer)).thenReturn(claim);
+        when(f.authorization.authorized(peer)).thenReturn(true);
+        f.memory.artifacts().create(new PipelineResource("peer", null, List.of(), null, null, null, null, null));
+        var run = f.coordinator.forRun(scope, claim, peer);
+        run.startCapture("peer", f.snapshot(), SourceModelSnapshot.capture("peer", List.of(), f.memory.schemas()));
+        return run;
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"clear", "control", "inspection", "authorization", "settings"})
+    void replacementReadsLeaveAnotherPipelineAvailable(String phase) throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC); var calls = Executors.newFixedThreadPool(2)) {
+            var held = ownedShared(f);
+            prepareSampledChange(f, held);
+            var peer = startIndependentPipeline(f);
+            var bindings = peer.captureBindings();
+            var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", phase), null);
+            var replicas = mock(NativeSrsReplicaCoordinator.class);
+            f.coordinator.withReplicas(replicas);
+            org.mockito.stubbing.Answer<Object> blocked = call -> {
+                entered.countDown();
+                if (!release.await(8, TimeUnit.SECONDS)) throw new AssertionError("lookup was not released");
+                throw unavailable;
+            };
+            switch (phase) {
+                case "clear" -> doAnswer(blocked).when(f.completedFull).find(eq(SCOPE), any(), anyMap());
+                case "control" -> doReturn(false).doAnswer(blocked).when(replicas).retainsLog(any(), any());
+                case "inspection" -> {
+                    var consumers = f.sources.srs(BUSINESS, () -> {}).consumers();
+                    doAnswer(blocked).when(consumers).inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), any());
+                }
+                case "authorization" -> when(replicas.retainsLog(any(), any())).thenReturn(false).thenAnswer(call -> {
+                    doAnswer(blocked).when(f.authorization).requireCapture(any(), any());
+                    return false;
+                });
+                case "settings" -> doReturn(Set.of()).doAnswer(blocked).when(replicas).enabledTables(any(), any());
+                default -> throw new AssertionError(phase);
+            }
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            var start = calls.submit(() -> catchThrowable(() -> restart.startCapture("flow", f.snapshot(), f.models())));
+            try {
+                assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                assertThat(calls.submit(peer::captureBindings).get(2, TimeUnit.SECONDS)).isSameAs(bindings);
+            } finally {
+                release.countDown();
+            }
+            assertThat(start.get(3, TimeUnit.SECONDS)).isSameAs(unavailable);
+            verify(held.tail(), never()).replaceOnPublication(any());
+            verify(f.runtime, never()).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), any(), any(), any());
+        }
+    }
+
     @Test void aTopologyFailureDefersTheClearedReaderBeforeInspectingTheClosedWriter() throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
