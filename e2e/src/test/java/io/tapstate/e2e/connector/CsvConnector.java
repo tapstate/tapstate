@@ -587,6 +587,14 @@ public class CsvConnector implements TapConnector {
                 && context.getConnectionConfig().getObject("local_time_field") instanceof String field) {
             row.computeIfPresent(field, (key, value) -> java.time.LocalDateTime.parse(value.toString()));
         } else if (context.getConnectionConfig() != null
+                && context.getConnectionConfig().getObject("local_time_array_field") instanceof String field) {
+            row.computeIfPresent(field, (key, value) -> {
+                var text = value.toString();
+                if (!text.startsWith("[") || !text.endsWith("]")) return value;
+                var clock = java.time.LocalDateTime.parse(text.substring(1, text.length() - 1));
+                return new io.tapdata.entity.schema.value.TapRawValue(new Object[] {new Object[] {clock}});
+            });
+        } else if (context.getConnectionConfig() != null
                 && context.getConnectionConfig().getObject(table + "_double") instanceof String field) {
             row.computeIfPresent(field, (key, value) -> new io.tapdata.entity.schema.value.TapNumberValue(
                     Double.valueOf(value.toString())));

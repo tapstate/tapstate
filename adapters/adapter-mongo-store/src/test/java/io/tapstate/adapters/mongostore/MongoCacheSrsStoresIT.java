@@ -605,7 +605,21 @@ class MongoCacheSrsStoresIT {
             resumed.finishScan(scan);
             assertThat(copy.checkpoint()).isEqualTo(resumed.checkpoint());
             var event = new MongoJoinResultStore.Event("orders", 1, 11);
+            code(() -> leader.beginEvent(event, 10, false), IoError.JOIN_TARGET_UNPROVEN);
+            var before = checkpointFence(f);
+            assertThat(resumed.beginEvent(new MongoJoinResultStore.Event("orders", 1, 10), 10, false)).isFalse();
+            assertThat(checkpointFence(f)).as("settled skip takes original fence").isEqualTo(before + 1);
+            before = checkpointFence(f);
+            assertThat(resumed.beginEvent(event, 10, false)).isTrue();
+            assertThat(copy.openEvent()).isEmpty();
+            assertThat(resumed.openEvent()).isEmpty();
+            assertThat(checkpointFence(f)).as("order probe before install").isEqualTo(before);
             assertThat(resumed.beginEvent(event, 10)).isTrue();
+            assertThat(checkpointFence(f)).isEqualTo(before + 1);
+            assertThat(resumed.beginEvent(event, 10, false)).isTrue();
+            assertThat(checkpointFence(f)).isEqualTo(before + 1);
+            code(() -> resumed.beginEvent(new MongoJoinResultStore.Event("orders", 1, 12), 10, false),
+                    IoError.JOIN_TARGET_UNPROVEN);
             resumed.beginFact("42", row);
             var conflict = new MongoJoinResultStore.Change("42", "shared", row, 1, true);
             code(() -> copy.dispatch(conflict), IoError.JOIN_RESULT_KEY_CONFLICT);

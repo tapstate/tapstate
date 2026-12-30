@@ -81,7 +81,11 @@ public final class MongoJoinResultStore {
     }
 
     private <T> T boundary(Boundary<T> action) {
-        return write(session -> {
+        return boundary(true, action);
+    }
+
+    private <T> T boundary(boolean write, Boundary<T> action) {
+        return access.metadataTransaction(CACHE_JOIN_PROGRESS, write, session -> {
             T result = null;
             for (var target : destinations) {
                 target.requireWriter(session);
@@ -89,7 +93,7 @@ public final class MongoJoinResultStore {
                 T next = action.apply(target, session, state);
                 if (target == this) result = next;
                 else if (!Objects.equals(result, next)) throw refused();
-                target.progress.replaceOne(session, new Document("_id", target.run), state);
+                if (write) target.progress.replaceOne(session, new Document("_id", target.run), state);
             }
             return result;
         });
@@ -390,7 +394,7 @@ public final class MongoJoinResultStore {
 
     /** Check the original order without opening work when a projected input still needs evidence. */
     public boolean beginEvent(Event event, long floor, boolean install) {
-        return boundary((target, session, state) -> {
+        Boundary<Boolean> check = (target, session, state) -> {
             if (!state.getBoolean("complete") || event.epoch() < 1 || event.sequence() < 0) throw refused();
             if (state.containsKey("event")) {
                 if (!event.document().equals(state.get("event"))) throw refused();
@@ -407,7 +411,10 @@ public final class MongoJoinResultStore {
             if (event.sequence() != through + 1) throw refused();
             if (install) state.put("event", event.document());
             return true;
-        });
+        };
+        // A probe can only request more input. Opening or skipping work still requires the writer fence.
+        if (!install && boundary(false, check)) return true;
+        return boundary(check);
     }
 
     public void finishEvent(Event event) {

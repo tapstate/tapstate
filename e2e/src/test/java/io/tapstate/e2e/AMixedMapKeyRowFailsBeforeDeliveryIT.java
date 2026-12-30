@@ -145,6 +145,12 @@ class AMixedMapKeyRowFailsBeforeDeliveryIT {
         }
     }
 
+    @org.junit.jupiter.api.Test
+    void sharedLogRejectsAnArrayClockBeforeAck(@TempDir Path dir) throws Exception {
+        refuseInexact(true, true, dir, "local_time_array_field", "ordinary",
+                "[" + java.time.LocalDateTime.MAX + "]", RowValueError.LOCAL_DATE_OUT_OF_RANGE);
+    }
+
     private static void refuseInexact(boolean shared, boolean duringCdc, Path dir, String option,
             String exact, String invalid, RowValueError expected) throws Exception {
         var source = Files.createDirectory(dir.resolve("source"));
@@ -172,6 +178,7 @@ class AMixedMapKeyRowFailsBeforeDeliveryIT {
             }
             var failure = Await.answered("the row refusal", () -> control.failure(PIPELINE));
             assertThat(failure.toString()).doesNotContain(invalid);
+            if (invalid.startsWith("[")) assertThat(failure.toString()).doesNotContain(invalid.substring(1, invalid.length() - 1));
             assertThat(failure.code()).isEqualTo(expected.code());
             String targetType = expected == RowValueError.LOCAL_DATE_OUT_OF_RANGE ? "BSON Date" : "Decimal128";
             assertThat(failure.params()).containsOnlyKeys("targetType").containsEntry("targetType", targetType);

@@ -989,8 +989,10 @@ class JoinReplicaMatchesTest {
         Assertions.assertThatThrownBy(() -> {
             if (takeover) changes.interrupted();
             else changes.accept(change);
-        }).isInstanceOfSatisfying(TapstateException.class, error ->
-                assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+        }).isInstanceOfSatisfying(TapstateException.class, error -> {
+            assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE);
+            assertThat(error.args()).containsOnly(Map.entry("chain", "chain"));
+        });
         verifyNoInteractions(load);
         verify(store, never()).finishEvent(any());
         assertThat(state.fact("42")).isEqualTo(current);
