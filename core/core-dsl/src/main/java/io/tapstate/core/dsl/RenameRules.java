@@ -104,7 +104,7 @@ public final class RenameRules {
         return published == null ? List.of() : List.of(published);
     }
 
-    private static Set<String> publishedTables(PipelineResource pipeline, Set<String> tables, FromClause from) {
+    private static Set<String> publishedRefs(PipelineResource pipeline, FromClause from) {
         if (!(from instanceof FromClause.Flow flow)) return Set.of();
         var steps = new LinkedHashMap<String, Step>();
         if (pipeline.transforms() != null) pipeline.transforms().forEach(step -> steps.put(step.id(), step));
@@ -117,13 +117,7 @@ public final class RenameRules {
             var step = steps.get(name);
             if (step != null) {
                 pending.addAll(publishedInputs(step));
-            } else if (tables.contains(name)) {
-                selected.add(name);
-            } else {
-                for (var source : pipeline.sourceIds()) {
-                    if (name.startsWith(source + ".")) selected.add(name.substring(source.length() + 1));
-                }
-            }
+            } else selected.add(name);
         }
         return selected;
     }
@@ -230,7 +224,20 @@ public final class RenameRules {
         }
         Set<String> tables = declaredTables(pipeline, sources);
         var step = selectedUnion(pipeline);
-        var union = step == null ? Set.<String>of() : publishedTables(pipeline, tables, step.from());
+        var union = new LinkedHashSet<String>();
+        if (step != null) for (String name : publishedRefs(pipeline, step.from())) {
+            if (tables.contains(name)) union.add(name);
+            else for (var source : pipeline.sourceIds()) {
+                if (name.startsWith(source + ".")) union.add(name.substring(source.length() + 1));
+            }
+        }
+        var declared = tables.stream().map(name -> new Upstream(null, name)).toList();
+        var selected = new LinkedHashSet<Upstream>();
+        if (serve.sync().stream().anyMatch(sync -> sync.rename() != null && sync.rename().replace() != null)) {
+            var bindings = new LinkedHashSet<>(pipeline.sourceBindings());
+            var inputs = copyTables(pipeline, sources);
+            for (var ref : publishedRefs(pipeline, serve.from())) selectLiteral(ref, bindings, inputs, selected);
+        }
         // Target names already claimed on each target connection, and which sync element claimed them.
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
         List<SyncElement> sync = serve.sync();
@@ -239,11 +246,12 @@ public final class RenameRules {
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
             var merged = new LinkedHashSet<String>();
             // A retained replacement may only claim selected inputs. Discovery checks dynamic selectors.
-            var inputs = element.rename() != null && element.rename().replace() != null
-                    ? publishedTables(pipeline, tables, serve.from()) : tables;
-            for (String table : inputs) {
-                String target = TableRename.apply(table, element.rename());
-                if (union.contains(table) && !merged.add(target)) continue;
+            boolean replace = element.rename() != null && element.rename().replace() != null;
+            for (var input : replace ? selected : declared) {
+                var table = input.table();
+                String key = TableRename.mappingKey(table, input.source(), element.rename());
+                String target = TableRename.apply(key, element.rename());
+                if ((union.contains(table) || replace && target.equals(table)) && !merged.add(target)) continue;
                 claim(target, table, element, i, claimed);
             }
         }

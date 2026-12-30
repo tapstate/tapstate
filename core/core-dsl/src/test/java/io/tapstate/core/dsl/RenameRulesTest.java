@@ -474,20 +474,25 @@ class RenameRulesTest {
                 .isInstanceOfSatisfying(DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
     }
 
-    @Test
-    void retainedReplacementChecksOnlyTheFilteredTables() {
-        var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
-        var sinks = List.of(new SyncElement("sink", "tgt", null, rule, null));
-        for (boolean both : List.of(false, true)) {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"src,false,false", "src,true,false", "local,true,false",
+            "src,true,true", "local,true,true"})
+    void retainedReplacementChecksOnlyTheFilteredTables(String binding, boolean both, boolean exception) {
+        var source = SourceRef.of("src", null, null, binding.equals("src") ? null : binding);
+        String key = binding + ".old_orders";
+        var input = FromRef.literal(key);
+        var from = both ? FromClause.list(input, FromRef.literal(binding + ".orders")) : FromClause.list(input);
+        var filter = Step.inline("filtered", from, new TransformBody.Filter("after.id > 0"), null);
+        for (boolean literal : exception ? List.of(false, true) : List.of(false)) {
+            var rule = new RenameSpec(exception ? Map.of(key, "archive") : null, null, null, null,
+                    new RenameSpec.Replacement("old_", ""), literal ? List.of(key) : null);
+            var sinks = List.of(new SyncElement("sink", "tgt", null, rule, null));
             var resources = batch(List.of("old_orders", "orders"), sinks, List.of("tgt"));
             resources.removeLast();
-            var input = FromRef.literal("src.old_orders");
-            var filter = Step.inline("filtered", both ? FromClause.list(input, FromRef.literal("src.orders")) : FromClause.list(input),
-                    new TransformBody.Filter("after.id > 0"), null);
-            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), List.of(filter), null,
+            resources.add(new PipelineResource("p", null, List.of(source), List.of(filter), null,
                     new ServeBlock.Inline(null, FromRef.literal("filtered"), sinks, null, null), null, null));
-            if (both) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
-                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+            if (both && (!exception || literal)) assertThatThrownBy(() -> Workspace.of(resources))
+                    .isInstanceOfSatisfying(DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
             else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
         }
     }

@@ -1936,18 +1936,26 @@ class StoreBackedDagSourceTargetModelTest {
                 null, "live_", null, null, List.of("orders_src.orders"));
         var sink = new SyncElement("a", "orders_dest", null, rule, null);
         assertAmbiguousCopy(reverse, sink);
+        var retained = new RenameSpec(Map.of("other.orders", "sibling"), null, null, null,
+                new RenameSpec.Replacement("orders_src.", ""));
+        assertAmbiguousCopy(reverse, new SyncElement("a", "orders_dest", null, retained, null));
         assertAmbiguousCopy(reverse, new SyncElement("a", "orders_dest", null, null, null));
         assertAmbiguousCopy(reverse, new SyncElement("a", "orders_dest", null, new RenameSpec(null, null, null, null), null));
     }
 
     private static void assertAmbiguousCopy(boolean reverse, SyncElement sink) {
         var store = dottedSources(sink, reverse);
+        boolean filtered = sink.rename() != null && sink.rename().replace() != null;
+        var filter = Step.inline("filtered", FromClause.list(FromRef.regex("^(orders_src|other)[.].+$")),
+                new TransformBody.Filter("true"), null);
+        var steps = filtered ? List.<Step>of(filter) : List.<Step>of();
+        var selectedRef = filtered ? FromRef.literal("filtered") : FromRef.regex(".*");
         var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src"), SourceRef.bare("other")),
-                null, null, new ServeBlock.Inline(null, FromRef.regex(".*"), List.of(sink), null, null), null, null);
+                steps, null, new ServeBlock.Inline(null, selectedRef, List.of(sink), null, null), null, null);
         store.artifacts().save(pipeline);
         var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
-        var upstream = new PipelineResource("p", null, pipeline.sources(), List.of(), null, null, null, null);
-        var branch = new PipelineDraftCompiler.ModelBranch(upstream, List.of(FromRef.regex(".*")), sink.rename());
+        var upstream = new PipelineResource("p", null, pipeline.sources(), steps, null, null, null, null);
+        var branch = new PipelineDraftCompiler.ModelBranch(upstream, List.of(selectedRef), sink.rename());
         assertThat(new StoreBackedDagSource(store).forDraftModels(inputs).draftModelOutputs("a", branch, inputs, null))
                 .anySatisfy(plan -> {
                     assertThat(plan.diagnostic()).isEqualTo(DslError.COMPOSITION.code());

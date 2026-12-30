@@ -743,7 +743,7 @@ final class StoreBackedDagSource implements DagSource {
         var sources = sourceKeysById(vertices);
         var steps = stepIds(pipeline);
         var streams = streamsReaching(pipeline, serve.from(), keys, sources, vertices, steps);
-        if (direct) rejectDuplicateStreams(vertices, streams, error -> { throw error; });
+        rejectDuplicateStreams(vertices, streams, error -> { throw error; });
         if (!check) return;
         var names = outputModelsWithoutColumns(pipeline, vertices, streams);
 
@@ -1027,7 +1027,8 @@ final class StoreBackedDagSource implements DagSource {
         var graph = new PartialOutputStreams(pipeline, unresolved, terminal);
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
-        if (pipeline.view() == null && graph.steps.isEmpty())
+        if ((pipeline.view() == null && graph.steps.isEmpty())
+                || branch.rename() != null && branch.rename().replace() != null)
             rejectDuplicateStreams(graph.vertices, streams, graph::record);
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
         var landedBy = new LinkedHashMap<String, List<String>>();
@@ -6818,9 +6819,9 @@ final class StoreBackedDagSource implements DagSource {
             partial.collect(ref, matched, new HashSet<>(), unmatchedSelectors);
             streams.addAll(matched);
         }
-        if (directCopy) rejectDuplicateStreams(vertices, streams, partial::record);
-        Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
         boolean check = serve.sync().stream().anyMatch(sync -> TargetModelResolver.checksDestinations(pipeline, sync));
+        if (directCopy || check) rejectDuplicateStreams(vertices, streams, partial::record);
+        Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
         if (check && !partial.forwardedStreams.isEmpty())
             streams = landing(pipeline.id(), streams, names, partial.forwardedStreams);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
