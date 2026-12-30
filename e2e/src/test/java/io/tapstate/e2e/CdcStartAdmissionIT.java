@@ -336,62 +336,124 @@ class CdcStartAdmissionIT {
     void trackedNestRootBlocksOnNoneAndWarnsOnPartialWithoutBorrowingTheChildsFullEvidence(@TempDir Path directory)
             throws Exception {
         String recording = "tapstate.test.cdc-nest-admission." + UUID.randomUUID();
+        String noneRecording = recording + ".none";
+        String fullRecording = recording + ".full";
+        var recordings = List.of(recording, noneRecording, fullRecording);
+        var declarations = new java.util.concurrent.CountDownLatch(4);
+        var published = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        var interruptedReaders = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        var readerWait = new java.util.concurrent.CountDownLatch(1);
         try (var storage = PreparedNativeStore.create()) {
             MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
                     Duration.ofSeconds(5)), storage.clusterId());
-            try (var server = InProcessServer.startPrepared(storage,
-                    List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR))) {
+            try (var server = InProcessServer.startPreparedBeforeSharedReader(storage,
+                    List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR), config -> {
+                        if (!CONNECTOR.equals(config.connectorId())
+                                || !(config.settings().get("recordingKey") instanceof String key)
+                                || !recordings.contains(key)) return;
+                        String reader = key + "/" + String.join(",", config.streams());
+                        if (published.add(reader)) declarations.countDown();
+                        // Let subscription close mark delivery closed before interrupting the parked worker.
+                        try {
+                            readerWait.await();
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            interruptedReaders.add(reader);
+                            var stopping = new java.util.concurrent.CancellationException("fixture reader interrupted");
+                            stopping.initCause(interrupted);
+                            throw stopping;
+                        }
+                    })) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                 var resources = new LinkedHashMap<String, String>();
                 resources.put("target.tap.yml", target(storage));
-                resources.put("root_none.tap.yml", nestEndpoint("root_none", "parents", "NONE", recording));
+                resources.put("root_none.tap.yml", nestEndpoint("root_none", "parents", "NONE", noneRecording));
                 resources.put("root_partial.tap.yml", nestEndpoint("root_partial", "parents", "PARTIAL", recording));
-                resources.put("root_full.tap.yml", nestEndpoint("root_full", "parents", "FULL", recording));
+                resources.put("root_full.tap.yml", nestEndpoint("root_full", "parents", "FULL", fullRecording));
                 resources.put("child_full.tap.yml", nestEndpoint("child_full", "children", "FULL", recording));
                 control.apply(resources);
-                control.discoverSchema("root_none", CONNECTOR, nestConfig("parents", "NONE", recording));
-                control.discoverSchema("root_partial", CONNECTOR, nestConfig("parents", "PARTIAL", recording));
-                control.discoverSchema("root_full", CONNECTOR, nestConfig("parents", "FULL", recording));
-                control.discoverSchema("child_full", CONNECTOR, nestConfig("children", "FULL", recording));
-                resources.put("nest_none.tap.yml", nestPipeline("nest_none", "root_none"));
-                resources.put("nest_partial.tap.yml", nestPipeline("nest_partial", "root_partial"));
-                resources.put("nest_full.tap.yml", nestPipeline("nest_full", "root_full"));
-                control.apply(resources);
-                var none = findings(control.startChecks("nest_none"));
-                assertThat(none).anySatisfy(row -> assertNestFinding(row, "root_none", "BLOCK",
-                        StartCheckCode.CDC_BEFORE_IMAGE_REFUSED));
-                var refused = control.start("nest_none", List.of(), null);
-                assertThat(refused.status()).as("tracked Nest NONE START: %s", refused.body()).isEqualTo(409);
-                assertThat(refused.findings()).anySatisfy(row -> assertNestFinding(row, "root_none", "BLOCK",
-                        StartCheckCode.CDC_BEFORE_IMAGE_REFUSED));
-                awaitTargetCheck(control, "nest_full");
-                var complete = control.startChecks("nest_full");
-                assertThat(complete.get("outcome")).isEqualTo("READY");
-                assertThat(findings(complete)).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
-                        && ("BLOCK".equals(row.get("behavior"))
-                                || "root_full".equals(((Map<?, ?>) row.get("params")).get("source"))));
-                assertNoDesired(storage, "nest_none");
-                awaitTargetCheck(control, "nest_partial");
-                var partial = findings(control.startChecks("nest_partial"));
-                assertThat(partial).anySatisfy(row -> assertNestFinding(row, "root_partial", "WARN",
-                        StartCheckCode.CDC_BEFORE_IMAGE_UNVERIFIED));
-                assertThat(partial).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
-                        && "BLOCK".equals(row.get("behavior")));
-                assertNoDesired(storage, "nest_partial");
-                assertThat(System.getProperty(recording + ".probe.parents")).isEqualTo("PARTIAL");
-                assertThat(System.getProperty(recording + ".reader")).isNull();
-                try (var target = MongoClients.create(storage.masterUri())) {
-                    assertThat(target.getDatabase(storage.masterDatabase()).listCollectionNames().into(new ArrayList<>())).isEmpty();
+                try (var retireLogs = (AutoCloseable) () ->
+                        retireNestSourceLogs(control, noneRecording, recording, fullRecording, published, interruptedReaders)) {
+                    control.discoverSchema("root_none", CONNECTOR, nestConfig("parents", "NONE", noneRecording));
+                    control.discoverSchema("root_partial", CONNECTOR, nestConfig("parents", "PARTIAL", recording));
+                    control.discoverSchema("root_full", CONNECTOR, nestConfig("parents", "FULL", fullRecording));
+                    control.discoverSchema("child_full", CONNECTOR, nestConfig("children", "FULL", recording));
+                    resources.put("nest_none.tap.yml", nestPipeline("nest_none", "root_none"));
+                    resources.put("nest_partial.tap.yml", nestPipeline("nest_partial", "root_partial"));
+                    resources.put("nest_full.tap.yml", nestPipeline("nest_full", "root_full"));
+                    control.apply(resources);
+                    assertThat(declarations.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                            .as("published CDC declarations: %s", published).isTrue();
+                    assertThat(published).containsExactlyInAnyOrder(noneRecording + "/parents", recording + "/parents",
+                            fullRecording + "/parents", recording + "/children");
+                    var none = findings(control.startChecks("nest_none"));
+                    assertThat(none).anySatisfy(row -> assertNestFinding(row, "root_none", "BLOCK",
+                            StartCheckCode.CDC_BEFORE_IMAGE_REFUSED));
+                    var refused = control.start("nest_none", List.of(), null);
+                    assertThat(refused.status()).as("tracked Nest NONE START: %s", refused.body()).isEqualTo(409);
+                    assertThat(refused.findings()).anySatisfy(row -> assertNestFinding(row, "root_none", "BLOCK",
+                            StartCheckCode.CDC_BEFORE_IMAGE_REFUSED));
+                    awaitTargetCheck(control, "nest_full");
+                    var complete = control.startChecks("nest_full");
+                    assertThat(complete.get("outcome")).isEqualTo("READY");
+                    assertThat(findings(complete)).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
+                            && ("BLOCK".equals(row.get("behavior"))
+                                    || "root_full".equals(((Map<?, ?>) row.get("params")).get("source"))));
+                    assertNoDesired(storage, "nest_none");
+                    awaitTargetCheck(control, "nest_partial");
+                    var partial = findings(control.startChecks("nest_partial"));
+                    assertThat(partial).anySatisfy(row -> assertNestFinding(row, "root_partial", "WARN",
+                            StartCheckCode.CDC_BEFORE_IMAGE_UNVERIFIED));
+                    assertThat(partial).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
+                            && "BLOCK".equals(row.get("behavior")));
+                    assertNoDesired(storage, "nest_partial");
+                    assertThat(System.getProperty(recording + ".probe.parents")).isEqualTo("PARTIAL");
+                    assertThat(System.getProperty(recording + ".reader")).isNull();
+                    try (var target = MongoClients.create(storage.masterUri())) {
+                        assertThat(target.getDatabase(storage.masterDatabase()).listCollectionNames().into(new ArrayList<>())).isEmpty();
+                    }
                 }
             }
+            assertThat(recordings).allSatisfy(key -> assertThat(System.getProperty(key + ".reader")).isNull());
+            try (var target = MongoClients.create(storage.masterUri())) {
+                assertThat(target.getDatabase(storage.masterDatabase()).listCollectionNames().into(new ArrayList<>())).isEmpty();
+            }
         } finally {
-            for (String suffix : List.of(".probe", ".probe.parents", ".probe.children", ".reader", ".writes")) {
-                System.clearProperty(recording + suffix);
+            for (String key : recordings) {
+                for (String suffix : List.of(".probe", ".probe.parents", ".probe.children", ".reader", ".writes")) {
+                    System.clearProperty(key + suffix);
+                }
             }
         }
+    }
+
+    private static void retireNestSourceLogs(ControlPlane control, String noneRecording, String recording,
+            String fullRecording, java.util.Set<String> published, java.util.Set<String> interruptedReaders) {
+        // Let the normal Source retirement interrupt the parked callbacks before the host drains them.
+        org.junit.jupiter.api.Assertions.assertAll("disable the fixture Source logs",
+                () -> disableNestSourceLog(control, "root_none", "parents", "NONE", noneRecording),
+                () -> disableNestSourceLog(control, "root_partial", "parents", "PARTIAL", recording),
+                () -> disableNestSourceLog(control, "root_full", "parents", "FULL", fullRecording),
+                () -> disableNestSourceLog(control, "child_full", "children", "FULL", recording));
+        var sourceIds = List.of("root_none", "root_partial", "root_full", "child_full");
+        Await.until("the shared CDC subscriptions to close before host shutdown", Duration.ofSeconds(10),
+                () -> interruptedReaders.equals(published) && sourceIds.stream().allMatch(source ->
+                        "STOPPED".equals(control.srsDetails(source, "").get("logState"))),
+                () -> "interrupted readers: " + interruptedReaders + ", Source logs: "
+                        + sourceIds.stream().map(source -> control.srsDetails(source, "").get("logState")).toList());
+    }
+
+    private static void disableNestSourceLog(ControlPlane control, String source, String table, String before,
+            String recording) {
+        String path = "/api/sources/" + source;
+        var current = control.sourceRequest("GET", path, null, null, 200);
+        control.sourceRequest("PUT", path, Map.of("id", source, "connector", CONNECTOR, "mode", "cdc",
+                "config", nestConfig(table, before, recording),
+                "tables", List.of(Map.of("type", "literal", "name", table)), "srs", Map.of("enabled", false)),
+                current.headers().firstValue("ETag").orElseThrow(), 200);
     }
 
     @Test
@@ -1156,7 +1218,7 @@ class CdcStartAdmissionIT {
                 version: tapstate/v1
                 kind: pipeline
                 id: %s
-                source: [{ id: %s, srs: false }, { id: child_full, srs: false }]
+                source: [{ id: %s, srs: true }, { id: child_full, srs: true }]
                 settings: { read_mode: cdc_only }
                 transforms:
                   - id: assembled

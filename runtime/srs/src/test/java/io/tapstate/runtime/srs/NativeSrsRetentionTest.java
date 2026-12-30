@@ -482,7 +482,7 @@ class NativeSrsRetentionTest {
                 return null;
             });
             var member = proxy(HazelcastInstance.class, (name, args) -> { throw new AssertionError(name); });
-            return new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(chains, models, log, consumers, checkpoints), member, CaptureObservation.NONE, () -> nanos);
+            return new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(chains, models, log, consumers, checkpoints), member, CaptureObservation.NONE, null, () -> nanos);
         }
     }
 
