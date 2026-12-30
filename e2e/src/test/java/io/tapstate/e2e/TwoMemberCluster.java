@@ -137,8 +137,13 @@ final class TwoMemberCluster implements AutoCloseable {
     }
 
     static TwoMemberCluster startPreparedWithClaimBreakpoints(PreparedNativeStore storage) {
+        return startPreparedWithClaimBreakpoints(storage, List.of(), List.of());
+    }
+
+    static TwoMemberCluster startPreparedWithClaimBreakpoints(PreparedNativeStore storage,
+            List<String> firstMemberArguments, List<String> secondMemberArguments) {
         return start(storage.configurationUri(), storage.clusterId(), null, false, true, Map.of(), storage,
-                List.of(), List.of(),
+                firstMemberArguments, secondMemberArguments,
                 List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0"));
     }
 

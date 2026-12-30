@@ -20,6 +20,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.*;
 
@@ -587,6 +588,115 @@ class SrsCaptureWriterTest {
                 job.stop();
             }
             assertThat(job.job().getFuture().isDone()).isTrue();
+            assertThat(job.restarted()).isFalse();
+        }
+    }
+
+    @Test void restartingTheSameLogJobCannotRepeatItsPhysicalOpening() throws Exception {
+        var f = new Fixture();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var openings = new AtomicInteger();
+        var callback = new AtomicReference<CaptureListener>();
+        var writer = new AtomicReference<SrsCaptureWriter>();
+        var stores = new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers);
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, stores, member)) {
+            var log = SrsLogJob.submit(member, f.chain, () -> {
+                if (openings.incrementAndGet() > 1) throw new AssertionError("repeated the original opening");
+                return unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.present(), opened -> {
+                    writer.set(opened);
+                    return f.port(opened, callback, true);
+                }, () -> {});
+            });
+            try {
+                log.opened();
+                assertThat(log.restarted()).isFalse();
+                callback.get().onBatch(List.of(Envelope.insert(42, "orders", Map.of("id", 1), null)),
+                        Optional.of(new SourcePosition("saved-cut")));
+                writer.get().flushCheckpoint();
+                assertThat(f.saved.getLast().position().token()).isEqualTo("saved-cut");
+                log.job().restart();
+                var failure = log.job().getFuture().handle((ignored, error) -> error).get(15, TimeUnit.SECONDS);
+                assertThat(openings).hasValue(1);
+                assertThat(failure).isNull();
+                assertThat(log.restarted()).isTrue();
+                assertThatThrownBy(() -> callback.get().onBatch(List.of(), Optional.of(new SourcePosition("late"))))
+                        .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+                assertThat(f.saved.getLast().position().token()).isEqualTo("saved-cut");
+            } finally {
+                log.stop();
+            }
+            assertThat(log.restarted()).isFalse();
+        }
+    }
+
+    @Test void aRestartCompletionCannotFenceThePendingFirstOpening() {
+        var opening = new SrsLogJob.Opening(() -> { throw new AssertionError("unexpected read"); });
+        opening.initialized(1);
+        assertThat(opening.takeSource(1)).isNotNull();
+        opening.initialized(2);
+        assertThat(opening.takeSource(2)).isNull();
+        opening.jobCompleted(null);
+        assertThat(opening.started).isNotDone();
+        opening.executionClosed(2);
+        assertThat(opening.started).isNotDone();
+        opening.executionClosed(1);
+        assertThatThrownBy(opening.started::join).cause()
+                .satisfies(error -> code(error, IoError.WORKLOAD_CLAIM_FENCED));
+    }
+
+    @Test void anOldExecutionCannotClaimOrMarkTheOpeningAfterItsSuccessorStarts() {
+        var factory = (java.util.function.Supplier<NativeSrsCaptureRunUnit.Tail>) () -> {
+            throw new AssertionError("the test observes admission without opening a reader");
+        };
+        var opening = new SrsLogJob.Opening(factory);
+        opening.initialized(1);
+        opening.initialized(2);
+        assertThat(opening.takeSource(2)).isSameAs(factory);
+        assertThat(opening.takeSource(1)).isNull();
+        assertThat(opening.takeSource(2)).isNull();
+        opening.executionClosed(1);
+        assertThat(opening.started).isNotDone();
+        opening.jobCompleted(null);
+        assertThatThrownBy(opening.started::join).cause()
+                .satisfies(error -> code(error, IoError.WORKLOAD_CLAIM_FENCED));
+    }
+
+    @Test void restartingDuringTheFirstOpeningPreservesItsResultAndClosesTheReader() throws Exception {
+        var f = new Fixture();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var entering = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var callback = new AtomicReference<CaptureListener>();
+        var first = new AtomicReference<NativeSrsCaptureRunUnit.Tail>();
+        var stores = new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers);
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, stores, member)) {
+            var log = SrsLogJob.submit(member, f.chain, () -> {
+                entering.countDown();
+                try {
+                    assertThat(release.await(15, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                var tail = unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.present(),
+                        writer -> f.port(writer, callback, true), () -> {});
+                assertThat(first.compareAndSet(null, tail)).isTrue();
+                return tail;
+            });
+            try {
+                assertThat(entering.await(10, TimeUnit.SECONDS)).isTrue();
+                log.job().restart();
+                assertThat(log.job().getFuture().isDone()).isFalse();
+                release.countDown();
+                log.job().getFuture().get(15, TimeUnit.SECONDS);
+                assertThat(log.opened()).isNotNull().isSameAs(first.get());
+                assertThat(log.restarted()).isTrue();
+                assertThatThrownBy(() -> callback.get().onBatch(List.of(), Optional.of(new SourcePosition("late"))))
+                        .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+            } finally {
+                release.countDown();
+                log.stop();
+            }
         }
     }
 
