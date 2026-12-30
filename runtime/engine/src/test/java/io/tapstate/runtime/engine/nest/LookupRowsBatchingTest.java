@@ -53,22 +53,45 @@ class LookupRowsBatchingTest {
     @org.junit.jupiter.api.AfterAll
     static void stopReceiptMember() { if (member != null) member.shutdown(); }
 
-    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> preparedOrders() {
-        var cases = new ArrayList<org.junit.jupiter.params.provider.Arguments>();
-        for (String arrival : List.of("ROWS_FIRST", "READ_FIRST", "PREPARED_FIRST")) {
-            for (boolean prepared : List.of(true, false)) {
-                for (boolean touchFirst : List.of(true, false)) {
-                    for (String projection : List.of("EMPTY", "OLD", "DELETED_LATEST")) {
-                        cases.add(org.junit.jupiter.params.provider.Arguments.of(arrival, prepared, touchFirst, projection));
-                    }
-                }
-            }
-        }
-        return cases.stream();
-    }
-
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.MethodSource("preparedOrders")
+    @org.junit.jupiter.params.provider.CsvSource({
+            "ROWS_FIRST,true,true,EMPTY",
+            "ROWS_FIRST,true,true,OLD",
+            "ROWS_FIRST,true,true,DELETED_LATEST",
+            "ROWS_FIRST,true,false,EMPTY",
+            "ROWS_FIRST,true,false,OLD",
+            "ROWS_FIRST,true,false,DELETED_LATEST",
+            "ROWS_FIRST,false,true,EMPTY",
+            "ROWS_FIRST,false,true,OLD",
+            "ROWS_FIRST,false,true,DELETED_LATEST",
+            "ROWS_FIRST,false,false,EMPTY",
+            "ROWS_FIRST,false,false,OLD",
+            "ROWS_FIRST,false,false,DELETED_LATEST",
+            "READ_FIRST,true,true,EMPTY",
+            "READ_FIRST,true,true,OLD",
+            "READ_FIRST,true,true,DELETED_LATEST",
+            "READ_FIRST,true,false,EMPTY",
+            "READ_FIRST,true,false,OLD",
+            "READ_FIRST,true,false,DELETED_LATEST",
+            "READ_FIRST,false,true,EMPTY",
+            "READ_FIRST,false,true,OLD",
+            "READ_FIRST,false,true,DELETED_LATEST",
+            "READ_FIRST,false,false,EMPTY",
+            "READ_FIRST,false,false,OLD",
+            "READ_FIRST,false,false,DELETED_LATEST",
+            "PREPARED_FIRST,true,true,EMPTY",
+            "PREPARED_FIRST,true,true,OLD",
+            "PREPARED_FIRST,true,true,DELETED_LATEST",
+            "PREPARED_FIRST,true,false,EMPTY",
+            "PREPARED_FIRST,true,false,OLD",
+            "PREPARED_FIRST,true,false,DELETED_LATEST",
+            "PREPARED_FIRST,false,true,EMPTY",
+            "PREPARED_FIRST,false,true,OLD",
+            "PREPARED_FIRST,false,true,DELETED_LATEST",
+            "PREPARED_FIRST,false,false,EMPTY",
+            "PREPARED_FIRST,false,false,OLD",
+            "PREPARED_FIRST,false,false,DELETED_LATEST"
+    })
     void preparedReferencesNotifyAConcurrentLookupArrival(String arrival, boolean prepared, boolean touchFirst,
             String projection) throws Exception {
         var rows = new CountingStore<Map<String, Object>>();
