@@ -332,8 +332,11 @@ jobs:
             exit 1
           fi
           .github/scripts/connector-cache.sh verify --expected-key "$KEY" --jars "$RUNNER_TEMP/connectors"
-          if ! digest=$(sha256sum 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json") ||
-             [[ "${digest%% *}" != "${PRODUCER_RECEIPT#*:}" ]]; then
+          if ! digest=$(sha256sum 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json"); then
+            echo "::error::Could not fingerprint the restored prewarm connector record."
+            exit 1
+          fi
+          if [[ "${digest%% *}" != "${PRODUCER_RECEIPT#*:}" ]]; then
             echo "::error::Restored prewarm connector contents do not match the verified producer receipt."
             exit 1
           fi

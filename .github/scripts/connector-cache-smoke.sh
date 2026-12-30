@@ -189,6 +189,12 @@ else:
         stamp.write_text(json.dumps(data), encoding='utf-8')
 
     readback('exact-seven', 'connector cache provenance and jar hashes verified', status=0)
+    failed_digest = bin_dir / 'sha256sum'
+    failed_digest.write_text(f'#!/bin/bash\necho "{untrusted}" >&2\nexit 47\n')
+    failed_digest.chmod(0o700)
+    readback('fingerprint-command-error', 'Could not fingerprint the restored prewarm connector record.',
+             verified_hashes=True)
+    failed_digest.unlink()
     readback('not-exact', 'Prewarm connector cache did not restore an exact hit.', hit='false')
     readback('different-producer-key', '::error::Restored prewarm connector contents do not match the verified producer key.',
              key='real-connectors-v2-' + 'f' * 64)
