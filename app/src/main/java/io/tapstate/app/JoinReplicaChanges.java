@@ -54,7 +54,7 @@ final class JoinReplicaChanges {
             var source = source(event.stream());
             var record = retained(source, event.sequence());
             if (record.epoch() != event.epoch()) throw unavailable();
-            requireImages(record.op(), record.before(), record.after());
+            requireImages(source, record.op(), record.before(), record.after());
             // An interrupted event bypasses the normal input edges on takeover.
             prepared.inputs().forEach((alias, input) -> {
                 if (!input.stream().equals(event.stream())) return;
@@ -94,7 +94,8 @@ final class JoinReplicaChanges {
         return false;
     }
 
-    private void requireImages(Op op, Map<String, Object> before, Map<String, Object> after) {
+    private static void requireImages(JoinReplicaPreparation.Input input, Op op,
+            Map<String, Object> before, Map<String, Object> after) {
         // Sparse updates can omit the old image and keep the stable key in the new one.
         boolean valid = switch (op) {
             case INSERT -> before == null && after != null;
@@ -102,7 +103,7 @@ final class JoinReplicaChanges {
             case DELETE -> before != null && after == null;
             default -> false;
         };
-        if (!valid) throw unavailable();
+        if (!valid) throw unavailable(input, null);
     }
 
     private void requireEventKeys(String alias, Map<String, Object> before, Map<String, Object> after, RowDelta delta) {
@@ -150,7 +151,7 @@ final class JoinReplicaChanges {
         }
         FactChange replacement;
         try {
-            requireImages(change.op(), change.before(), change.after());
+            requireImages(input, change.op(), change.before(), change.after());
             for (var alias : aliases) requireEventKeys(alias, change.before(), change.after(), delta);
             replacement = fact ? prepareFact(event, change, delta) : null;
         } catch (TapstateException invalid) {
@@ -176,11 +177,12 @@ final class JoinReplicaChanges {
         aliases.remove(factAlias);
         var matches = prepared.matches();
         matches.awaitApplied(aliases, order.seq(), guard);
-        if (withdrawal != null) settle(withdrawal.key(), withdrawal.image(), withdrawal.origin());
+        if (withdrawal != null) withdrawal.apply();
         if (fact) replaceFact(event, replacement);
         if (!aliases.isEmpty()) matches.withSharedLookup(() -> {
-            boolean indexed = matches.affected(aliases, change.before(), change.after(), state,
-                    (key, row) -> settle(key, row, null));
+            boolean indexed = (change.op() != Op.UPDATE || change.before() != null)
+                    && matches.affected(aliases, change.before(), change.after(), state,
+                            (key, row) -> settle(key, row, null));
             if (!indexed) {
                 // The prior lookup tuple is absent. Scan the live coverage keys, never the source.
                 String previous = null;
@@ -197,7 +199,26 @@ final class JoinReplicaChanges {
         store.finishEvent(event);
     }
 
-    private record Withdrawal(String key, Map<String, Object> image, Event origin) {}
+    private final class Withdrawal {
+        private final String key;
+        private final Map<String, Object> image;
+        private final Event origin;
+        private final byte[] encoded;
+
+        private Withdrawal(String key, Map<String, Object> image, Event origin) {
+            this.key = key;
+            this.image = image;
+            this.origin = origin;
+            prepared.matches().requireFactAssociations(prepared.pipeline(), image);
+            encoded = image == null ? new byte[0] : JoinStateEncoding.encodeRow(image);
+            if (origin != null) prepared.results().requireRecoverySize(key, encoded.length, origin);
+        }
+
+        private void apply() {
+            guard.run();
+            if (!load.encodedFact(key, image, origin, encoded)) throw unavailable();
+        }
+    }
 
     private static final class FactChange {
         private final String old;
@@ -297,7 +318,7 @@ final class JoinReplicaChanges {
             while (cursor < end) {
                 var row = page.get(++cursor);
                 if (row == null) throw unavailable();
-                requireImages(row.op(), row.before(), row.after());
+                requireImages(input, row.op(), row.before(), row.after());
                 boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after())) && sameStoredValue(current, row.after());
                 // Each model has one contiguous effective range. Prove both ends of every
                 // run with identical coordinates, including the exact replacement if found.
@@ -343,7 +364,11 @@ final class JoinReplicaChanges {
     }
 
     private TapstateException unavailable(Throwable cause) {
+        return unavailable(prepared.inputs().get(factAlias), cause);
+    }
+
+    private static TapstateException unavailable(JoinReplicaPreparation.Input input, Throwable cause) {
         return new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
-                Map.of("chain", prepared.inputs().get(factAlias).binding().run().miningChainId()), cause);
+                Map.of("chain", input.binding().run().miningChainId()), cause);
     }
 }

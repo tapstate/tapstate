@@ -228,8 +228,15 @@ class PreparedSrsSnapshotIT {
         });
     }
 
-    @Test void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts() throws Exception {
-        replicaJoin(JoinScenario.REPLAY);
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"REPLAY", "REPLAY_DIMENSION"})
+    void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts(JoinScenario scenario)
+            throws Exception {
+        replicaJoin(scenario);
+    }
+
+    @Test void aLaterIncarnationMustFitWithItsRecoveryPosition() throws Exception {
+        replicaJoin(JoinScenario.LARGE_SUCCESSOR);
     }
 
     @Test void aZoneChangeCannotRetractTheSameInstant() throws Exception {
@@ -374,8 +381,10 @@ class PreparedSrsSnapshotIT {
         replicaJoin(scenario);
     }
 
-    @Test void missingChangeImageReachesTheTerminalCheckpoint() throws Exception {
-        replicaJoin(JoinScenario.MISSING_CHANGE);
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"MISSING_CHANGE", "MISSING_DIMENSION"})
+    void missingChangeImageReachesTheTerminalCheckpoint(JoinScenario scenario) throws Exception {
+        replicaJoin(scenario);
     }
 
     @Test void aSingleOversizedRecoveryImagePreservesTheDiagnostic() throws Exception {
@@ -601,7 +610,7 @@ class PreparedSrsSnapshotIT {
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK, MISSING_KEY,
         NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE, EXCESS_COUNT,
         WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR, ADJACENT,
-        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, MISSING_CHANGE, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
+        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, MISSING_CHANGE, MISSING_DIMENSION, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, LARGE_SUCCESSOR, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
         MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
@@ -943,23 +952,37 @@ class PreparedSrsSnapshotIT {
                     .isInstanceOf(TapstateException.class);
             Mockito.verify(sinks).openPreparedJoin(config, table, table.writeKey());
             long scan = load.beginScan();
-            if (scenario == JoinScenario.MISSING_CHANGE) {
+            if (scenario == JoinScenario.MISSING_CHANGE || scenario == JoinScenario.MISSING_DIMENSION) {
+                boolean dimension = scenario == JoinScenario.MISSING_DIMENSION;
+                String stream = dimension ? "t2" : "t1";
+                var missing = new MongoJoinResultStore.Event(stream, 1, 0);
                 try (load) {
                     results.finishScan(scan);
-                    var ring = SrsRingbuffer.ringName(f.chain(), "t1");
-                    f.stores.log().store(ring, 0, new SrsLogRecord("change", Op.UPDATE, 1L,
-                            Map.of("id", 41L), null, 0, f.capture, 1));
-                    assertThat(results.beginEvent(new MongoJoinResultStore.Event("t1", 1, 0), -1)).isTrue();
+                    var ring = SrsRingbuffer.ringName(f.chain(), stream);
+                    f.stores.log().store(ring, 0, dimension
+                            ? new SrsLogRecord("change", Op.DELETE, 1L, null, null, 0, f.capture, 1)
+                            : new SrsLogRecord("change", Op.UPDATE, 1L, Map.of("id", 41L), null, 0, f.capture, 1));
+                    assertThat(results.beginEvent(missing, -1)).isTrue();
                 }
                 var checkpoint = results.checkpoint();
                 signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
                 var takeover = submitted.get();
+                if (dimension) {
+                    var saved = takeover.prepared();
+                    var distinct = new SrsConsumerRun(run.scope(), "other-fact-chain", run.sourceId(), run.membershipRevision(),
+                            run.ownerNodeId(), run.ownerBootId(), run.claimGeneration(), run.executionGeneration(), run.topologyRevision());
+                    var factSource = new PipelineCaptureBindings.LoggedSource(distinct, 1, Map.of("t1", -1L));
+                    var separate = Map.of("o", new JoinReplicaPreparation.Input(factSource, source, "t1", "t1"),
+                            "c", saved.inputs().get("c"));
+                    takeover = new JoinReplicaPreparation.Authorized(new JoinReplicaPreparation(saved.matches(), saved.results(),
+                            saved.anchors(), saved.pipeline(), separate, saved.stores(), saved.controls()), takeover.proof(), takeover.target());
+                }
                 verifyTerminal(f, plan, takeover, sinks, privateState,
                         Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
                                 .withOrder(SourceOrder.snapshotRow(1)), scenario);
                 var saved = takeover.prepared().results();
                 assertThat(saved.checkpoint()).isEqualTo(checkpoint);
-                assertThat(saved.openEvent()).contains(new MongoJoinResultStore.Event("t1", 1, 0));
+                assertThat(saved.openEvent()).contains(missing);
                 assertThat(saved.pending()).isEmpty();
                 assertThat(totals).isEmpty();
                 assertPinned.run();
@@ -1045,15 +1068,21 @@ class PreparedSrsSnapshotIT {
                         () -> signAndSubmit(retiring, MongoJoinResultStore.retirementContract("out"), expires, issuer, signer));
                 return;
             }
-            if (scenario == JoinScenario.MISSING_END || scenario == JoinScenario.MISSING_START) {
-                var row = Map.<String, Object>of("id", 41L, "code", 7L);
+            boolean largeSuccessor = scenario == JoinScenario.LARGE_SUCCESSOR;
+            if (largeSuccessor || scenario == JoinScenario.MISSING_END || scenario == JoinScenario.MISSING_START) {
+                var row = new LinkedHashMap<String, Object>(Map.of("id", 41L, "code", 7L));
+                if (largeSuccessor) {
+                    row.put("pad", "");
+                    row.put("pad", "x".repeat(1_048_576 - 70 - JoinStateEncoding.encodeRow(row).length));
+                }
                 var ring = SrsRingbuffer.ringName(f.chain(), "t1");
                 int position = scenario == JoinScenario.MISSING_END ? 128 : 129;
                 var log = new ArrayList<SrsLogRecord>();
                 log.add(new SrsLogRecord("delete", Op.DELETE, 1L, row, null, 0, f.capture, 1));
                 while (log.size() < position) log.add(new SrsLogRecord("insert", Op.INSERT, 1L, null,
                         Map.of("id", 101L + log.size()), 0, f.capture, 1));
-                log.add(new SrsLogRecord("update", Op.UPDATE, 1L, Map.of("id", 43L), null, 0, f.capture, 1));
+                log.add(largeSuccessor ? new SrsLogRecord("next", Op.INSERT, 1L, null, row, 0, f.capture, 1)
+                        : new SrsLogRecord("update", Op.UPDATE, 1L, Map.of("id", 43L), null, 0, f.capture, 1));
                 f.stores.log().storeAll(ring, 0, log);
                 try (load) {
                     long nextScan = load.beginScan();
@@ -1068,7 +1097,8 @@ class PreparedSrsSnapshotIT {
                     var checkpoint = results.checkpoint();
                     for (int pass = 0; pass < 2; pass++) {
                         assertThatThrownBy(() -> changes.accept(event)).isInstanceOfSatisfying(TapstateException.class,
-                                failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+                                failure -> assertThat(failure.code()).isEqualTo(largeSuccessor
+                                        ? IoError.DOCUMENT_TOO_LARGE : IoError.SRS_CONSUMER_UNAVAILABLE));
                     }
                     assertThat(results.checkpoint()).isEqualTo(checkpoint);
                     assertThat(totals).isEmpty();
@@ -2534,8 +2564,33 @@ class PreparedSrsSnapshotIT {
                 assertThat(restart.prepared().results().checkpoint().complete()).isTrue();
                 assertThat(restart.prepared().results().reclaim()).isZero();
                 assertThat(privateState.fact("42")).isEqualTo(fact);
-                verifyReplayedFactChanges(restart.prepared(), resumed, privateState, totals, id,
+                var moved = verifyReplayedFactChanges(restart.prepared(), resumed, privateState, totals, id,
                         f.database.getCollection(reserved.collection()));
+                if (scenario == JoinScenario.REPLAY) {
+                    var changes = new JoinReplicaChanges(restart.prepared(), resumed, privateState, "o", List.of("id"),
+                            row -> row.get("id").toString(), () -> {});
+                    changes.accept(moved);
+                    assertThat(totals.getLast()).isEqualTo(1L);
+                    assertThat(restart.prepared().results().openEvent()).isEmpty();
+                    return;
+                }
+                var ring = SrsRingbuffer.ringName(f.chain(), "t2");
+                f.stores.log().store(ring, 2, new SrsLogRecord("move", Op.UPDATE, 8L,
+                        null, moved.after(), 0, f.capture, 1, moved.rowDelta()));
+                assertThat(restart.prepared().results().beginEvent(
+                        new MongoJoinResultStore.Event("t2", 1, 2), -1)).isTrue();
+            }
+            signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
+            var takeover = submitted.get();
+            try (var recovered = takeover.open(sinks, cleanup::add, privateState)) {
+                var changes = new JoinReplicaChanges(takeover.prepared(), recovered, privateState, "o", List.of("id"),
+                        row -> row.get("id").toString(), () -> {});
+                var retained = changes.interrupted().orElseThrow();
+                assertThat(retained.before()).isNull();
+                recovered.beginScan();
+                changes.accept(retained);
+                assertThat(totals.getLast()).isEqualTo(1L);
+                assertThat(takeover.prepared().results().openEvent()).isEmpty();
             }
         });
     }
@@ -2632,7 +2687,7 @@ class PreparedSrsSnapshotIT {
             states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(), failure);
             var terminal = SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first()
                     .get("terminalFailure", Document.class);
-            if (scenario == JoinScenario.MISSING_CHANGE) {
+            if (scenario == JoinScenario.MISSING_CHANGE || scenario == JoinScenario.MISSING_DIMENSION) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE.code());
                 assertThat(terminal.get("params", Document.class)).containsOnly(Map.entry("chain", f.chain()));
             } else if (scenario == JoinScenario.OFFSET_ASSOCIATION) {
@@ -2733,7 +2788,7 @@ class PreparedSrsSnapshotIT {
         }
     }
 
-    private static void verifyReplayedFactChanges(JoinReplicaPreparation prepared, JoinReplicaFullLoad resumed,
+    private static Envelope verifyReplayedFactChanges(JoinReplicaPreparation prepared, JoinReplicaFullLoad resumed,
             io.tapstate.runtime.engine.join.JoinStores state, List<Long> targetCounts, SrsReplicaId dimension,
             com.mongodb.client.MongoCollection<Document> replicaRows) {
         var change = new JoinReplicaChanges(prepared, resumed, state, "o", List.of("id"),
@@ -2765,10 +2820,10 @@ class PreparedSrsSnapshotIT {
                 error -> assertThat(error.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
         assertThat(state.fact("44")).isNull();
         assertThat(targetCounts.getLast()).isEqualTo(2L);
-        verifyChangedDimension(change, prepared.controls(), dimension, replicaRows, targetCounts);
+        return verifyChangedDimension(change, prepared.controls(), dimension, replicaRows, targetCounts);
     }
 
-    private static void verifyChangedDimension(JoinReplicaChanges change, SrsReplicaControlStore controls,
+    private static Envelope verifyChangedDimension(JoinReplicaChanges change, SrsReplicaControlStore controls,
             SrsReplicaId dimension, com.mongodb.client.MongoCollection<Document> replicaRows, List<Long> targetCounts) {
         var ready = controls.load(dimension).orElseThrow();
         var update = new SrsReplicaControl.Write("move-join-key", 0L);
@@ -2791,6 +2846,17 @@ class PreparedSrsSnapshotIT {
         change.accept(Envelope.insert(7L, "t2", Map.of("id", 3, "code", 7), null)
                 .withOrder(new SourceOrder(1, 1)));
         assertThat(targetCounts.getLast()).isEqualTo(2L);
+
+        var returned = controls.load(dimension).orElseThrow();
+        var moved = new SrsReplicaControl.Write("move-without-before", 2L);
+        var moving = returned.beginWrite(returned.writer(), moved);
+        assertThat(controls.replace(returned, moving)).isTrue();
+        assertThat(replicaRows.updateOne(new Document("_id", 3),
+                new Document("$set", new Document("code", 99))).getModifiedCount()).isOne();
+        assertThat(controls.replace(moving, moving.confirmWrite(returned.writer(), moved))).isTrue();
+        return Envelope.update(8L, "t2", null, Map.of("id", 3, "code", 99), null)
+                .withRowDelta(new io.tapstate.core.event.RowDelta("id", List.of("code"), List.of()))
+                .withOrder(new SourceOrder(1, 2));
     }
 
     @Test void aFreshArrivalReceiptSkipsItsDuplicateReadAndStillPinsBeforeRows() throws Exception {

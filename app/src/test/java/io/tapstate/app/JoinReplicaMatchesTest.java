@@ -958,14 +958,18 @@ class JoinReplicaMatchesTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"UPDATE,false", "UPDATE,true", "INSERT,false", "INSERT,true", "DELETE,false", "DELETE,true"})
-    void missingSourceImagesCannotSettleOrReplay(Op op, boolean takeover) {
+    @CsvSource({"UPDATE,false,false", "UPDATE,true,false", "INSERT,false,false", "INSERT,true,false",
+            "DELETE,false,false", "DELETE,true,false", "DELETE,false,true", "DELETE,true,true"})
+    void missingSourceImagesCannotSettleOrReplay(Op op, boolean takeover, boolean dimension) {
         var store = mock(MongoJoinResultStore.class);
         var prepared = shopPreparation(store, mock(JoinReplicaMatches.class));
         var run = shopRun();
         var source = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
-        when(prepared.inputs()).thenReturn(Map.of("o", new JoinReplicaPreparation.Input(
-                source, "src", "", "", "orders", "orders")));
+        var orders = new JoinReplicaPreparation.Input(source, "src", "", "", "orders", "orders");
+        var factRun = new SrsConsumerRun(run.scope(), "fact-chain", "src", 1, "member", "boot", 1, 1, 1);
+        var fact = new JoinReplicaPreparation.Input(new PipelineCaptureBindings.LoggedSource(factRun, 1,
+                Map.of("facts", -1L)), "src", "", "", "facts", "facts");
+        when(prepared.inputs()).thenReturn(dimension ? Map.of("o", fact, "d", orders) : Map.of("o", orders));
         var event = new MongoJoinResultStore.Event("orders", 2, 0);
         when(store.beginEvent(event, -1, false)).thenReturn(true);
         when(store.openEvent()).thenReturn(Optional.of(event));
@@ -1044,11 +1048,14 @@ class JoinReplicaMatchesTest {
             return new io.tapstate.spi.store.SrsLogBatch(bounds, records);
         });
         var load = mock(JoinReplicaFullLoad.class);
-        when(load.fact(any(), any(), any())).thenReturn(true);
+        when(load.encodedFact(any(), any(), any(), any())).thenReturn(true);
         var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"),
                 row -> row.get("id").toString(), () -> {});
         changes.accept(Envelope.delete(1, "orders", Map.of("id", 42), null).withOrder(new SourceOrder(2, 0)));
-        verify(load).fact("42", current, new MongoJoinResultStore.Event("orders", 2, 257));
+        var successor = new MongoJoinResultStore.Event("orders", 2, 257);
+        var encoded = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(current);
+        verify(store).requireRecoverySize("42", encoded.length, successor);
+        verify(load).encodedFact("42", current, successor, encoded);
         verify(store).finishEvent(event);
         assertThat(reads).hasSizeBetween(2, 5).allMatch(size -> size <= 256);
         verify(models, atMost(10)).requireEvent(any(), anyString(), anyLong(), any());
