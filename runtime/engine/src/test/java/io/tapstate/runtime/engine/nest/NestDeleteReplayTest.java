@@ -180,6 +180,17 @@ class NestDeleteReplayTest {
                 failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
     }
 
+    @Test void aForeignChainCannotWithdrawALiveMemberOnABoundInput() {
+        var f = new Fixture(false, 1000);
+        f.add("payments", 11, 7);
+        var before = row("id", 11, "physical", 11, "owner", 7, "site", "A");
+        var foreign = Envelope.delete(1, "unbound", before, null).withOrder(at(101));
+        assertThatThrownBy(() -> f.feed("payments", foreign)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        assertThat(f.rows.tombstones()).isZero();
+        assertThat(f.remove("payments", 11, 101)).extracting(NestMembership.Update::key).containsExactly(List.of(1));
+    }
+
     @Test void proofStateContainsOnlyRelationshipKeysAndSurvivesSameKeyReuse() {
         var f = new Fixture(false, 1000);
         f.add("payments", 11, 7);

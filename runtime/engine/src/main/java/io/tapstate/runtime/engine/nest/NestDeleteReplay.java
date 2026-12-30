@@ -113,6 +113,7 @@ final class NestDeleteReplay {
     private final NestTopology topology;
     private final NestStore<NestMember> rows;
     private final long limit;
+    private final boolean hasChainBindings;
     private final Map<Binding, Queue> queues = new LinkedHashMap<>();
     private final ArrayDeque<Queue> active = new ArrayDeque<>();
 
@@ -120,6 +121,7 @@ final class NestDeleteReplay {
             Map<Integer, String> aliases, Map<Integer, List<String>> chains) {
         this.topology = topology;
         this.rows = rows;
+        hasChainBindings = !chains.isEmpty();
         limit = settings.pendingAllowedIn(topology.assembler().mapName());
         var bound = new LinkedHashMap<String, LinkedHashSet<String>>();
         aliases.forEach((ordinal, alias) -> bound.computeIfAbsent(alias, ignored -> new LinkedHashSet<>())
@@ -141,6 +143,9 @@ final class NestDeleteReplay {
     }
 
     void indexTombstone(NestStream stream, Envelope event, List<Object> rowKey) {
+        // Without a frontier a merged input exposes only its alias. Keep the tombstone
+        // when its original chain has no bound queue. Never retire it on the alias's floor.
+        if (!hasChainBindings && !stream.alias().equals(event.src())) return;
         event(stream, event, rowKey, List.of(), Purpose.RETIREMENT).protect(Map.of());
     }
 
