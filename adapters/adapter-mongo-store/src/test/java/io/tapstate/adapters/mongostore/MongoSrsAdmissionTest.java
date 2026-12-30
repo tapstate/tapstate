@@ -1,9 +1,11 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoNamespace;
 import com.mongodb.ServerAddress;
+import com.mongodb.bulk.BulkWriteError;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.bulk.BulkWriteUpsert;
 import com.mongodb.client.*;
@@ -25,6 +27,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -44,7 +47,6 @@ class MongoSrsAdmissionTest {
     private final MongoSrsModelStore models = mock(MongoSrsModelStore.class);
     private final MongoSrsCdcCapabilities capabilities = mock(MongoSrsCdcCapabilities.class);
     private final BulkWriteResult write = mock(BulkWriteResult.class);
-    private final FindIterable<Document> existing = mock(FindIterable.class, RETURNS_SELF);
     private final MongoSrsLogStore store;
 
     private static MongoCollection<Document> collection(String name) {
@@ -66,9 +68,6 @@ class MongoSrsAdmissionTest {
         when(models.checkRing(eq(session), eq(RING), nullable(MongoSrsReadFacts.class))).thenReturn(new SrsLogBounds(20, 9));
         when(claims.updateOne(eq(session), any(Bson.class), any(Bson.class))).thenReturn(UpdateResult.acknowledged(1, 1L, null));
         when(events.bulkWrite(eq(session), anyList(), any(BulkWriteOptions.class))).thenReturn(write);
-        // No event of the batch is stored yet unless a case says otherwise, so the append inserts directly.
-        when(events.find(eq(session), any(Bson.class))).thenReturn(existing);
-        when(existing.first()).thenReturn(null);
         when(models.requireEvent(eq(session), eq(RING), any(), eq(true))).thenReturn(new MongoSrsModelStore.EventModelRange(0, null));
         store = new MongoSrsLogStore(client, events, bounds, claims, models);
     }
@@ -144,16 +143,37 @@ class MongoSrsAdmissionTest {
     @ParameterizedTest
     @CsvSource({"1,0,0,new", "0,1,0,unchanged", "0,1,1,replacement"})
     void appendClassifiesTheActualWriteResultBeforeChangingEvidence(int inserted, int matched, int modified, String kind) {
-        if (inserted == 0) when(existing.first()).thenReturn(new Document("_id", new Document("ring", RING).append("seq", 21L)));
+        if (inserted == 0) failInserts(11000);
         when(write.getUpserts()).thenReturn(java.util.Collections.nCopies(inserted, mock(BulkWriteUpsert.class)));
         when(write.getMatchedCount()).thenReturn(matched);
         when(write.getModifiedCount()).thenReturn(modified);
         store.store(RING, 21, row(2));
         if (kind.equals("unchanged")) verifyNoInteractions(capabilities);
         else verify(capabilities).append(session, RING, 2, FENCE, 21, 21, kind.equals("new"));
-        verify(events).bulkWrite(eq(session), argThat(writes -> (writes.getFirst() instanceof InsertOneModel) == kind.equals("new")),
-                any(BulkWriteOptions.class));
+        // A stored event aborts the inserting transaction, and a new one redoes the append with upserts.
+        verify(events).bulkWrite(eq(session), argThat(writes -> writes.getFirst() instanceof InsertOneModel), any(BulkWriteOptions.class));
+        verify(events, times(kind.equals("new") ? 0 : 1)).bulkWrite(eq(session),
+                argThat(writes -> !(writes.getFirst() instanceof InsertOneModel)), any(BulkWriteOptions.class));
+        verify(session, times(kind.equals("new") ? 1 : 2)).withTransaction(any(), any());
+        // The redo checks the capture claim and the event's model again.
+        verify(claims, times(kind.equals("new") ? 1 : 2)).updateOne(eq(session), any(Bson.class), any(Bson.class));
+        verify(models, times(kind.equals("new") ? 1 : 2)).requireEvent(eq(session), eq(RING), any(), eq(true));
         verify(bounds).updateOne(eq(session), eq(MongoSrsLogBounds.headKey(RING)), any(Bson.class), any(UpdateOptions.class));
+    }
+
+    @Test
+    void anInsertFailureOtherThanADuplicateFailsTheAppendWithoutUpserts() {
+        failInserts(121);
+        assertThatThrownBy(() -> store.store(RING, 21, row(2))).isInstanceOf(TapstateException.class);
+        verify(events, never()).bulkWrite(eq(session), argThat(writes -> !(writes.getFirst() instanceof InsertOneModel)),
+                any(BulkWriteOptions.class));
+        verify(session).withTransaction(any(), any());
+    }
+
+    private void failInserts(int code) {
+        doThrow(new MongoBulkWriteException(BulkWriteResult.acknowledged(0, 0, 0, 0, List.of(), List.of()),
+                List.of(new BulkWriteError(code, "write failed", new BsonDocument(), 0)), null, new ServerAddress(), Set.of()))
+                .when(events).bulkWrite(eq(session), argThat(writes -> writes.getFirst() instanceof InsertOneModel), any(BulkWriteOptions.class));
     }
 
     @Test

@@ -1,5 +1,7 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.ErrorCategory;
+import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoException;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
@@ -79,6 +81,13 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
         EvidenceWriteRejected(TapstateException original) {
             super(null, null, false, false);
             this.original = original;
+        }
+    }
+
+    /** Aborts an append whose direct insert found one of the batch's sequences already stored. */
+    private static final class StoredEventFound extends RuntimeException {
+        StoredEventFound() {
+            super(null, null, false, false);
         }
     }
     private final java.util.concurrent.atomic.AtomicReference<ProvenModels> provenModels = new java.util.concurrent.atomic.AtomicReference<>();
@@ -225,10 +234,10 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
             boolean useEvidence = capabilities != null && fence != null && reader.epoch() > 0
                     && !reader.equals(disabledEvidence.get(fence.key()));
             try {
-                appendSplit(ring, firstSeq, lastSeq, original, writes, documents, reader, useEvidence, null);
+                appendSplitInsertingFirst(ring, firstSeq, lastSeq, original, writes, documents, reader, useEvidence, null);
             } catch (EvidenceWriteRejected stopped) {
                 disableEvidence(reader, stopped.original);
-                appendSplit(ring, firstSeq, lastSeq, original, writes, documents, reader, false, stopped);
+                appendSplitInsertingFirst(ring, firstSeq, lastSeq, original, writes, documents, reader, false, stopped);
             }
             return;
         }
@@ -383,9 +392,25 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
         return new Document("_id", new Document("$gte", dailyId(ring, first)).append("$lte", dailyId(ring, last)));
     }
 
-    private void appendSplit(String ring, long firstSeq, long lastSeq, List<SrsLogRecord> original,
+    /**
+     * Appends with a direct insert of the batch. When one of its sequences is already stored, that transaction aborts
+     * and the whole append runs again in a new one with the literal replacement upserts, which tell new, identical and
+     * replaced events apart. A fenced transaction checks capture ownership, and the failure ends the append lease,
+     * so the new transaction also proves the structure and models again.
+     */
+    private void appendSplitInsertingFirst(String ring, long firstSeq, long lastSeq, List<SrsLogRecord> original,
             List<WriteModel<Document>> writes, List<Document> documents, EvidenceReader reader, boolean useEvidence,
             EvidenceWriteRejected firstFailure) {
+        try {
+            appendSplit(ring, firstSeq, lastSeq, original, writes, documents, reader, useEvidence, firstFailure, true);
+        } catch (StoredEventFound stored) {
+            appendSplit(ring, firstSeq, lastSeq, original, writes, documents, reader, useEvidence, firstFailure, false);
+        }
+    }
+
+    private void appendSplit(String ring, long firstSeq, long lastSeq, List<SrsLogRecord> original,
+            List<WriteModel<Document>> writes, List<Document> documents, EvidenceReader reader, boolean useEvidence,
+            EvidenceWriteRejected firstFailure, boolean insert) {
         WorkloadClaimFence fence = reader.fence();
         boolean localAppend = firstFailure == null && lease.ownsAppend(fence);
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
@@ -418,7 +443,7 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
                 long at = firstSeq;
                 for (SrsLogRecord record : original) ranges.get(new ProvenModel(ring, identity(record))).requireAt(at++, ring, record);
             }
-            var eventWrites = writeEvents(session, ring, firstSeq, lastSeq, writes, documents);
+            var eventWrites = writeEvents(session, writes, documents, insert);
             boolean allNew = eventWrites.upserted() == original.size();
             if (firstFailure != null && !allNew) throw firstFailure.original;
             appendSplitBounds(session, ring, firstSeq, lastSeq, fence, localAppend);
@@ -455,20 +480,26 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
     private record EventWrites(int upserted, boolean firstUpserted, int matched, int modified) {}
 
     /**
-     * Writes the batch's events in the append transaction. When the snapshot holds none of the batch's sequences, every
-     * statement would be an upsert that inserts, so the events are inserted directly, which is cheaper per event on the
-     * server. A concurrent writer of the same sequences makes the insert fail with a write conflict, which the
-     * transaction retries, or with a duplicate key error, which fails the append. Otherwise the literal replacement
-     * upserts tell new, identical and replaced events apart.
+     * Writes the batch's events in the append transaction. An insert writes every event as new, which is cheaper per
+     * event on the server; a duplicate key means one is already stored and aborts the transaction, so the append is
+     * redone with the upserts. A concurrent writer of the same sequences makes the insert fail with a write conflict,
+     * which the transaction retries. The literal replacement upserts tell new, identical and replaced events apart.
      */
-    private EventWrites writeEvents(ClientSession session, String ring, long firstSeq, long lastSeq,
-            List<WriteModel<Document>> writes, List<Document> documents) {
-        var range = new Document("_id", new Document("$gte", key(ring, firstSeq)).append("$lte", key(ring, lastSeq)));
-        if (collection.find(session, range).projection(new Document("_id", 1)).first() == null) {
+    private EventWrites writeEvents(ClientSession session, List<WriteModel<Document>> writes, List<Document> documents,
+            boolean insert) {
+        if (insert) {
             List<WriteModel<Document>> inserts = new ArrayList<>(documents.size());
             for (Document document : documents) inserts.add(new InsertOneModel<>(document));
-            // An ordered, acknowledged bulk write in a transaction inserts every document or throws.
-            collection.bulkWrite(session, inserts, new BulkWriteOptions().ordered(true));
+            try {
+                // An ordered, acknowledged bulk write in a transaction inserts every document or throws.
+                collection.bulkWrite(session, inserts, new BulkWriteOptions().ordered(true));
+            } catch (MongoBulkWriteException failure) {
+                if (failure.getWriteErrors().stream()
+                        .anyMatch(error -> ErrorCategory.fromErrorCode(error.getCode()) == ErrorCategory.DUPLICATE_KEY)) {
+                    throw new StoredEventFound();
+                }
+                throw failure;
+            }
             return new EventWrites(documents.size(), true, 0, 0);
         }
         var result = collection.bulkWrite(session, writes, new BulkWriteOptions().ordered(true));
