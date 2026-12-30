@@ -644,15 +644,30 @@ public final class MongoJoinResultStore {
         } while (more);
     }
 
-    /** Persist the proposed contribution before permitting any external call. */
+    private record Replacement(Document prior, Binary proposed, String attempt, long batch, long fragment) {}
+    private record Dispatch(Effect effect, Replacement replacement) {}
+
+    /** Persist the proposed contribution before permitting a target write. */
     public Effect dispatch(Change change) {
-        return update((session, state) -> {
+        var result = dispatch(change, null);
+        var replacement = result.replacement();
+        if (replacement == null) return result.effect();
+        // Reverse codecs belong to the connector. A metadata transaction can retry its body.
+        verifyReplacement(replacement.prior(), replacement.proposed().getData());
+        return dispatch(change, replacement).effect();
+    }
+
+    private Dispatch dispatch(Change change, Replacement verified) {
+        return write(session -> {
+            requireWriter(session);
+            var state = state(session);
             if (!change.fact().equals(state.get("fact")) || state.containsKey("pending")) throw refused();
             var group = new Document("run", run).append("value", change.identity()).append("active", true);
             long batch = state.getLong("prefix") + 1;
             long fragment = fragment(state) + 1;
             long desired = change.count();
             var row = new Binary(change.row());
+            boolean confirmed = false;
             try (var cursor = results.find(session, group).batchSize(1).iterator()) {
                 while (cursor.hasNext()) {
                     var contribution = checkedOwner(cursor.next(), state);
@@ -661,7 +676,10 @@ public final class MongoJoinResultStore {
                     if (change.fact().equals(contribution.get("fact"))) {
                         if (!change.keyed()) requireCountIncrease(state, contribution, change.count());
                         if (change.keyed() && change.count() != 0 && !row.equals(contribution.get("row"))) {
-                            verifyReplacement(contribution, change.row());
+                            var replacement = new Replacement(contribution, row, state.getString("attempt"), batch, fragment);
+                            if (verified == null) return new Dispatch(null, replacement);
+                            if (!verified.equals(replacement) || confirmed) throw refused();
+                            confirmed = true;
                         }
                         continue;
                     }
@@ -669,6 +687,7 @@ public final class MongoJoinResultStore {
                     desired = addCount(desired, contribution.getLong("count"));
                 }
             }
+            if (verified != null && !confirmed) throw refused();
             var operation = UUID.randomUUID().toString();
             var intent = new Document("_id", operation).append("version", 1).append("run", run)
                     .append("writer", writer).append("batch", batch)
@@ -682,7 +701,8 @@ public final class MongoJoinResultStore {
             var owner = requireWriter(session);
             owner.put("pending", operation);
             saveOwner(session, owner);
-            return effect(intent);
+            progress.replaceOne(session, new Document("_id", run), state);
+            return new Dispatch(effect(intent), null);
         });
     }
 

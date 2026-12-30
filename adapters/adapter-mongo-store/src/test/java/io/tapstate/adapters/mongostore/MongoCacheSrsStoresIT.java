@@ -708,6 +708,49 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void keyedConversionIsOutsideTheRetryableMetadataTransaction() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var store = joinAcquisition(f, pipeline, issuer, authority).get();
+            store.startScan();
+            store.beginFact("order", new byte[]{1});
+            var change = new MongoJoinResultStore.Change("order", "red", new byte[]{2}, 1, true);
+            store.stage(change);
+            var first = store.dispatch(change);
+            store.committed(first.operation());
+            store.settle(first.operation());
+            store.confirmPrivate("order", true);
+            store.beginFact("order", new byte[]{3});
+            var next = new MongoJoinResultStore.Change("order", "red", new byte[]{4}, 1, true);
+            store.stage(next);
+            var callbacks = new java.util.concurrent.atomic.AtomicInteger();
+            var failure = new com.mongodb.MongoException("target conversion interrupted");
+            failure.addLabel(com.mongodb.MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL);
+            store.checkKeyedReplacements((prior, proposed) -> {
+                assertThat(prior).containsExactly(2);
+                assertThat(proposed).containsExactly(4);
+                if (callbacks.incrementAndGet() == 1) throw failure;
+                if (callbacks.get() == 2) store.restartFact("order");
+            });
+            var error = org.assertj.core.api.Assertions.catchThrowable(() -> store.dispatch(next));
+            assertThat(callbacks.get()).isOne();
+            assertThat(error).isSameAs(failure);
+            assertThat(store.pending()).isEmpty();
+            assertThat(store.staged()).contains(next);
+            code(() -> store.dispatch(next), IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(store.pending()).isEmpty();
+            store.stage(next);
+            var retry = store.dispatch(next);
+            assertThat(callbacks.get()).isEqualTo(3);
+            store.committed(retry.operation());
+            store.settle(retry.operation());
+            assertThat(store.confirmPrivate("order", true).prefix()).isEqualTo(2);
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"later", "narrow", "missingActive"})
     void stagedRowsMustBelongToTheOpenBatch(String edit) throws Exception {
