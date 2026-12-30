@@ -102,10 +102,12 @@ final class JoinReplicaChanges {
         var delta = change.rowDelta();
         if (change.op() == Op.INSERT || delta != null && delta.completeImages())
             return sameImage(input, change.after());
-        if (delta == null) return true;
-        // The staged postimage must already contain every attested change.
-        // Reapply only those paths, leaving omitted fields untouched.
         var saved = JoinReplicaFullLoad.decode(prepared.pipeline(), input, "join-recovery-input");
+        // Unmarked updates replace only supplied top-level fields, including explicit nulls.
+        if (delta == null) return change.after().entrySet().stream().allMatch(field ->
+                saved.containsKey(field.getKey()) && sameStoredValue(saved.get(field.getKey()), field.getValue()));
+        if (!sameKey(saved.get(delta.stableKey()), change.after().get(delta.stableKey()))) return false;
+        // The staged postimage must already contain every attested change.
         try {
             return sameStoredValue(saved, SrsReplicaRows.applyVerifiedDelta(saved, change, delta));
         } catch (SrsReplicaRows.Failure invalid) {

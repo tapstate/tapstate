@@ -374,6 +374,8 @@ public final class MongoJoinResultStore {
         boolean writerBound = countedIdentity != null || checkReplacement != null;
         if (state.containsKey("input") || writerBound && (state.containsKey("fact") || state.containsKey("pending")))
             recoveryInput(state, state.get("fact"));
+        long cursor = fragment(state);
+        if (!state.containsKey("fact") && cursor != 0) throw access.unreadable("join-results");
         if (state.containsKey("fact")) attempt(state);
         if ((state.containsKey("fact") || state.containsKey("event"))
                 && !Boolean.valueOf(state.containsKey("event")).equals(state.get("complete")))
@@ -385,7 +387,7 @@ public final class MongoJoinResultStore {
                 || state.containsKey("stage")) && !stageMatches(state))
             throw access.unreadable("join-recovery-input");
         // With no pending effect, replay cannot check the preceding receipt before writing.
-        if (state.containsKey("input") && !state.containsKey("pending") && fragment(state) > 0) {
+        if (state.containsKey("input") && !state.containsKey("pending") && cursor > 0) {
             var key = new Document("run", run).append("batch", state.getLong("prefix") + 1)
                     .append("fragment", state.get("fragment"));
             var settled = replay.find(session, key).first();
@@ -969,7 +971,8 @@ public final class MongoJoinResultStore {
         var key = new Document("run", run).append("batch", head.get("batch")).append("fragment", previous);
         var receipt = remove ? replay.findOneAndDelete(session, key) : replay.find(session, key).first();
         if (!settledReceipt(receipt, state, head.getBoolean("keyed"))
-                || !matchesContribution(session, access.database, state, receipt))
+                || !matchesContribution(session, access.database, state, receipt)
+                || !remove && !matchesCountedTotal(session, access.database, state, receipt))
             throw access.unreadable("join-results");
         return reservation(receipt, "join-results");
     }
@@ -1530,6 +1533,15 @@ public final class MongoJoinResultStore {
             return false;
         var later = new Document("run", owner.get("run")).append("batch", new Document("$gt", prefix));
         var replay = CACHE_JOIN_REPLAY.on(database);
+        // Private confirmation advances the prefix before asynchronous reclamation.
+        // At most the final settled receipt may still exist at that exact boundary.
+        if (prefix > 0) {
+            var boundary = new Document("run", owner.get("run")).append("batch", prefix);
+            var receipts = replay.find(session, boundary).projection(new Document("target", 1).append("settled", 1))
+                    .limit(2).into(new java.util.ArrayList<>());
+            if (receipts.size() > 1 || !receipts.isEmpty() && !(Boolean.TRUE.equals(receipts.getFirst().get("target"))
+                    && Boolean.TRUE.equals(receipts.getFirst().get("settled")))) return false;
+        }
         if (!state.containsKey("event") && !state.containsKey("fact") && !state.containsKey("stage")) {
             return fragment == 0 && !state.containsKey("input") && !state.containsKey("attempt")
                     && !state.containsKey("candidateItems") && !state.containsKey("candidateBytes")
@@ -1559,7 +1571,38 @@ public final class MongoJoinResultStore {
                 && settledReceipt(receipt, state, state.getString("contract").startsWith(KEYED_CONTRACT))
                 && receipt.get("size") instanceof Long size && size <= PAGE_BYTES && size == encodedSize(receipt, database)
                 && validBudget(state, 2, size + state.get("input", Document.class).getLong("size"))
-                && matchesContribution(session, database, state, receipt);
+                && matchesContribution(session, database, state, receipt)
+                && matchesCountedTotal(session, database, state, receipt);
+    }
+
+    // Counted delivery identities end in the digest of the exact bytes sent to the target.
+    // Even after withdrawal the receipt must agree with that image and all remaining owners.
+    private static boolean matchesCountedTotal(ClientSession session, MongoDatabase database,
+            Document state, Document receipt) {
+        if (!state.getString("contract").startsWith(COUNTED_CONTRACT)) return true;
+        var image = receipt.get("row", Binary.class);
+        var value = receipt.getString("value");
+        if (value.length() != 129 || !value.endsWith(":" + java.util.HexFormat.of().formatHex(digest(image))))
+            return false;
+        long remaining = receipt.getLong("desired");
+        var group = new Document("run", state.get("_id")).append("value", value).append("active", true);
+        try (var rows = CACHE_JOIN_RESULTS.on(database).find(session, group).batchSize(1).iterator()) {
+            while (rows.hasNext()) {
+                var row = rows.next();
+                if (!(row.get("count") instanceof Long count) || count <= 0 || count > remaining
+                        || !Boolean.FALSE.equals(row.get("keyed")) || !sameCountedRow(image, row)) return false;
+                remaining -= count;
+            }
+        }
+        return remaining == 0;
+    }
+
+    private static byte[] digest(Binary image) {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256").digest(image.getData());
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
 
     // Settlement changes this one key atomically with the last receipt. Restarting
@@ -1589,14 +1632,8 @@ public final class MongoJoinResultStore {
             proof.put("attempt", state.get("attempt"));
             if (state.get("input") instanceof Document input) {
                 if (input.containsKey("origin")) proof.put("origin", input.get("origin"));
-                if (input.get("image") instanceof Binary image) {
-                    try {
-                        proof.put("imageDigest", new Binary(java.security.MessageDigest.getInstance("SHA-256")
-                                .digest(image.getData())));
-                    } catch (java.security.NoSuchAlgorithmException impossible) {
-                        throw new IllegalStateException(impossible);
-                    }
-                }
+                if (input.get("image") instanceof Binary image)
+                    proof.put("imageDigest", new Binary(digest(image)));
             }
         }
         return proof;
@@ -1626,7 +1663,8 @@ public final class MongoJoinResultStore {
             var row = (Document) position;
             if (!seen.add(row.getString("stream"))) return false;
             if (event != null && event.get("stream").equals(row.get("stream"))
-                    && row.getLong("sequence") != event.getLong("sequence") - 1) return false;
+                    && (row.getLong("sequence") != event.getLong("sequence") - 1
+                    || row.getLong("epoch") > event.getLong("epoch"))) return false;
         }
         return !verifyFloor || event == null || seen.contains(event.getString("stream"))
                 || firstAfterSnapshot(state, event);
