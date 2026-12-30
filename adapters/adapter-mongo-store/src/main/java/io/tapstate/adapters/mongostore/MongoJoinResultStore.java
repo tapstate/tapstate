@@ -392,6 +392,7 @@ public final class MongoJoinResultStore {
             var settled = replay.find(session, key).first();
             if (settled == null || !confirmedFragment(session, access.database, state, settled))
                 throw access.unreadable("join-results");
+            checkCountedIdentity(settled);
         }
         old.remove("application");
         old.put("writer", expected.writer());
@@ -973,7 +974,12 @@ public final class MongoJoinResultStore {
                 || !matchesContribution(session, access.database, state, receipt)
                 || !remove && !matchesCountedTotal(session, access.database, state, receipt))
             throw access.unreadable("join-results");
+        if (!remove) checkCountedIdentity(receipt);
         return reservation(receipt, "join-results");
+    }
+
+    private void checkCountedIdentity(Document receipt) {
+        if (checkPeer != null) checkPeer.accept(receipt.getString("value"), receipt.get("row", Binary.class).getData());
     }
 
     private static boolean settledReceipt(Document receipt, Document state, boolean keyed) {
@@ -1532,15 +1538,7 @@ public final class MongoJoinResultStore {
             return false;
         var later = new Document("run", owner.get("run")).append("batch", new Document("$gt", prefix));
         var replay = CACHE_JOIN_REPLAY.on(database);
-        // Private confirmation advances the prefix before asynchronous reclamation.
-        // At most the final settled receipt may still exist at that exact boundary.
-        if (prefix > 0) {
-            var boundary = new Document("run", owner.get("run")).append("batch", prefix);
-            var receipts = replay.find(session, boundary).projection(new Document("target", 1).append("settled", 1))
-                    .limit(2).into(new java.util.ArrayList<>());
-            if (receipts.size() > 1 || !receipts.isEmpty() && !(Boolean.TRUE.equals(receipts.getFirst().get("target"))
-                    && Boolean.TRUE.equals(receipts.getFirst().get("settled")))) return false;
-        }
+        if (prefix > 0 && !confirmedWindow(session, replay, owner.get("run"), prefix)) return false;
         if (!state.containsKey("event") && !state.containsKey("fact") && !state.containsKey("stage")) {
             return fragment == 0 && !state.containsKey("input") && !state.containsKey("attempt")
                     && !state.containsKey("candidateItems") && !state.containsKey("candidateBytes")
@@ -1559,6 +1557,29 @@ public final class MongoJoinResultStore {
             if (rows.size() != 1 || !confirmedFragment(session, database, state, rows.getFirst())) return false;
         }
         return stoppedForReplica(session, database, scope, state);
+    }
+
+    // Private confirmation can advance several batches before asynchronous reclamation.
+    // Only receipts still in this run's bounded window can contradict that progress.
+    private static boolean confirmedWindow(ClientSession session, MongoCollection<Document> replay,
+            Object run, long prefix) {
+        var retained = new Document("run", run).append("batch", new Document("$lte", prefix));
+        var flags = new Document("_id", 0).append("batch", 1).append("target", 1).append("settled", 1);
+        try (var rows = replay.find(session, retained).hintString("join_fragment").projection(flags)
+                .limit(WINDOW_ITEMS + 1).batchSize(256).iterator()) {
+            boolean boundary = false;
+            int count = 0;
+            while (rows.hasNext()) {
+                var row = rows.next();
+                if (++count > WINDOW_ITEMS || !Boolean.TRUE.equals(row.get("target"))
+                        || !Boolean.TRUE.equals(row.get("settled"))) return false;
+                if (Long.valueOf(prefix).equals(row.get("batch"))) {
+                    if (boundary) return false;
+                    boundary = true;
+                }
+            }
+        }
+        return true;
     }
 
     private static boolean confirmedFragment(ClientSession session, MongoDatabase database,
@@ -1581,16 +1602,17 @@ public final class MongoJoinResultStore {
         if (!state.getString("contract").startsWith(COUNTED_CONTRACT)) return true;
         var image = receipt.get("row", Binary.class);
         var value = receipt.getString("value");
-        if (value.length() != 129 || !value.endsWith(":" + java.util.HexFormat.of().formatHex(digest(image))))
+        if (value.length() != 129 || !value.substring(0, 64).matches("[0-9a-f]{64}")
+                || !value.endsWith(":" + java.util.HexFormat.of().formatHex(digest(image))))
             return false;
         long remaining = receipt.getLong("desired");
         var group = new Document("run", state.get("_id")).append("value", value).append("active", true);
         try (var rows = CACHE_JOIN_RESULTS.on(database).find(session, group).batchSize(1).iterator()) {
             while (rows.hasNext()) {
                 var row = rows.next();
-                if (!(row.get("count") instanceof Long count) || count <= 0 || count > remaining
-                        || !Boolean.FALSE.equals(row.get("keyed")) || !sameCountedRow(image, row)) return false;
-                remaining -= count;
+                if (!validOwner(row, state, state.get("_id")) || row.getLong("count") > remaining
+                        || row.getBoolean("keyed") || !sameCountedRow(image, row)) return false;
+                remaining -= row.getLong("count");
             }
         }
         return remaining == 0;
@@ -1660,18 +1682,19 @@ public final class MongoJoinResultStore {
         for (var position : positions) {
             if (!validPosition(position)) return false;
             var row = (Document) position;
-            if (!seen.add(row.getString("stream"))) return false;
+            if (!seen.add(row.getString("stream")) || verifyFloor && !matchesSnapshot(state, row, false))
+                return false;
             if (event != null && event.get("stream").equals(row.get("stream"))
                     && (row.getLong("sequence") != event.getLong("sequence") - 1
                     || row.getLong("epoch") > event.getLong("epoch"))) return false;
         }
         return !verifyFloor || event == null || seen.contains(event.getString("stream"))
-                || firstAfterSnapshot(state, event);
+                || matchesSnapshot(state, event, true);
     }
 
     // Prepared replica writers pin the initial floor by table. Check it once on
     // recovery, not on every active write. A table may be qualified by source.
-    private static boolean firstAfterSnapshot(Document state, Document event) {
+    private static boolean matchesSnapshot(Document state, Document event, boolean first) {
         if (!(state.get("anchors") instanceof java.util.List<?> anchors)) return false;
         var stream = event.getString("stream");
         boolean matched = false;
@@ -1681,7 +1704,8 @@ public final class MongoJoinResultStore {
                         || !(JsonReader.parseUnique(position) instanceof java.util.List<?> pin) || pin.size() != 13)
                     return false;
                 if (!stream.equals(pin.get(4)) && !stream.equals(pin.get(0) + "." + pin.get(4))) continue;
-                if (!(pin.get(10) instanceof Long floor) || floor != event.getLong("sequence") - 1) return false;
+                if (!(pin.get(10) instanceof Long floor) || floor >= event.getLong("sequence")
+                        || first && floor != event.getLong("sequence") - 1) return false;
                 matched = true;
             }
             return matched;
@@ -1879,26 +1903,34 @@ public final class MongoJoinResultStore {
     }
 
     private Document checkedOwner(Document row, Document state) {
-        // Only earlier fragments of a replacement can have created a live owner in this batch.
-        long batch = state.getLong("prefix") + 1;
-        boolean current = sameAttempt(row, state);
-        if (!(checkedContribution(row).get("revision") instanceof Long revision)
-                || revision < 1 || revision > batch || current && revision != batch
-                || revision == batch && (fragment(state) == 0 || deletion(state) || !state.get("fact").equals(row.get("fact"))))
-            throw access.unreadable("join-results");
+        if (!validOwner(row, state, run)) throw access.unreadable("join-results");
         return row;
     }
 
+    private static boolean validOwner(Document row, Document state, Object run) {
+        if (!validContribution(row, run) || !validUuid(row.get("attempt")) || !validUuid(state.get("attempt"))
+                || !(row.get("revision") instanceof Long revision)) return false;
+        // Only earlier fragments of a replacement can have created a live owner in this batch.
+        long batch = state.getLong("prefix") + 1;
+        if (revision == batch) return state.get("fragment") instanceof Long fragment && fragment > 0
+                && fragment < Long.MAX_VALUE && !deletion(state) && row.get("fact").equals(state.get("fact"));
+        return revision > 0 && revision < batch && !state.get("attempt").equals(row.get("attempt"));
+    }
+
     private Document checkedContribution(Document row) {
-        checked(row);
-        if (!(row.get("_id") instanceof Document id) || !run.equals(id.get("run")) || !run.equals(row.get("run"))
-                || !(row.get("fact") instanceof String fact) || !fact.equals(id.get("fact"))
-                || !(row.get("value") instanceof String value) || !value.equals(id.get("value"))
-                || !(row.get("active") instanceof Boolean active)
-                || (active ? id.containsKey("staged") : !Boolean.TRUE.equals(id.get("staged")))
-                || !(row.get("row") instanceof Binary) || !(row.get("keyed") instanceof Boolean keyed) || !(row.get("count") instanceof Long count)
-                || count < 1 || keyed && count != 1) throw access.unreadable("join-results");
+        if (!validContribution(row, run)) throw access.unreadable("join-results");
         return row;
+    }
+
+    private static boolean validContribution(Document row, Object run) {
+        return row != null && Integer.valueOf(1).equals(row.get("version"))
+                && row.get("_id") instanceof Document id && run.equals(id.get("run")) && run.equals(row.get("run"))
+                && row.get("fact") instanceof String fact && fact.equals(id.get("fact"))
+                && row.get("value") instanceof String value && value.equals(id.get("value"))
+                && row.get("active") instanceof Boolean active
+                && (active ? !id.containsKey("staged") : Boolean.TRUE.equals(id.get("staged")))
+                && row.get("row") instanceof Binary && row.get("keyed") instanceof Boolean keyed
+                && row.get("count") instanceof Long count && count > 0 && (!keyed || count == 1);
     }
 
     private Document checked(Document row) {

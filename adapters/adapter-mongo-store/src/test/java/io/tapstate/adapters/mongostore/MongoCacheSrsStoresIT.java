@@ -1440,7 +1440,11 @@ class MongoCacheSrsStoresIT {
             var pipeline = f.pipeline();
             var scope = pipeline.scope();
             f.domain.prepareJoinResults(f.scope, ACTIVE);
-            var anchors = Map.of("orders", "chain/1/10", "customers", "chain/1/20");
+            var anchors = Map.of(
+                    "orders", io.tapstate.core.common.JsonWriter.write(List.of(
+                            "source", "capture", "", "", "orders", "chain", 1L, 0L, 1L, "snapshot", 10L, 0L, 0L)),
+                    "customers", io.tapstate.core.common.JsonWriter.write(List.of(
+                            "source", "capture", "", "", "customers", "chain", 1L, 0L, 1L, "snapshot", 20L, 1L, 1L)));
             java.util.function.Supplier<MongoJoinResultStore> open = () -> f.domain.joinResults(scope,
                     pipeline.fence(), "join", "physical-target", authority, ACTIVE);
             java.util.function.Function<MongoJoinResultStore.Challenge, JoinTargetAllocation.Receipt> sign = challenge -> {
@@ -1685,6 +1689,15 @@ class MongoCacheSrsStoresIT {
             code(() -> f.domain.requireJoinRetirement(scope, ACTIVE), IoError.JOIN_TARGET_UNPROVEN);
             var retire = open.get();
             var purpose = MongoJoinResultStore.retirementContract("out");
+            var saved = progress.find().first();
+            var progressKey = new Document("_id", saved.get("_id"));
+            var opaque = List.of(new Document("source", "orders").append("position", "chain/1/10"),
+                    new Document("source", "customers").append("position", "chain/1/20"));
+            assertThat(progress.updateOne(progressKey, new Document("$set", new Document("anchors", opaque)))
+                    .getModifiedCount()).isOne();
+            code(() -> retire.prepare(purpose, "lease", Instant.now().plusSeconds(90).getEpochSecond()),
+                    IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(progress.replaceOne(progressKey, saved).getModifiedCount()).isOne();
             var statement = retire.prepare(purpose, "lease", Instant.now().plusSeconds(90).getEpochSecond());
             try {
                 var signer = java.security.Signature.getInstance("Ed25519");

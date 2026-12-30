@@ -76,18 +76,19 @@ final class JoinReplicaChanges {
         var origin = store.recoveryOrigin(fact);
         var input = store.recoveryInput(fact);
         boolean withdrawal = input.length == 0;
-        // A dimension alias may refresh another fact, but cannot insert or withdraw it.
-        if (!withdrawal && origin.isEmpty()
-                && prepared.inputs().values().stream().filter(i -> i.stream().equals(event.stream())).count() > 1)
-            return true;
         boolean before = hasKey(record.before()) && fact.equals(identity.apply(record.before()));
         boolean after = hasKey(record.after()) && fact.equals(identity.apply(record.after()));
-        if (!before && !after) return false;
+        // A dimension alias can refresh another fact, or a later incarnation already covered.
+        boolean refresh = !withdrawal && origin.isEmpty()
+                && prepared.inputs().values().stream().filter(i -> i.stream().equals(event.stream())).count() > 1;
+        if (!before && !after) return refresh;
+        if (refresh && olderThanOrigin(fact, event)) return true;
         // A sparse update with only one key keeps the existing identity.
         if (record.op() == Op.UPDATE && (before && after || !hasKey(record.before()) || !hasKey(record.after())))
             return !withdrawal && origin.isEmpty() && matchesPostimage(input, record);
-        if (after) return !withdrawal && origin.filter(event::equals).isPresent()
-                && matchesPostimage(input, record);
+        // A refresh following the insertion retains its origin in confirmed coverage.
+        if (after) return !withdrawal && (origin.filter(event::equals).isPresent()
+                || refresh && store.origin(fact).filter(event::equals).isPresent()) && matchesPostimage(input, record);
         if (withdrawal) return origin.isEmpty();
         // Only a later insertion found during a rescan can keep the old side alive.
         if (origin.isEmpty() || event.equals(origin.get())) return false;
