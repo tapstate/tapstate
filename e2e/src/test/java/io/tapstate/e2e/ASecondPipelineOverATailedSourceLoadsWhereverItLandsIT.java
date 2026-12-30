@@ -214,11 +214,16 @@ class ASecondPipelineOverATailedSourceLoadsWhereverItLandsIT {
             var scan = coordinator.methodsByName("reconcileSavedSources").getFirst();
             var request = vm.eventRequestManager().createBreakpointRequest(scan.location());
             request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+            request.addCountFilter(1);
             request.enable();
             var events = vm.eventQueue().remove(Duration.ofSeconds(30).toMillis());
-            assertThat(events).as("B reached its source scan").isNotNull()
-                    .anyMatch(event -> request.equals(event.request()));
-            return startPipelineInto(cluster.first(), 1, sourceUri, run, false);
+            try {
+                assertThat(events).as("B reached its source scan").isNotNull()
+                        .anyMatch(event -> request.equals(event.request()));
+                return startPipelineInto(cluster.first(), 1, sourceUri, run, false);
+            } finally {
+                if (events != null) events.resume();
+            }
         } finally {
             vm.dispose();
         }

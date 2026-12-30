@@ -572,6 +572,53 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @Test void aRestartCompletionCannotFenceThePendingFirstOpening() {
+        var opening = new SrsLogJob.Opening(() -> { throw new AssertionError("unexpected read"); });
+        assertThat(opening.takeSource()).isNotNull();
+        assertThat(opening.takeSource()).isNull();
+        opening.jobCompleted(null);
+        assertThat(opening.started).isNotDone();
+    }
+
+    @Test void restartingDuringTheFirstOpeningPreservesItsResultAndClosesTheReader() throws Exception {
+        var f = new Fixture();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var entering = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var callback = new AtomicReference<CaptureListener>();
+        var first = new AtomicReference<NativeSrsCaptureRunUnit.Tail>();
+        var stores = new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers);
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, stores, member)) {
+            var log = SrsLogJob.submit(member, f.chain, () -> {
+                entering.countDown();
+                try {
+                    assertThat(release.await(15, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                var tail = unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.present(),
+                        writer -> f.port(writer, callback, true), () -> {});
+                assertThat(first.compareAndSet(null, tail)).isTrue();
+                return tail;
+            });
+            try {
+                assertThat(entering.await(10, TimeUnit.SECONDS)).isTrue();
+                log.job().restart();
+                assertThat(log.job().getFuture().isDone()).isFalse();
+                release.countDown();
+                log.job().getFuture().get(15, TimeUnit.SECONDS);
+                assertThat(log.opened()).isNotNull().isSameAs(first.get());
+                assertThat(log.restarted()).isTrue();
+                assertThatThrownBy(() -> callback.get().onBatch(List.of(), Optional.of(new SourcePosition("late"))))
+                        .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+            } finally {
+                release.countDown();
+                log.stop();
+            }
+        }
+    }
+
     private static HazelcastInstance dropFirstSubmissionResponse(HazelcastInstance member, AtomicBoolean lost) {
         var jet = member.getJet();
         var dropping = java.lang.reflect.Proxy.newProxyInstance(jet.getClass().getClassLoader(),

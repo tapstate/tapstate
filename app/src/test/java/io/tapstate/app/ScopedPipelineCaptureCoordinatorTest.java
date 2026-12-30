@@ -1415,8 +1415,12 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @Test void aLocalSharedTailNeedsAPositionEvenWhenItAlreadyHasAnActiveHandle() {
+    @Test void aLocalSharedTailNeedsAPositionEvenWhenItAlreadyHasAnActiveHandle() throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            maintenance.shutdownNow();
+            assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
             var owned = ownedShared(f);
             var listener = owned.tail().health().recording(mock(CaptureListener.class));
             assertThat(owned.run().recoveryStreams("flow")).containsExactly("orders");
@@ -1426,8 +1430,21 @@ class ScopedPipelineCaptureCoordinatorTest {
             listener.onBatch(List.of(), Optional.of(new SourcePosition("original-seam")));
 
             assertThat(owned.run().recoverySourcesAccepted("flow")).isTrue();
+            markLogRestarted(ownerOf(f, owned));
+            assertThat(owned.run().recoverySourcesAccepted("flow")).isFalse();
         }
     }
+
+    private static void markLogRestarted(Object owner) {
+        var physical = org.springframework.test.util.ReflectionTestUtils.getField(owner, "physical");
+        var log = mock(SrsLogJob.class);
+        var job = mock(com.hazelcast.jet.Job.class);
+        when(log.job()).thenReturn(job);
+        when(log.restarted()).thenReturn(true);
+        when(job.getFuture()).thenReturn(CompletableFuture.completedFuture(null));
+        org.springframework.test.util.ReflectionTestUtils.setField(physical, "logJob", log);
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void healthyMaintenanceNeverChecksRemoteAuthorizationUnderTheCoordinatorMonitor(boolean localOwner) throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
@@ -2260,7 +2277,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    enum OpeningOutcome { READY, REVOKED, TIMEOUT, REVOKED_AT_TIMEOUT, CLAIM_CHANGED }
+    enum OpeningOutcome { READY, REVOKED, TIMEOUT, REVOKED_AT_TIMEOUT, CLAIM_CHANGED, RESTARTED }
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(OpeningOutcome.class)
@@ -2310,6 +2327,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 assertThat(calls.submit(() -> held.run().isCapturing("flow")).get(3, TimeUnit.SECONDS)).isTrue();
                 assertThat(binding.isDone()).isFalse();
                 if (revoked) active.set(false);
+                if (outcome == OpeningOutcome.RESTARTED) markLogRestarted(owner);
                 if (!timeout) release.countDown();
                 if (revoked) {
                     assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).hasCause(stale);
@@ -2320,7 +2338,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                                     failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
                     assertThat(revalidated).isTrue();
                     assertThat(held.run().isCapturing("flow")).isFalse();
-                } else if (timeout) {
+                } else if (timeout || outcome == OpeningOutcome.RESTARTED) {
                     assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).hasCauseInstanceOf(RingNotOpenYet.class);
                     assertThat(revalidated).isTrue();
                     assertThat(held.run().isCapturing("flow")).isFalse();
@@ -2335,12 +2353,14 @@ class ScopedPipelineCaptureCoordinatorTest {
                     release.countDown();
                     awaitOwnerOperations(f);
                 }
-                synchronized (f.coordinator) {
-                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
-                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead"))
-                            .as("maintenance resumes after recovery completes or is fenced").isNotNull();
+                if (outcome != OpeningOutcome.RESTARTED) {
+                    synchronized (f.coordinator) {
+                        org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
+                        assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead"))
+                                .as("maintenance resumes after recovery completes or is fenced").isNotNull();
+                    }
+                    awaitOwnerOperations(f);
                 }
-                awaitOwnerOperations(f);
                 verify(f.ownership).acquireInitial(any());
                 verify(held.tail(), never()).close();
             } finally {

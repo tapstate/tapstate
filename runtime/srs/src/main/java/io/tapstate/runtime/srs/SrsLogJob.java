@@ -53,8 +53,7 @@ public final class SrsLogJob {
             if (!key.equals(submitted.getConfig().getArgument(REGISTRATION))) throw fenced();
             submitted.getFuture().whenComplete((ignored, failure) -> {
                 member.getUserContext().remove(key, opening);
-                if (failure != null) opening.started.completeExceptionally(failure);
-                else opening.started.completeExceptionally(fenced());
+                opening.jobCompleted(failure);
             });
             return new SrsLogJob(submitted, opening);
         } catch (RuntimeException | Error failure) {
@@ -98,13 +97,26 @@ public final class SrsLogJob {
         job.getFuture().handle((ignored, failure) -> null).join();
     }
 
-    private static final class Opening {
-        final AtomicReference<Supplier<NativeSrsCaptureRunUnit.Tail>> source;
-        final AtomicBoolean stopping = new AtomicBoolean();
+    static final class Opening {
+        private final AtomicReference<Supplier<NativeSrsCaptureRunUnit.Tail>> source;
+        private final AtomicBoolean stopping = new AtomicBoolean();
         final CompletableFuture<NativeSrsCaptureRunUnit.Tail> started = new CompletableFuture<>();
-        volatile boolean restarted;
+        private volatile boolean restarted;
 
         Opening(Supplier<NativeSrsCaptureRunUnit.Tail> source) { this.source = new AtomicReference<>(source); }
+
+        Supplier<NativeSrsCaptureRunUnit.Tail> takeSource() {
+            // Each factory holds one epoch and start position. Only the first execution may use it.
+            var first = source.getAndSet(null);
+            if (first == null) restarted = true;
+            return first;
+        }
+
+        void jobCompleted(Throwable failure) {
+            if (failure != null) started.completeExceptionally(failure);
+            // A restart only releases the job name. The first opener still owns its result or failure.
+            else if (!restarted || stopping.get()) started.completeExceptionally(fenced());
+        }
     }
 
     private static final class LocalSupplier implements ProcessorSupplier {
@@ -142,13 +154,8 @@ public final class SrsLogJob {
         @Override public boolean complete() {
             if (opening.stopping.get()) return true;
             if (tail == null) {
-                // The supplier holds one epoch and start position. A new Jet execution must
-                // release the job name so the owner can reopen from the current checkpoint.
-                var source = opening.source.getAndSet(null);
-                if (source == null) {
-                    opening.restarted = true;
-                    return true;
-                }
+                var source = opening.takeSource();
+                if (source == null) return true; // Release the job name for recovery from the current checkpoint.
                 try {
                     // Time opening the physical reader once. The tail runs outside this processor.
                     long started = timer.begin();

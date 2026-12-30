@@ -591,7 +591,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 if (!source.shared) return source.run != null && source.run.health().receivedSourcePosition();
                 if (source.owner != null) {
                     var physical = source.owner.physical;
-                    return physical != null && physical.tail != null && physical.tail.health().receivedSourcePosition();
+                    return physical != null && physical.tail != null && physical.live.get()
+                            && !physical.needsTopologyReopen() && physical.tail.health().receivedSourcePosition();
                 }
                 var remote = source.foreign;
                 return remote != null && source.srs.chains().hasAcceptedPosition(source.prepared.chainId(), remote);
@@ -1531,8 +1532,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         while (ready.checkpoint() == null
                 || ready.checkpoint().position().order().seq() == io.tapstate.core.event.SourceOrder.SNAPSHOT_SEQ) {
             requireSession(session);
-            var failure = source.owner.physical.tail.health().failure();
-            failure.ifPresent(ScopedPipelineCaptureCoordinator::throwFailure);
+            var physical = source.owner.physical;
+            if (physical == null || physical.tail == null || !physical.live.get() || physical.needsTopologyReopen())
+                throw new RingNotOpenYet(new CaptureId(source.prepared.captureId()));
+            physical.tail.health().failure().ifPresent(ScopedPipelineCaptureCoordinator::throwFailure);
             if (System.nanoTime() - deadline >= 0)
                 throw new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of("chain", prepared.miningChainId()), null);
             pauseForArtifactProof();
@@ -2291,7 +2294,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             requireOpening(session);
             if (owners.get(original.captureId()) != owner || owner.ended.get() || owner.drainingReports()
                     || owner.stopping || owner.physical == null || owner.physical.tail == null
-                    || !owner.physical.live.get() || owner.physical.failureFact().isPresent())
+                    || !owner.physical.live.get() || owner.physical.needsTopologyReopen()
+                    || owner.physical.failureFact().isPresent())
                 throw new RingNotOpenYet(new CaptureId(original.captureId()));
             var refreshed = stores.preparations().load(original);
             if (!original.equals(refreshed.preparation()) || !owner.fence.equals(refreshed.claim())) throw refused();
@@ -2308,7 +2312,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private Owner owner(Session session,Source source,CaptureCacheState prepared,boolean initial) {
         var id=prepared.preparation().captureId(); var existing=owners.get(id);
         if(existing!=null) {
-            if (existing.stopping || existing.drainingReports()) throw new RingNotOpenYet(new CaptureId(id));
+            if (existing.stopping || existing.drainingReports()
+                    || existing.physical != null && existing.physical.needsTopologyReopen())
+                throw new RingNotOpenYet(new CaptureId(id));
             if(existing.ended.get())throw refused();
             if(!existing.prepared.equals(prepared.preparation()))throw refused(); source.owner=existing; existing.require();
             if (!existing.lease.retain(() -> {
@@ -3463,7 +3469,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     // Only an exclusive owner operation may replace a job. A retention sample can
                     // race a topology change, so let the next tick reserve the source opening.
                     if (retireSharedReader(owner, physical)) {
-                        LOG.info("Reopening shared capture {} after a topology change", owner.prepared.captureId());
+                        LOG.info("Reopening shared capture {} after a topology failure or Jet job restart", owner.prepared.captureId());
                         maintainTail(owner, null, openingFailure::set);
                     }
                 } else {
