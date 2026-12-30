@@ -475,6 +475,24 @@ class RenameRulesTest {
     }
 
     @Test
+    void retainedReplacementChecksOnlyTheFilteredTables() {
+        var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
+        var sinks = List.of(new SyncElement("sink", "tgt", null, rule, null));
+        for (boolean both : List.of(false, true)) {
+            var resources = batch(List.of("old_orders", "orders"), sinks, List.of("tgt"));
+            resources.removeLast();
+            var input = FromRef.literal("src.old_orders");
+            var filter = Step.inline("filtered", both ? FromClause.list(input, FromRef.literal("src.orders")) : FromClause.list(input),
+                    new TransformBody.Filter("after.id > 0"), null);
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), List.of(filter), null,
+                    new ServeBlock.Inline(null, FromRef.literal("filtered"), sinks, null, null), null, null));
+            if (both) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
     void aFilteredUnionKeepsThePhysicalTableNamesOfBothBranches() {
         var spec = rename(Map.of("orders", "combined", "items", "combined"), null, null, null);
         var sync = List.of(new SyncElement("a", "tgt", null, spec, null));

@@ -748,7 +748,9 @@ final class StoreBackedDagSource implements DagSource {
         var names = outputModelsWithoutColumns(pipeline, vertices, streams);
 
         var owners = sourceIdByTable(pipeline, vertices);
-        TargetModelResolver.checkDestinations(pipeline, serve.sync(), streams, names, owners,
+        var arriving = direct ? streams : landing(pipeline.id(), streams, names,
+                passedOnStreams(pipeline, keys, sources, vertices, steps));
+        TargetModelResolver.checkDestinations(pipeline, serve.sync(), arriving, names, owners,
                 (sink, stream) -> TargetModelResolver.renameForStream(stream, names.get(stream), sink.rename(), owners));
     }
 
@@ -6818,12 +6820,15 @@ final class StoreBackedDagSource implements DagSource {
         }
         if (directCopy) rejectDuplicateStreams(vertices, streams, partial::record);
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
+        boolean check = serve.sync().stream().anyMatch(sync -> TargetModelResolver.checksDestinations(pipeline, sync));
+        if (check && !partial.forwardedStreams.isEmpty())
+            streams = landing(pipeline.id(), streams, names, partial.forwardedStreams);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
         String kind = pipeline.transforms() == null || pipeline.transforms().isEmpty() ? "replica" : "view";
         List<PipelineOutputNames.Output> outputs = new ArrayList<>();
         Map<SyncElement, Map<String, TargetTable>> resolved = new java.util.IdentityHashMap<>();
         for (SyncElement sync : serve.sync()) resolved.put(sync, partial.catalogTargets(names, streams, sync, owners));
-        var conflicts = serve.sync().stream().anyMatch(sync -> TargetModelResolver.checksDestinations(pipeline, sync))
+        var conflicts = check
                 ? TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), streams, names, owners,
                         (sync, stream) -> resolved.get(sync).get(stream), (destination, failure) -> partial.record(failure))
                 : Set.<TargetModelResolver.Destination>of();

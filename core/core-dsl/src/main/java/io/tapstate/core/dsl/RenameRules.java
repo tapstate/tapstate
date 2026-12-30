@@ -104,11 +104,10 @@ public final class RenameRules {
         return published == null ? List.of() : List.of(published);
     }
 
-    private static Set<String> unionTables(PipelineResource pipeline, Set<String> tables) {
-        var union = selectedUnion(pipeline);
-        if (union == null || !(union.from() instanceof FromClause.Flow flow)) return Set.of();
+    private static Set<String> publishedTables(PipelineResource pipeline, Set<String> tables, FromClause from) {
+        if (!(from instanceof FromClause.Flow flow)) return Set.of();
         var steps = new LinkedHashMap<String, Step>();
-        pipeline.transforms().forEach(step -> steps.put(step.id(), step));
+        if (pipeline.transforms() != null) pipeline.transforms().forEach(step -> steps.put(step.id(), step));
         var pending = new java.util.ArrayDeque<>(flow.refs());
         var visited = new LinkedHashSet<String>();
         var selected = new LinkedHashSet<String>();
@@ -230,7 +229,8 @@ public final class RenameRules {
             return;
         }
         Set<String> tables = declaredTables(pipeline, sources);
-        var union = unionTables(pipeline, tables);
+        var step = selectedUnion(pipeline);
+        var union = step == null ? Set.<String>of() : publishedTables(pipeline, tables, step.from());
         // Target names already claimed on each target connection, and which sync element claimed them.
         Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
         List<SyncElement> sync = serve.sync();
@@ -238,7 +238,10 @@ public final class RenameRules {
             SyncElement element = sync.get(i);
             checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
             var merged = new LinkedHashSet<String>();
-            for (String table : tables) {
+            // A retained replacement may only claim selected inputs. Discovery checks dynamic selectors.
+            var inputs = element.rename() != null && element.rename().replace() != null
+                    ? publishedTables(pipeline, tables, serve.from()) : tables;
+            for (String table : inputs) {
                 String target = TableRename.apply(table, element.rename());
                 if (union.contains(table) && !merged.add(target)) continue;
                 claim(target, table, element, i, claimed);

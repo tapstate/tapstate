@@ -96,16 +96,20 @@ class ANestWithNothingToAssembleLandsItsRowsWhereItsDocumentsLandTest {
                 FromClause.list(FromRef.literal(STEP), FromRef.literal("by_name"))), "by_name", STEP);
     }
 
-    @Test
-    void prefixKeepsBothRoutesOnOneLanding() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void renameKeepsBothRoutesOnOneLanding(boolean replace) {
+        String expected = replace ? "clients" : "live_" + TABLE;
         var store = seedStore(List.of(rootOnly(STEP, "id")), FromClause.list(FromRef.literal(TABLE), FromRef.literal(STEP)),
-                List.of("id"), new io.tapstate.core.model.RenameSpec(null, null, "live_", null));
+                List.of("id"), replace ? new io.tapstate.core.model.RenameSpec(null, null, null, null,
+                        new io.tapstate.core.model.RenameSpec.Replacement(TABLE, expected))
+                        : new io.tapstate.core.model.RenameSpec(null, null, "live_", null));
         var planned = new StoreBackedDagSource(store, capturing(new AtomicReference<>())).plannedDagFor(PIPELINE, null);
-        assertThat(planned.shape().sinkTargetsOf(SINK)).containsEntry(TABLE, new SinkTarget("live_" + TABLE, List.of("id")));
+        assertThat(planned.shape().sinkTargetsOf(SINK)).containsEntry(TABLE, new SinkTarget(expected, List.of("id")));
         var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
         var result = new StoreBackedPipelineOutputNames(store, false).resolve(pipeline);
         assertThat(result.unresolved()).isEmpty();
-        assertThat(result.outputs()).extracting(output -> output.table()).containsOnly("live_" + TABLE);
+        assertThat(result.outputs()).extracting(output -> output.table()).containsOnly(expected);
     }
 
     @Test

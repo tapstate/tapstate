@@ -1911,6 +1911,24 @@ class StoreBackedDagSourceTargetModelTest {
         assertThat(new StoreBackedDagSource(store).writeTargets(task)).extracting(row -> row.table()).containsOnly("orders");
     }
 
+    @Test
+    void anIndependentReplacementDoesNotChangeALegacyFilterLanding() {
+        var lower = new SyncElement("a", "orders_dest", null, new RenameSpec(null, RenameCase.LOWER, null, null), null);
+        var replacement = new SyncElement("b", "backup", null, stripOld().rename(), null);
+        var filter = Step.inline("filtered", FromClause.list(FromRef.literal("orders_src")), new TransformBody.Filter("true"), null);
+        for (var sinks : List.of(List.of(lower, replacement), List.of(replacement, lower))) {
+            var store = discoveredCopy(List.of("Orders", "ORDERS"), lower);
+            store.artifacts().save(new SourceResource("backup", null, "mongodb", Map.of("uri", "backup"), null, null, null, null));
+            var task = new PipelineResource("p", null, List.of(SourceRef.bare("orders_src")), List.of(filter), null,
+                    new ServeBlock.Inline(null, FromRef.literal("filtered"), sinks, null, null), null, null);
+            store.artifacts().save(task);
+            new StoreBackedDagSource(store, capturingMapBinder(new LinkedHashMap<>())).dagFor("p");
+            var result = new StoreBackedPipelineOutputNames(store, false).resolve(task);
+            assertThat(result.unresolved()).isEmpty();
+            assertThat(result.outputs()).extracting(output -> output.table()).containsExactlyInAnyOrder("orders", "Orders", "ORDERS");
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
     void duplicateStreamLabelsNeverHideALiteralWriter(boolean reverse) {

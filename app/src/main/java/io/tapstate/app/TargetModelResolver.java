@@ -380,7 +380,7 @@ final class TargetModelResolver {
         var claimed = new LinkedHashMap<Destination, Claim>();
         for (int index = 0; index < sinks.size(); index++) {
             var sink = sinks.get(index);
-            boolean renames = RenameRules.renamesTables(sink);
+            boolean renames = checksDestinations(pipeline, sink);
             for (String stream : streams) {
                 var model = resolved.apply(sink, stream);
                 if (model == null) continue; // An invalid single name was already diagnosed by the catalog.
@@ -394,7 +394,7 @@ final class TargetModelResolver {
                     claimed.put(destination, new Claim(index, renames, group));
                     continue;
                 }
-                // Plain syncs retain the existing writer and target-key checks.
+                // Plain syncs and legacy transform rules retain their existing checks.
                 if (!previous.renames() && !renames) continue;
                 if (previous.index() == index && (union || previous.group().add(sink, model.name(), table, key, false))) continue;
                 if (!conflicts.add(destination)) continue;
