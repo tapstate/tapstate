@@ -157,6 +157,7 @@ jobs:
     needs: source
     outputs:
       prewarm-cache-key: ${{ steps.cache-window.outputs.key }}
+      prewarm-cache-receipt: ${{ steps.cache-window.outputs.receipt }}
     runs-on: ubuntu-22.04
     timeout-minutes: >-
       ${{ github.event_name == 'workflow_dispatch' &&
@@ -255,7 +256,12 @@ jobs:
             exit 1
           fi
           key=$(.github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json")
+          if ! digest=$(sha256sum 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json"); then
+            echo "::error::Could not fingerprint the verified connector producer record."
+            exit 1
+          fi
           echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "receipt=$GITHUB_RUN_ATTEMPT:${digest%% *}" >> "$GITHUB_OUTPUT"
           echo "available=true" >> "$GITHUB_OUTPUT"
       - name: Look up the exact prewarm connector key
         if: steps.cache-window.outputs.available == 'true'
@@ -287,11 +293,17 @@ jobs:
       actions: read
     env:
       KEY: ${{ needs.connector-releases.outputs.prewarm-cache-key }}
+      PRODUCER_RECEIPT: ${{ needs.connector-releases.outputs.prewarm-cache-receipt }}
     steps:
       - name: Require an exact verified producer key
         run: |
           if [[ ! "$KEY" =~ ^real-connectors-v2-[0-9a-f]{64}$ ]]; then
             echo "::error::Prewarm finished without a verified connector producer key."
+            exit 1
+          fi
+          if [[ ! "$PRODUCER_RECEIPT" =~ ^[0-9]+:[0-9a-f]{64}$ ||
+                "${PRODUCER_RECEIPT%%:*}" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Prewarm is missing a verified connector producer receipt for this run attempt."
             exit 1
           fi
       - uses: actions/checkout@v4
@@ -320,6 +332,12 @@ jobs:
             exit 1
           fi
           .github/scripts/connector-cache.sh verify --expected-key "$KEY" --jars "$RUNNER_TEMP/connectors"
+          if ! digest=$(sha256sum 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json") ||
+             [[ "${digest%% *}" != "${PRODUCER_RECEIPT#*:}" ]]; then
+            echo "::error::Restored prewarm connector contents do not match the verified producer receipt."
+            exit 1
+          fi
+          echo "Verified prewarm connector JARs match the current producer receipt."
 
   assemble:
     needs: [source, prepare, connector-releases]
