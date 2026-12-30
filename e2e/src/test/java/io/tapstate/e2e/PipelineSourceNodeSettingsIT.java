@@ -84,9 +84,10 @@ class PipelineSourceNodeSettingsIT {
 
             control.stop(original, false);
             awaitState(control, original, PipelineState.STOPPED);
+            long stoppedSequence = documents.largestSequence(oldChain, "orders");
             FileEndpoints.replaceTable(orders, "id,seq\n1,10\n2,20\n3,30\n");
             Await.until("the Source to continue while its reader is stopped", TIMEOUT,
-                    () -> documents.largestSequence(oldChain, "orders") >= 2,
+                    () -> documents.largestSequence(oldChain, "orders") > stoppedSequence,
                     () -> control.srsDetails(SOURCE, "").toString());
             control.lifecycle(original, LifecycleVerb.START);
             awaitRow(files, oldOutput, 3);

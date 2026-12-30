@@ -963,12 +963,55 @@ class MongoCapturePreparationsIT {
             });
             assertThat(f.controls().countDocuments()).isOne();
             assertThat(f.controls().find().first()).isEqualTo(row);
+            assertCode(() -> captures.issueForStartup(request, chain), IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+            assertThat(f.controls().find().first()).isEqualTo(row);
             f.controls().updateOne(new Document(), new Document("$set", new Document("sourceIdentityHash", "invalid")));
             assertCode(inspect, IoError.DOCUMENT_UNREADABLE);
             var damaged = f.controls().find().first();
             assertCode(() -> captures.issueFirstCreate(request), IoError.DOCUMENT_UNREADABLE);
+            assertCode(() -> captures.issueForStartup(request, chain), IoError.DOCUMENT_UNREADABLE);
             assertThat(f.controls().countDocuments()).isOne();
             assertThat(f.controls().find().first()).isEqualTo(damaged);
+        });
+    }
+
+    @Test void concurrentNormalizedSubscriptionsRejectOnlyTheOtherPhysicalSource() {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var key = new Srs("asserted-key", null, null, null, true);
+            var requests = new ArrayList<CapturePreparationRequest>();
+            for (String id : List.of("west", "east")) {
+                f.configuration.artifacts().create(new SourceResource(id, null, "mysql",
+                        Map.of("host", id, "preImage", true), SourceMode.CDC, List.of(TableRef.literal("orders")), key, null));
+                requests.add(f.pipeline("reader_" + id, CapturePreparation.Mode.SHARED_SRS, Set.of("orders"),
+                        Map.of("preImage", true), null, id));
+            }
+            try (var second = MongoConfigurationDomain.open(f.settings, "cluster-a"); var pool = Executors.newFixedThreadPool(2)) {
+                var start = new CyclicBarrier(2);
+                var results = new ArrayList<Future<CaptureCreationResult>>();
+                for (var request : requests) {
+                    var store = results.isEmpty() ? f.configuration.capturePreparations() : second.capturePreparations();
+                    results.add(pool.submit(() -> {
+                        start.await(20, TimeUnit.SECONDS);
+                        return store.issueFirstCreate(request);
+                    }));
+                }
+                int grants = 0;
+                for (int i = 0; i < results.size(); i++) {
+                    var request = requests.get(i);
+                    try {
+                        assertThat(results.get(i).get(30, TimeUnit.SECONDS)).isInstanceOf(CaptureCreationResult.Issued.class);
+                        grants++;
+                    } catch (ExecutionException failure) {
+                        assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                            assertThat(error.args()).containsEntry("source", request.sourceId())
+                                    .containsEntry("pipelines", request.pipeline().pipelineId());
+                        });
+                    }
+                }
+                assertThat(grants).isOne();
+                assertThat(f.controls().countDocuments()).isOne();
+            }
         });
     }
 
@@ -979,6 +1022,8 @@ class MongoCapturePreparationsIT {
             var left=f.pipeline("left",CapturePreparation.Mode.SHARED_SRS,Set.of("orders"));var original=f.issue(left).preparation();
             f.changeSource();var right=f.pipeline("right",CapturePreparation.Mode.SHARED_SRS,Set.of("orders"));
             assertCode(() -> f.configuration.capturePreparations().issueFirstCreate(right),IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN);
+            assertCode(() -> f.configuration.capturePreparations().issueForStartup(right, original.canonicalChainId()),
+                    IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN);
             assertThat(f.configuration.capturePreparations().read(f.scope,original.captureId())).contains(original);
             assertThat(f.controls().countDocuments()).isEqualTo(1);
         });
@@ -1578,18 +1623,22 @@ class MongoCapturePreparationsIT {
         }
         CapturePreparationRequest pipeline(String id, CapturePreparation.Mode mode, Set<String> tables,
                 Map<String, Object> nodeConfig, String start) {
+            return pipeline(id, mode, tables, nodeConfig, start, "input");
+        }
+        CapturePreparationRequest pipeline(String id, CapturePreparation.Mode mode, Set<String> tables,
+                Map<String, Object> nodeConfig, String start, String sourceId) {
             ReadMode readMode = start != null ? ReadMode.CDC_ONLY : mode == CapturePreparation.Mode.SNAPSHOT_ONLY
                     ? ReadMode.SNAPSHOT_ONLY : ReadMode.SNAPSHOT_AND_CDC;
             var pipeline = new PipelineResource(id, null,
-                    List.of(SourceRef.of("input", mode != CapturePreparation.Mode.DIRECT, nodeConfig)),
+                    List.of(SourceRef.of(sourceId, mode != CapturePreparation.Mode.DIRECT, nodeConfig)),
                     null, null, null, new Settings(null, null, null, null, readMode, start), null);
             configuration.artifacts().create(pipeline);var original=new PipelineIntentScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation(),id,1);
             configuration.intents().compareAndSet(original,0,new DesiredState(id,PipelineState.RUNNING,CanonicalHash.of(pipeline),false));
-            var source=(SourceResource)configuration.artifacts().get("input").orElseThrow();var inputs=PipelinePreparationInputs.of(original,pipeline,Map.of("input",source),Map.of("input",tables));
+            var source=(SourceResource)configuration.artifacts().get(sourceId).orElseThrow();var inputs=PipelinePreparationInputs.of(original,pipeline,Map.of(sourceId,source),Map.of(sourceId,tables));
             var creation=((FirstPipelineCreationResult.Issued)configuration.preparations().issueFirstCreate(original,node,inputs)).creation();
             var preparer=domain.pipelinePreparations(scope,ACTIVE);var reserved=preparer.reserveFirst(creation,TTL);configuration.preparations().complete(preparer.seed(reserved,configuration.preparations(),AT));
             var owner=claims().acquirePipeline(original,OWNER,1,TTL).claim();var running=claims().advanceExecution(owner,1,Set.of(OWNER.nodeId())).orElseThrow();
-            return new CapturePreparationRequest(original,WorkloadClaimFence.from(running),node,"input",inputs);
+            return new CapturePreparationRequest(original,WorkloadClaimFence.from(running),node,sourceId,inputs);
         }
         PipelinePreparationInputs inputs(Set<String> tables) {
             var pipeline=(PipelineResource)configuration.artifacts().get("flow").orElseThrow();

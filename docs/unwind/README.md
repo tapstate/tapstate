@@ -262,10 +262,18 @@ the predecessor's version.
    `keyVersion`. Omit `rowKey`.
 
    If discovery no longer lists a renamed table, use the original table
-   name, capture ID and version for the historical replica. The saved
+   name, capture ID and version only for a historical replica on a
+   separate capture. The saved
    Pipeline input must still name that table and the Source must select it.
    A wildcard alone cannot establish ownership. Disabling the old replica
    leaves the renamed table untouched.
+
+   On the current Source capture, disable the replica before renaming
+   the table. Once discovery loses the old name, even a request with the
+   correct ID and version returns HTTP 404. The replica stays enabled and
+   prevents Source shutdown (TS0220008). Stop here, preserve the existing
+   state and contact support to confirm a recovery plan. Do not clear state
+   or force the Source to shut down.
 
    If a rebuild or key change is pending for a stopped historical replica,
    use the latest settings version from GET. Manual disable can proceed when

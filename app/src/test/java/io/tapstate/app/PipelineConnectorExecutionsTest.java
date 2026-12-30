@@ -1869,6 +1869,21 @@ class PipelineConnectorExecutionsTest {
             assertThat(query.forPipeline(SCOPE.pipelineId())).extracting(version -> version.captureId()).containsExactly(capture);
             assertThat(query.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
         }
+        var candidate = shared(SOURCE, chain, OLD_HASH);
+        var preparing = state(0, List.of(), new Handoff(2, Phase.PREPARED, List.of(candidate), List.of()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(preparing));
+        when(f.bindings.loadCurrent(SCOPE.pipelineId())).thenReturn(Optional.of(preparing));
+        when(f.bindings.loadAll()).thenReturn(Map.of(SCOPE.pipelineId(), preparing));
+        assertThat(query.forPipeline(SCOPE.pipelineId())).isEmpty();
+        assertThat(query.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isZero();
+        var effective = state(2, List.of(candidate), null);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(effective));
+        when(f.bindings.loadCurrent(SCOPE.pipelineId())).thenReturn(Optional.of(effective));
+        when(f.bindings.loadAll()).thenReturn(Map.of(SCOPE.pipelineId(), effective));
+        assertThat(query.forPipeline(SCOPE.pipelineId())).extracting(version -> version.captureId()).containsExactly(capture);
+        assertThat(query.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
+        when(f.bindings.loadCurrent(SCOPE.pipelineId())).thenReturn(Optional.empty());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.empty());
         when(progress.membershipRevision()).thenReturn(member.revision() - 1);
         assertThat(query.forPipeline(SCOPE.pipelineId())).isEmpty();
     }

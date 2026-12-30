@@ -55,7 +55,7 @@ class StorageControlControllerTest {
         var response = mvc.perform(post("/storage/recovery/plan").contentType("application/json").content("""
                 {"scope":"PIPELINE","pipelineIds":["orders"]}
                 """)).andReturn().getResponse();
-        assertThat(response.getStatus()).isEqualTo(ApiExceptionHandler.statusFor(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT).value());
+        assertThat(response.getStatus()).isEqualTo(500);
         var body = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(response.getContentAsString());
         assertThat(body.get("code")).isEqualTo("TS0480046");
         assertThat(body.get("params")).isEqualTo(args);

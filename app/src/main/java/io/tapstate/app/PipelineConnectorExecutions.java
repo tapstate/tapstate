@@ -363,8 +363,11 @@ final class PipelineConnectorExecutions {
     List<Version> recoveredVersions(String pipelineId, Runnable guard) {
         return intents.guardedBy(guard).load(pipelineId).filter(intent -> !intent.deleted())
                 .map(PipelineIntentSnapshot::scope).filter(recoveryPinned)
-                .filter(scope -> store(guard).load(scope).map(state -> state.effectiveIntentRevision() == 0).orElse(true))
-                .map(scope -> memberVersions(scope, null, guard)).orElseGet(List::of);
+                .<List<Version>>map(scope -> {
+                    var state = store(guard).load(scope).orElse(null);
+                    return state == null || state.effectiveIntentRevision() == 0
+                            ? memberVersions(scope, state, guard) : List.of();
+                }).orElseGet(List::of);
     }
 
     /** Read the exact published artifact without opening a connector or changing its retained notes. */
@@ -385,7 +388,7 @@ final class PipelineConnectorExecutions {
         // A retained stop may abort a prepared replacement without publishing its reader.
         var handoff = state == null ? null : state.handoff();
         boolean pending = handoff != null && handoff.phase() != Phase.PUBLISHED;
-        boolean needsWriter = state == null || pending || handoff == null
+        boolean needsWriter = state == null || state.effectiveIntentRevision() == 0 || pending || handoff == null
                 && intents.guardedBy(guard).load(scope.pipelineId())
                         .filter(intent -> scope.equals(intent.scope()) && unpublishedStart(state, intent.intentRevision())).isPresent();
         var versions = new ArrayList<Version>();

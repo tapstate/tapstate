@@ -516,9 +516,12 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (!canonicalChain.equals(chain)) throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
             if (MongoCapturePreparationFacts.artifactHash(candidate.orElseThrow()) != null) return Optional.empty();
             var held = MongoCapturePreparationFacts.available(candidate.orElseThrow());
-            if (held.mode() != CapturePreparation.Mode.SHARED_SRS || !chain.equals(held.canonicalChainId())
-                    || !SourceCaptureIdentity.physical(source.connector(), PipelineSourceConfig.settings(reference, source)).equals(held.sourceIdentityHash()))
+            if (held.mode() != CapturePreparation.Mode.SHARED_SRS || !chain.equals(held.canonicalChainId()))
                 throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+            if (!SourceCaptureIdentity.physical(source.connector(), PipelineSourceConfig.settings(reference, source)).equals(held.sourceIdentityHash())) {
+                rejectNormalizedConflict(held, source, reference, pipeline.id());
+                throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+            }
             return Optional.of(held);
         });
     }
