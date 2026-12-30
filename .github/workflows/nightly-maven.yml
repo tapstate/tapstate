@@ -10,6 +10,10 @@ on:
       source-sha:
         required: true
         type: string
+      image-only:
+        description: Seal only the app image build dependency closure for an isolated diagnostic candidate
+        type: boolean
+        default: false
       existing-artifact-id:
         description: Maven input resolved by the enclosing Nightly batch
         type: string
@@ -84,7 +88,12 @@ jobs:
           token: ${{ github.token }}
       - name: Resolve and verify Maven inputs
         if: inputs.existing-artifact-id == '' && github.run_attempt == 1
-        run: bash .connector-maven-tools/.github/scripts/connector-maven-inputs.sh prepare
+        env:
+          IMAGE_ONLY: ${{ inputs.image-only }}
+        run: |
+          phase=prepare
+          if [[ "$IMAGE_ONLY" == true ]]; then phase=prepare-image; fi
+          bash .connector-maven-tools/.github/scripts/connector-maven-inputs.sh "$phase"
       - name: Publish verified run inputs
         id: publish
         if: inputs.existing-artifact-id == '' && github.run_attempt == 1
