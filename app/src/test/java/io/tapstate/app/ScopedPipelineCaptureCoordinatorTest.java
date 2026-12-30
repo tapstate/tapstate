@@ -3865,23 +3865,8 @@ class ScopedPipelineCaptureCoordinatorTest {
                         verify(log).stop();
                         verify(held.tail()).close();
                     }
-                    case "cancelled", "completed", "uncoded-failure" -> {
-                        assertThat(failure).isPresent();
-                        if (scenario.equals("cancelled"))
-                            assertThat(failure.orElseThrow()).isInstanceOf(CancellationException.class);
-                        if (scenario.equals("uncoded-failure"))
-                            assertThat(failure).contains(jobFailure);
-                        var fact = held.run().captureFailureFact("flow").orElseThrow();
-                        var publicFailure = PipelineFailures.of("flow", fact.cause(), fact.diagnostic(), fact.publicFailure());
-                        assertThat(publicFailure.code()).isEqualTo(io.tapstate.runtime.engine.EngineError.JOB_FAILED.code());
-                        String description = scenario.equals("completed") ? "Jet log job ended unexpectedly"
-                                : "Jet log job " + completion.state().name();
-                        assertThat(publicFailure.params().get("cause")).isEqualTo(description);
-                        assertThat(publicFailure.params().toString()).doesNotContain("private driver detail");
-                        assertThat(held.run().recoverySourcesAccepted("flow")).isFalse();
-                        verify(log).stop();
-                        verify(held.tail()).close();
-                    }
+                    case "cancelled", "completed", "uncoded-failure" ->
+                            assertUnexpectedLogTermination(scenario, completion, jobFailure, held, log, failure);
                     case "missing-checkpoint" -> assertThat(failure).hasValueSatisfying(error ->
                             assertThat(error).isInstanceOfSatisfying(TapstateException.class, coded ->
                                     assertThat(coded.code()).isEqualTo(IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN)));
@@ -3889,6 +3874,25 @@ class ScopedPipelineCaptureCoordinatorTest {
                 }
             }
         }
+    }
+
+    private static void assertUnexpectedLogTermination(String scenario, CompletableFuture<Void> completion,
+            Throwable jobFailure, OwnedShared held, SrsLogJob log, Optional<Throwable> failure) {
+        assertThat(failure).isPresent();
+        if (scenario.equals("cancelled"))
+            assertThat(failure.orElseThrow()).isInstanceOf(CancellationException.class);
+        if (scenario.equals("uncoded-failure"))
+            assertThat(failure).contains(jobFailure);
+        var fact = held.run().captureFailureFact("flow").orElseThrow();
+        var publicFailure = PipelineFailures.of("flow", fact.cause(), fact.diagnostic(), fact.publicFailure());
+        assertThat(publicFailure.code()).isEqualTo(io.tapstate.runtime.engine.EngineError.JOB_FAILED.code());
+        String description = scenario.equals("completed") ? "Jet log job ended unexpectedly"
+                : "Jet log job " + completion.state().name();
+        assertThat(publicFailure.params()).containsEntry("cause", description);
+        assertThat(publicFailure.params().toString()).doesNotContain("private driver detail");
+        assertThat(held.run().recoverySourcesAccepted("flow")).isFalse();
+        verify(log).stop();
+        verify(held.tail()).close();
     }
 
     @Test void aRestartedFirstLogOpeningCannotCompletePipelineStartup() throws Exception {
@@ -3918,7 +3922,9 @@ class ScopedPipelineCaptureCoordinatorTest {
                             "getJet".equals(method.getName()) ? returningAfterRestart : invokeLogMember(member, method, args));
             f.coordinator.withLogJobs(proxy);
             var held = ownedShared(f, true, run -> {
-                assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models()))
+                var snapshot = f.snapshot();
+                var models = f.models();
+                assertThatThrownBy(() -> run.startCapture("flow", snapshot, models))
                         .isInstanceOf(RingNotOpenYet.class);
                 assertThat(run.isCapturing("flow")).isFalse();
             }, opened::countDown);
@@ -4023,7 +4029,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             assertThat(fact.cause()).isSameAs(expected);
             if (!sourceFailed) {
                 var publicFailure = PipelineFailures.of("flow", fact.cause(), fact.diagnostic(), fact.publicFailure());
-                assertThat(publicFailure.params().get("cause")).isEqualTo("Jet log job FAILED");
+                assertThat(publicFailure.params()).containsEntry("cause", "Jet log job FAILED");
             }
         }
     }

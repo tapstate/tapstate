@@ -167,6 +167,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private final AtomicReference<Predicate<String>> driving=new AtomicReference<>(id -> true);
     private final AtomicBoolean closed=new AtomicBoolean();
     private final Object hostShutdown = new Object();
+    private final Object failureSuppression = new Object();
     // Guarded by hostShutdown. Cancellation does not prove an admitted writer released its lock.
     private CompletableFuture<Void> pendingHostDrain;
     private boolean hostClosing;
@@ -1713,10 +1714,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var physical = source.owner.physical;
             if (physical == null || physical.tail == null || !physical.live.get())
                 throw new RingNotOpenYet(new CaptureId(source.prepared.captureId()));
-            // Observe termination before reading its failure so completion cannot turn a failed start into a wait.
-            boolean jobUnavailable = physical.logJobUnavailable();
-            physical.failureFact().ifPresent(fact -> throwOpeningFailure(fact, session.openingFailure::set));
-            if (jobUnavailable) throw new RingNotOpenYet(new CaptureId(source.prepared.captureId()));
+            requireOpenedLog(physical, session.openingFailure::set);
             if (System.nanoTime() - deadline >= 0)
                 throw new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of("chain", prepared.miningChainId()), null);
             pauseForArtifactProof();
@@ -3225,9 +3223,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 physical.deferFailedOpeningClose = lockedStartup;
                 physical.logJob = io.tapstate.runtime.srs.SrsLogJob.submit(logJobMember, opened.miningChainId(), startLog);
                 physical.tail = physical.logJob.opened();
-                boolean jobUnavailable = physical.logJobUnavailable();
-                physical.failureFact().ifPresent(fact -> throwOpeningFailure(fact, captured::set));
-                if (jobUnavailable) throw new RingNotOpenYet(new CaptureId(owner.prepared.captureId()));
+                requireOpenedLog(physical, captured::set);
             }
             clearOpenedSourceFailures(owner);
         } catch(RuntimeException|Error failure) {
@@ -3246,14 +3242,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
+    private void requireOpenedLog(Physical physical, java.util.function.Consumer<FailureFact> openingFailure) {
+        // Observe termination before reading its failure so completion cannot turn a failed start into a wait.
+        boolean jobUnavailable = physical.logJobUnavailable();
+        physical.failureFact().ifPresent(fact -> throwOpeningFailure(fact, openingFailure));
+        if (jobUnavailable) throw new RingNotOpenYet(new CaptureId(physical.owner.prepared.captureId()));
+    }
+
     private static void throwOpeningFailure(FailureFact fact, java.util.function.Consumer<FailureFact> openingFailure) {
-        try {
-            throwFailure(fact.cause());
-        } catch (RuntimeException | Error failure) {
-            openingFailure.accept(failure == fact.cause() ? fact
-                    : new FailureFact(failure, fact.diagnostic(), fact.publicFailure()));
-            throw failure;
-        }
+        Throwable cause = fact.cause();
+        Throwable failure = cause instanceof RuntimeException || cause instanceof Error
+                ? cause : new IllegalStateException("capture failed", cause);
+        openingFailure.accept(failure == cause ? fact : new FailureFact(failure, fact.diagnostic(), fact.publicFailure()));
+        throwFailure(failure);
     }
 
     private void clearOpenedSourceFailures(Owner owner) {
@@ -3778,27 +3779,32 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             physical.closeIo();
             if (!needed(owner)) retireMaintainedOwner(owner);
         } catch (RuntimeException | Error failure) {
-            Throwable primary = failure;
-            if (reportedFailure != null) {
-                primary = reportedFailure.cause();
-                suppressOnce(primary, failure);
-            }
-            if (duringHandoff(owner, failure)) return;
-            if (reportedFailure == null) {
-                var captured = openingFailure.get();
-                markOwnerFailure(owner, captured != null && captured.cause() == failure ? captured : new FailureFact(failure));
-            }
-            try { retireMaintainedOwner(owner); }
-            catch (RuntimeException | Error ending) {
-                suppressOnce(primary, ending);
-                LOG.warn("Could not retire capture {} after maintenance", owner.prepared.captureId(), primary);
-            }
+            retireAfterMaintenanceFailure(owner, failure, reportedFailure, openingFailure.get());
         }
     }
 
-    private static void suppressOnce(Throwable primary, Throwable secondary) {
+    private void retireAfterMaintenanceFailure(Owner owner, Throwable failure, FailureFact reportedFailure, FailureFact openingFailure) {
+        Throwable primary = failure;
+        if (reportedFailure != null) {
+            primary = reportedFailure.cause();
+            suppressOnce(primary, failure);
+        }
+        if (duringHandoff(owner, failure)) return;
+        if (reportedFailure == null) {
+            markOwnerFailure(owner, openingFailure != null && openingFailure.cause() == failure
+                    ? openingFailure : new FailureFact(failure));
+        }
+        try { retireMaintainedOwner(owner); }
+        catch (RuntimeException | Error ending) {
+            suppressOnce(primary, ending);
+            LOG.warn("Could not retire capture {} after maintenance", owner.prepared.captureId(), primary);
+        }
+    }
+
+    private void suppressOnce(Throwable primary, Throwable secondary) {
         if (primary == secondary) return;
-        synchronized (primary) {
+        // Serialize suppression by this coordinator without acquiring a lock owned by a job or connector.
+        synchronized (failureSuppression) {
             if (Arrays.stream(primary.getSuppressed()).noneMatch(failure -> failure == secondary))
                 primary.addSuppressed(secondary);
         }
