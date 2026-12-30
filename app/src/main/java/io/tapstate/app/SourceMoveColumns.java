@@ -70,7 +70,13 @@ final class SourceMoveColumns {
                 }
             };
             var nest = nests.get(id);
-            if (nest != null) addNest(nest.topology(), add);
+            if (nest != null) addNest(nest.topology(), (alias, columns) -> {
+                var ref = aliases.aliases().get(alias);
+                if (ref == null || columns.isEmpty()) return;
+                CdcNestRequirements.sourceColumns(ref, columns, steps, producers, (stream, physical) -> {
+                    if (sources.contains(stream)) fields.computeIfAbsent(stream, key -> new LinkedHashSet<>()).addAll(physical);
+                });
+            });
             var join = joins.get(id);
             if (join != null) addJoin(join.plan().from(), add);
         });
@@ -83,6 +89,20 @@ final class SourceMoveColumns {
                 if (edge.tracksKeyChanges() && !edge.carriesDepartures()) {
                     add.accept(edge.alias(), vertex.trackedColumns(edge));
                 }
+            }
+        }
+        for (var stream : tree.streams()) {
+            if (stream.isRoot()) continue;
+            var relation = stream.relation();
+            if (relation.trackKeyChanges() || relation.requiresMembership()) {
+                add.accept(stream.alias(), relation.rowKey());
+                add.accept(stream.alias(), stream.arrayKey());
+                add.accept(stream.alias(), relation.on().keySet());
+            }
+            if (relation.requiresMembership() || relation.lookup()) {
+                var parent = tree.vertexAt(stream.pathId().subList(0, stream.pathId().size() - 1));
+                add.accept(relation.parentAlias(), parent.partitionKey());
+                add.accept(relation.parentAlias(), relation.on().values());
             }
         }
         for (var lookup : tree.lookups()) {
