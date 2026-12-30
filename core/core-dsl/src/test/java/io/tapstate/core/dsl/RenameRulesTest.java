@@ -35,17 +35,19 @@ import org.junit.jupiter.api.Test;
 class RenameRulesTest {
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"direct", "inline", "use"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"direct", "inline", "use", "js"})
     void reusableServeRejectsKnownReplacementConflictsBeforeDiscovery(String kind) {
         boolean filtered = !kind.equals("direct");
         var strip = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
         var sink = new SyncElement("a", "tgt", null, strip, null);
         for (var tables : List.of(List.of("old_orders", "orders"), List.of("old_"), List.of("old_items"))) {
+            if (kind.equals("js") && tables.size() > 1) continue;
             var resources = batch(tables, List.of(sink), List.of("tgt"));
             resources.removeLast();
             resources.add(new io.tapstate.core.model.ServeResource("shared", null, List.of(sink), null, null, null));
             var inputs = new FromClause.Flow(tables.stream().<FromRef>map(table -> FromRef.literal("src." + table)).toList());
             List<Step> steps = filtered ? List.of(Step.inline("f", inputs, new TransformBody.Filter("true"), null)) : null;
+            if (kind.equals("js")) steps = List.of(Step.inline("f", inputs, new TransformBody.Js("return event;"), null));
             if (kind.equals("use")) {
                 resources.add(new io.tapstate.core.model.TransformResource("keep", null, new TransformBody.Filter("true"), null));
                 steps = List.of(Step.use("f", "keep", inputs));
@@ -58,6 +60,23 @@ class RenameRulesTest {
                 assertThat(error.path()).isEqualTo("serve.sync[0].rename");
             });
         }
+    }
+
+    @Test
+    void aJoinCannotEraseItsQualifiedFactName() {
+        var resources = batch(List.of("orders"), List.of(), List.of("tgt"));
+        resources.removeLast();
+        resources.add(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: joined
+                source: [{id: src, as: left}, {id: src, as: right}]
+                transforms:
+                  - {id: j, from: {o: right.orders, c: left.orders}, type: join, engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN c ON o.id = c.id'}
+                serve: {from: j, sync: [{source: tgt, rename: {replace: {from: right.orders, to: ''}}}]}
+                """));
+        assertThatThrownBy(() -> RenameRules.validate(resources)).isInstanceOfSatisfying(DslException.class,
+                failure -> assertThat(failure.code()).isEqualTo(DslError.ILLEGAL_VALUE));
     }
 
     @Test

@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.control.core.*;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.IoError;
@@ -1267,6 +1268,8 @@ class PipelineOutputNamesTest {
     @Test
     void qualifiedJoinKeepsItsExistingDefaultWriteAddress() {
         assertQualifiedJoin("", "right.orders");
+        assertQualifiedJoin(", rename: {replace: {from: orders, to: invoices}}", "right.invoices");
+        assertQualifiedJoin(", rename: {map: {right.orders: archive}, replace: {from: orders, to: invoices}}", "archive");
     }
 
     @Test
@@ -1299,7 +1302,7 @@ class PipelineOutputNamesTest {
             store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
                     + "\nconnector: mongodb\ntables: [orders]\n"));
         }
-        var pipeline = (PipelineResource) parser.parse("""
+        String yaml = """
                 version: tapstate/v1
                 kind: pipeline
                 id: joined
@@ -1308,9 +1311,18 @@ class PipelineOutputNamesTest {
                 %sserve:
                   from: shaped
                   sync: [{id: sink, source: target%s}]
-                """.formatted(transform, rename));
+                """.formatted(transform, rename);
+        var pipeline = (PipelineResource) parser.parse(yaml);
         assertThat(new StoreBackedDagSource(store).outputNames(pipeline)).singleElement()
                 .satisfies(output -> assertThat(output.table()).isEqualTo(expected));
+        if (rename.contains("replace:")) {
+            var resources = new java.util.LinkedHashMap<String, io.tapstate.core.model.Resource>();
+            store.artifacts().list().forEach(resource -> resources.put(resource.id(), resource));
+            resources.put(pipeline.id(), pipeline);
+            var output = ValidationDeclarations.inspect(pipeline, resources,
+                    ValidationDeclarations.selectedOutput(pipeline, resources, "sink"), ValidationDeclarations.Limits.defaults());
+            assertThat(ValidationSelectedDeclarations.syncTable(pipeline, output, "right", "orders", null)).isEqualTo(expected);
+        }
         store.artifacts().save(pipeline);
         for (String source : List.of("left", "right")) {
             store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(source, "mongodb", 0L,

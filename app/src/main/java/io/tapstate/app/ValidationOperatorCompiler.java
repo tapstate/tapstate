@@ -194,7 +194,7 @@ final class ValidationOperatorCompiler {
             var branches=new ArrayList<ValidationOperatorBinding.Branch>();
             if (union) {
                 for(var route:output.routes()) {
-                    if(route.table()==null || !io.tapstate.core.model.TableRename.apply(route.table(),output.sync().rename())
+                    if(route.table()==null || !selected.unionTarget(route, output.sync())
                             .equals(draft.target().table()))return null;
                     if(route.source().equals(draft.source().sourceId()) && route.table().equals(draft.source().table()))continue;
                     var resource=StoredArtifacts.requireSource(selected.artifacts(),route.source());
@@ -350,7 +350,7 @@ final class ValidationOperatorCompiler {
 
     /** Check only the metadata for a necessary merge. Never construct or authorize a wider executable Union. */
     static boolean hasOrderedUnionInputs(NativeValidationMetadata.Scope scope, List<ValidationEvaluation.Input> inputs,
-            ValidationDeclarations.Inspection output, ValidationTaskCompiler.Confirmation confirmed, boolean allowText) {
+            ValidationDeclarations.Inspection output, ValidationTaskCompiler.Confirmation confirmed, boolean allowText, String target) {
         List<ValidationKeyBinding.Component> expected = null;
         for (var input : inputs) {
             if (!Boolean.TRUE.equals(input.present()) || !input.advancedQuery() || !input.indexQuery()
@@ -363,7 +363,6 @@ final class ValidationOperatorCompiler {
             var keys = model.model().model().primaryKey();
             if (keys.isEmpty()) return false;
             if (expected == null) {
-                var target = io.tapstate.core.model.TableRename.apply(input.table(), output.sync().rename());
                 if (!keys.equals(output.sync().matchFieldsForTable(target).orElse(keys))) return false;
                 if (confirmed != null && (!keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())
                         || !keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList()))) return false;

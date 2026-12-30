@@ -22,14 +22,16 @@ final class ValidationSelectedDeclarations {
         Choice{identifier(mappingId);identifier(outputId);identifier(sourceId);identifier(table);}
         @Override public String toString(){return "ValidationTableChoice[mapping="+mappingId+"]";}
     }
+    private final PipelineResource pipeline;
     private final ValidationTaskStore.DeclarationInputs original;
     private final ReadOnlyArtifactSnapshot artifacts;
     private final List<ValidationDirectMappings.Declared> mappings;
     private final Map<String,ValidationDeclarations.Inspection> inspections;
     private final List<ValidationTaskSpec.Mapping> operatorMappings;
-    private ValidationSelectedDeclarations(ValidationTaskStore.DeclarationInputs original,ReadOnlyArtifactSnapshot artifacts,
+    private ValidationSelectedDeclarations(PipelineResource pipeline, ValidationTaskStore.DeclarationInputs original,ReadOnlyArtifactSnapshot artifacts,
             List<ValidationDirectMappings.Declared> mappings,Map<String,ValidationDeclarations.Inspection> inspections,
             List<ValidationTaskSpec.Mapping> operatorMappings){
+        this.pipeline = pipeline;
         this.original=original;this.artifacts=artifacts;this.mappings=mappings;this.inspections=Map.copyOf(inspections);
         this.operatorMappings=List.copyOf(operatorMappings);
     }
@@ -108,12 +110,18 @@ final class ValidationSelectedDeclarations {
                 throw invalid("sourceTableScope");
             }
         }
-        return new ValidationSelectedDeclarations(original,artifacts,mappings,byMapping,operators);
+        return new ValidationSelectedDeclarations(pipeline,original,artifacts,mappings,byMapping,operators);
     }
     static String syncTable(PipelineResource pipeline, ValidationDeclarations.Inspection output, String source, String physicalTable, String saved) {
         var step = singleOperator(output).orElse(null);
         String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
         var rule = output.sync().rename();
+        if (rule != null && rule.replace() != null && step != null && step.body() instanceof TransformBody.Join
+                && output.routes().stream().anyMatch(route -> physicalTable.equals(route.table()) && !source.equals(route.source()))) {
+            for (var route : output.routes())
+                if (source.equals(route.source()) && physicalTable.equals(route.table())
+                        && route.selector() instanceof FromRef.Literal ref) published = ref.ref();
+        }
         if (output.steps().isEmpty() || rule != null && rule.replace() != null) {
             var destinations = new LinkedHashSet<String>();
             for (var route : output.routes())
@@ -124,6 +132,11 @@ final class ValidationSelectedDeclarations {
             if (!destinations.isEmpty()) return destinations.getFirst();
         }
         return TableRename.apply(published, output.sync().rename());
+    }
+
+    String unionTarget(ValidationDeclarations.Route route, SyncElement sync) {
+        return sync.rename() != null && sync.rename().replace() != null
+                ? directTable(pipeline, route, route.table(), sync) : TableRename.apply(route.table(), sync.rename());
     }
 
     static String directTable(PipelineResource pipeline, ValidationDeclarations.Route route, String table, SyncElement sync) {

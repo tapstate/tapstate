@@ -246,6 +246,8 @@ class ValidationSelectedDeclarationsTest {
 
     @Test void verifiedUnionFanInExplainsTheExecutionLimitBeforeAnyReadStarts() {
         for (var method : ValidationMethod.values()) {
+            assertThat(unionPreflight(5, method, "upsert", true, "qualified").findings())
+                    .isEqualTo(unionPreflight(5, method, "upsert", true).findings());
             for (int branches : List.of(5, 6, 7)) {
                 var rejected = unionPreflight(branches, method, "upsert", true);
                 assertThat(rejected.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
@@ -320,12 +322,14 @@ class ValidationSelectedDeclarationsTest {
                     .append(", type: filter, expr: 'after.id > 0'}\n");
             return "kept_" + name;
         }).toList());
-        var rename = String.join(", ", names.stream().skip(1).map(name -> name + ": orders").toList());
+        boolean qualified = fault.equals("qualified");
+        var rename = String.join(", ", names.stream().skip(1).map(name -> (qualified ? "input." : "") + name + ": orders").toList());
         var declaration = inputs("""
                 transforms:
                 %s  - {id: merged, type: union, from: [%s]}
-                serve: {from: merged, sync: [{id: out, source: target, write_mode: %s, rename: {map: {%s}}}]}
-                """.formatted(filters, sources, mode, rename), false, names.stream().map(TableRef::literal).map(TableRef.class::cast).toList());
+                serve: {from: merged, sync: [{id: out, source: target, write_mode: %s, rename: {map: {%s}%s}}]}
+                """.formatted(filters, sources, mode, rename, qualified ? ", replace: {from: old_, to: ''}" : ""),
+                false, names.stream().map(TableRef::literal).map(TableRef.class::cast).toList());
         return evaluateUnion(declaration, names, method, complete, fault);
     }
 
@@ -1147,11 +1151,13 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
-    @Test void unionCountDrainsBothBranchesAndKeepsTheOriginalReadFailure() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"map: {items: orders}", "map: {input.items: orders}, replace: {from: old_, to: ''}"})
+    void unionCountDrainsBothBranchesAndKeepsTheOriginalReadFailure(String rule) {
         var selected = ValidationSelectedDeclarations.preflight(inputs("""
                 transforms: [{id: merged, type: union, from: [input.orders, input.items]}]
-                serve: {from: merged, sync: [{id: out, source: target, write_mode: upsert, rename: {map: {items: orders}}}]}
-                """, false), List.of(choice("orders")));
+                serve: {from: merged, sync: [{id: out, source: target, write_mode: upsert, rename: {%s}}]}
+                """.formatted(rule), false), List.of(choice("orders")));
         var id = selected.operatorMappings().getFirst().mappingId();
         var scope = Mockito.mock(NativeValidationMetadata.Scope.class);
         Mockito.when(scope.method()).thenReturn(ValidationMethod.COUNT);

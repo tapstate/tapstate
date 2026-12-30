@@ -83,7 +83,7 @@ public final class RenameRules {
     private static List<FromRef> publishedInputs(Step step, TransformBody body) {
         if (step.from() instanceof FromClause.Flow inputs) {
             if (body instanceof TransformBody.Union || body instanceof TransformBody.Filter
-                    || body instanceof TransformBody.MapProjection
+                    || body instanceof TransformBody.MapProjection || body instanceof TransformBody.Js
                     || body instanceof TransformBody.Unwind && inputs.refs().size() == 1) return inputs.refs();
             return List.of();
         }
@@ -102,7 +102,7 @@ public final class RenameRules {
         return published == null ? List.of() : List.of(published);
     }
 
-    private static Set<String> publishedRefs(PipelineResource pipeline, FromClause from, Map<String, Resource> sources) {
+    private static Set<String> publishedRefs(PipelineResource pipeline, FromClause from, Map<String, Resource> sources, boolean keepJoins) {
         if (!(from instanceof FromClause.Flow flow)) return Set.of();
         var steps = new LinkedHashMap<String, Step>();
         if (pipeline.transforms() != null) pipeline.transforms().forEach(step -> steps.put(step.id(), step));
@@ -114,7 +114,7 @@ public final class RenameRules {
             var name = literal.ref();
             var step = steps.get(name);
             var body = step == null ? null : AggregateStepRules.bodyOf(step, sources);
-            if (body instanceof TransformBody.Aggregate) {
+            if (body instanceof TransformBody.Aggregate || keepJoins && body instanceof TransformBody.Join) {
                 selected.add(name);
             } else if (step != null) {
                 pending.addAll(publishedInputs(step, body));
@@ -236,7 +236,7 @@ public final class RenameRules {
         Set<String> tables = declaredTables(pipeline, sources);
         var step = selectedUnion(pipeline, sources);
         var union = new LinkedHashSet<String>();
-        if (step != null) for (String name : publishedRefs(pipeline, step.from(), sources)) {
+        if (step != null) for (String name : publishedRefs(pipeline, step.from(), sources, false)) {
             if (tables.contains(name)) union.add(name);
             else for (var source : pipeline.sourceIds()) {
                 if (name.startsWith(source + ".")) union.add(name.substring(source.length() + 1));
@@ -252,12 +252,23 @@ public final class RenameRules {
             var inputs = copyTables(pipeline, sources);
             var steps = new LinkedHashMap<String, Step>();
             if (pipeline.transforms() != null) pipeline.transforms().forEach(transform -> steps.put(transform.id(), transform));
-            for (var ref : publishedRefs(pipeline, serve.from(), sources)) {
-                var aggregate = steps.get(ref);
-                if (aggregate == null) selectLiteral(ref, bindings, inputs, selected);
-                else {
+            for (var ref : publishedRefs(pipeline, serve.from(), sources, true)) {
+                var assembly = steps.get(ref);
+                if (assembly == null) selectLiteral(ref, bindings, inputs, selected);
+                else if (AggregateStepRules.bodyOf(assembly, sources) instanceof TransformBody.Join join) {
+                    for (var fact : publishedInputs(assembly, join)) {
+                        if (!(fact instanceof FromRef.Literal literal)) continue;
+                        var roots = new LinkedHashSet<Upstream>();
+                        selectLiteral(literal.ref(), bindings, inputs, roots);
+                        for (var root : roots) {
+                            boolean repeated = inputs.stream().anyMatch(input -> input.table().equals(root.table())
+                                    && !input.source().equals(root.source()));
+                            selected.add(repeated ? new Upstream(root.source(), literal.ref()) : root);
+                        }
+                    }
+                } else {
                     var roots = new LinkedHashSet<Upstream>();
-                    for (var root : publishedRefs(pipeline, aggregate.from(), sources))
+                    for (var root : publishedRefs(pipeline, assembly.from(), sources, false))
                         selectLiteral(root, bindings, inputs, roots);
                     selected.add(new Upstream(roots.size() == 1 ? roots.getFirst().source() : null, ref));
                 }
