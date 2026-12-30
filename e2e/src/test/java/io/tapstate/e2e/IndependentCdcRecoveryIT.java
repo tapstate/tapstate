@@ -10,6 +10,10 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
+import com.sun.jdi.VirtualMachine;
+import com.sun.jdi.event.BreakpointEvent;
+import com.sun.jdi.event.ClassPrepareEvent;
+import com.sun.jdi.request.EventRequest;
 import io.tapstate.adapters.mongostore.MongoSrsConsumerStore;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.spi.store.SrsConsumerContext;
@@ -64,7 +68,8 @@ class IndependentCdcRecoveryIT {
     @Test
     void aFreshSharedPipelineCanSnapshotAfterFirstSourceInitializationFails(@TempDir Path temporary) throws Exception {
         try (var fixture = fixture(temporary, "failed_first_shared_start");
-                var server = launch(fixture, List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"))) {
+                var admission = new SourceAdmission();
+                var server = launch(fixture, admission)) {
             var control = prepareSharedStarts(server, fixture);
             var rejectInit = Files.createFile(fixture.source().resolve(CdcRecoveryFixture.REJECT_SOURCE_INIT));
             startAndAwaitFailure(control, ROOT_PIPELINE, CdcRecoveryFixture.SOURCE_INIT_FAILURE);
@@ -92,6 +97,7 @@ class IndependentCdcRecoveryIT {
                             checkpointFreeEpochs, control.state(MAIL_PIPELINE), control.logs(MAIL_PIPELINE))
                     .isEqualTo("Low");
             assertThat(checkpointFreeEpochs).hasSize(1).containsValue(0L);
+            admission.release();
             CdcRecoveryFixture.change(fixture.source(), 1, ROOT, "2", "", "after-retry");
             awaitPriority(control, fixture, fixture.mailTarget(), ROOT, "2", "after-retry");
         }
@@ -155,12 +161,11 @@ class IndependentCdcRecoveryIT {
 
     @Test
     void concurrentStartsAfterProcessRestartUseOneFirstSharedEpoch(@TempDir Path temporary) throws Exception {
-        var jvm = List.of("-Xmx768m", "-XX:ActiveProcessorCount=2");
         try (var fixture = fixture(temporary, "restarted_first_shared_start")) {
             fixture.storage().retainingConnectorDirectory();
             var peerTarget = Files.createDirectory(temporary.resolve("peer-target"));
             String chain;
-            try (var server = launch(fixture, jvm)) {
+            try (var admission = new SourceAdmission(); var server = launch(fixture, admission)) {
                 var control = prepareSharedStarts(server, fixture, peerTarget);
                 var rejectInit = Files.createFile(fixture.source().resolve(CdcRecoveryFixture.REJECT_SOURCE_INIT));
                 startAndAwaitFailure(control, ROOT_PIPELINE, CdcRecoveryFixture.SOURCE_INIT_FAILURE);
@@ -174,8 +179,11 @@ class IndependentCdcRecoveryIT {
                 server.kill();
             }
 
-            try (var server = launch(fixture, jvm); var starts = Executors.newFixedThreadPool(2)) {
+            try (var admission = new SourceAdmission(); var server = launch(fixture, admission); var starts = Executors.newFixedThreadPool(2)) {
                 var control = loggedIn(server, fixture);
+                // Exercise the ordering even if both clients could otherwise beat the first scan.
+                admission.awaitAttempt();
+                assertThat(fixture.srs().chain(chain).getLong("epoch")).isZero();
                 var joined = new CyclicBarrier(2);
                 var first = starts.submit(() -> {
                     joined.await(10, TimeUnit.SECONDS);
@@ -191,6 +199,7 @@ class IndependentCdcRecoveryIT {
                 second.get(30, TimeUnit.SECONDS);
                 awaitPriority(control, fixture, fixture.mailTarget(), ROOT, "1", "Low");
                 awaitPriority(control, fixture, peerTarget, ROOT, "1", "Low");
+                admission.release();
                 assertThat(control.state(ROOT_PIPELINE)).contains(PipelineState.STOPPED);
                 assertThat(fixture.srs().miningChainIds()).containsExactly(chain);
                 assertThat(fixture.srs().chain(chain).getLong("epoch")).isOne();
@@ -202,7 +211,8 @@ class IndependentCdcRecoveryIT {
     @Test
     void aStartWithoutProofOfProgressKeepsTheOpenedChainAndExplainsRecovery(@TempDir Path temporary) throws Exception {
         try (var fixture = fixture(temporary, "unproven_first_shared_start");
-                var server = launch(fixture, List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"))) {
+                var admission = new SourceAdmission();
+                var server = launch(fixture, admission)) {
             var control = prepareSharedStarts(server, fixture);
             var rejectOffset = Files.createFile(fixture.source().resolve(CdcRecoveryFixture.REJECT_SOURCE_OFFSET));
             startAndAwaitFailure(control, ROOT_PIPELINE, CdcRecoveryFixture.SOURCE_OFFSET_FAILURE);
@@ -246,8 +256,6 @@ class IndependentCdcRecoveryIT {
             resources.put(RETAINING_PIPELINE + ".tap.yml", pipeline(RETAINING_PIPELINE, ROOT_SOURCE, "peer_target",
                     ROOT, "snapshot_and_cdc", true));
         }
-        // Only a Pipeline may open this fixture's first epoch, even if Source reconciliation runs first.
-        Files.writeString(fixture.source().resolve(CdcRecoveryFixture.REJECT_LOG_OWNER), sourceLogOwner(fixture));
         control.apply(resources);
         discoverSharedSource(control, fixture);
         return control;
@@ -1159,7 +1167,80 @@ class IndependentCdcRecoveryIT {
                         new Document("_id.scope.cacheIncarnation", fixture.srs().scope().cacheIncarnation())).into(new java.util.ArrayList<>());
     }
 
+    // A Pipeline can inherit the Source's log identity. Hold only the reconciliation worker before
+    // it takes the coordinator monitor and acquires the capture, including on the replacement JVM.
+    private static final class SourceAdmission implements AutoCloseable {
+        private VirtualMachine vm;
+
+        void arm(RealProcessServer server, long deadline) {
+            try {
+                Await.until("the shared startup debugger to listen", Duration.ofNanos(deadline - System.nanoTime()),
+                        () -> server.tail().contains("Listening for transport dt_socket"), server::tail);
+                vm = server.attachDebugger();
+                var requests = vm.eventRequestManager();
+                var prepare = requests.createClassPrepareRequest();
+                prepare.addClassFilter("io.tapstate.app.ScopedPipelineCaptureCoordinator");
+                prepare.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+                prepare.enable();
+                while (System.nanoTime() < deadline) {
+                    var events = vm.eventQueue().remove(1000);
+                    if (events == null) continue;
+                    for (var event : events) {
+                        if (event instanceof ClassPrepareEvent loaded) {
+                            prepare.disable();
+                            var admission = loaded.referenceType().methodsByName("admitSourceLog").stream()
+                                    .filter(method -> !method.isSynchronized() && method.argumentTypeNames().size() == 2)
+                                    .findFirst().orElseThrow();
+                            var hold = requests.createBreakpointRequest(admission.location());
+                            hold.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+                            hold.enable();
+                            events.resume();
+                            return;
+                        }
+                    }
+                    events.resume();
+                }
+                throw new AssertionError("Missing shared capture coordinator: " + server.tail());
+            } catch (com.sun.jdi.VMDisconnectedException stopped) {
+                // Let the launcher's normal boot and port refusal checks examine the output.
+                if (server.isAlive()) throw stopped;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            } catch (Exception failure) {
+                throw new AssertionError("Could not coordinate Source admission", failure);
+            }
+        }
+
+        void awaitAttempt() throws InterruptedException {
+            var events = vm.eventQueue().remove(TIMEOUT.toMillis());
+            assertThat(events).as("saved Source admission before the concurrent starts")
+                    .isNotNull().anyMatch(BreakpointEvent.class::isInstance);
+        }
+
+        void release() {
+            if (vm == null) return;
+            try {
+                vm.dispose();
+            } catch (com.sun.jdi.VMDisconnectedException stopped) {
+                // The restart case kills the first process while admission is still held.
+            }
+            vm = null;
+        }
+
+        @Override public void close() { release(); }
+    }
+
+    private static RealProcessServer launch(Fixture fixture, SourceAdmission admission) {
+        return launch(fixture, List.of("-Xmx768m", "-XX:ActiveProcessorCount=2",
+                "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0"), admission);
+    }
+
     private static RealProcessServer launch(Fixture fixture, List<String> jvmOptions) {
+        return launch(fixture, jvmOptions, null);
+    }
+
+    private static RealProcessServer launch(Fixture fixture, List<String> jvmOptions, SourceAdmission admission) {
         long deadline = System.nanoTime() + TIMEOUT.toNanos();
         while (true) {
             var server = RealProcessServer.launchingPreparedInJvm(fixture.storage().configurationUri(), jvmOptions,
@@ -1167,6 +1248,7 @@ class IndependentCdcRecoveryIT {
                     port -> List.of("--tapstate.cluster.id=" + fixture.storage().clusterId(), "--tapstate.hz.member-port=0"));
             var refused = new java.util.concurrent.atomic.AtomicBoolean();
             try {
+                if (admission != null) admission.arm(server, deadline);
                 Await.until("the prepared boot to complete or refuse a leased identity or occupied port",
                         Duration.ofNanos(Math.max(1, deadline - System.nanoTime())), () -> {
                             String output;
@@ -1186,6 +1268,7 @@ class IndependentCdcRecoveryIT {
                     if (System.nanoTime() >= deadline) throw new AssertionError("the prepared startup exceeded " + TIMEOUT);
                     var earlier=Set.copyOf(CdcRecoveryFixture.streams(fixture.source()));
                     server.beforeClose(()->{
+                        if (admission != null) admission.release();
                         try {Files.writeString(fixture.source().resolve("end-stream"),"");}
                         catch(java.io.IOException failure){throw new java.io.UncheckedIOException(failure);}
                         Await.until("the replacement capture streams to end after assertions",Duration.ofSeconds(5),
@@ -1195,9 +1278,11 @@ class IndependentCdcRecoveryIT {
                     return server;
                 }
             } catch (RuntimeException | Error failed) {
+                if (admission != null) admission.release();
                 try { server.close(); } catch (RuntimeException | Error cleanup) { failed.addSuppressed(cleanup); }
                 throw failed;
             }
+            if (admission != null) admission.release();
             server.close();
             if (System.nanoTime() >= deadline)
                 throw new AssertionError("the prepared boot remained refused within " + TIMEOUT);
