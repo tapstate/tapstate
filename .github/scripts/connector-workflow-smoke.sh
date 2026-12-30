@@ -836,18 +836,37 @@ deadline = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deadline)
 for child_exit, expected in ((0, 124), (47, 47)):
     child = Mock()
-    child.wait.return_value = child_exit
+    order = []
+    child.wait.side_effect = lambda: order.append('reap') or child_exit
     with patch.object(deadline.time, 'clock_gettime_ns', side_effect=(99, 101, 102)), \
          patch.object(deadline.signal, 'signal'), \
          patch.object(deadline.subprocess, 'Popen', return_value=child), \
-         patch.object(deadline.os, 'killpg') as kill, \
+         patch.object(deadline, 'observed_exit', return_value=child_exit), \
+         patch.object(deadline.os, 'killpg', side_effect=lambda pid, sig: order.append(sig)), \
          patch.object(sys, 'argv', ['deadline', 'build', '100', 'fixture']):
         assert deadline.main() == expected
-    child.wait.assert_any_call(timeout=0)
-    if expected == 124:
-        assert [call.args[1] for call in kill.call_args_list] == [signal.SIGTERM, signal.SIGKILL]
-    else:
-        kill.assert_not_called()
+    assert order == [signal.SIGTERM, signal.SIGKILL, 'reap']
+
+# Real nonzero exit leaves a TERM-ignoring descendant in the same group.
+# It must not reach its marker, and the original producer exit code must survive.
+with TemporaryDirectory() as tmp:
+    marker = pathlib.Path(tmp) / 'survived'
+    leader = '''
+import pathlib, subprocess, sys, time
+marker = pathlib.Path(sys.argv[1])
+child = "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); p=pathlib.Path(sys.argv[1]); p.with_suffix('.ready').touch(); time.sleep(.7); p.touch()"
+subprocess.Popen([sys.executable, '-c', child, str(marker)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not marker.with_suffix('.ready').exists():
+    time.sleep(.005)
+raise SystemExit(47)
+'''
+    command = [sys.executable, '-B', str(root/'.github/scripts/connector-production-deadline.py'),
+               'key', 'job', sys.executable, '-c', leader, str(marker)]
+    failed = subprocess.run(command, capture_output=True, timeout=8)
+    assert failed.returncode == 47, failed.stderr
+    assert marker.with_suffix('.ready').exists()
+    time.sleep(.9)
+    assert not marker.exists(), 'producer descendant survived the failed build'
 
 with TemporaryDirectory() as tmp:
     work = pathlib.Path(tmp)
