@@ -45,26 +45,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-/**
- * That one edit to a pointed-at row costs an append reader exactly one record per document pointing at
- * it - no fewer, and not folded into one.
- *
- * <p><b>The case beside this one reads the mechanism; this one reads the outcome, and they can disagree.</b>
- * That an append root is not allowed to fold is a property of the compiled tree and is asserted where the
- * tree is compiled. What it is supposed to buy is a record per affected document actually arriving at the
- * sink, and between the two sits every part of the run: the record of who points at the row, the wake-up
- * that reaches them, and the send that is not permitted to merge them. Any of those can be wrong while
- * the compiled property stays right.
- *
- * <p><b>Both directions of wrong are counted, because they are different faults.</b> Fewer records than
- * documents is an append reader losing changes it was owed - the thing folding is forbidden here to
- * prevent. More is the fanout being paid twice, which nothing downstream can undo and no functional
- * assertion notices: every record is correct, there are just more of them than there were documents.
- *
- * <p>The count is taken across the edit rather than over the whole run, because the records assembled on
- * the way in are not what an edit costs. What is being priced is the second event, over documents that
- * already existed.
- */
+/** A single update must still redraw every referring document under final-state delivery. */
 class AnAppendRootProducesARecordPerDocumentWhenAPointedAtRowChangesTest {
 
     private static final String STEP = "order_doc";
@@ -111,9 +92,9 @@ class AnAppendRootProducesARecordPerDocumentWhenAPointedAtRowChangesTest {
     }
 
     @Test
-    @DisplayName("one edit to a row five append documents point at costs exactly five records")
+    @DisplayName("one edit to a row five documents point at costs exactly five records")
     void theEditCostsOneRecordPerDocumentPointingAtTheRow() {
-        member.getJet().newJob(anAppendRootPointingAtOneCustomer()).join();
+        member.getJet().newJob(aRootPointingAtOneCustomer()).join();
 
         List<String> names = namesInOrderOfEmission();
         assertThat(names.stream().filter(BEFORE::equals).count())
@@ -124,10 +105,7 @@ class AnAppendRootProducesARecordPerDocumentWhenAPointedAtRowChangesTest {
 
         assertThat(names.stream().filter(AFTER::equals).count())
                 .describedAs("one edit, %d documents pointing at the row, %d records carrying the new "
-                        + "value. Fewer means an append reader lost changes it was owed, which is exactly "
-                        + "what folding is forbidden here to prevent and what the compiled property alone "
-                        + "cannot show; more means the fanout was paid twice, which reads as correct from "
-                        + "every angle but this count", ORDERS,
+                        + "value. Each root should receive the update once", ORDERS,
                         names.stream().filter(AFTER::equals).count())
                 .isEqualTo(ORDERS);
     }
@@ -146,7 +124,7 @@ class AnAppendRootProducesARecordPerDocumentWhenAPointedAtRowChangesTest {
 
     // ---- the pipeline under test ------------------------------------------------------
 
-    private static DAG anAppendRootPointingAtOneCustomer() {
+    private static DAG aRootPointingAtOneCustomer() {
         List<Map<String, Object>> orders = new ArrayList<>(ORDERS);
         for (int i = 1; i <= ORDERS; i++) {
             orders.add(row("order_id", i, "cust_ref", CUSTOMER));
@@ -154,9 +132,8 @@ class AnAppendRootProducesARecordPerDocumentWhenAPointedAtRowChangesTest {
 
         Embed embed = new Embed("customer", Map.of("customer_id", "cust_ref"), EmbedAs.OBJECT,
                 "customer", null, null, null, null);
-        // append, which is the whole point: this root is not allowed to merge two changes into one record.
         TransformBody.Nest body = new TransformBody.Nest(null, null,
-                new NestRoot("order", List.of("order_id"), "append", null, List.of(embed)));
+                new NestRoot("order", List.of("order_id"), null, null, List.of(embed)));
 
         Map<String, FromRef> aliases = new LinkedHashMap<>();
         aliases.put("order", FromRef.literal("orders"));

@@ -70,7 +70,7 @@ class NestErrorTest {
                 NestError.EMBED_PATH_CONFLICT.code(),
                 NestError.ARRAY_KEY_UNRESOLVABLE.code(),
                 NestError.RESOLVER_VERTEX_LIMIT_EXCEEDED.code(),
-                NestError.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING.code(),
+                NestError.APPEND_MODE_REMOVED.code(),
                 NestError.SNAPSHOT_PASSTHROUGH_FORBIDDEN.code()))
                 .hasSize(6);
     }

@@ -33,6 +33,55 @@ class PipelineStartServiceTest {
     }
 
     @Test
+    void publishedAppendCannotStartOrResumeEvenWithNoChildren() {
+        bench.artifacts.put(StartChecksBench.pipeline(null).replace("serve:", """
+                transforms:
+                  - id: doc
+                    type: nest
+                    from: { o: orders }
+                    root: { from: o, key: [id], mode: append }
+                serve:"""));
+        var before = bench.hash("pl");
+        var service = bench.service();
+        for (var intent : List.of(StartIntent.START, StartIntent.RERUN)) {
+            var failure = catchThrowableOfType(TapstateException.class, () -> service.checks("pl", intent));
+            assertThat(failure).isNotNull();
+            assertThat(failure.code().code()).isEqualTo("TS0490045");
+            assertThat(failure.args()).containsEntry("rootAlias", "o");
+        }
+        var start = catchThrowableOfType(TapstateException.class, () -> service.start("alice", "pl", List.of(), null));
+        assertThat(start.code().code()).isEqualTo("TS0490045");
+        var resume = catchThrowableOfType(TapstateException.class, () -> bench.lifecycle.resume("alice", "pl"));
+        assertThat(resume.code().code()).isEqualTo("TS0490045");
+        assertThat(bench.hash("pl")).isEqualTo(before);
+        assertThat(bench.desiredById).isEmpty();
+        assertThat(bench.audit).isEmpty();
+    }
+
+    @Test
+    void aReusableDefinitionCannotHideAnAppendRootAtStartup() {
+        bench.artifacts.put("""
+                version: tapstate/v1
+                kind: transform
+                id: old_nest
+                type: nest
+                root: { from: o, key: [id], mode: append }
+                """);
+        bench.artifacts.put(StartChecksBench.pipeline(null).replace("serve:", """
+                transforms:
+                  - id: doc
+                    use: old_nest
+                    from: orders
+                serve:"""));
+        var failure = catchThrowableOfType(TapstateException.class,
+                () -> bench.service().start("alice", "pl", List.of(), null));
+        assertThat(failure).isNotNull();
+        assertThat(failure.code().code()).isEqualTo("TS0490045");
+        assertThat(bench.desiredById).isEmpty();
+        assertThat(bench.audit).isEmpty();
+    }
+
+    @Test
     void aStartWithNoAnswersStopsWithTheWholeReportAndWritesNothing() {
         bench.artifacts.put(StartChecksBench.pipeline(null));
         bench.holding("warehouse/orders", new TargetProbe.TargetRows(false, 5L, false));
