@@ -68,16 +68,17 @@ class ASinkCheckpointBelongsToTheRunThatWroteItIT {
             resources.put(PIPELINE + ".tap.yml", Workspaces.pipelineYaml(PIPELINE, SOURCE, TARGET, TABLE));
             control.apply(resources);
             control.lifecycle(PIPELINE, LifecycleVerb.START);
-            awaitState(control, PipelineState.RUNNING);
+            awaitState(control, PipelineState.RUNNING, "initial START", "expected rows=3");
             Document firstCursor = awaitCheckpoint(documents, files, targetAddress, 3, null, -1, null);
             Document firstFence = assertFenceMatchesCurrentRun(documents, database, control.clusterId(), firstCursor);
             String chain = firstCursor.get("_id", Document.class).getString("chain");
             control.stop(PIPELINE, false);
-            awaitState(control, PipelineState.STOPPED);
+            awaitState(control, PipelineState.STOPPED, "keep-state STOP", "chain=" + chain + ", first fence=" + firstFence);
             long retainedEnd = documents.largestSequence(chain, TABLE);
             files.insert(sourceAddress, TABLE, SeedRows.generated(4).subList(3, 4));
             control.lifecycle(PIPELINE, LifecycleVerb.START);
-            awaitState(control, PipelineState.RUNNING);
+            awaitState(control, PipelineState.RUNNING, "replacement START",
+                    "chain=" + chain + ", retained end=" + retainedEnd + ", first fence=" + firstFence);
             Document replacementCursor = awaitCheckpoint(documents, files, targetAddress, 4, chain, retainedEnd, firstFence);
             Document replacementFence = assertFenceMatchesCurrentRun(documents, database, control.clusterId(), replacementCursor);
             assertThat(replacementFence.getLong("executionGeneration"))
@@ -86,22 +87,24 @@ class ASinkCheckpointBelongsToTheRunThatWroteItIT {
         }
     }
 
-    private static void awaitState(ControlPlane control, PipelineState state) {
-        Await.until(PIPELINE + " to reach " + state, DELIVERY,
+    private static void awaitState(ControlPlane control, PipelineState state, String stage, String context) {
+        Await.until(PIPELINE + " " + stage + " to reach " + state, DELIVERY,
                 () -> control.state(PIPELINE).filter(state::equals).isPresent(),
-                () -> String.valueOf(control.state(PIPELINE)));
+                () -> "state=" + control.state(PIPELINE) + ", " + context + ", failure="
+                        + control.failure(PIPELINE).map(failure -> "code=" + failure.code()
+                                + ", check=" + failure.params().get("check") + ", subject=" + failure.params().get("subject"))
+                                .orElse("none"));
     }
 
     private static Document awaitCheckpoint(NativeSrsDocuments documents, FileEndpoints files,
             EndpointAddress target, long expectedRows, String originalChain, long priorRingEnd, Document priorFence) {
         var boundary = new AtomicReference<AckBoundary>();
         var proof = new AtomicReference<Document>();
-        Await.until("the rows and current writers' durable checkpoint to land", DELIVERY, () -> {
+        String stage = originalChain == null ? "initial START checkpoint" : "replacement START checkpoint";
+        Await.until(stage + " for " + expectedRows + " rows and all current writers to become durable", DELIVERY, () -> {
             if (files.count(target, TABLE) != expectedRows) return false;
             Document cursor = consumer(documents);
-            if (cursor == null || writerFence(cursor) == null
-                    || cursor.get("progress", Document.class).get("sinkAcked") == null
-                    || priorFence != null && priorFence.equals(writerFence(cursor))) return false;
+            if (!currentCheckpoint(cursor, priorFence)) return false;
             String chain = cursor.get("_id", Document.class).getString("chain");
             if (originalChain != null && !originalChain.equals(chain)) return false;
             if (boundary.get() == null) {
@@ -113,7 +116,8 @@ class ASinkCheckpointBelongsToTheRunThatWroteItIT {
             if (!currentWritersConfirmed(cursor, boundary.get())) return false;
             proof.set(cursor);
             return true;
-        }, () -> "target rows=" + files.count(target, TABLE) + ", boundary=" + boundary.get()
+        }, () -> "target rows=" + files.count(target, TABLE) + ", original chain=" + originalChain
+                + ", retained end=" + priorRingEnd + ", first fence=" + priorFence + ", boundary=" + boundary.get()
                 + ", consumer=" + consumer(documents));
         return proof.get();
     }
@@ -126,6 +130,12 @@ class ASinkCheckpointBelongsToTheRunThatWroteItIT {
         if (cursor == null || !member.get("stateGeneration").equals(cursor.get("stateGeneration"))
                 || !member.get("revision").equals(cursor.get("membershipRevision"))) return null;
         return cursor;
+    }
+
+    private static boolean currentCheckpoint(Document cursor, Document priorFence) {
+        return cursor != null && writerFence(cursor) != null
+                && cursor.get("progress", Document.class).get("sinkAcked") != null
+                && (priorFence == null || !priorFence.equals(writerFence(cursor)));
     }
 
     private static Document writerFence(Document consumer) {
