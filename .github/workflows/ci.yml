@@ -987,6 +987,7 @@ jobs:
         run: |
           bash deploy/docker/image-smoke-test.sh
           bash deploy/docker/image-smoke-fixture-test.sh
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/image-smoke-workflow-test.py
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/docker/native-install-smoke-test.py
       - name: Web asset packaging cases
         if: needs.shard-plan.outputs.docs-only != 'true'
@@ -1367,16 +1368,13 @@ jobs:
             cleanup_builder() {
               local step_status=$?
               local cleanup_status=0
-              # Capture cancellation before cleanup so a later signal cannot mask a primary failure.
-              if (( cancel_status != 0 )); then
-                step_status=$cancel_status
-              fi
               if (( builder_owned )); then
                 docker buildx rm "$builder" || cleanup_status=$?
                 if (( cleanup_status != 0 )); then
                   printf 'Image smoke builder cleanup failed (exit %s): %s\n' "$cleanup_status" "$builder" >&2
                 fi
               fi
+              # A known step failure stays primary, even when cancellation or cleanup also fails.
               if (( step_status != 0 )); then
                 exit "$step_status"
               fi
@@ -1421,6 +1419,7 @@ jobs:
 
             # The preceding expected failed solve retains the default builder.
             # Build the runtime image with a separate BuildKit state directory.
+            # Its fresh content store can require Docker Hub pulls for BuildKit and base images.
             builder="image-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$"
             create_status=0
             check_cancellation
