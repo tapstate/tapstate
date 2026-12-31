@@ -40,6 +40,8 @@ public final class SrsRingReader {
     private final String ringName;
     private final SrsLogStore log;
     private long cursor;
+    /** Runs between a run read's head check and its ring read, given the run's start; tests append there. */
+    LongConsumer beforeRunRead = start -> { };
 
     /**
      * A reader that begins at {@code startSeq} — the next sequence it will read. At L1 a fresh reader
@@ -387,6 +389,7 @@ public final class SrsRingReader {
                 // reader to the durable batch read above instead. An append between this check and the read
                 // can still move the head past the run's start; the read then loads those records itself.
                 if (sequence < (head = ring.headSequence())) continue;
+                beforeRunRead.accept(sequence);
                 int size = (int) Math.min((long) max - emitted, tail - sequence + 1L);
                 // One partition operation for the run instead of one per record: each waits behind the append
                 // the partition thread is running.
