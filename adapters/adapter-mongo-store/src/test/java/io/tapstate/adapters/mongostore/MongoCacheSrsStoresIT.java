@@ -29,6 +29,42 @@ import static org.assertj.core.api.Assertions.*;
 @RequiresDocker
 class MongoCacheSrsStoresIT {
 
+    @Test void confirmedTrimWaitsForThePublishedWindowAndItsOriginalModelHead() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            var chains = stores.chains();
+            chains.requestTables(CHAIN, Set.of("orders"), f.capture);
+            chains.openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            stores.models().publish(f.model(), f.capture);
+            assertThat(chains.publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var log = stores.log();
+            var event = new SrsLogRecord("event", Op.INSERT, Instant.now().minus(Duration.ofDays(10)).toEpochMilli(),
+                    null, Map.of("id", 1), 0, f.capture, 1);
+            log.store(RING, 0, event);
+            assertThat(chains.retentionPolicy(CHAIN)).isEmpty();
+            log.trim(RING, 0, f.capture);
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(-1);
+            assertThat(log.load(RING, 0)).contains(event);
+            var policy = chains.setRetentionPolicy(CHAIN, 0, Map.of("orders", 30), false, f.capture).orElseThrow();
+            log.trim(RING, 0, f.capture);
+            assertThat(log.load(RING, 0)).contains(event);
+            chains.setRetentionPolicy(CHAIN, policy.revision(), Map.of("orders", 7), false, f.capture).orElseThrow();
+            var roots = SystemCollections.SRS_CHAINS.on(f.database);
+            var key = new Document("_id", CHAIN);
+            var heads = roots.find(key).first().get("modelContextHeads");
+            roots.updateOne(key, new Document("$set", new Document("modelContextHeads", List.of())));
+            assertThatThrownBy(() -> log.trim(RING, 0, f.capture)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.SRS_EVENT_MODEL_UNAVAILABLE));
+            roots.updateOne(key, new Document("$set", new Document("modelContextHeads", heads)));
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(-1);
+            assertThat(log.load(RING, 0)).contains(event);
+            log.trim(RING, 0, f.capture);
+            assertThat(log.bounds(RING).trimmedThrough()).isZero();
+            assertThat(log.load(RING, 0)).isEmpty();
+        });
+    }
+
     @Test void expirationCrossesMultiplePagesButStopsAtTheFirstRetainedRow() {
         withFixture(f -> {
             f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
@@ -43,10 +79,39 @@ class MongoCacheSrsStoresIT {
             var rows = new ArrayList<>(Collections.nCopies(1030, old));
             rows.set(1025, new SrsLogRecord("new", Op.INSERT, now.toEpochMilli(), null, Map.of("id", 2), 0, f.capture, 1));
             stores.log().storeAll(RING, 0, rows);
-            stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+            ((MongoSrsLogStore) stores.log()).trimExpiredTurn(CHAIN, RING, "orders", policy.revision(), now, f.capture, () -> 0L);
             assertThat(stores.log().bounds(RING).trimmedThrough()).isEqualTo(1024);
             assertThat(stores.log().load(RING, 1025)).isPresent();
             assertThat(stores.log().load(RING, 1026)).isPresent();
+        });
+    }
+
+    @Test void expiryYieldsAtTheTimeAndPageLimitsAndProtectsTheDefaultWindow() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            stores.chains().openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            stores.models().publish(f.model(), f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var log = (MongoSrsLogStore) stores.log();
+            var now = Instant.now();
+            var event = new SrsLogRecord("event", Op.INSERT, now.minus(Duration.ofDays(2)).toEpochMilli(),
+                    null, Map.of("id", 1), 0, f.capture, 1);
+            log.storeAll(RING, 0, Collections.nCopies(2561, event));
+            var original = stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 7), false, f.capture).orElseThrow();
+            log.trim(RING, 2560, f.capture);
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(-1);
+            var policy = stores.chains().setRetentionPolicy(CHAIN, original.revision(), Map.of("orders", 1), false, f.capture).orElseThrow();
+            var clock = new java.util.concurrent.atomic.AtomicLong();
+            log.trimExpiredTurn(CHAIN, RING, "orders", policy.revision(), now, f.capture,
+                    () -> clock.getAndAdd(Duration.ofMillis(100).toNanos()));
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(511);
+            assertThat(log.load(RING, 512)).contains(event);
+            log.trimExpiredTurn(CHAIN, RING, "orders", policy.revision(), now, f.capture, () -> 0L);
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(2559);
+            assertThat(log.load(RING, 2559)).isEmpty();
+            assertThat(log.load(RING, 2560)).contains(event);
         });
     }
 
@@ -111,7 +176,7 @@ class MongoCacheSrsStoresIT {
             var position = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "old"),
                     Map.of("orders", new SrsTableCheckpoint(model.key(), 525)));
             assertThat(chains.checkpoint(CHAIN, 0, position, f.capture)).isPresent();
-            log.trimExpired(CHAIN, RING, "orders", policy.revision(), Instant.now(), f.capture);
+            ((MongoSrsLogStore) log).trimExpiredTurn(CHAIN, RING, "orders", policy.revision(), Instant.now(), f.capture, () -> 0L);
             assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(525);
             var notices = log.dueGapNotices(4);
             assertThat(notices).singleElement().satisfies(n -> {
@@ -144,6 +209,7 @@ class MongoCacheSrsStoresIT {
             var position = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "old"),
                     Map.of("orders", new SrsTableCheckpoint(model.key(), 9)));
             assertThat(chains.checkpoint(CHAIN, 0, position, f.capture)).isPresent();
+            chains.setRetentionPolicy(CHAIN, 0, Map.of("orders", 7), false, f.capture).orElseThrow();
             var history = SystemCollections.SRS_LOG_GAPS.on(f.database);
             // A collision aborts the whole page, including the trim boundary and all deletes.
             var collision = new Document("_id", MongoSrsLogStore.key(RING, 1));
@@ -239,7 +305,9 @@ class MongoCacheSrsStoresIT {
                 changed.set(true);
             });
             try {
-                stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+                assertThat(((MongoSrsLogStore) stores.log()).trimExpiredTurn(
+                        CHAIN, RING, "orders", policy.revision(), now, f.capture, () -> 0L))
+                        .isEqualTo(new SrsLogExpiry.Result(true, true));
             } finally {
                 MongoCommandObservation.COLLECTIONS.remove();
             }
@@ -348,6 +416,7 @@ class MongoCacheSrsStoresIT {
                 return;
             }
             if (boundary == SharedBoundary.TRIMMED) {
+                stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 7), false, f.capture).orElseThrow();
                 var later = new ChainPosition(new SourceOrder(1, 2), "later");
                 stores.log().store(RING, 1, new SrsLogRecord(later.token(), Op.INSERT, 2,
                         null, Map.of("id", 2), 0, f.capture, 1));
@@ -2008,6 +2077,7 @@ class MongoCacheSrsStoresIT {
             var replica = new SrsReplicaId(f.scope, "source", "capture", "sales", "", "orders");
             var reserved = controls.reserveFirst(replica, 1);
             var building = reserved.startBuild("job", 1, new SrsTableCheckpoint(model.key(), -1));
+            stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 7), false, f.capture).orElseThrow();
             assertThat(controls.beginBuild(reserved, building)).isTrue();
             stores.log().trim(RING, 1, f.capture);
             assertThat(stores.log().load(RING, 0)).isPresent();

@@ -562,6 +562,8 @@ class MongoSplitSrsLogStoreIT {
                 assertThat(log.activeCdcCapabilities(RING, 7)).isEqualTo(fullEvidence());
                 log.declareCdcCapabilities(RING, 7, f.fence(), Map.of());
                 assertThat(log.activeCdcCapabilities(RING, 7)).isEmpty();
+                new MongoSrsChainStore(f.client(), f.database(), CAPABILITY_SCOPE)
+                        .setRetentionPolicy("chain-a", 0, Map.of("orders", 7), false, f.fence()).orElseThrow();
                 log.trim(RING, 0, f.fence());
                 assertThat(log.cdcCapabilityRanges(RING, 0, 9))
                         .containsExactly(coverage(1, 1, f.fence(), fullEvidence()));

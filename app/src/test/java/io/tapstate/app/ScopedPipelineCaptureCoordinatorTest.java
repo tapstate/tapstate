@@ -391,8 +391,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
                 return new CaptureOwnership.Permit(true, held.claim());
             });
-            var pruning = calls.submit(() -> org.springframework.test.util.ReflectionTestUtils
-                    .invokeMethod(f.coordinator, "pruneStoppedLogs", System.nanoTime()));
+            var pruning = calls.submit(f.coordinator::pruneStoppedLogs);
             try {
                 assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
                 var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
@@ -3130,6 +3129,157 @@ class ScopedPipelineCaptureCoordinatorTest {
             assertThat(readerClosed.await(3, TimeUnit.SECONDS)).isTrue();
             verify(f.ownership, timeout(3000).atLeastOnce()).release(held.claim());
             verify(f.notes, never()).clear(any(), anyBoolean());
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void stoppedMaintenanceCannotReleaseAReopenedCapture(boolean savedSource) throws Exception {
+        try (var f = new Fixture(ReadMode.CDC_ONLY); var worker = Executors.newSingleThreadExecutor()) {
+            var other = (CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null);
+            var held = ownedShared(f, false, run -> {}, () -> {});
+            var id = held.preparation().captureId();
+            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+            var policy = new SrsRetentionPolicy(1, Map.of("orders", 7), true);
+            var retained = new SrsChainStore.TrimOnlyChain(held.chain(), id, policy);
+            when(chains.trimOnlyChains(isNull(), anyInt())).thenReturn(new SrsChainStore.TrimOnlyPage(List.of(retained), null));
+            when(chains.setRetentionPolicy(eq(held.chain()), eq(1L), eq(policy.daysByTable()), eq(true), any()))
+                    .thenReturn(Optional.of(policy));
+            when(chains.retentionPolicy(held.chain())).thenReturn(Optional.of(policy));
+            when(chains.setRetentionPolicy(eq(held.chain()), eq(1L), eq(policy.daysByTable()), eq(false), any()))
+                    .thenReturn(Optional.of(new SrsRetentionPolicy(2, policy.daysByTable(), false)));
+            when(f.notes.openCaptureScopes(any(), any())).thenCallRealMethod();
+            when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
+            var artifact = f.connectors.resolve("fixture");
+            when(f.connectors.resolveCaptureStartup("fixture")).thenReturn(artifact);
+            when(f.configuration.issueForSource(eq(BUSINESS), eq(f.source.id()), anyString(), anyString(), any()))
+                    .thenReturn(new CaptureCreationResult.AlreadyIssued(held.preparation()));
+            var entered = new CountDownLatch(1);
+            var resume = new CountDownLatch(1);
+            org.mockito.stubbing.Answer<Void> pause = call -> {
+                entered.countDown();
+                assertThat(resume.await(10, TimeUnit.SECONDS)).isTrue();
+                return null;
+            };
+            if (savedSource) {
+                doThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null)).when(f.runtime)
+                        .retainStopped(eq(BUSINESS), eq(held.chain()), eq(policy), any(), any());
+                doAnswer(pause).doNothing().when(f.ownership).release(held.claim());
+            } else {
+                doAnswer(pause).when(f.runtime).retainStopped(eq(BUSINESS), eq(held.chain()), eq(policy), any(), any());
+            }
+            var unrelated = new SourceResource("other", null, "fixture", f.source.config(), f.source.mode(),
+                    f.source.tables(), f.source.srs(), null);
+            var otherId = new CaptureId(other.preparation().captureId());
+            when(f.configuration.issueForSource(eq(BUSINESS), eq(unrelated.id()), anyString(), anyString(), any()))
+                    .thenReturn(other);
+            doReturn(CaptureOwnership.Permit.denied()).when(f.ownership).acquireInitial(otherId);
+            var cleanup = worker.submit(f.coordinator::pruneStoppedLogs);
+            Runnable start = savedSource
+                    ? () -> f.coordinator.admitSourceLog(f.source, SourceCaptureResolution.of(f.source))
+                    : () -> held.run().startCapture("flow", f.snapshot(), f.models());
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                if (savedSource) {
+                    start.run();
+                    assertThat(f.coordinator.isSourceLogAttached(f.source.id(), id)).isFalse();
+                } else {
+                    assertThatThrownBy(start::run).isInstanceOf(RingNotOpenYet.class);
+                }
+                verify(f.ownership, times(1)).acquireInitial(new CaptureId(id));
+                verify(f.ownership, times(savedSource ? 1 : 0)).release(held.claim());
+                f.coordinator.admitSourceLog(unrelated, SourceCaptureResolution.of(unrelated));
+                verify(f.ownership).acquireInitial(otherId);
+            } finally {
+                resume.countDown();
+                cleanup.get(5, TimeUnit.SECONDS);
+            }
+            verify(f.ownership).release(held.claim());
+            if (!savedSource) when(chains.retentionPolicy(held.chain())).thenReturn(Optional.empty());
+            start.run();
+            verify(f.ownership, times(2)).acquireInitial(new CaptureId(id));
+            if (savedSource) assertThat(f.coordinator.isSourceLogAttached(f.source.id(), id)).isTrue();
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aFailedStoppedInventoryBacksOffAndRetriesTheSamePage(boolean continuation) throws Exception {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+            String cursor = continuation ? "next" : null;
+            if (continuation) {
+                when(chains.trimOnlyChains(null, 8)).thenReturn(new SrsChainStore.TrimOnlyPage(List.of(), cursor));
+            }
+            var attempts = new LinkedBlockingQueue<Long>();
+            when(chains.trimOnlyChains(cursor, 8)).thenAnswer(call -> {
+                attempts.add(System.nanoTime());
+                throw new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            }).thenAnswer(call -> {
+                attempts.add(System.nanoTime());
+                return new SrsChainStore.TrimOnlyPage(List.of(), null);
+            });
+            f.coordinator.withSavedSources(mock(ArtifactStore.class), f.memory.schemas());
+            var failed = attempts.poll(5, TimeUnit.SECONDS);
+            assertThat(failed).isNotNull();
+            var retried = attempts.poll(9, TimeUnit.SECONDS);
+            assertThat(retried).isNotNull();
+            assertThat(retried - failed).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+            verify(f.runtime, timeout(3000)).completeStoppedScan();
+            if (continuation) verify(chains).trimOnlyChains(null, 8);
+        }
+    }
+
+    @Test void stoppedInventoryEndsOnlyAfterTheLastPage() {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+            when(chains.trimOnlyChains(null, 8)).thenReturn(new SrsChainStore.TrimOnlyPage(List.of(), "next"));
+            when(chains.trimOnlyChains("next", 8)).thenReturn(new SrsChainStore.TrimOnlyPage(List.of(), null));
+            f.coordinator.pruneStoppedLogs();
+            verify(f.runtime, never()).completeStoppedScan();
+            f.coordinator.pruneStoppedLogs();
+            verify(f.runtime).completeStoppedScan();
+        }
+    }
+
+    @Test void theDefaultLogCannotProveAStoppedRingIsCaughtUp() {
+        var log = mock(SrsLogStore.class, CALLS_REAL_METHODS);
+        var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
+        when(stores.chains().guardedBy(any())).thenReturn(stores.chains());
+        when(stores.models().guardedBy(any())).thenReturn(stores.models());
+        when(stores.consumers().guardedBy(any())).thenReturn(stores.consumers());
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_ONLY, Duration.ofSeconds(10), "fixture", stores)) {
+            var policy = new SrsRetentionPolicy(1, Map.of("orders", 7), true);
+            f.runtime.retainStopped(BUSINESS, BOUNDED_CHAIN, policy, WorkloadClaimFence.from(f.capture), () -> {});
+            assertThat(f.runtime.expiryDelayNanos(BUSINESS, BOUNDED_CHAIN, policy)).isZero();
+        }
+    }
+
+    @Test void aFailedStoppedRingYieldsToTheNextRingOnAShortRetry() {
+        var chains = mock(SrsChainStore.class);
+        var log = mock(SrsLogStore.class);
+        var stores = new SrsStores(chains, mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
+        when(chains.guardedBy(any())).thenReturn(chains);
+        when(stores.models().guardedBy(any())).thenReturn(stores.models());
+        when(stores.consumers().guardedBy(any())).thenReturn(stores.consumers());
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_ONLY, Duration.ofSeconds(10), "fixture", stores)) {
+            var fence = WorkloadClaimFence.from(f.capture);
+            var policy = new SrsRetentionPolicy(1, Map.of("a", 7, "b", 7), true);
+            var retained = new SrsChainStore.TrimOnlyChain(BOUNDED_CHAIN, fence.key().resourceId(), policy);
+            when(f.sources.srs(eq(BUSINESS), any())).thenReturn(stores);
+            when(chains.trimOnlyChains(isNull(), anyInt())).thenReturn(new SrsChainStore.TrimOnlyPage(List.of(retained), null));
+            when(chains.setRetentionPolicy(BOUNDED_CHAIN, 1, policy.daysByTable(), true, fence)).thenReturn(Optional.of(policy));
+            var scans = new ArrayList<String>();
+            when(log.trimExpired(eq(BOUNDED_CHAIN), anyString(), anyString(), eq(1L), any(), eq(fence))).thenAnswer(call -> {
+                String table = call.getArgument(2);
+                scans.add(table);
+                if ("a".equals(table)) throw new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+                return false;
+            });
+            long retry = f.coordinator.pruneStoppedLogs() - System.nanoTime();
+            assertThat(scans).containsExactly("a");
+            assertThat(retry).isPositive().isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+            f.coordinator.pruneStoppedLogs();
+            assertThat(scans).startsWith("a", "b");
+            verify(f.ownership, times(2)).release(f.capture);
         }
     }
 

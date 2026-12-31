@@ -50,10 +50,13 @@ import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.Srs;
+import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.FrontierOrders;
 import io.tapstate.runtime.engine.LevelBounds;
+import io.tapstate.runtime.srs.NativeSrsCaptureRunUnit;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SnapshotPhase;
 import io.tapstate.runtime.srs.SrsRingReader;
@@ -101,6 +104,160 @@ import static org.assertj.core.api.Assertions.*;
 class PreparedSrsSnapshotIT {
     @TempDir Path joinDirectory;
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
+    @ParameterizedTest
+    @ValueSource(ints = {7, 12})
+    void twoAcknowledgementsLeaveTheOriginalWindowReadableAcrossRestart(int days) throws Exception {
+        withFixture(-1L, false, "t2", null, f -> {
+            var cache = f.run.cacheScope();
+            var tables = Set.of("t1", "t2");
+            var stores = retentionStores(f, tables);
+            var ring = SrsRingbuffer.ringName(f.chain(), "t2");
+            var secondary = new SourceResource("other", null, f.source.connector(), f.source.config(), f.source.mode(),
+                    List.of(TableRef.literal("t2")), new Srs("chain", days == 7 ? "3d" : "12d", null, null, true), null);
+            f.configuration.artifacts().create(secondary);
+            var peer = f.peer(secondary);
+            var consumers = stores.consumers();
+            var snapshot = consumers.retentionSnapshot(f.chain()).orElseThrow();
+            var primary = new ScopedPipelineCaptureCoordinator.SourceLogDemand(tables,
+                    ScopedPipelineCaptureCoordinator.retentionDays(f.source));
+            var other = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("t2"),
+                    ScopedPipelineCaptureCoordinator.retentionDays(secondary));
+            var effective = ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                    Map.of("source", primary, "other", other), snapshot, null).orElseThrow();
+            assertThat(effective).containsEntry("t1", 7).containsEntry("t2", days);
+            var now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            var first = now.minus(Duration.ofDays(days == 7 ? 1 : 9));
+            var records = List.of(
+                    new SrsLogRecord("first", Op.INSERT, first.toEpochMilli(), null, Map.of("id", 41), 0, f.capture, 1),
+                    new SrsLogRecord("last", Op.INSERT, now.toEpochMilli(), null, Map.of("id", 42), 0, f.capture, 1));
+            stores.log().storeAll(ring, 0, records);
+            for (var run : List.of(f.run, peer)) {
+                var targets = run == peer ? Map.of("t2", List.of("sink")) : Map.of("t1", List.of("sink"), "t2", List.of("sink"));
+                assertThat(consumers.beginWriterRun(run.context(), run.membershipRevision(), "run", targets, run.originalClaim())).isTrue();
+                var ack = new ChainPosition(new SourceOrder(1, 1), "last");
+                assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(), "run", "t2", "sink",
+                        new WriterProgress(ack.order(), ack), run.originalClaim())).isTrue();
+                assertThat(consumers.progress(run.context()).orElseThrow().ringDoneThrough()).containsEntry("t2", 1L);
+            }
+            assertThat(stores.chains().retentionPolicy(f.chain())).isEmpty();
+            stores.log().trim(ring, 1, f.capture);
+            assertThat(stores.log().bounds(ring).trimmedThrough()).isEqualTo(-1);
+            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, effective, false, f.capture).orElseThrow();
+            var member = org.mockito.Mockito.mock(com.hazelcast.core.HazelcastInstance.class);
+            try (var unit = new NativeSrsCaptureRunUnit(cache, stores, member)) {
+                for (int i = 0; i < 3; i++) unit.retain(cache, f.chain(), f.capture, () -> {});
+            }
+            try (var cold = MongoCacheDomain.connect(f.endpoint, Duration.ofSeconds(5), "cold-retention")) {
+                var reopened = cold.runtimeSrs(cache, () -> {});
+                try (var unit = new NativeSrsCaptureRunUnit(cache, reopened, member)) {
+                    unit.retain(cache, f.chain(), f.capture, () -> {});
+                }
+                var log = reopened.log();
+                assertThat(log.bounds(ring).trimmedThrough()).isEqualTo(-1);
+                assertThat(log.readBatch(ring, 0, 2).records()).containsExactly(entry(0L, records.getFirst()), entry(1L, records.getLast()));
+                log.trim(ring, 1, f.capture);
+                var cutoff = first.plus(Duration.ofDays(days));
+                assertThat(log.trimExpired(f.chain(), ring, "t2", policy.revision(), cutoff.minusMillis(1), f.capture)).isFalse();
+                assertThat(log.bounds(ring).trimmedThrough()).isEqualTo(-1);
+                assertThat(log.trimExpired(f.chain(), ring, "t2", policy.revision(), cutoff, f.capture)).isTrue();
+                assertThat(log.bounds(ring).trimmedThrough()).isZero();
+                assertThat(log.load(ring, 0)).isEmpty();
+                assertThat(log.load(ring, 1)).contains(records.getLast());
+            }
+        });
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void onlyCompletedExpiryTurnsEnterTheIdleInterval(boolean stale) throws Exception {
+        withFixture(f -> {
+            var cache = f.run.cacheScope();
+            var stores = retentionStores(f, Set.of("t1", "t2"));
+            var ring = SrsRingbuffer.ringName(f.chain(), "t2");
+            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, Map.of("t2", 1), false, f.capture).orElseThrow();
+            var planned = stores.consumers().retentionSnapshot(f.chain()).orElseThrow();
+            var now = Instant.now();
+            var old = new SrsLogRecord("old", Op.INSERT, now.minus(Duration.ofDays(2)).toEpochMilli(),
+                    null, Map.of("id", 1), 0, f.capture, 1);
+            var fresh = new SrsLogRecord("fresh", Op.INSERT, now.toEpochMilli(), null, Map.of("id", 2), 0, f.capture, 1);
+            stores.log().storeAll(ring, 0, List.of(old, fresh, old));
+            if (stale) stores.chains().setRetentionPolicy(f.chain(), policy.revision(),
+                    Map.of("t2", 3), false, f.capture).orElseThrow();
+            try (var unit = new NativeSrsCaptureRunUnit(cache, stores, org.mockito.Mockito.mock(com.hazelcast.core.HazelcastInstance.class))) {
+                unit.retain(cache, f.chain(), f.capture, () -> {}, planned);
+                assertThat(stores.log().bounds(ring).trimmedThrough()).isEqualTo(stale ? -1L : 0L);
+                assertThat(stores.log().readBatch(ring, 1, 2).records()).containsExactly(entry(1L, fresh), entry(2L, old));
+                if (stale) assertThat(unit.expiryDelayNanos(cache, f.chain(), policy)).isZero();
+                else assertThat(unit.expiryDelayNanos(cache, f.chain(), policy)).isPositive();
+            }
+        });
+    }
+
+    @Test void aSmallRingExpiresBeforeTheLargeRingDrainsAndCleanupResumesAfterRestart() throws Exception {
+        withFixture(f -> {
+            var cache = f.run.cacheScope();
+            var stores = retentionStores(f, Set.of("t1", "t2"));
+            var large = SrsRingbuffer.ringName(f.chain(), "t1");
+            var small = SrsRingbuffer.ringName(f.chain(), "t2");
+            stores.consumers().detach(f.run.context(), f.run.membershipRevision(), f.run.originalClaim()).orElseThrow();
+            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, Map.of("t1", 1, "t2", 1), false, f.capture).orElseThrow();
+            var log = stores.log();
+            var now = Instant.now();
+            var old = new SrsLogRecord("old", Op.INSERT, now.minus(Duration.ofDays(2)).toEpochMilli(),
+                    null, Map.of("id", 1), 0, f.capture, 1);
+            var fresh = new SrsLogRecord("fresh", Op.INSERT, now.toEpochMilli(), null, Map.of("id", 2), 0, f.capture, 1);
+            int count = 4608;
+            log.storeAll(large, 0, Collections.nCopies(count, old));
+            log.storeAll(small, 0, List.of(old, fresh, old));
+            var member = org.mockito.Mockito.mock(com.hazelcast.core.HazelcastInstance.class);
+            try (var unit = new NativeSrsCaptureRunUnit(cache, stores, member)) {
+                unit.retain(cache, f.chain(), f.capture, () -> {});
+                assertThat(log.bounds(large).trimmedThrough()).isBetween(0L, 2047L);
+                if (log.bounds(small).trimmedThrough() < 0) unit.retain(cache, f.chain(), f.capture, () -> {});
+                assertThat(log.bounds(small).trimmedThrough()).isZero();
+                assertThat(log.readBatch(small, 1, 2).records()).containsExactly(entry(1L, fresh), entry(2L, old));
+                assertThat(unit.expiryDelayNanos(cache, f.chain(), policy)).isZero();
+            }
+            long boundary = log.bounds(large).trimmedThrough();
+            assertThat(boundary).isLessThan(count - 1L);
+            try (var cold = MongoCacheDomain.connect(f.endpoint, Duration.ofSeconds(5), "cold-expiry")) {
+                var reopened = cold.runtimeSrs(cache, () -> {});
+                var after = reopened.log();
+                assertThat(after.bounds(large).trimmedThrough()).isEqualTo(boundary);
+                assertThat(after.load(large, boundary)).isEmpty();
+                assertThat(after.load(large, boundary + 1)).contains(old);
+                var extended = reopened.chains().setRetentionPolicy(f.chain(), policy.revision(),
+                        Map.of("t1", 3, "t2", 1), false, f.capture).orElseThrow();
+                try (var unit = new NativeSrsCaptureRunUnit(cache, reopened, member)) {
+                    unit.retain(cache, f.chain(), f.capture, () -> {});
+                    assertThat(after.bounds(large).trimmedThrough()).isEqualTo(boundary);
+                    var reduced = reopened.chains().setRetentionPolicy(f.chain(), extended.revision(),
+                            policy.daysByTable(), false, f.capture).orElseThrow();
+                    for (int i = 0; i < 12 && unit.expiryDelayNanos(cache, f.chain(), reduced) == 0; i++) {
+                        unit.retain(cache, f.chain(), f.capture, () -> {});
+                    }
+                    assertThat(unit.expiryDelayNanos(cache, f.chain(), reduced)).isPositive();
+                    assertThat(after.bounds(large).trimmedThrough()).isEqualTo(count - 1L);
+                    assertThat(after.load(large, count - 1L)).isEmpty();
+                    assertThat(after.bounds(small).trimmedThrough()).isZero();
+                }
+            }
+        });
+    }
+
+    private static SrsStores retentionStores(Fixture f, Set<String> tables) {
+        var cache = f.run.cacheScope();
+        f.domain.prepareSrsLogManagement(cache, () -> {});
+        var stores = f.domain.runtimeSrs(cache, () -> {});
+        stores.chains().requestTables(f.chain(), tables, f.capture);
+        for (String table : tables) {
+            var key = new SrsModelKey(f.chain(), table, cache.cacheIncarnation(), 1, 0);
+            var shape = new SourceTable(table, List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+            stores.models().publish(new SrsModel(key, SrsRingbuffer.ringName(f.chain(), table), shape, 0), f.capture);
+        }
+        assertThat(stores.chains().publishServingTables(f.chain(), 1, tables, f.capture)).isTrue();
+        return stores;
+    }
+
     @Test void nestedRawBoxesSurviveTheStoredSourceLog() throws Exception {
         withFixture(f -> {
             var ring = SrsRingbuffer.ringName(f.chain(), "t1");
@@ -774,7 +931,7 @@ class PreparedSrsSnapshotIT {
         boolean json = scenario == JoinScenario.CURRENT_NUMBER || selectedFloat || orderedKey || nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
         boolean wideKey = json || scenario == JoinScenario.WIDE_KEY;
         String dimensionTable = "t2";
-        withFixture(-1L, false, dimensionTable, f -> {
+        withFixture(-1L, false, dimensionTable, "retention", f -> {
             var run = f.run;
             var cache = run.cacheScope();
             var keys = new LinkedHashMap<String, SrsModelKey>();
@@ -3373,10 +3530,10 @@ class PreparedSrsSnapshotIT {
                     new WriterProgress(ack.order(), ack), peer.originalClaim())).isTrue();
             var peerPosition = consumers.progress(peer.context()).orElseThrow();
             assertThat(peerPosition.ringDoneThrough()).containsEntry(table, 1L);
+            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, Map.of("t1", 1, table, 1), false, f.capture).orElseThrow();
             log.trim(ring, 1, f.capture);
             assertThat(log.bounds(ring).trimmedThrough()).isEqualTo(-1);
             ScopedPipelineCaptureCoordinator.requireLoadWindow(log, ring, -1);
-            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, Map.of("t1", 1, table, 1), false, f.capture).orElseThrow();
             log.trimExpired(f.chain(), ring, table, policy.revision(), now, f.capture);
             try (var cold = MongoCacheDomain.connect(f.endpoint, Duration.ofSeconds(5), "cold-nest-window")) {
                 var reopened = cold.runtimeSrs(cache, () -> {});
@@ -3965,11 +4122,11 @@ class PreparedSrsSnapshotIT {
         withFixture(-1L, false, scenario);
     }
     private static void withFixture(long childThrough, boolean transferOwner, Scenario scenario) throws Exception {
-        withFixture(childThrough, transferOwner, "t2", scenario);
+        withFixture(childThrough, transferOwner, "t2", "retention", scenario);
     }
 
-    private static void withFixture(long childThrough, boolean transferOwner, String dimensionTable, Scenario scenario)
-            throws Exception {
+    private static void withFixture(long childThrough, boolean transferOwner, String dimensionTable,
+            String retention, Scenario scenario) throws Exception {
         var state = new ConcurrentHashMap<String,Object>();
         for (String key : List.of("reads","earlyReads","inits","discoveries","stops","streams")) state.put(key,new AtomicInteger());
         state.put("streamEnded",new java.util.concurrent.CountDownLatch(1)); state.put("streamOffset",new AtomicReference<>());
@@ -3994,7 +4151,8 @@ class PreparedSrsSnapshotIT {
                 var claims = domain.workloadClaims(scope); var owner = new WorkloadOwner("node","boot");
                 var node = WorkloadClaimFence.from(claims.acquire(new WorkloadClaimKey("cluster",WorkloadClaimType.NODE_SESSION,"node"),owner,1,Duration.ofMinutes(2)).claim());
                 var source = new SourceResource("source",null,"fixture",Map.of(),io.tapstate.core.model.SourceMode.CDC,
-                        Set.of("t1",dimensionTable).stream().sorted().<io.tapstate.core.model.TableRef>map(io.tapstate.core.model.TableRef::literal).toList(),new io.tapstate.core.model.Srs("chain","retention",null,null,true),null);
+                        Set.of("t1", dimensionTable).stream().sorted().<TableRef>map(TableRef::literal).toList(),
+                        new Srs("chain", retention, null, null, true), null);
                 configuration.artifacts().create(source);
                 var pipeline = new PipelineResource("pipeline",null,List.of(io.tapstate.core.model.SourceRef.spec("source",true)),null,null,null,null,null);
                 configuration.artifacts().create(pipeline);
@@ -4026,14 +4184,16 @@ class PreparedSrsSnapshotIT {
     }
     private record Fixture(MongoCacheDomain domain,SrsStores stores,SrsConsumerRun run,WorkloadClaimFence capture,Map<String,Object> state,com.mongodb.client.MongoDatabase database,
             MongoConfigurationDomain configuration, WorkloadClaimFence node, SourceResource source, StorageBinding.Connection endpoint) {
-        SrsConsumerRun peer() {
+        SrsConsumerRun peer() { return peer(source); }
+
+        SrsConsumerRun peer(SourceResource definition) {
             var cache = run.cacheScope();
-            var peer = new PipelineResource("peer", null, List.of(io.tapstate.core.model.SourceRef.spec("source", true)),
+            var peer = new PipelineResource("peer", null, List.of(io.tapstate.core.model.SourceRef.spec(definition.id(), true)),
                     null, null, null, null, null);
             configuration.artifacts().create(peer);
             var scope = new PipelineIntentScope("cluster", cache.bindingVersion(), cache.cacheIncarnation(), "peer", 1);
             configuration.intents().compareAndSet(scope, 0, new DesiredState("peer", PipelineState.RUNNING, CanonicalHash.of(peer), false));
-            var inputs = PipelinePreparationInputs.of(scope, peer, Map.of("source", source), Map.of("source", Set.of("t2")));
+            var inputs = PipelinePreparationInputs.of(scope, peer, Map.of(definition.id(), definition), Map.of(definition.id(), Set.of("t2")));
             var grant = ((FirstPipelineCreationResult.Issued) configuration.preparations().issueFirstCreate(scope, node, inputs)).creation();
             var preparations = domain.pipelinePreparations(cache, () -> {});
             var receipt = preparations.seed(preparations.reserveFirst(grant, Duration.ofMinutes(2)),
@@ -4042,7 +4202,7 @@ class PreparedSrsSnapshotIT {
             var claims = domain.workloadClaims(cache);
             var held = claims.acquirePipeline(scope, node.owner(), 1, Duration.ofMinutes(2)).claim();
             var fence = WorkloadClaimFence.from(claims.advanceExecution(held, 1, Set.of(node.owner().nodeId())).orElseThrow());
-            var context = new SrsConsumerContext(new SrsConsumerKey(chain(), "peer", "source"), 1);
+            var context = new SrsConsumerContext(new SrsConsumerKey(chain(), "peer", definition.id()), 1);
             return SrsConsumerRun.of(scope, stores.consumers().attach(context, 0, Set.of("t2"), fence).orElseThrow());
         }
 
