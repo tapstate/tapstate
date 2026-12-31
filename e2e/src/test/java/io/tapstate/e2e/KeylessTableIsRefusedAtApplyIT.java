@@ -172,6 +172,7 @@ class KeylessTableIsRefusedAtApplyIT {
 
     @Test
     void aNestWithAnIndependentlyKeyedObjectWritesTheRootOnUpsert() throws Exception {
+        SharedMySql.grantReplication(mysql);
         String root = "nest_keyed_cases";
         String child = "nest_keyed_events";
         String targetUri = SharedMongo.replicaSetUrl("keyed_child_nest_target");
@@ -212,7 +213,7 @@ class KeylessTableIsRefusedAtApplyIT {
 
     private static Map<String, String> nestDefinitions(
             Map<String, Object> config, String target, String root, String child, boolean snapshot) {
-        String sourceMode = snapshot ? "snapshot" : "cdc";
+        // Nest snapshot-only runs still require a CDC-capable source with shared reading.
         String settings = snapshot ? "\nsettings: { read_mode: snapshot_only }" : "";
         var definitions = new LinkedHashMap<String, String>();
         definitions.put("src_keyless.tap.yml", """
@@ -221,10 +222,10 @@ class KeylessTableIsRefusedAtApplyIT {
                 id: %s
                 connector: mysql
                 config: { host: %s, port: %s, database: %s, username: %s, password: %s }
-                mode: %s
+                mode: cdc
                 tables: [ %s, %s ]
                 """.formatted(SOURCE_ID, config.get("host"), config.get("port"), config.get("database"),
-                config.get("username"), config.get("password"), sourceMode, root, child));
+                config.get("username"), config.get("password"), root, child));
         definitions.put("tgt_keyless.tap.yml", """
                 version: tapstate/v1
                 kind: source
