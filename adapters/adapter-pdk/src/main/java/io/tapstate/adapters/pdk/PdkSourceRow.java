@@ -70,7 +70,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         // A shallow copy can move a temporarily unboxed value. Reserve unchanged
         // positions first so a bare sibling sharing the exact object stays bare.
         if (replacedBoxes == null || copies == null || !(wrapper instanceof TapValue<?, ?> tap)) return;
-        var result = tap.getValue();
+        var result = returnedPayload(tap);
         var entries = replacedBoxes.get(payload);
         var copy = copies.get(result);
         if (entries == null || copy == null || result == payload) return;
@@ -90,6 +90,21 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
             if (matches != null && !matches.isEmpty())
                 rememberReplacedBox(result, key, matches.removeFirst().box(), value);
         });
+    }
+
+    private static Object returnedPayload(TapValue<?, ?> tap) {
+        Object value = tap.getValue();
+        while (value instanceof TapValue<?, ?> nested && PdkValueConversions.containerFactory(nested) != null)
+            value = nested.getValue();
+        return value;
+    }
+
+    // A reused output container still represents a new occurrence of each numeric view.
+    Object returnedMember(Object item) {
+        if (latestResults != null && item instanceof TapValue<?, ?> copy
+                && original(item, null) instanceof TapValue<?, ?> source && latestResults.containsKey(source)
+                && PdkValueConversions.payloadValue(copy) instanceof Number) return source;
+        return item;
     }
 
     Object registeredResult(Object value) {
@@ -253,7 +268,7 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         return refreshedBoxes.get(value);
     }
 
-    private Object current(Object value) {
+    Object current(Object value) {
         while (copies != null) {
             var copy = copies.get(value);
             if (copy == null || copy.result() == value) break;

@@ -161,6 +161,7 @@ class CopySourceValueWriterTest {
         var values = new LinkedHashMap<String, Object>();
         if (first) values.put("boxed", new TapRawValue(array));
         values.put("direct", array);
+        values.put("again", array);
         if (!first) values.put("boxed", new TapRawValue(array));
         try (var writer = writer(directory)) {
             for (boolean snapshot : List.of(true, false)) {
@@ -168,7 +169,7 @@ class CopySourceValueWriterTest {
                 var input = order(values);
                 write(writer, decode(snapshot, input, source));
                 var result = lastInsert();
-                assertThat(result).containsEntry("direct", 42L);
+                assertThat(result).containsEntry("direct", 42L).containsEntry("again", 42L);
                 assertThat((Object[]) result.get("boxed")).isEmpty();
                 assertThat(calls).containsExactly((Object) array);
             }
@@ -968,6 +969,9 @@ class CopySourceValueWriterTest {
     @ParameterizedTest
     @CsvSource({"true,true,box", "true,false,box", "false,true,box", "false,false,box",
             "true,true,raw", "true,false,raw", "false,true,raw", "false,false,raw",
+            "true,true,reusedList", "false,true,reusedList", "true,false,reusedList", "false,false,reusedList",
+            "true,true,reusedMap", "false,true,reusedMap", "true,false,reusedMap", "false,false,reusedMap",
+            "true,true,reusedArray", "false,true,reusedArray", "true,false,reusedArray", "false,false,reusedArray",
             "true,true,list", "true,false,list", "false,true,list", "false,false,list",
             "true,true,map", "true,false,map", "false,true,map", "false,false,map",
             "true,true,array", "true,false,array", "false,true,array", "false,false,array"})
@@ -976,6 +980,9 @@ class CopySourceValueWriterTest {
             throws Exception {
         var next = exact ? new BigDecimal("23.50") : new BigDecimal(BigInteger.TEN.pow(34).add(BigInteger.ONE));
         var shared = TapNumberValue.ofNumber(1L);
+        var list = List.<Object>of(shared);
+        var array = new Object[]{shared};
+        var map = Map.<String, Object>of("n", shared);
         var row = new LinkedHashMap<String, Object>();
         row.put("first", new DriverNumber(2L));
         row.put("last", new DriverNumber(1L));
@@ -984,6 +991,9 @@ class CopySourceValueWriterTest {
             shared.setNumberValue(((DriverNumber) raw).value());
             return switch (layout) {
                 case "box" -> shared;
+                case "reusedList" -> new TapArrayValue(list);
+                case "reusedArray" -> new TapRawValue(array);
+                case "reusedMap" -> new TapMapValue(map);
                 case "raw" -> new TapRawValue(shared);
                 case "list" -> new TapArrayValue(List.of(shared));
                 case "array" -> new TapRawValue(new Object[]{shared});
@@ -998,13 +1008,13 @@ class CopySourceValueWriterTest {
             if (exact) {
                 write(writer, decode(snapshot, order(row), source));
                 switch (layout) {
-                    case "list" -> assertThat(lastInsert()).containsEntry("first", List.of(2L))
+                    case "list", "reusedList" -> assertThat(lastInsert()).containsEntry("first", List.of(2L))
                             .containsEntry("last", List.of(next));
-                    case "array" -> {
+                    case "array", "reusedArray" -> {
                         assertThat((Object[]) lastInsert().get("first")).containsExactly(2L);
                         assertThat((Object[]) lastInsert().get("last")).containsExactly(next);
                     }
-                    case "map" -> assertThat(lastInsert()).containsEntry("first", Map.of("n", 2L))
+                    case "map", "reusedMap" -> assertThat(lastInsert()).containsEntry("first", Map.of("n", 2L))
                             .containsEntry("last", Map.of("n", next));
                     default -> assertThat(lastInsert()).containsEntry("first", 2L).containsEntry("last", next);
                 }
@@ -1101,6 +1111,8 @@ class CopySourceValueWriterTest {
 
     @ParameterizedTest
     @CsvSource({"true,true,list", "true,false,list", "false,true,list", "false,false,list",
+            "true,true,nested", "true,false,nested", "false,true,nested", "false,false,nested",
+            "true,true,movedNested", "true,false,movedNested", "false,true,movedNested", "false,false,movedNested",
             "true,true,movedList", "true,false,movedList", "false,true,movedList", "false,false,movedList",
             "true,true,plainArray", "true,false,plainArray", "false,true,plainArray", "false,false,plainArray",
             "true,true,movedArray", "true,false,movedArray", "false,true,movedArray", "false,false,movedArray"})
@@ -1124,6 +1136,8 @@ class CopySourceValueWriterTest {
                         copy.add(copy.getFirst());
                         copy.set(0, "new");
                     }
+                    if (layout.equals("nested") || layout.equals("movedNested"))
+                        return new TapRawValue(new TapArrayValue(copy));
                     return layout.endsWith("Array") ? new TapRawValue(copy.toArray()) : new TapArrayValue(copy);
                 })
                 .registerToTapValue(DriverGroup.class, (raw, field) -> {

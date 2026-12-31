@@ -187,8 +187,9 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                         args.put(key, safe.getOrDefault(key, "[diagnostic unavailable]")));
                 refusal = failure.withoutCause(args);
                 targetFailure = new FailureFact(refusal, targetFailure.diagnostic(), targetFailure.publicFailure());
-            } else if (!transactional && failure.code() == IoError.SRS_CONSUMER_UNAVAILABLE) {
-                // Report this attempt through the failed stage without latching a source outage.
+            } else if (!transactional && (failure.code() == IoError.SRS_CONSUMER_UNAVAILABLE
+                    || failure.code() == IoError.STORE_UNAVAILABLE)) {
+                // Report this attempt through the failed stage without latching a transient outage.
                 return failure.getSuppressed().length == 0 ? failure : failure.withoutCause(failure.args());
             } else if (transactional || REFUSALS.contains(failure.code())) {
                 // A failed rollback can attach raw connector text to an otherwise safe refusal.

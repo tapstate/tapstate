@@ -147,6 +147,7 @@ final class JoinReplicaChanges {
             if (!store.beginEvent(event, floor, false)) return;
             var original = retained(input, event.sequence());
             if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable(input, null);
+            requireImages(input, original.op(), original.before(), original.after());
             delta = original.rowDelta();
         }
         FactChange replacement;

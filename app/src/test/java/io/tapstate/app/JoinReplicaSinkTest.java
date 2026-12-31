@@ -126,7 +126,11 @@ class JoinReplicaSinkTest {
                     return;
                 }
                 if (missing) {
-                    when(results.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 0)));
+                    var outage = new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE,
+                            Map.of("detail", "MongoTimeoutException"), null);
+                    when(results.openEvent()).thenThrow(outage).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 0)));
+                    var attempt = writer.write(List.of(row)).toCompletableFuture();
+                    org.assertj.core.api.Assertions.assertThatThrownBy(attempt::join).cause().isSameAs(outage);
                     var stores = mock(io.tapstate.spi.store.SrsStores.class);
                     var log = mock(io.tapstate.spi.store.SrsLogStore.class);
                     when(prepared.stores()).thenReturn(stores);

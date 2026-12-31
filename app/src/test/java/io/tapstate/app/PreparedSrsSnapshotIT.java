@@ -9,6 +9,7 @@ import io.tapdata.entity.schema.type.TapNumber;
 import io.tapdata.entity.schema.type.TapRaw;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.TapNumberValue;
+import io.tapdata.entity.schema.value.TapFloatValue;
 import io.tapdata.entity.schema.value.TapRawValue;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoJoinResultStore;
@@ -341,8 +342,10 @@ class PreparedSrsSnapshotIT {
         replicaJoin(lookupFails ? JoinScenario.TARGET_LOOKUP : JoinScenario.TARGET_REFUSAL, dir);
     }
 
-    @Test void aFailedVariantReadKeepsItsTerminalCode(@TempDir Path dir) throws Exception {
-        replicaJoin(JoinScenario.VARIANT_READ, dir);
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"VARIANT_READ", "CLEAR_READ"})
+    void aFailedVariantReadKeepsItsTerminalCode(JoinScenario scenario, @TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
     }
 
     @ParameterizedTest
@@ -499,7 +502,7 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"FLOAT_KEY", "DOUBLE_KEY", "FLOAT_OWNER", "DOUBLE_OWNER", "IDENTICAL_OWNER",
-            "FLOAT_NEIGHBOR", "DOUBLE_NEIGHBOR"})
+            "FLOAT_NEIGHBOR", "DOUBLE_NEIGHBOR", "BOXED_OWNER", "EXPANDED_OWNER", "SAME_FLOAT_OWNER", "SAME_BOXED_OWNER"})
     void aSelectedFloatAndItsExpansionHaveOneOwner(JoinScenario scenario,
             @TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
@@ -616,7 +619,8 @@ class PreparedSrsSnapshotIT {
         SHARED_DECIMAL_LONG, SHARED_SCALE, KEY_LONG_DOUBLE, KEY_DOUBLE_LONG, KEY_LONG_DECIMAL, KEY_DECIMAL_LONG,
         KEY_SCALE, COUNT_LONG_DOUBLE, COUNT_DOUBLE_LONG, COUNT_LONG_DECIMAL, COUNT_DECIMAL_LONG, COUNT_SCALE,
         BAD_WITHDRAWAL, BAD_COUNTED, BAD_FROZEN, BAD_TOTAL, BAD_OWNER, BINARY_FIRST, DECIMAL_FIRST, MIXED_ARRAYS,
-        FLOAT_KEY, DOUBLE_KEY, FLOAT_OWNER, DOUBLE_OWNER, IDENTICAL_OWNER, FLOAT_NEIGHBOR, DOUBLE_NEIGHBOR, ZONE_NATIVE, OFFSET_NATIVE,
+        FLOAT_KEY, DOUBLE_KEY, FLOAT_OWNER, DOUBLE_OWNER, IDENTICAL_OWNER, BOXED_OWNER, EXPANDED_OWNER, SAME_FLOAT_OWNER, SAME_BOXED_OWNER,
+        FLOAT_NEIGHBOR, DOUBLE_NEIGHBOR, ZONE_NATIVE, OFFSET_NATIVE,
         WIDEN_COUNT, REVERSE_WIDEN_COUNT, RECEIPT, MISSING_RECEIPT, BEFORE_COMMIT, ARRAY_DIGEST, SHARED_DIGEST,
         KEYED_ATTEMPT, COUNTED_ATTEMPT, NATIVE_MAP, ARRAY_PEERS, ARRAY_ORDER, UNREADABLE, NESTED_MATCH, ORDERED_KEY,
         ORDERED_COUNT, REVERSE_KEY, REVERSE_COUNT, WIDTH_KEY, REVERSE_WIDTH_KEY, WIDTH_COUNT, REVERSE_WIDTH_COUNT,
@@ -627,9 +631,13 @@ class PreparedSrsSnapshotIT {
         EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, KEYED_LIMIT, MISSING_CHANGE, MISSING_DIMENSION, MISSING_RECORD, WRONG_EPOCH, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, HOT_DECIMAL_UPDATE, LARGE_SUCCESSOR, UPDATE_SUCCESSOR, UPDATE_GAP, UPDATE_END, INSERT_SUCCESSOR, MOVE_SUCCESSOR, REUSED_OWNER, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
-        MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
+        MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ, CLEAR_READ,
         UNAUTHORIZED_ROLLBACK, RECEIPT_ROLLBACK, TARGET_REFUSAL, TARGET_LOOKUP, ARRAY_INTEGER, ARRAY_DECIMAL,
         BOX_INTEGER, BOX_DECIMAL;
+
+        boolean variantRead() {
+            return this == VARIANT_READ || this == CLEAR_READ;
+        }
 
         List<Number> numericPair() {
             var decimal = new BigDecimal("7.00");
@@ -703,7 +711,7 @@ class PreparedSrsSnapshotIT {
                 || scenario == JoinScenario.COUNTED_WRITER || scenario == JoinScenario.STAGED_TOTAL || scenario == JoinScenario.COUNTED_REVISION
                 || scenario == JoinScenario.PRIOR_RECEIPT_COUNT || scenario == JoinScenario.PRIOR_ROW_COUNT
                 || scenario == JoinScenario.COUNTED_RESERVATION || scenario == JoinScenario.STAGED_BYTES || scenario == JoinScenario.MISSING_STAGE_COUNT
-                || countedOwner || taggedPeer || scenario == JoinScenario.VARIANT_READ;
+                || countedOwner || taggedPeer || scenario.variantRead();
         boolean ackOwner = scenario == JoinScenario.ACK_OWNER || scenario == JoinScenario.ACK_REVISION || countedOwner;
         boolean acknowledged = scenario == JoinScenario.ACK_IMAGE || ackOwner || scenario == JoinScenario.ACK_WRONG_PRIOR;
         boolean incompletePrior = scenario == JoinScenario.INCOMPLETE_PRIOR;
@@ -714,8 +722,10 @@ class PreparedSrsSnapshotIT {
         boolean localClock = scenario == JoinScenario.LOCAL_CLOCK;
         boolean widened = scenario == JoinScenario.FLOAT_FIRST || scenario == JoinScenario.DOUBLE_FIRST;
         boolean widthKey = scenario == JoinScenario.WIDTH_KEY || scenario == JoinScenario.REVERSE_WIDTH_KEY;
-        boolean identicalOwner = scenario == JoinScenario.IDENTICAL_OWNER;
-        boolean otherOwner = identicalOwner || scenario == JoinScenario.FLOAT_OWNER || scenario == JoinScenario.DOUBLE_OWNER;
+        boolean sameFloat = scenario == JoinScenario.SAME_FLOAT_OWNER || scenario == JoinScenario.SAME_BOXED_OWNER;
+        boolean boxedOwner = sameFloat || scenario == JoinScenario.BOXED_OWNER || scenario == JoinScenario.EXPANDED_OWNER;
+        boolean identicalOwner = scenario == JoinScenario.IDENTICAL_OWNER || sameFloat;
+        boolean otherOwner = identicalOwner || boxedOwner || scenario == JoinScenario.FLOAT_OWNER || scenario == JoinScenario.DOUBLE_OWNER;
         boolean neighbor = scenario == JoinScenario.FLOAT_NEIGHBOR || scenario == JoinScenario.DOUBLE_NEIGHBOR;
         boolean selectedFloat = otherOwner || neighbor || scenario == JoinScenario.FLOAT_KEY || scenario == JoinScenario.DOUBLE_KEY;
         boolean sharedPredicate = scenario == JoinScenario.EXCESS_COUNT || scenario.name().startsWith("SHARED_") || scenario == JoinScenario.REVERSE_SHARED_HALF;
@@ -740,7 +750,7 @@ class PreparedSrsSnapshotIT {
         boolean arrayPeers = scenario == JoinScenario.ARRAY_PEERS || scenario == JoinScenario.ARRAY_DIGEST;
         boolean order = countedIntent || countedAlias || badCounted || countedNumbers || mixedArrays || widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
                 || arrayPeers;
-        boolean rollback = scenario.name().endsWith("_ROLLBACK") || scenario == JoinScenario.VARIANT_READ;
+        boolean rollback = scenario.name().endsWith("_ROLLBACK") || scenario.variantRead();
         boolean refusal = rollback || scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
         boolean mixed = scenario == JoinScenario.MIXED;
@@ -991,21 +1001,25 @@ class PreparedSrsSnapshotIT {
                     if (scenario != JoinScenario.MISSING_RECORD) f.stores.log().store(ring, 0, dimension
                             ? new SrsLogRecord("change", Op.DELETE, 1L, null, null, 0, f.capture, 1)
                             : new SrsLogRecord("change", Op.UPDATE, 1L, Map.of("id", 41L), null, 0, f.capture, 1));
-                    if (dimension) {
-                        var projected = Envelope.update(1L, stream, Map.of("id", 7L),
-                                Map.of("id", 7L, "nested.clock", java.time.OffsetTime.parse("07:45:12+05:45")), null)
-                                .withOrder(new SourceOrder(missing.epoch(), missing.sequence()));
-                        var live = new JoinReplicaPreparation(prepared.matches(), results, prepared.anchors(),
-                                prepared.pipeline(), separate, prepared.stores(), prepared.controls());
-                        var changes = new JoinReplicaChanges(live, load, privateState, "o", List.of("id"),
-                                image -> image.get("id").toString(), () -> {});
-                        assertThatThrownBy(() -> changes.accept(projected)).isInstanceOfSatisfying(TapstateException.class,
-                                failure -> {
-                                    assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE);
-                                    assertThat(failure.args()).containsOnly(Map.entry("chain", f.chain()));
-                                });
-                        assertThat(results.openEvent()).isEmpty();
-                    }
+                    var beforeProjection = results.checkpoint();
+                    var projected = (dimension
+                            ? Envelope.update(1L, stream, Map.of("id", 7L),
+                                    Map.of("id", 7L, "nested.clock", java.time.OffsetTime.parse("07:45:12+05:45")), null)
+                            : Envelope.update(1L, stream, Map.of("id", 41L), Map.of("id", 41L, "code", 7L), null))
+                            .withOrder(new SourceOrder(missing.epoch(), missing.sequence()));
+                    var live = new JoinReplicaPreparation(prepared.matches(), results, prepared.anchors(),
+                            prepared.pipeline(), dimension ? separate : prepared.inputs(), prepared.stores(), prepared.controls());
+                    var changes = new JoinReplicaChanges(live, load, privateState, "o", List.of("id"),
+                            image -> image.get("id").toString(), () -> {});
+                    assertThatThrownBy(() -> changes.accept(projected)).isInstanceOfSatisfying(TapstateException.class,
+                            failure -> {
+                                assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE);
+                                assertThat(failure.args()).containsOnly(Map.entry("chain", f.chain()));
+                            });
+                    assertThat(results.openEvent()).isEmpty();
+                    assertThat(results.checkpoint()).isEqualTo(beforeProjection);
+                    assertThat(results.pending()).isEmpty();
+                    assertThat(calls).isEmpty();
                     assertThat(results.beginEvent(missing, -1)).isTrue();
                 }
                 var checkpoint = results.checkpoint();
@@ -2034,8 +2048,15 @@ class PreparedSrsSnapshotIT {
                         if (scenario == JoinScenario.OFFSET_NATIVE || scenario == JoinScenario.DOUBLE_KEY
                                 || scenario == JoinScenario.DOUBLE_OWNER || scenario == JoinScenario.DOUBLE_NEIGHBOR)
                             values = values.reversed();
+                        if (boxedOwner) {
+                            var single = new TapFloatValue();
+                            single.setValue(1.25d);
+                            values = sameFloat ? List.of(single, 1.25f) : List.of(single, 1.25d);
+                            if (scenario == JoinScenario.SAME_FLOAT_OWNER || scenario == JoinScenario.EXPANDED_OWNER)
+                                values = values.reversed();
+                        }
                         var original = values.getFirst();
-                        var replacement = identicalOwner ? original : values.getLast();
+                        var replacement = scenario == JoinScenario.IDENTICAL_OWNER ? original : values.getLast();
                         var firstImage = projected.apply(original);
                         assertThat(load.fact("41", firstImage)).isTrue();
                         calls.clear();
@@ -2072,7 +2093,8 @@ class PreparedSrsSnapshotIT {
                         assertThat(calls).isEmpty();
                         assertThat(results.pending()).isEmpty();
                         assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
-                        assertThat(targetRows).containsExactly(Map.of("code", original));
+                        var expected = original instanceof TapFloatValue ? (Object) 1.25f : original;
+                        assertThat(targetRows).containsExactly(Map.of("code", expected));
                         assertThat(owners.find(active).into(new ArrayList<>())).containsExactly(priorOwner);
                         if (identicalOwner) {
                             assertThat(results.checkpoint().fact()).isEqualTo("42");
@@ -2576,12 +2598,13 @@ class PreparedSrsSnapshotIT {
                     assertThat(JoinStateEncoding.encodeRow(row).length).isGreaterThan(1_048_576);
                     event = Envelope.read(1L, "t1", row, null).withOrder(SourceOrder.snapshotRow(1));
                 }
-                if (scenario == JoinScenario.VARIANT_READ) {
+                if (scenario.variantRead()) {
                     var savedPreparation = takeover.prepared();
                     var failing = Mockito.spy(savedPreparation.results());
-                    Mockito.doThrow(new TapstateException(IoError.STORE_UNAVAILABLE,
-                            Map.of("detail", "MongoTimeoutException"), null)).when(failing)
-                            .nextVariant(Mockito.anyString(), Mockito.isNull());
+                    var failure = new TapstateException(IoError.STORE_UNAVAILABLE,
+                            Map.of("detail", "MongoTimeoutException"), null);
+                    if (scenario == JoinScenario.CLEAR_READ) Mockito.doThrow(failure).when(failing).clearPeers(Mockito.anyString());
+                    else Mockito.doThrow(failure).when(failing).nextVariant(Mockito.anyString(), Mockito.isNull());
                     takeover = new JoinReplicaPreparation.Authorized(new JoinReplicaPreparation(savedPreparation.matches(),
                             failing, savedPreparation.anchors(), savedPreparation.pipeline(), savedPreparation.inputs(), savedPreparation.stores(),
                             savedPreparation.controls()), takeover.proof(), takeover.target());
@@ -2598,7 +2621,7 @@ class PreparedSrsSnapshotIT {
                     return;
                 }
                 if (rollback) {
-                    if (scenario == JoinScenario.VARIANT_READ) assertThat(calls).isEmpty();
+                    if (scenario.variantRead()) assertThat(calls).isEmpty();
                     else assertThat(calls).containsExactly("lookup", "begin", "rollback");
                     assertThat(receipts.find(new Document("_id", beforeEffect.orElseThrow().operation())).first())
                             .containsEntry("target", false).containsEntry("settled", false);
@@ -2859,9 +2882,9 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field", "join-association-key"));
                 assertThat(terminal.toString()).doesNotContain("07:45:12", "+05:45");
-            } else if (scenario.name().endsWith("_ROLLBACK") || scenario == JoinScenario.VARIANT_READ) {
+            } else if (scenario.name().endsWith("_ROLLBACK") || scenario.variantRead()) {
                 var expected = switch (scenario) {
-                    case STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ -> IoError.STORE_UNAVAILABLE.code();
+                    case STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ, CLEAR_READ -> IoError.STORE_UNAVAILABLE.code();
                     case UNAUTHORIZED_ROLLBACK -> IoError.STORE_UNAUTHORIZED.code();
                     case AUTH_ROLLBACK -> EngineError.EXECUTION_NOT_AUTHORIZED.code();
                     case CLAIM_ROLLBACK -> IoError.WORKLOAD_CLAIM_FENCED.code();
@@ -2873,7 +2896,7 @@ class PreparedSrsSnapshotIT {
                 if (scenario == JoinScenario.CLAIM_ROLLBACK || scenario == JoinScenario.UNAUTHORIZED_ROLLBACK)
                     assertThat(params).isEmpty();
                 else if (scenario == JoinScenario.STORE_ROLLBACK || scenario == JoinScenario.SUCCESS_ROLLBACK
-                        || scenario == JoinScenario.VARIANT_READ)
+                        || scenario.variantRead())
                     assertThat(params).containsOnly(Map.entry("detail", "MongoTimeoutException"));
                 else if (scenario == JoinScenario.RECEIPT_ROLLBACK)
                     assertThat(params).containsOnly(Map.entry("connector", "demo"), Map.entry("table", "physical"),

@@ -284,6 +284,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     private static Object physicalNumber(Object value) {
         while (value instanceof ConvertedValue carrier) {
+            if ("TapFloatValue".equals(carrier.valueKind()) && carrier.value() instanceof Number number)
+                return number.floatValue();
             if ("Float32".equals(carrier.valueKind()) && SourceNumbers.marked(carrier))
                 return SourceNumbers.restore(carrier);
             value = carrier.value();
@@ -291,11 +293,11 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return value;
     }
 
-    private static boolean expandedPair(Object a, Object b) {
-        if (a instanceof Float f && b instanceof Double d)
+    private static boolean expandedPair(Object source, Object expansion) {
+        if (source instanceof Float f && expansion instanceof Double d)
             return Float.isFinite(f) && Double.compare(f.doubleValue(), d) == 0;
-        return a instanceof java.math.BigInteger integer && integer.bitLength() >= Long.SIZE
-                && b instanceof java.math.BigDecimal decimal && new java.math.BigDecimal(integer).compareTo(decimal) == 0;
+        return source instanceof java.math.BigInteger integer && integer.bitLength() >= Long.SIZE
+                && expansion instanceof java.math.BigDecimal decimal && new java.math.BigDecimal(integer).compareTo(decimal) == 0;
     }
 
     private void drainCandidates() {
