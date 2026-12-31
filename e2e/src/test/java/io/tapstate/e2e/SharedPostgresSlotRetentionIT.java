@@ -111,6 +111,7 @@ class SharedPostgresSlotRetentionIT {
                     .as("q's next start still finds the slot: clearing p let go of nothing of the chain's")
                     .containsExactly(first);
 
+            awaitConsumers(documents, chain, Set.of(qConsumer));
             var beforeLastClear = activeOriginalSlot(source, first, "last pipeline clear");
             recordSlot(tier, chain, "before-last-pipeline-clear", beforeLastClear);
             control.stop(q, true);
@@ -119,7 +120,8 @@ class SharedPostgresSlotRetentionIT {
             var afterLastClear = awaitSourceReader(control, source, first, capture);
             recordSlot(tier, chain, "last-pipeline-cleared", afterLastClear);
             assertSameReaderAcrossClear("last pipeline clear", beforeLastClear, afterLastClear);
-            recordSlot(tier, chain, "source-log-stopped", stopSourceReader(control, source, first, capture));
+            recordSlot(tier, chain, "source-log-stopped",
+                    stopSourceReader(control, source, first, capture, afterLastClear));
 
             // ---- clearing and starting again, as restart --rerun does -------------------------------
             setSourceLog(control, source, true);
@@ -145,7 +147,8 @@ class SharedPostgresSlotRetentionIT {
             var afterSolitaryClear = awaitSourceReader(control, source, first, capture);
             recordSlot(tier, chain, "solitary-pipeline-cleared", afterSolitaryClear);
             assertSameReaderAcrossClear("solitary pipeline clear", beforeSolitaryClear, afterSolitaryClear);
-            recordSlot(tier, chain, "solitary-source-log-stopped", stopSourceReader(control, source, first, capture));
+            recordSlot(tier, chain, "solitary-source-log-stopped",
+                    stopSourceReader(control, source, first, capture, afterSolitaryClear));
         }
     }
 
@@ -207,7 +210,12 @@ class SharedPostgresSlotRetentionIT {
     }
 
     private static PostgresSlots.Slot stopSourceReader(ControlPlane control, Map<String, Object> source,
-            String name, String capture) {
+            String name, String capture, PostgresSlots.Slot expectedReader) {
+        var current = activeOriginalSlot(source, name, "Source close");
+        assertThat(current.activePid())
+                .as("Source close must start with the reader observed after the clear: expected=%s, current=%s",
+                        expectedReader, current)
+                .isEqualTo(expectedReader.activePid());
         long started = System.nanoTime();
         long deadline = started + BOUND.toNanos();
         setSourceLog(control, source, false);
@@ -215,9 +223,6 @@ class SharedPostgresSlotRetentionIT {
                 "the original shared slot to remain without an active reader");
         var slot = reading.slots().getFirst();
         Duration elapsed = Duration.ofNanos(reading.observedAtNanos() - started);
-        assertThat(elapsed)
-                .as("Source close and original slot release observation: capture=%s, slot=%s", capture, slot)
-                .isLessThanOrEqualTo(BOUND);
         System.out.printf("postgres slot witness database=%s capture=%s phase=source-close-duration elapsed=%s%n",
                 source.get("database"), capture, elapsed);
         return slot;
@@ -242,8 +247,10 @@ class SharedPostgresSlotRetentionIT {
                 return false;
             }
             List<PostgresSlots.Slot> slots = PostgresSlots.of(source);
-            lastSlots.set(new SlotReading(observation, slots, System.nanoTime()));
-            return originalSlotHasActivity(slots, name, active);
+            long observedAt = System.nanoTime();
+            lastSlots.set(new SlotReading(observation, slots, observedAt));
+            return (deadline.isEmpty() || observedAt - deadline.getAsLong() <= 0)
+                    && originalSlotHasActivity(slots, name, active);
         };
         Supplier<String> diagnostic = () -> {
             var observation = lastSource.get();
