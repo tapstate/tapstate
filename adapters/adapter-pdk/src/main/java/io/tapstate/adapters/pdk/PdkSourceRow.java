@@ -325,6 +325,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         var latest = revisit(value);
         var snapshot = copies == null ? null : copies.get(latest);
         if (previous == latest && (snapshot == null || snapshot == checked || snapshot.unchanged(latest))) return previous;
+        // A child codec can edit the original container during this refresh.
+        observe(original(value, value));
         revision++;
         var result = refresh.apply(latest, path);
         container(latest, result);

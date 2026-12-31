@@ -916,6 +916,31 @@ class CopySourceValueWriterTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
+    void aChildCanEditItsOwnContainerDuringRefresh(boolean snapshot, @TempDir Path directory) throws Exception {
+        var items = new ArrayList<>(List.of(new DriverNumber(1L)));
+        var row = new LinkedHashMap<String, Object>();
+        row.put("first", new TapRawValue(items));
+        row.put("later", new DriverGroup(1L));
+        var calls = new ArrayList<Number>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverGroup.class, (raw, field) -> {
+            items.add(new DriverNumber(7L));
+            return new TapRawValue("other");
+        }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+            var n = ((DriverNumber) raw).value();
+            calls.add(n);
+            if (n.equals(7L)) items.set(0, new DriverNumber(9L));
+            return TapNumberValue.ofNumber(n);
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(items).containsExactly(new DriverNumber(9L), new DriverNumber(7L));
+            assertThat(lastInsert()).containsEntry("first", List.of(9L, 7L));
+            assertThat(calls).containsExactly(1L, 7L, 9L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void aChildCanReplaceItsOwnSourceDuringRefresh(boolean snapshot, @TempDir Path directory) throws Exception {
         var first = new TapRawValue(List.of(new DriverNumber(1L)));
         var row = new LinkedHashMap<String, Object>();
