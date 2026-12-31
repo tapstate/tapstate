@@ -16,10 +16,25 @@ on:
       release-version:
         required: true
         type: string
+      web-verifier-sha:
+        description: Immutable trusted Web verifier commit selected independently of the shipped Web source
+        required: true
+        type: string
       onprem-only:
         type: boolean
         default: false
       skip-smoke:
+        type: boolean
+        default: false
+      web-verification-suite:
+        description: Complete packaged browser suite, independent of the legacy image smoke switch
+        type: string
+        required: true
+      web-verification-mode:
+        description: Formal acceptance or a non-publishing diagnostic candidate rehearsal
+        type: string
+        default: formal
+      diagnostic-candidate:
         type: boolean
         default: false
     secrets:
@@ -63,6 +78,22 @@ jobs:
         with:
           ref: ${{ inputs.source-sha }}
           persist-credentials: false
+      - name: Read browser verification tooling from the active workflow
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .web-verification-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/web-artifact-verification.py
+            /.github/scripts/web-source-verification.py
+            /.github/web-browser-compatibility.json
+      - name: Require the pinned Web browser runner
+        env:
+          SUITE: ${{ inputs.web-verification-suite }}
+        run: |
+          case "$SUITE" in nightly|release) ;; *) echo '::error::A complete browser suite is required.'; exit 1 ;; esac
       - name: write the release version into every file that pins one
         run: .github/scripts/set-version.sh "${{ inputs.release-version }}"
       # Both image profiles use the same immutable Web commit resolved by the caller.
@@ -73,6 +104,44 @@ jobs:
           token: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
           path: tapstate-web
           persist-credentials: false
+      - uses: actions/checkout@v4
+        if: inputs.web-verifier-sha != inputs.web-sha
+        with:
+          repository: tapstate/tapstate-web
+          ref: ${{ inputs.web-verifier-sha }}
+          token: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+          path: tapstate-web-verifier
+          persist-credentials: false
+      - name: Verify both immutable Web checkout identities
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          WEB_SHA: ${{ inputs.web-sha }}
+          VERIFIER_SHA: ${{ inputs.web-verifier-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$WEB_SHA" =~ ^[0-9a-f]{40}$ && "$VERIFIER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C tapstate-web rev-parse HEAD)" = "$WEB_SHA"
+          verifier=tapstate-web
+          if [[ "$VERIFIER_SHA" != "$WEB_SHA" ]]; then verifier=tapstate-web-verifier; fi
+          test "$(git -C "$verifier" rev-parse HEAD)" = "$VERIFIER_SHA"
+          echo "WEB_VERIFIER_ROOT=$GITHUB_WORKSPACE/$verifier" >> "$GITHUB_ENV"
+      - name: Select the proven candidate compatibility contract
+        id: web-contract
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          WEB_SHA: ${{ inputs.web-sha }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          VERIFIER_SHA: ${{ inputs.web-verifier-sha }}
+          GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+          DIAGNOSTIC_CANDIDATE: ${{ inputs.diagnostic-candidate }}
+          SUITE: ${{ inputs.web-verification-suite }}
+          MODE: ${{ inputs.web-verification-mode }}
+        run: |
+          python3 -B .web-verification-tools/.github/scripts/web-artifact-verification.py contract \
+            --suite "$SUITE" --mode "$MODE" --runtime-root . \
+            --policy .web-verification-tools/.github/web-browser-compatibility.json \
+            --output "$RUNNER_TEMP/web-browser-contract.json"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -85,14 +154,53 @@ jobs:
           cache-dependency-path: tapstate-web/pnpm-lock.yaml
       - name: build the pinned Web production bundle
         working-directory: tapstate-web
+        env:
+          CONTRACT: ${{ steps.web-contract.outputs.contract }}
         run: |
+          set -euo pipefail
           pnpm install --frozen-lockfile
-          pnpm typecheck
-          pnpm lint
-          pnpm --filter web i18n:check
-          pnpm --filter web test
+          python3 -B ../.web-verification-tools/.github/scripts/web-source-verification.py \
+            --root . --contract "$CONTRACT" --phase checks --output "$RUNNER_TEMP/web-source-checks.json"
           bash ../scripts/build-web-assets.sh --web-root . \
             --web-revision '${{ inputs.web-sha }}' --web-profile onprem
+      - name: Verify the pinned source's complete applicable browser coverage
+        working-directory: tapstate-web
+        timeout-minutes: 20
+        env:
+          WEB_SHA: ${{ inputs.web-sha }}
+          SUITE: ${{ inputs.web-verification-suite }}
+          CONTRACT: ${{ steps.web-contract.outputs.contract }}
+          WEB_CI_FULL_SMOKE: 'true'
+        run: |
+          set -euo pipefail
+          python3 -B ../.web-verification-tools/.github/scripts/web-source-verification.py \
+            --root . --contract "$CONTRACT" --phase browser --output "$RUNNER_TEMP/web-source-browser.json"
+          scratch=$(mktemp -d "$RUNNER_TEMP/runtime-web-browser.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          TAPSTATE_LOCAL_DEVELOPMENT=true VITE_CLOUD_CONSOLE_URL=http://localhost:28175 \
+            pnpm --filter web exec vite build --mode cloud --outDir "$scratch/cluster"
+          test -s "$scratch/cluster/index.html"
+          node --input-type=module - "$scratch/cluster/tapstate-web-build.json" <<'NODE'
+          import assert from 'node:assert/strict'
+          import { readFileSync } from 'node:fs'
+          assert.deepEqual(JSON.parse(readFileSync(process.argv[2], 'utf8')), {
+            schemaVersion: 1, profile: 'cloud', purpose: 'local-development',
+            cloudConsoleUrl: 'http://localhost:28175/',
+          })
+          NODE
+          if [[ -f e2e/playwright.config.ts ]]; then
+            tool=.github/scripts/console_artifact.py
+            digest=$(python3 "$tool" pack --sha "$WEB_SHA" --output "$scratch/package")
+            python3 "$tool" restore --source "$scratch/package" --sha256 "$digest" --output "$scratch/console"
+            export CONSOLE_BUNDLE="$scratch/console" CLUSTER_BUNDLE="$scratch/cluster"
+            export EXPECTED_CONSOLE_SHA="$WEB_SHA" EXPECTED_CONSOLE_TAG=''
+            PLAYWRIGHT_JSON_OUTPUT_FILE="$scratch/discovery.json" \
+              pnpm --filter @tapstate-web/e2e test --list --reporter=json
+            PLAYWRIGHT_JSON_OUTPUT_FILE="$scratch/execution.json" \
+              pnpm --filter @tapstate-web/e2e test --reporter=line,json
+            python3 -B ../.web-verification-tools/.github/scripts/web-artifact-verification.py smoke \
+              --suite "$SUITE" --discovery "$scratch/discovery.json" --execution "$scratch/execution.json"
+          fi
       - name: stage the pinned Web bundle for the Boot JAR
         run: |
           web_revision="$(git -C tapstate-web rev-parse HEAD)"
@@ -251,10 +359,88 @@ jobs:
             --oci-layout "$RUNNER_TEMP/onprem-built-layout" --lock "$RUNNER_TEMP/onprem-stage/release/connectors.lock.json" \
             --boot-jar app/target/app-*-boot.jar --web-profile onprem
       - uses: actions/upload-artifact@v4
+        id: server-artifact
         with:
           name: server-image
           path: ${{ runner.temp }}/server-image.tar
           if-no-files-found: error
+      - name: Bind the packaged browser receipt to this exact local archive
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          WEB_SHA: ${{ inputs.web-sha }}
+          WEB_FILES_SHA256: ${{ steps.web-provenance.outputs.files-sha256 }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          SERVER_ARTIFACT_ID: ${{ steps.server-artifact.outputs.artifact-id }}
+          SUITE: ${{ inputs.web-verification-suite }}
+        run: |
+          python3 -B .web-verification-tools/.github/scripts/web-artifact-verification.py receipt \
+            --suite "$SUITE" --archive "$RUNNER_TEMP/server-image.tar" \
+            --receipt "$RUNNER_TEMP/web-browser-receipt.json"
+      - name: Prepare the independently pinned browser verifier
+        working-directory: ${{ inputs.web-verifier-sha == inputs.web-sha && 'tapstate-web' || 'tapstate-web-verifier' }}
+        run: |
+          set -euo pipefail
+          for file in e2e/scripts/run-live.ts e2e/scripts/import-op.py e2e/support/op/policy.ts; do
+            test -s "$file" || { echo "::error::Pinned verifier lacks its packaged browser input: $file"; exit 1; }
+          done
+          pnpm --filter @tapstate-web/e2e install --frozen-lockfile
+          pnpm --filter @tapstate-web/e2e exec playwright install --only-shell --with-deps chromium
+      - name: Verify the actual packaged OP journey and complete cleanup
+        id: web-live
+        timeout-minutes: 35
+        working-directory: ${{ inputs.web-verifier-sha == inputs.web-sha && 'tapstate-web/e2e' || 'tapstate-web-verifier/e2e' }}
+        env:
+          SUITE: ${{ inputs.web-verification-suite }}
+          VERIFIER_SHA: ${{ inputs.web-verifier-sha }}
+          VERIFICATION_MODE: ${{ inputs.web-verification-mode }}
+          DIAGNOSTIC_CANDIDATE: ${{ inputs.diagnostic-candidate }}
+          COMPATIBILITY_CONTRACT: ${{ steps.web-contract.outputs.contract }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          WEB_SHA: ${{ inputs.web-sha }}
+          WEB_FILES_SHA256: ${{ steps.web-provenance.outputs.files-sha256 }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          SERVER_ARTIFACT_ID: ${{ steps.server-artifact.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          docker info >/dev/null
+          test "$(docker info --format '{{.Architecture}}')" = x86_64 || \
+            test "$(docker info --format '{{.Architecture}}')" = amd64
+          echo 'Service image cache misses download pinned database and gateway layers inbound; a cold cache can exceed 1 GB.' >> "$GITHUB_STEP_SUMMARY"
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          import { images } from './scripts/setup.ts'
+          for (const [kind, image] of Object.entries(images)) {
+            if (kind === 'server') continue
+            try { execFileSync('docker', ['image', 'inspect', image], { stdio: 'ignore' }) }
+            catch { execFileSync('docker', ['pull', image], { stdio: 'inherit', timeout: 240000 }) }
+          }
+          NODE
+          pnpm live:op --target disposable --suite "$SUITE" --compatibility-contract "$COMPATIBILITY_CONTRACT" \
+            --verification-mode "$VERIFICATION_MODE" \
+            --archive "$RUNNER_TEMP/server-image.tar" --receipt "$RUNNER_TEMP/web-browser-receipt.json"
+          python3 -B "$GITHUB_WORKSPACE/.web-verification-tools/.github/scripts/web-artifact-verification.py" verify \
+            --suite "$SUITE" --receipt "$RUNNER_TEMP/web-browser-receipt.json" \
+            --reports .worktrees/live --output "$RUNNER_TEMP/web-browser-result.json" \
+            --source-checks "$RUNNER_TEMP/web-source-checks.json" --source-browser "$RUNNER_TEMP/web-source-browser.json" \
+            --admission "$RUNNER_TEMP/web-browser-contract.json"
+          jq -r '"Packaged " + .suite + " browser verification passed for Runtime `" + .receipt.runtime +
+            "`, Web `" + .receipt.web + "`, artifact `" + .receipt.artifact + "` with complete cleanup."' \
+            "$RUNNER_TEMP/web-browser-result.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain sanitized packaged browser evidence
+        if: always() && steps.web-live.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaged-web-browser-${{ inputs.web-verification-mode }}-${{ inputs.web-verification-suite }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/web-browser-receipt.json
+            ${{ runner.temp }}/web-browser-result.json
+            ${{ runner.temp }}/web-browser-contract.json
+            ${{ runner.temp }}/web-source-checks.json
+            ${{ runner.temp }}/web-source-browser.json
+            ${{ env.WEB_VERIFIER_ROOT }}/e2e/.worktrees/live/*/report.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
 
   cloud-server-jar:
     if: ${{ !inputs.onprem-only }}

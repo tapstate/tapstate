@@ -240,5 +240,105 @@
   "whole_run_complete_at_capture": true,
   "workflow": "ci.yml",
   "workflow_conclusion": "success",
-  "zero_duration_source_classes": 12
+  "zero_duration_source_classes": 12,
+  "fast_app_refresh": {
+    "aggregation": "Median seconds across five successful first-attempt pull requests on ubuntu-22.04. Use suite time for whole classes and testcase time for selected methods. Match the App selector set at the base before sampling. Verify archive and XML hashes and the selected-verify receipt for each shard.",
+    "base": "25951131a0ffce37a39fa3fbc2fb3f55b3b30bef",
+    "duration_hints_sha256": "11d8c974a026836bf9ed19f833c56990c961761cd9baf7d328ca2dcfda64a579",
+    "scope": "Refresh the 491 original App selectors from the five baseline runs. Use the separate selected-method sample below for all six new selectors. Full and Nightly plans share class weights but retain their own inventories. The original capture above describes the historical input.",
+    "runs": [
+      {
+        "run_id": 52667602925,
+        "source_sha": "d7bb29f2a74471647174d6d99ea01af79ccc3dbf",
+        "artifacts": [
+          {
+            "id": 18207218970,
+            "digest": "sha256:e773b75191a13a628bfa11eb92b482478b10814f39f69ed29be0b1cb7535507c",
+            "shard": "app-1"
+          },
+          {
+            "id": 18207474302,
+            "digest": "sha256:953dd8517cfa9c588e1c0edf6f5042aadd4f2d537b99b1ed5a55ac643be93659",
+            "shard": "app-2"
+          }
+        ]
+      },
+      {
+        "run_id": 52671178495,
+        "source_sha": "cda98b6f1aa825852f10ce6c02e1a97769ac320c",
+        "artifacts": [
+          {
+            "id": 18208798151,
+            "digest": "sha256:e9386837693ced1a2fb69ca56d302bf457a84783c2f3c8f63c373cb9c117580c",
+            "shard": "app-1"
+          },
+          {
+            "id": 18208248315,
+            "digest": "sha256:7d648f4f265bf556a0ef3f79d2585375fc95977eda471ccbf796644b8dbc9289",
+            "shard": "app-2"
+          }
+        ]
+      },
+      {
+        "run_id": 52667327234,
+        "source_sha": "d1f49b3675aa5af8768f291a608698dce3d72105",
+        "artifacts": [
+          {
+            "id": 18207680259,
+            "digest": "sha256:68671d8231c20d10de6fb0f1072cc98a83437dd0c5e93bfb16261d8776f5f703",
+            "shard": "app-1"
+          },
+          {
+            "id": 18207326992,
+            "digest": "sha256:6c03354970b8e45f297634652bca881cb5fa086fab7b4e65390db55ba8448019",
+            "shard": "app-2"
+          }
+        ]
+      },
+      {
+        "run_id": 52654403087,
+        "source_sha": "6d7b7040397f93bbae96b75e178d08078443c9b0",
+        "artifacts": [
+          {
+            "id": 18202735283,
+            "digest": "sha256:6ddd7803247b50cbb360e7a13f645dd773ed5cd4515237fd1ddca13733a01087",
+            "shard": "app-1"
+          },
+          {
+            "id": 18201747511,
+            "digest": "sha256:d5f865e1bbf422534ac0ef5aff02f0773adde7493e77ce3a26d6238d83e19893",
+            "shard": "app-2"
+          }
+        ]
+      },
+      {
+        "run_id": 52633500532,
+        "source_sha": "271e1d0512f330e00bb4fed95a3b357428393006",
+        "artifacts": [
+          {
+            "id": 18193781924,
+            "digest": "sha256:f2fce981d473bdf90aaeb2f20495a8fd62851d87b568007157b49f8c53a5d924",
+            "shard": "app-1"
+          },
+          {
+            "id": 18193112871,
+            "digest": "sha256:c5f7df0e6a934779563354ba8420420418cc1cfd3ae3bcdaccf55e366cfcce51",
+            "shard": "app-2"
+          }
+        ]
+      }
+    ],
+    "selected_method_sample": {
+      "aggregation": "Individual testcase seconds for the three SRS management, two validation operator and one static map methods. This first fast run executes just the new selection, so it includes first-use work previously charged to other methods.",
+      "run_id": 52680197475,
+      "source_sha": "db41f83a992fd4cf4aedbbfbbc61bc0840447c81",
+      "artifacts": [
+        {
+          "id": 18211999758,
+          "digest": "sha256:01f6d64dfeffaf54dfc7de5ad64a3a06cb75d21ced975e85c3fb1b4df4b22fac",
+          "shard": "app-1"
+        }
+      ]
+    }
+  }
 }

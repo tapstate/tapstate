@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -77,6 +78,7 @@ class TailIT {
 
     private final Map<Integer, String> notes = new LinkedHashMap<>();
     private final AtomicInteger released = new AtomicInteger();
+    private final AtomicReference<Throwable> releaseFailure = new AtomicReference<>();
     private String previousConnectorsDir;
 
     @BeforeAll
@@ -107,7 +109,7 @@ class TailIT {
              InProcessServer server = InProcessServer.startPrepared(storage)) {
             ControlPlane control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
-            server.observeTailReleases(released::incrementAndGet);
+            server.observeTailReleases(released::incrementAndGet, failure -> releaseFailure.compareAndSet(null, failure));
             String connector = E2eConnectorJar.BROWSABLE_CONNECTOR_ID;
             control.registerConnector(connector, ConnectorJars.bytesFor(connector));
             control.apply(Map.of("src_rows.tap.yml", sourceYaml()));
@@ -138,7 +140,10 @@ class TailIT {
             } finally {
                 Files.createFile(dataDirectory.resolve(TailUpdateCsvConnector.RELEASE_CLOSE));
             }
-            await(() -> released.get() == 1, "the CLI follow to return its slot");
+            awaitReleases(1, "the CLI follow to return its slot");
+
+            // Run capacity before watch so an in-flight watch query cannot occupy a pooled instance.
+            verifyCapacity(control);
             seed(SEEDED_ROWS);
 
             // (2) The control group, and the reason (1) says anything. The same event, watched by the
@@ -179,19 +184,20 @@ class TailIT {
                         .as("what watch wrote to put the new frame over the old one")
                         .containsPattern(CURSOR_UP);
             }
-
-            verifyCapacity(control);
         }
     }
 
     private void verifyCapacity(ControlPlane control) {
         List<ControlPlane.Follow> holding = new ArrayList<>();
         try {
+            long readyDeadline = System.nanoTime() + TIMEOUT.toNanos();
             for (int taken = 0; taken < SIMULTANEOUS_FOLLOWS; taken++) {
                 holding.add(control.follow(SOURCE_ID, COLLECTION, null));
+                // The upgrade can finish before the server returns its collection-query lease.
+                int ready = taken + 2; // Include the earlier CLI tail.
+                await(() -> fixtureCount(TailUpdateCsvConnector.READY_PREFIX) >= ready, readyDeadline,
+                        "capacity follow " + (taken + 1) + " to finish sampling its starting rows");
             }
-            await(() -> fixtureCount(TailUpdateCsvConnector.READY_PREFIX) == CEILING,
-                    "the fifteen capacity follows to finish sampling their starting rows");
             assertThat(fixtureCount(TailUpdateCsvConnector.QUERY_PREFIX))
                     .as("the pooled query instances used for collection checks")
                     .isEqualTo(POOLED_QUERIES);
@@ -211,9 +217,9 @@ class TailIT {
 
             // Leave all the other reservations in use. Only releasing this one can make room.
             holding.removeFirst().close();
-            await(() -> released.get() == 2, "one capacity follow to return its slot");
+            awaitReleases(2, "one capacity follow to return its slot");
             try (ControlPlane.Follow afterwards = control.follow(SOURCE_ID, COLLECTION, null)) {
-                await(() -> fixtureCount(TailUpdateCsvConnector.READY_PREFIX) == CEILING + 1,
+                await(() -> fixtureCount(TailUpdateCsvConnector.READY_PREFIX) >= CEILING + 1,
                         "the replacement follow to finish sampling its starting rows");
                 change(2);
                 afterwards.awaitFrame(frame -> isUpdate(frame, 2, "row-2", marker(2)), TIMEOUT,
@@ -222,7 +228,7 @@ class TailIT {
         } finally {
             holding.forEach(ControlPlane.Follow::close);
         }
-        await(() -> released.get() == CEILING + 1, "all successful follows to return their slots");
+        awaitReleases(CEILING + 1, "all successful follows to return their slots");
     }
 
     private static boolean isUpdate(Map<String, Object> frame, int row, String oldNote, String newNote) {
@@ -263,8 +269,21 @@ class TailIT {
         }
     }
 
+    private void awaitReleases(int count, String what) {
+        await(() -> {
+            Throwable failure = releaseFailure.get();
+            if (failure != null) {
+                throw new AssertionError("failed to close a tail subscription while waiting for " + what, failure);
+            }
+            return released.get() == count;
+        }, what);
+    }
+
     private static void await(BooleanSupplier condition, String what) {
-        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        await(condition, System.nanoTime() + TIMEOUT.toNanos(), what);
+    }
+
+    private static void await(BooleanSupplier condition, long deadline, String what) {
         while (System.nanoTime() - deadline < 0) {
             if (condition.getAsBoolean()) {
                 return;
