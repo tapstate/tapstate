@@ -141,6 +141,11 @@ public final class ObservedMongoConnector implements TapConnector {
             });
             return;
         }
+        Path firstFiling = witnessPath("mongo-first-filing-write-witness-path.txt");
+        if (firstFiling != null) {
+            functions.supportWriteRecord(WriteTableWitness.recordScoped(firstFiling, functions.getWriteRecordFunction()));
+            return;
+        }
         Path witness = witnessPath("mongo-write-witness-path.txt");
         if (witness == null) throw new AssertionError("missing write witness path");
         var original = functions.getWriteRecordFunction();

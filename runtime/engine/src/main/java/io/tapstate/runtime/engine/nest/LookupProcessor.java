@@ -80,6 +80,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
 
     private final NestLookup lookup;
     private final NestBinding.ReplicaLookup replica;
+    private final boolean preparedRoot;
     private final NestStore<Map<String, Object>> store;
     private final NestReferencePages references;
     private Iterator<Object> members;
@@ -107,7 +108,14 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     LookupProcessor(NestLookup lookup, NestStore<Map<String, Object>> store,
             NestStore<Set<Object>> references, long referrersAllowed, LevelBounds bounds,
             NestBinding.ReplicaLookup replica) {
+        this(lookup, store, references, referrersAllowed, bounds, replica, false);
+    }
+
+    LookupProcessor(NestLookup lookup, NestStore<Map<String, Object>> store,
+            NestStore<Set<Object>> references, long referrersAllowed, LevelBounds bounds,
+            NestBinding.ReplicaLookup replica, boolean preparedRoot) {
         this.replica = replica;
+        this.preparedRoot = preparedRoot;
         this.lookup = Objects.requireNonNull(lookup, "lookup");
         this.store = Objects.requireNonNull(store, "store");
         this.references = new NestReferencePages(Objects.requireNonNull(references, "references"));
@@ -118,7 +126,13 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     static LookupProcessor bound(NestLookup lookup, NestStore<Map<String, Object>> rows,
             NestStore<Set<Object>> references, long allowed, io.tapstate.runtime.engine.ChainAxes axes,
             Map<Integer, List<String>> chains, NestBinding.ReplicaLookup replica) {
-        var processor = new LookupProcessor(lookup, rows, references, allowed, null, replica);
+        return bound(lookup, rows, references, allowed, axes, chains, replica, false);
+    }
+
+    static LookupProcessor bound(NestLookup lookup, NestStore<Map<String, Object>> rows,
+            NestStore<Set<Object>> references, long allowed, io.tapstate.runtime.engine.ChainAxes axes,
+            Map<Integer, List<String>> chains, NestBinding.ReplicaLookup replica, boolean preparedRoot) {
+        var processor = new LookupProcessor(lookup, rows, references, allowed, null, replica, preparedRoot);
         if (axes != null) processor.bounds = new LevelBounds(chains, axes, processor::lowestHeld);
         return processor;
     }
@@ -208,6 +222,10 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         flush();
     }
 
+    private boolean preparedRead(Object item) {
+        return preparedRoot && item instanceof Envelope event && event.op() == io.tapstate.core.event.Op.READ;
+    }
+
     private void registerPrepared(Inbox inbox) {
         var states = new LinkedHashMap<Object, Map<String, Object>>();
         var additions = new LinkedHashMap<Object, Set<Object>>();
@@ -232,6 +250,12 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
 
     /** ADD-only snapshot copies share I/O; deletes and departures retain their original ordering. */
     private boolean registerSnapshotBatch(Inbox inbox, Set<Object> filed) {
+        // The prepared root cannot leave its discovery stage before this lookup acknowledges
+        // the same reverse reference. Its ordinary READ copy carries no separate obligation.
+        if (preparedRead(inbox.peek())) {
+            inbox.remove();
+            return true;
+        }
         List<Registration> registrations = nextRegistrations(inbox);
         if (registrations.size() < 2) return false;
         Map<Object, Set<Object>> additions = new LinkedHashMap<>();
@@ -406,6 +430,10 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         owingNothing.clear();
     }
 
+    private boolean needsRegistration(Object item) {
+        return !(item instanceof SettledPositions) && !preparedRead(item);
+    }
+
     /**
      * Which row keys this drain will address are filed already, asked for in one request.
      *
@@ -421,7 +449,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         Collection<Object> named = new LinkedHashSet<>();
         Set<List<Object>> arrivals = new LinkedHashSet<>();
         for (Object item : inbox) {
-            if (!(item instanceof SettledPositions)) {
+            if (needsRegistration(item)) {
                 Envelope event = (Envelope) item;
                 List<Object> key = referenceKey(event, NestKeys.rowOf(event));
                 if (matchesNothing(key)) continue;
