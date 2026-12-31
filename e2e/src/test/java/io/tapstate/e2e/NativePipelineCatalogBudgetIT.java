@@ -359,7 +359,28 @@ class NativePipelineCatalogBudgetIT {
         try (var timer = new ScheduledThreadPoolExecutor(1)) {
             var refusal = new IllegalStateException("refused inspection");
             assertThatThrownBy(() -> InProcessServer.betweenStorageInspections(timer, Duration.ofSeconds(5),
-                    () -> { throw refusal; })).isSameAs(refusal);
+                    () -> { throw refusal; })).isSameAs(refusal).hasNoSuppressedExceptions();
+        }
+    }
+
+    @Test void timedOutInspectionRetainsCleanupFailure() {
+        try (var timer = new ScheduledThreadPoolExecutor(1)) {
+            var held = new CountDownLatch(1);
+            var cleanup = new IllegalStateException("profile reset failed");
+            try {
+                assertThatThrownBy(() -> InProcessServer.betweenStorageInspections(timer, Duration.ofSeconds(1),
+                        () -> {
+                            try {
+                                held.await();
+                            } catch (InterruptedException cancelled) {
+                                Thread.currentThread().interrupt();
+                            }
+                            throw cleanup;
+                        })).isInstanceOf(TimeoutException.class)
+                        .satisfies(timeout -> assertThat(timeout.getSuppressed()).containsExactly(cleanup));
+            } finally {
+                held.countDown();
+            }
         }
     }
 
@@ -381,7 +402,7 @@ class NativePipelineCatalogBudgetIT {
                                 interrupted.set(true);
                                 Thread.currentThread().interrupt();
                             }
-                        }))).isInstanceOf(TimeoutException.class);
+                        }))).isInstanceOf(TimeoutException.class).hasNoSuppressedExceptions();
                 assertThat(cache.runCommand(status).getInteger("was")).isZero();
                 assertThat(interrupted).isTrue();
                 timer.submit(() -> {}).get(5, TimeUnit.SECONDS);

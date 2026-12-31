@@ -36,6 +36,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -749,8 +750,16 @@ final class InProcessServer implements ServerHandle {
     static void betweenStorageInspections(ScheduledThreadPoolExecutor timer, Duration timeout, Runnable observation)
             throws Exception {
         if (timer.getCorePoolSize() != 1) throw new AssertionError("storage inspections must be serial");
-        // Cancelling the inner task interrupts the request. The outer future tracks actual cleanup.
-        var window = new FutureTask<>(observation, null);
+        // A cancelled FutureTask discards late failures. The outer future still tracks cleanup.
+        var observationFailure = new AtomicReference<Throwable>();
+        var window = new FutureTask<>(() -> {
+            try {
+                observation.run();
+            } catch (RuntimeException | Error failure) {
+                observationFailure.set(failure);
+                throw failure;
+            }
+        }, null);
         var finished = timer.submit(window);
         try {
             window.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
@@ -762,6 +771,8 @@ final class InProcessServer implements ServerHandle {
             window.cancel(true);
             try {
                 finished.get(5, TimeUnit.SECONDS);
+                var cleanup = observationFailure.get();
+                if (cleanup != null) aborted.addSuppressed(cleanup);
             } catch (InterruptedException interrupted) {
                 aborted.addSuppressed(interrupted);
                 Thread.currentThread().interrupt();
