@@ -207,7 +207,8 @@ class KeylessTableIsRefusedAtApplyIT {
             control.apply(nestDefinitions(config, targetUri, root, child, EmbedAs.OBJECT, pipeline, true));
             control.lifecycle(pipeline, LifecycleVerb.START);
 
-            Await.until("the keyed OBJECT snapshot to finish",
+            // Keep the 60-second bound for this single-row snapshot control.
+            Await.until("the keyed OBJECT snapshot to finish", Duration.ofSeconds(60),
                     () -> control.state(pipeline).filter(PipelineState.COMPLETED::equals).isPresent(),
                     () -> control.state(pipeline) + " " + control.failure(pipeline));
             var row = mongo.fetch(target, root, Map.of("seq", 7L)).orElseThrow();

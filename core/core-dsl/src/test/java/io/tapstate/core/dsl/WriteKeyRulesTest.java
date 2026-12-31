@@ -213,7 +213,7 @@ class WriteKeyRulesTest {
     @Test
     @DisplayName("nest write-key validation uses the root key for the sink, not the embedded child key")
     void nestWriteKeyValidationUsesTheRootKey() {
-        // Nest validation separately requires a row identity for a gathered child.
+        // Nest validation separately checks that the embedded child has a usable identity or an explicit arrayKey.
         String p = """
                 version: tapstate/v1
                 kind: pipeline
