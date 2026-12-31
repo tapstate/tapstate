@@ -14,6 +14,7 @@ import io.tapstate.core.event.Op;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.Staged;
+import io.tapstate.runtime.engine.JobFailureRegistry;
 import io.tapstate.runtime.engine.SettledPositions;
 import io.tapstate.runtime.engine.NodeFlowObservation;
 import io.tapstate.runtime.engine.LevelBounds;
@@ -94,6 +95,7 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
             new java.util.concurrent.atomic.AtomicReference<>();
     private int observedBatchRows;
     private long observedBatchNanos;
+    private JobFailureRegistry.Recorder failureRegistry;
     private final Map<String, ChainPosition> takenPositions = new LinkedHashMap<>();
 
     /**
@@ -110,6 +112,7 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
     @Override
     protected void init(Processor.Context context) {
         this.timer = StageTimer.of(stage(), context);
+        failureRegistry = JobFailureRegistry.forProcessor(context.hazelcastInstance(), context);
         observation.set(NodeFlowObservation.forJoin(context));
     }
 
@@ -124,6 +127,10 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
         long started = timer.begin();
         try {
             processTimed(ordinal, inbox);
+        } catch (RuntimeException | Error failure) {
+            // Keep the original cause before Jet reduces a terminal failure to text.
+            if (failureRegistry != null) failureRegistry.record(failure);
+            throw failure;
         } finally {
             timer.end(started);
         }

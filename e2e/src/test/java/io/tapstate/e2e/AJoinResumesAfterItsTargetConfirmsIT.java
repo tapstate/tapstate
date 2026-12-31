@@ -48,15 +48,7 @@ class AJoinResumesAfterItsTargetConfirmsIT {
             var customers = SeedRows.generated(facts - 1);
             customers.forEach(row -> row.put("seq", 100L + (long) row.get("id")));
             files.seed(input, "customers", customers);
-            var control = new ControlPlane(server.baseUrl());
-            storage.loginAndAwaitBusiness(control);
-            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
-            var resources = workspace(source, target);
-            resources.compute("pipeline.tap.yml", (key, yaml) -> yaml
-                    .replace("[ { id: src, srs: true } ]", "src")
-                    .replace("snapshot_and_cdc", "snapshot_only"));
-            control.apply(resources);
-            control.discoverSchema("src", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            var control = prepareSnapshot(directory, source, target, storage, server);
 
             var mirrors = SystemCollections.CACHE_JOIN_FACTS.on(client.getDatabase(storage.cacheDatabase()));
             var inserts = Aggregates.match(Filters.eq("operationType", "insert"));
@@ -79,6 +71,54 @@ class AJoinResumesAfterItsTargetConfirmsIT {
                 assertThat(commits.size()).as("CACHE transactions for %d new facts", facts).isLessThan(facts);
             }
         }
+    }
+
+    // The specification cannot refuse one CACHE batch or inspect the writer's confirmation.
+    @Test
+    void aRefusedIndexBatchKeepsItsStorageDiagnosticAndLeavesFactsUnconfirmed(@TempDir Path directory)
+            throws Exception {
+        Path source = Files.createDirectory(directory.resolve("source"));
+        Path target = Files.createDirectory(directory.resolve("target"));
+        try (var mongo = NetworkedMongo.startForHostWithTestCommands(); var storage = PreparedNativeStore.createOn(mongo);
+                var server = Tiers.IN_PROCESS.launch(storage); var files = new FileEndpoints();
+                var client = MongoClients.create(storage.cacheUri())) {
+            var input = EndpointAddress.uri(source.toString());
+            files.seed(input, "orders", SeedRows.generated(32));
+            files.seed(input, "customers", SeedRows.generated(32));
+            var control = prepareSnapshot(directory, source, target, storage, server);
+            var cache = client.getDatabase(storage.cacheDatabase());
+            var indexes = SystemCollections.CACHE_JOIN_INDEXES.on(cache);
+            client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
+                    .append("mode", new Document("times", 1))
+                    .append("data", new Document("failCommands", List.of("update"))
+                            .append("namespace", indexes.getNamespace().getFullName()).append("errorCode", 2)));
+
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            Await.until("the snapshot Join to report the refused index write", BOUND,
+                    () -> control.state(PIPELINE).filter(PipelineState.FAILED::equals).isPresent(),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertThat(SystemCollections.CACHE_JOIN_FACTS.on(cache).countDocuments())
+                    .as("multiple facts reached CACHE before the first index write").isGreaterThan(1);
+            assertThat(indexes.countDocuments()).isZero();
+            assertThat(SystemCollections.CACHE_JOIN_WRITERS.on(cache).countDocuments()).isZero();
+            assertThat(files.count(EndpointAddress.uri(target.toString()), "orders")).isZero();
+            assertThat(control.failure(PIPELINE)).contains(new ControlPlane.Failure(
+                    IoError.STORE_UNAVAILABLE.code(), Map.of("detail", "MongoCommandException code=2")));
+        }
+    }
+
+    private static ControlPlane prepareSnapshot(Path directory, Path source, Path target,
+            PreparedNativeStore storage, ServerHandle server) throws Exception {
+        var control = new ControlPlane(server.baseUrl());
+        storage.loginAndAwaitBusiness(control);
+        control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+        var resources = workspace(source, target);
+        resources.compute("pipeline.tap.yml", (key, yaml) -> yaml
+                .replace("[ { id: src, srs: true } ]", "src")
+                .replace("snapshot_and_cdc", "snapshot_only"));
+        control.apply(resources);
+        control.discoverSchema("src", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+        return control;
     }
 
     @ParameterizedTest
