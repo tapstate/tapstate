@@ -69,6 +69,9 @@ docker() {
 bash() { stage smoke; }
 export STEP_PID=$$
 export -f stage docker bash
+if [[ "$CANCEL_AT" == cleanup ]]; then
+  unset -f docker
+fi
 if [[ -n "$CANCEL_BEFORE" ]]; then
   trap 'if [[ "${BASH_COMMAND#run_stage }" == "$CANCEL_BEFORE"* ]]; then
     trap - DEBUG
@@ -86,6 +89,22 @@ if [[ "$CANCEL_AFTER_SMOKE" == 1 ]]; then
 fi
 """
 
+
+CLEANUP_DOCKER = r'''#!/bin/bash
+case "$1:$2" in
+  buildx:create)
+    stage create || exit "$?"
+    printf 'owned:%s\n' "$4"
+    ;;
+  buildx:inspect)
+    if [[ "$4" == --bootstrap ]]; then stage bootstrap; fi
+    ;;
+  buildx:rm)
+    printf 'removed:%s\n' "$3"
+    stage cleanup
+    ;;
+esac
+'''
 
 CANCELLATION_PS = r'''#!/bin/bash
 snapshot="$(/bin/ps "$@")" || exit
@@ -127,6 +146,11 @@ class ImageSmokeWorkflowTest(unittest.TestCase):
                        RUNNER_TEMP=directory, NESTED_GROUP=str(int(nested_group)),
                        CANCEL_AFTER_SMOKE="0", CANCEL_WINDOW="")
             env.update(settings)
+            if env["CANCEL_AT"] == "cleanup":
+                docker = mock.parent / "docker"
+                docker.unlink()
+                docker.write_text(CLEANUP_DOCKER)
+                docker.chmod(0o700)
             if env["CANCEL_WINDOW"] in ("late-group", "known-exit"):
                 ps = mock.parent / "ps"
                 ps.write_text(CANCELLATION_PS)
@@ -309,6 +333,16 @@ class ImageSmokeWorkflowTest(unittest.TestCase):
         for status in (137, 143):
             with self.subTest(status=status):
                 self.run_step(status, SMOKE_EXIT=str(status), CANCEL_AFTER_SMOKE="1", CANCEL_SIGNAL="INT")
+
+    def test_cancellation_during_external_cleanup_preserves_status_and_diagnostic(self):
+        for signal, cancel_status in (("INT", 130), ("TERM", 143)):
+            for smoke_status in (0, 17):
+                with self.subTest(signal=signal, smoke_status=smoke_status):
+                    warning = self.run_step(smoke_status or cancel_status, CANCEL_AT="cleanup",
+                                            CANCEL_SIGNAL=signal, SMOKE_EXIT=str(smoke_status),
+                                            CLEANUP_EXIT="24")
+                    self.assertIn("cleanup failed (exit 24)", warning)
+                    self.assertNotIn("No such file or directory", warning)
 
     def test_cleanup_failure_after_success_is_visible(self):
         error = self.run_step(24, CLEANUP_EXIT="24")

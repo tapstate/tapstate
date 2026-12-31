@@ -1370,7 +1370,9 @@ jobs:
             record_cancellation() {
               if (( cancel_status == 0 )); then
                 cancel_status=$1
-                touch "$stage_cancel"
+                if [[ -d "$stage_directory" ]]; then
+                  touch "$stage_cancel"
+                fi
                 stop_running_stage
               fi
             }
