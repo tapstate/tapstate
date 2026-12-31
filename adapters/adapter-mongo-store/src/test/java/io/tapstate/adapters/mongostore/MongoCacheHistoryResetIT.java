@@ -49,6 +49,43 @@ class MongoCacheHistoryResetIT {
         });
     }
 
+    @Test void historyResetClearsOwnedNodeMetricsButRejectsUnknownCollections() throws Exception {
+        fixture((database, original, first, second) -> {
+            var minutes = SystemCollections.CACHE_PIPELINE_NODE_MINUTES;
+            var graphs = SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS;
+            var initial = first.inspectClusterHistoryReset(original, List.of(), ACTIVE);
+            assertThat(initial.namespaces().get(database.getName()))
+                    .doesNotContain(minutes.collectionName(), graphs.collectionName());
+
+            first.prepareNodeMetrics(original.businessScope(), ACTIVE);
+            minutes.on(database).insertOne(new Document("_id", "old-minute"));
+            graphs.on(database).insertOne(new Document("_id", "old-graph"));
+            var inventory = first.inspectClusterHistoryReset(original, List.of(), ACTIVE);
+            assertThat(inventory.namespaces().get(database.getName()))
+                    .contains(minutes.collectionName(), graphs.collectionName());
+            assertThat(inventory.missingResources()).isEqualTo(initial.missingResources());
+
+            var unknown = database.getCollection("unmanaged_history_reset_probe");
+            var marker = new Document("_id", "retained");
+            unknown.insertOne(marker);
+            assertThatThrownBy(() -> first.inspectClusterHistoryReset(original, List.of(), ACTIVE))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThat(unknown.find().first()).isEqualTo(marker);
+            assertThat(minutes.on(database).find().first()).isNotNull();
+            assertThat(graphs.on(database).find().first()).isNotNull();
+            unknown.drop();
+
+            assertThat(first.inspectClusterHistoryReset(original, List.of(), ACTIVE)).isEqualTo(inventory);
+            String operation = UUID.randomUUID().toString();
+            first.retireClusterHistoryReset(original, operation, inventory, List.of(), ACTIVE);
+            assertThat(first.sealClusterHistoryReset(original, operation, inventory, ACTIVE)).isPositive();
+            assertThat(minutes.on(database).countDocuments()).isZero();
+            assertThat(graphs.on(database).countDocuments()).isZero();
+            new MongoCacheMetadataStructure(database, Duration.ofDays(15)).verifyNodeMetrics(null);
+        });
+    }
+
     @Test void aLateClearAndOldAuthenticationCallbackCannotCrossTheSealedReplacement() throws Exception {
         fixture((database, original, first, second) -> {
             var oldSessions = first.sessions(original.authScope());
