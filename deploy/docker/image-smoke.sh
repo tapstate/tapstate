@@ -29,6 +29,9 @@
 #               (mvn -pl app -am clean package -DskipTests; docker build -f deploy/docker/Dockerfile .)
 #     IMAGE     image ref to smoke (default: tapstate:image-smoke)
 #
+# Set TAPSTATE_IMAGE_SMOKE_BUILDER to use a named Buildx builder for --build.
+# The image is loaded into the local Docker engine before the smoke checks.
+#
 # Exit 0 iff every check passes.
 
 set -euo pipefail
@@ -222,9 +225,13 @@ COMPILER
       "$TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY" "$WORK/snapshots-used.json"
     cmp "$TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK" "$WORK/snapshots-used.json"
   fi
-  bold "building image $IMAGE (docker build -f $DOCKERFILE)…"
+  build_image=(docker build)
+  if [[ -n ${TAPSTATE_IMAGE_SMOKE_BUILDER:-} ]]; then
+    build_image=(docker buildx build --builder "$TAPSTATE_IMAGE_SMOKE_BUILDER" --load)
+  fi
+  bold "building image $IMAGE (${build_image[*]} -f $DOCKERFILE)"
   FILES_SHA256="$(sed -n 's/^files.sha256=//p' "$REPO_ROOT/app/target/generated-resources/tapstate-web/META-INF/tapstate-web.properties")"
-  ( cd "$REPO_ROOT" && docker build -f "$DOCKERFILE" -t "$IMAGE" \
+  ( cd "$REPO_ROOT" && "${build_image[@]}" -f "$DOCKERFILE" -t "$IMAGE" \
       --build-arg "TAPSTATE_RELEASE_VERSION=$RELEASE_VERSION" \
       --build-arg "TAPSTATE_REVISION=$TAPSTATE_REVISION" \
       --build-arg "TAPSTATE_WEB_REVISION=$WEB_REVISION" \
