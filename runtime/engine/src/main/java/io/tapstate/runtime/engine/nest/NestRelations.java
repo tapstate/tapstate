@@ -76,10 +76,11 @@ final class NestRelations {
             var reader = sources.get(alias);
             var group = groups.computeIfAbsent(reader.scope(), ignored -> new Group(reader));
             var key = NestKeys.valuesOf(relation, reader.key(), namespace);
-            group.keys.putIfAbsent(key, reader.physical(relation));
+            group.keys.computeIfAbsent(key, ignored -> NestReplicaKeys.sharedRequest(reader.physical(relation)));
             group.deliveries.add(found -> {
                 var row = found.get(key);
-                var projected = row == null || row.isEmpty() ? Map.<String, Object>of() : reader.project(row);
+                var projected = row == null || row.isEmpty() ? Map.<String, Object>of()
+                        : NestReplicaKeys.logicalKeys(reader.project(row), relation, true);
                 var retained = List.copyOf(columns.get(alias));
                 if (projected.isEmpty() || !NestKeys.valuesOf(relation, retained, namespace)
                         .equals(NestKeys.valuesOf(projected, retained, namespace))) {

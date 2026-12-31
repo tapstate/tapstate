@@ -347,6 +347,77 @@ class MongoSrsLogStoreIT {
     }
 
     @Test
+    void malformedCarriersStopSharedReplayBeforeDelivery() {
+        withStore(store -> {
+            var unknown = new ConvertedValue(25L, null, "FutureInteger", null, null);
+            var time = "{\"seconds\":0,\"nano\":0,\"origin\":0,\"fraction\":0}";
+            var min = java.math.BigInteger.valueOf(Long.MIN_VALUE);
+            var max = java.math.BigInteger.valueOf(Long.MAX_VALUE);
+            var below = new ConvertedValue(min.subtract(java.math.BigInteger.ONE), null, "WideInteger", null, null);
+            var above = new ConvertedValue(max.add(java.math.BigInteger.ONE), null, "WideInteger", null, null);
+            var kinds = List.of(unknown, below, above,
+                    new ConvertedValue(min, null, "WideInteger", null, null),
+                    new ConvertedValue(max, null, "WideInteger", null, null),
+                    new ConvertedValue(2147483648L, null, "Int32", null, null),
+                    new ConvertedValue(0.1d, null, "Float32", null, null),
+                    new ConvertedValue("private-row", null, "ExactNumber", null, null),
+                    new ConvertedValue("private-row", null, "RawNumber", null, null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH.atStartOfDay(), null, "LocalDateTime", "1970-01-02T00:00", null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "1970-01-02", null),
+                    new ConvertedValue(java.time.LocalTime.NOON, null, "LocalTime", "[\"12:00:00.001\",\"{}\"]", null),
+                    new ConvertedValue(25L, null, "ExactNumber", "{private-row", null),
+                    new ConvertedValue(25L, null, "RawNumber", "{private-row", null),
+                    new ConvertedValue(25L, null, "ExactNumber", null, time),
+                    new ConvertedValue(25L, null, "RawNumber", null, time),
+                    new ConvertedValue(25L, null, "Int32", null, time),
+                    new ConvertedValue(java.time.Instant.EPOCH, null, "RawZonedDateTime", "UTC", time),
+                    new ConvertedValue(java.time.Instant.EPOCH, null, "RawZonedDateTime", "[\"Asia/Kathmandu\",\"{}\"]", null),
+                    new ConvertedValue(java.time.Instant.EPOCH, null, "RawOffsetDateTime", "[\"+05:45\",\"{}\"]", null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "[12345678901234567890e+]", null),
+                    new ConvertedValue("private-row", null, "OffsetTime", null, null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "private-row", null),
+                    new ConvertedValue(java.time.LocalTime.NOON, null, "LocalTime", "private-row", null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH.atStartOfDay(), null, "LocalDateTime", "private-row", null));
+            for (int index = 0; index < kinds.size(); index++) {
+                long seq = index;
+                var row = Map.<String, Object>of("items", List.of(Map.of("amount", kinds.get(index))));
+                var record = new SrsLogRecord("position", Op.INSERT, 1, null, row, 3);
+                store.store(RING, seq, record);
+                if (index == 0 || kinds.get(index) == below || kinds.get(index) == above) {
+                    assertThat(store.load(RING, seq)).contains(record);
+                    continue;
+                }
+                var bounds = store.bounds(RING);
+                assertThatThrownBy(() -> store.load(RING, seq)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsOnly(Map.entry("id", MongoSrsLogStore.key(RING, seq).toString()),
+                            Map.entry("field", "record"));
+                    assertThat(org.assertj.core.util.Throwables.getStackTrace(failure))
+                            .doesNotContain("private-row", "12345678901234567890");
+                });
+                assertThat(store.bounds(RING)).isEqualTo(bounds);
+            }
+        });
+    }
+
+    @Test
+    void retainedIntegerWidthsAndLegacyLongsSurviveAClientRestart() {
+        String database = "tapstate_log_width_" + System.nanoTime();
+        var narrow = new ConvertedValue(25L, null, "Int32", null, null);
+        var before = Map.<String, Object>of("qty", 25L);
+        var after = Map.<String, Object>of("qty", narrow, "items", List.of(25L, Map.of("qty", narrow)));
+        var change = new SrsLogRecord("position", Op.UPDATE, 1L, before, after, 0L);
+        try (var client = MongoClients.create(REPLICA_SET.getConnectionString())) {
+            var collection = client.getDatabase(database).getCollection("srs_log");
+            new MongoSrsLogStore(collection).store(RING, 1L, change);
+        }
+        try (var client = MongoClients.create(REPLICA_SET.getConnectionString())) {
+            var recovered = new MongoSrsLogStore(client.getDatabase(database).getCollection("srs_log"));
+            assertThat(recovered.load(RING, 1L)).contains(change);
+        }
+    }
+
+    @Test
     void anExactDecimalReloadsAsThePortableValueTheChangeCarried() {
         withStore(store -> {
             BigDecimal exact = new BigDecimal("1234567890.123456789012345678901234");

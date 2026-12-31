@@ -1,8 +1,10 @@
 package io.tapstate.runtime.engine.join;
 
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
@@ -1113,9 +1115,29 @@ public final class JoinDriver {
             sources.put(dimension.source(), dimensionRow);
         }
         Map<String, Object> row = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> logical = null;
         for (OutputField field : plan.outputFields()) {
-            row.put(field.name(),
-                    Expressions.coerce(Expressions.evaluate(field.from(), sources), field.type()));
+            // Share one logical view across computed expressions.
+            var column = JoinProjection.directColumn(plan, field.from());
+            boolean computed = column == null && field.from() instanceof Expr.Call;
+            if (computed && logical == null) {
+                logical = new HashMap<>();
+                for (var source : sources.entrySet()) {
+                    logical.put(source.getKey(), ConvertedValue.unwrapRow(source.getValue()));
+                }
+            }
+            var value = Expressions.evaluate(field.from(), computed ? logical : sources);
+            // A direct column keeps its source metadata only while coercion leaves its value intact.
+            if (column != null && !Expressions.preservesColumnCarrier(field.type(), field.type())) {
+                var raw = ConvertedValue.unwrap(value);
+                // An unsigned source column can exceed the signed range of its INT64 declaration.
+                var projected = field.type() == io.tapstate.core.common.TapstateType.INT64
+                        && io.tapstate.spi.sink.internal.SourceNumbers.preserveInteger(raw)
+                        ? raw : Expressions.coerce(raw, field.type());
+                row.put(field.name(), Objects.equals(raw, projected) ? value : projected);
+            } else {
+                row.put(field.name(), Expressions.coerce(value, field.type()));
+            }
         }
         return removed ? Envelope.delete(ts, outputStream, row, null)
                 : Envelope.insert(ts, outputStream, row, null);

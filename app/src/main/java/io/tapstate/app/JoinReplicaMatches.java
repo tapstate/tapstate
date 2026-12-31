@@ -4,13 +4,14 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
-import io.tapstate.core.sql.Expr;
+import io.tapstate.core.event.RowDecimals;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.core.sql.JoinTree;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SrsReplicaRows;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsReplicaControl;
 import io.tapstate.spi.store.SrsReplicaControlStore;
@@ -59,6 +60,7 @@ final class JoinReplicaMatches {
     private record Alias(String name, Dimension dimension, JoinKind kind, List<Branch> branches) {}
 
     private final JoinPlan plan;
+    private final Map<String, List<String>> recoveryKeys;
     private final SrsReplicaScan store;
     private final SrsReplicaScan.Budget budget;
     private final List<Alias> aliases = new ArrayList<>();
@@ -67,10 +69,49 @@ final class JoinReplicaMatches {
 
     JoinReplicaMatches(JoinPlan plan, Map<String, Dimension> dimensions,
             SrsReplicaScan store, SrsReplicaScan.Budget budget) {
+        this(plan, dimensions, store, budget, Map.of());
+    }
+
+    JoinReplicaMatches(JoinPlan plan, Map<String, Dimension> dimensions,
+            SrsReplicaScan store, SrsReplicaScan.Budget budget, Map<String, List<String>> primaryKeys) {
+        var fact = plan.factSource().name();
+        var keys = io.tapstate.runtime.engine.join.JoinDag.retainedKeyColumns(plan,
+                primaryKeys.getOrDefault(fact, List.of()), primaryKeys);
+        var byAlias = new LinkedHashMap<String, Set<String>>();
+        for (var source : plan.from().sources()) {
+            byAlias.computeIfAbsent(source.declared(), ignored -> new LinkedHashSet<>()).addAll(keys.get(source.name()));
+        }
+        this.recoveryKeys = new LinkedHashMap<>();
+        byAlias.forEach((alias, columns) -> recoveryKeys.put(alias, List.copyOf(columns)));
         this.plan = plan;
         this.store = store;
         this.budget = budget;
         collect(plan.from(), dimensions);
+    }
+
+    void requireRecoveryKeys(String pipeline, String alias, Map<String, Object> row) {
+        var keys = recoveryKeys.get(alias);
+        if (row == null || keys == null) return;
+        // RowKeyV1 has no time-with-offset representation. Do not discard the offset
+        // or wait until installing a reverse reference after a target transaction.
+        for (String key : keys) {
+            if (containsOffsetTime(row.get(key))) throw new TapstateException(IoError.DOCUMENT_INVALID,
+                    Map.of("id", pipeline, "field", "join-association-key"), null);
+        }
+    }
+
+    static boolean containsOffsetTime(Object value) {
+        while (value instanceof ConvertedValue carrier) value = carrier.value();
+        if (value instanceof java.time.OffsetTime) return true;
+        if (value instanceof Map<?, ?> map) value = map.values();
+        if (value instanceof Object[] array) value = java.util.Arrays.asList(array);
+        if (value instanceof java.util.Collection<?> children)
+            for (var child : children) if (containsOffsetTime(child)) return true;
+        return false;
+    }
+
+    void requireFactAssociations(String pipeline, Map<String, Object> row) {
+        requireRecoveryKeys(pipeline, plan.factSource().name(), row);
     }
 
     private void collect(JoinTree node, Map<String, Dimension> dimensions) {
@@ -101,9 +142,14 @@ final class JoinReplicaMatches {
 
     /** Alias-specific reverse references include every matchable branch, including current misses. */
     Map<String, String> references(Map<String, Object> row, boolean dimension) {
+        return references(row, dimension, null);
+    }
+
+    private Map<String, String> references(Map<String, Object> row, boolean dimension, Set<String> names) {
         var keys = new LinkedHashMap<String, String>();
         if (row == null) return keys;
         for (var alias : aliases) {
+            if (names != null && !names.contains(alias.name())) continue;
             for (var branch : alias.branches()) {
                 var values = new ArrayList<>();
                 for (var pair : branch.pairs()) {
@@ -149,7 +195,7 @@ final class JoinReplicaMatches {
         var keys = new LinkedHashSet<Reference>();
         for (var row : java.util.Arrays.asList(before, after)) {
             if (row == null) continue;
-            var lookup = references(row, true);
+            var lookup = references(row, true, names);
             for (var alias : aliases) {
                 if (!names.contains(alias.name())) continue;
                 for (var branch : alias.branches()) {
@@ -263,6 +309,13 @@ final class JoinReplicaMatches {
         return image;
     }
 
+    boolean missingOutput(Map<String, Object> row) {
+        for (var field : plan.outputFields()) {
+            if (!row.containsKey(field.name())) return true;
+        }
+        return false;
+    }
+
     boolean enumerate(Map<String, Object> fact, Consumer<Result> stage) {
         var sources = new LinkedHashMap<String, Map<String, Object>>();
         sources.put(plan.factSource().name(), fact);
@@ -286,13 +339,22 @@ final class JoinReplicaMatches {
             Map<String, Map<String, Object>> logical = null;
             for (var field : plan.outputFields()) {
                 Object value;
-                if (field.from() instanceof Expr.Column) {
+                var column = io.tapstate.runtime.engine.join.JoinProjection.directColumn(plan, field.from());
+                if (column != null) {
                     value = Expressions.evaluate(field.from(), sources);
+                    // Physical BSON dimensions supply native integers, unlike the carried fact log.
+                    if (field.type() == TapstateType.INT64 && value instanceof Integer integer
+                            && !column.ref().source().equals(plan.factSource().name())) {
+                        value = SourceNumbers.carry(integer);
+                    }
+                    row.put(field.name(), project(value, field.type()));
                 } else {
                     if (logical == null) logical = logicalRows(sources);
                     value = Expressions.evaluate(field.from(), logical);
+                    var computed = Expressions.coerce(value, field.type());
+                    // An expression can introduce significant digits absent from every source value.
+                    row.put(field.name(), computed instanceof BigDecimal decimal ? RowDecimals.requireExact(decimal) : computed);
                 }
-                row.put(field.name(), project(value, field.type()));
             }
             stage.accept(new Result(List.copyOf(path), Collections.unmodifiableMap(row)));
             return;
@@ -348,22 +410,31 @@ final class JoinReplicaMatches {
     }
 
     private static Object project(Object value, TapstateType type) {
+        var raw = value;
+        // Peel the scalar wrappers without discarding the origins of document members.
+        while (raw instanceof ConvertedValue inner) raw = inner.value();
+        if (type == TapstateType.INT64 && SourceNumbers.preserveInteger(raw)) return value;
         if (!(value instanceof ConvertedValue carrier)) return Expressions.coerce(value, type);
-        var raw = carrier.value();
         var projected = Expressions.coerce(raw, type);
-        // A changed SQL type cannot reuse the source codec. Containers already carry their leaves.
-        // Numeric contributions use SQL equality, including decimal scale normalization.
-        if (raw instanceof Number || raw instanceof Map<?, ?> || raw instanceof List<?> || !raw.equals(projected))
-            return projected;
-        return carrier;
+        // Legacy documents only carry leaf origins. Typed containers also need their outer reverse codec.
+        if (carrier.valueKind() == null && (raw instanceof Map<?, ?> || raw instanceof List<?>)) return projected;
+        return raw.equals(projected) ? carrier : projected;
     }
 
     private static boolean nonFinite(Number value) {
         return value instanceof Double d && !Double.isFinite(d) || value instanceof Float f && !Float.isFinite(f);
     }
 
-    private static Object logical(Object raw) {
-        var value = ConvertedValue.unwrap(raw);
+    // Use the same logical leaves for association predicates and reverse references.
+    private static Object logical(Object value) {
+        if (value instanceof ConvertedValue carrier) return logical(carrier.value());
+        if (value instanceof Map<?, ?> map) {
+            var result = new LinkedHashMap<Object, Object>();
+            map.forEach((key, item) -> result.put(key, logical(item)));
+            return result;
+        }
+        if (value instanceof List<?> list) return list.stream().map(JoinReplicaMatches::logical).toList();
+        if (value instanceof Object[] array) return java.util.Arrays.stream(array).map(JoinReplicaMatches::logical).toList();
         if (value instanceof Number number && nonFinite(number)) return number.doubleValue();
         if (value instanceof Number) return ((BigDecimal) Expressions.coerce(value, TapstateType.DECIMAL)).stripTrailingZeros();
         if (value instanceof byte[] bytes) return new Bytes((byte) 0, bytes);
