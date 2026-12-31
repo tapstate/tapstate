@@ -58,6 +58,7 @@ class ImapJoinStoresTest {
     private HazelcastInstance member;
     private RecordingColdLayer cold;
     private ImapJoinStores stores;
+    private String scopedIndex;
 
     @BeforeEach
     void startMember(TestInfo test) {
@@ -103,6 +104,7 @@ class ImapJoinStoresTest {
                 .map(kind -> OperatorMapCoordinates.join(scope, "cache", STEP, kind, DIMENSION))
                 .map(place -> new OperatorMapBinding(place, "run", "a".repeat(64))).toList();
         var manifest = new OperatorRunManifest(PIPELINE, "run", bindings);
+        scopedIndex = manifest.forStep(PIPELINE, STEP).join(OperatorPlacement.Resource.JOIN_INDEXES, DIMENSION).mapName();
         OperatorMapBindings.bindTo(member, (binding, active) -> cold);
         OperatorMapConfigurations.install(member, manifest,
                 bindings.stream().map(b -> new OperatorMapCapacity(b.placement(), 1024)).toList());
@@ -190,18 +192,57 @@ class ImapJoinStoresTest {
                 });
     }
 
+    private List<Long> customersInOnePartition(int count) {
+        var partitions = member.getPartitionService();
+        int partition = partitions.getPartition(new ReverseBucket.At(key(1), 0)).getPartitionId();
+        return java.util.stream.LongStream.iterate(1, id -> id + 1)
+                .filter(id -> partitions.getPartition(new ReverseBucket.At(key(id), 0)).getPartitionId() == partition)
+                .limit(count).boxed().toList();
+    }
+
+    @Test
+    void snapshotBoundsWideHeadReadsUnderEviction() {
+        var writer = scopedWriter();
+        // One partition makes each getAll visible as one cold read and forces LRU eviction.
+        var customers = customersInOnePartition(19);
+        var initial = new LinkedHashMap<String, List<String>>();
+        String padding = "x".repeat(760);
+        for (long id : customers) {
+            boolean full = id == customers.getFirst() || id == customers.getLast();
+            int size = full ? ReverseIndex.DEFAULT_PAGE_SIZE : ReverseIndex.DEFAULT_PAGE_SIZE - 1;
+            initial.put(key(id), java.util.stream.IntStream.range(0, size)
+                    .mapToObj(i -> JoinKey.of(List.of(padding + id + "/" + i)).name()).toList());
+        }
+        writer.appendNewFacts(DIMENSION, initial);
+        writer.indexAdd(DIMENSION, key(customers.getLast()), key(-1));
+        var pages = member.getMap(scopedIndex);
+        assertThat(pages.getLocalMapStats().getEvictionCount()).isPositive();
+        pages.evictAll();
+        cold.batches.clear();
+
+        var driver = new JoinDriver(JoinDriverTest.planOf(JoinKind.LEFT), List.of("id"), STEP, writer);
+        List<Envelope> delivered = new ArrayList<>();
+        driver.apply(customers.stream().map(id -> new SourceChange("o", order(id, id))).toList(), delivered::add);
+
+        assertThat(delivered).extracting(row -> row.after().get("order_id")).containsExactlyElementsOf(customers);
+        var reads = cold.batches.stream().filter(keys -> keys.iterator().next().startsWith("0/"))
+                .map(Collection::size).toList();
+        assertThat(reads).containsExactly(8, 8, 3);
+        pages.evictAll();
+        for (long id : customers) {
+            var expected = new ArrayList<>(initial.get(key(id)));
+            if (expected.size() < ReverseIndex.DEFAULT_PAGE_SIZE) expected.add(key(id));
+            assertThat(writer.indexPage(DIMENSION, key(id), 0)).isEqualTo(expected);
+        }
+        assertThat(writer.indexPage(DIMENSION, key(customers.getFirst()), 1)).containsExactly(key(customers.getFirst()));
+        assertThat(writer.indexPage(DIMENSION, key(customers.getLast()), 1)).containsExactly(key(-1), key(customers.getLast()));
+    }
+
     @Test
     void coldHeadsInOnePartitionStillCommitTogether() {
         var writer = scopedWriter();
         var additions = new LinkedHashMap<String, List<String>>();
-        var partitions = member.getPartitionService();
-        int partition = partitions.getPartition(key(1)).getPartitionId();
-        for (long id = 1; additions.size() < 16; id++) {
-            String bucket = key(id);
-            if (partitions.getPartition(bucket).getPartitionId() == partition) {
-                additions.put(bucket, List.of(key(10)));
-            }
-        }
+        customersInOnePartition(16).forEach(id -> additions.put(key(id), List.of(key(10))));
         writer.appendNewFacts("c", additions);
         additions.replaceAll((bucket, ignored) -> List.of(key(11)));
         writer.appendNewFacts("c", additions);

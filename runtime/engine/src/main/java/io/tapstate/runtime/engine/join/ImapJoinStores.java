@@ -57,6 +57,9 @@ import java.util.Set;
  */
 public final class ImapJoinStores implements JoinStores {
 
+    // A full head with 1 KiB fact keys is about 1 MiB, even when the append goes to a tail.
+    private static final int HEADS_PER_READ = 8;
+
     private final HazelcastInstance member;
     private final String pipelineId;
     private final String stepId;
@@ -82,8 +85,21 @@ public final class ImapJoinStores implements JoinStores {
         if (additions.isEmpty()) return;
         var pages = index(source);
         var writes = new SnapshotJoinWrites<>(member, pages);
-        var keys = new LinkedHashSet<ReverseBucket.At>();
-        additions.keySet().forEach(key -> keys.add(new ReverseBucket.At(key, 0)));
+        var remaining = additions.keySet().iterator();
+        while (remaining.hasNext()) {
+            var keys = new LinkedHashSet<ReverseBucket.At>();
+            while (keys.size() < HEADS_PER_READ && remaining.hasNext()) {
+                keys.add(new ReverseBucket.At(remaining.next(), 0));
+            }
+            appendHeadGroup(source, additions, pages, writes, keys);
+        }
+        writes.flush();
+    }
+
+    // Release the read result before fetching the next group. Small writes can still commit together.
+    private void appendHeadGroup(String source, Map<String, List<String>> additions,
+            ProtectedMap<ReverseBucket.At, ReverseBucket> pages,
+            SnapshotJoinWrites<ReverseBucket.At, ReverseBucket> writes, Set<ReverseBucket.At> keys) {
         var heads = pages.getAll(keys);
         for (var at : keys) {
             var head = heads.get(at);
@@ -103,7 +119,6 @@ public final class ImapJoinStores implements JoinStores {
             grown.addAll(added);
             writes.add(at, new ReverseBucket(grown));
         }
-        writes.flush();
     }
 
     public ImapJoinStores(HazelcastInstance member, String pipelineId, String stepId) {
