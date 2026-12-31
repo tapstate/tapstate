@@ -334,6 +334,50 @@ class RootStateBatchTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void sharedRowsRestoreOnlyTheCurrentRelation(boolean reverse) {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("left", "a", "id", EmbedAs.ARRAY, "left", List.of("id")),
+                embed("right", "b", "id", EmbedAs.ARRAY, "right", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var reads = new ArrayList<String>();
+        var readers = new java.util.LinkedHashMap<String, NestBinding.RowSource>();
+        for (var alias : List.of("orders", "left", "right")) readers.put(alias, new NestBinding.RowSource() {
+            public Object scope() { return "shared"; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public boolean advancedBeyond(SourceOrder order) { return true; }
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                assertThat(selected.keySet()).containsExactly(List.of(42));
+                assertThat(selected.get(List.of(42))).containsEntry(alias.equals("left") ? "a" : "b",
+                        alias.equals("left") ? 101 : 202);
+                reads.add(alias);
+                return Map.of(List.of(42), row("id", 42, "a", 101, "b", 202));
+            }
+        });
+        var batch = new NestRelations(tree, readers).new Batch();
+        var delivered = new java.util.LinkedHashMap<String, Map<String, Object>>();
+        var a = io.tapstate.spi.sink.internal.SourceNumbers.carry(101);
+        var b = io.tapstate.spi.sink.internal.SourceNumbers.carry(202);
+        var pos = new SourceOrder(1, 1);
+        for (var alias : reverse ? List.of("right", "left") : List.of("left", "right")) {
+            var selection = alias.equals("left") ? row("id", 42, "a", a) : row("id", 42, "b", b);
+            batch.add(List.of(alias), selection, pos, image -> delivered.put(alias, image));
+        }
+        batch.add(List.of("left"), row("id", 42, "a", io.tapstate.spi.sink.internal.SourceNumbers.carry(102)),
+                pos, image -> delivered.put("moved", image));
+        batch.add(List.of("left"), row("id", 42, "a", 101L), pos, image -> delivered.put("bare", image));
+        batch.add(List.of("left"), row("id", 42, "a", 101), pos, image -> delivered.put("raw", image));
+        batch.resolve();
+        assertThat(reads).hasSize(1);
+        assertThat(delivered.get("bare")).isEmpty();
+        assertThat(delivered.get("moved")).isEmpty();
+        assertThat(delivered.get("raw")).containsEntry("a", 101);
+        assertThat(delivered.get("left")).containsEntry("a", a).containsEntry("b", 202);
+        assertThat(delivered.get("right")).containsEntry("a", 101).containsEntry("b", b);
+    }
+
     @Test void anOversizedHydrationBatchHasNoPartialDeliveryAcrossAliases() {
         var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
                 embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),

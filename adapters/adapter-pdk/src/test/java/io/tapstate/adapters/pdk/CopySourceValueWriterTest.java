@@ -915,6 +915,31 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aChildCanReplaceItsOwnSourceDuringRefresh(boolean snapshot, @TempDir Path directory) throws Exception {
+        var first = new TapRawValue(List.of(new DriverNumber(1L)));
+        var row = new LinkedHashMap<String, Object>();
+        row.put("first", first);
+        row.put("later", new DriverGroup(1L));
+        var calls = new ArrayList<Number>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverGroup.class, (raw, field) -> {
+            first.setValue(List.of(new DriverNumber(7L)));
+            return new TapRawValue("other");
+        }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+            var n = ((DriverNumber) raw).value();
+            calls.add(n);
+            if (n.equals(7L)) first.setValue(List.of(9L));
+            return TapNumberValue.ofNumber(n);
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(calls).containsExactly(1L, 7L);
+            assertThat(first.getValue()).isEqualTo(List.of(9L));
+            assertThat(lastInsert()).containsEntry("first", List.of(9L));
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"true,true,direct", "true,false,direct", "false,true,direct", "false,false,direct",
             "true,true,chain", "true,false,chain", "false,true,chain", "false,false,chain",
             "true,true,fallback", "true,false,fallback", "false,true,fallback", "false,false,fallback",

@@ -3723,7 +3723,8 @@ class PreparedSrsSnapshotIT {
                     var from = io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal(table));
                     var rename = io.tapstate.core.model.Step.inline("rename", from, new TransformBody.MapProjection(
                             Map.of("line_id", new io.tapstate.core.model.FieldRule.Rename("_id"),
-                                    "quantity", new io.tapstate.core.model.FieldRule.Rename("qty"))), null);
+                                    "quantity", new io.tapstate.core.model.FieldRule.Rename("qty"),
+                                    "parent", new io.tapstate.core.model.FieldRule.Rename("order_id"))), null);
                     for (boolean visible : List.of(true, false)) {
                         var filter = io.tapstate.core.model.Step.inline("visible", from,
                                 new TransformBody.Filter("after.qty " + (visible ? "==" : "!=") + " 3"), null);
@@ -3739,6 +3740,23 @@ class PreparedSrsSnapshotIT {
                         if (visible) assertThat(result).containsEntry("line_id", 42).containsEntry("quantity", 3)
                                 .doesNotContainKeys("_id", "qty");
                         else assertThat(result).isEmpty();
+
+                        var byParent = new io.tapstate.runtime.engine.nest.NestLookup(List.of("product"), "item",
+                                "item", "selections", List.of("parent"), "orders", List.of("selected"),
+                                List.of("id"), List.of(), 1);
+                        var parentLookup = new ScopedNestReplicaLookups(Map.of("selections", input), Map.of(), null, Map.of(),
+                                Map.of(), Map.of(), Map.of("selections", path)).bind(hz, byParent);
+                        var link = List.of(101L);
+                        var proof = parentLookup.selection(Map.of("line_id", 42,
+                                "parent", io.tapstate.spi.sink.internal.SourceNumbers.carry(101)));
+                        var bare = parentLookup.selection(Map.of("line_id", 42, "parent", 101L));
+                        assertThat(parentLookup.read(Map.of(link, bare))).containsEntry(link, Map.of());
+                        var previous = parentLookup.selection(Map.of("line_id", 42,
+                                "parent", io.tapstate.spi.sink.internal.SourceNumbers.carry(102)));
+                        assertThat(parentLookup.read(Map.of(link, previous))).containsEntry(link, Map.of());
+                        var selectedChild = parentLookup.read(Map.of(link, proof)).get(link);
+                        if (visible) assertThat(selectedChild).containsEntry("parent", 101L).containsEntry("quantity", 3);
+                        else assertThat(selectedChild).isEmpty();
                     }
 
                     var failedJob = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", f.chain()), null);

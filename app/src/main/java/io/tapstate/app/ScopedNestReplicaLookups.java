@@ -3,17 +3,16 @@ package io.tapstate.app;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
-import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.event.PayloadBytes;
 import io.tapstate.runtime.engine.nest.NestBinding;
 import io.tapstate.runtime.engine.nest.NestLookup;
+import io.tapstate.runtime.engine.nest.NestReplicaKeys;
 import io.tapstate.runtime.engine.nest.NestVertex;
 import io.tapstate.runtime.engine.nest.NestTopology;
 import io.tapstate.runtime.srs.SrsReplicaLookup;
 import io.tapstate.runtime.srs.SrsReplicaRows;
-import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsConsumerRun;
@@ -154,7 +153,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             selections.forEach((key, selection) -> keys.put(key, selection.isEmpty() ? Map.of() : physical(selection)));
             var result = readPhysical(keys);
             result.replaceAll((key, row) -> {
-                var image = row.isEmpty() ? row : project(row);
+                var image = row.isEmpty() ? row : NestReplicaKeys.logicalKeys(project(row), selections.get(key), false);
                 return !image.isEmpty() && reader.matches(key, image) ? image : Map.of();
             });
             return result;
@@ -167,7 +166,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             // A compact direct image also proves its relation keys. The query still uses only the row identity.
             if (stages.isEmpty() && selection.size() > result.size()) {
                 selection.forEach((field, value) -> {
-                    if (carriedInt(value)) result.putIfAbsent(field, value);
+                    if (NestReplicaKeys.carriedInt(value)) result.putIfAbsent(field, value);
                 });
             }
             return result;
@@ -293,27 +292,6 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         return new Read(input, relation, views.open(input.run().cacheScope(), active), active, generation);
     }
 
-    private static boolean carriedInt(Object value) {
-        return value instanceof ConvertedValue number && "Int32".equals(number.valueKind()) && SourceNumbers.marked(number);
-    }
-
-    // BSON stores a carried Int32 as Integer. Recover only the logical key proven by this request.
-    // Keep the width through snapshot registration for the subsequent selected read.
-    // Never copy a parent's column metadata onto a child.
-    private static Map<String, Object> logicalKeys(Map<String, Object> row, Map<String, Object> requested,
-            boolean keepWidth) {
-        var result = row;
-        for (var entry : requested.entrySet()) {
-            var field = entry.getKey();
-            if (row.get(field) instanceof Integer stored && carriedInt(entry.getValue())
-                    && ConvertedValue.unwrap(entry.getValue()).equals(stored.longValue())) {
-                if (result == row) result = new LinkedHashMap<>(row);
-                result.put(field, keepWidth ? SourceNumbers.carry(stored) : stored.longValue());
-            }
-        }
-        return result;
-    }
-
     private record SnapshotRead(SnapshotInput child, NestTopology.Branch branch, Read reader) {
         long read(List<Envelope> parents, List<Envelope> matches, long budget, boolean singleRoot) {
             var fields = branch.edge().keyFields();
@@ -345,7 +323,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         private Map<String, Object> match(List<Map<String, Object>> keys, Map<String, Object> row) {
             if (branch.matches(keys, row)) return row;
             for (var key : keys) {
-                var logical = logicalKeys(row, key, true);
+                var logical = NestReplicaKeys.logicalKeys(row, key, true);
                 if (logical != row && branch.matches(List.of(key), logical)) return logical;
             }
             return Map.of();
@@ -494,7 +472,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 var selected = readReplica(() -> lookup.selectedWithin(id, generation, input.keyVersion(), input.floor(),
                         keys, TREE_BYTES), true);
                 if (selected.budgetExceeded()) return Optional.empty();
-                selected.rows().replaceAll((key, row) -> logicalKeys(row, keys.get(key), true));
+                selected.rows().replaceAll((key, row) -> NestReplicaKeys.logicalKeys(row, keys.get(key), true));
                 return Optional.of(selected.rows());
             } catch (SrsReplicaRows.Failure invalid) {
                 throw new TapstateException(IoError.SRS_REPLICA_IMAGE_UNPROVEN,
@@ -507,7 +485,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             try {
                 var selected = readReplica(() -> lookup.selected(id, generation, input.keyVersion(), input.floor(), batch),
                         page % QUERIES_PER_HEALTH_CHECK == 0);
-                selected.forEach((key, row) -> resolved.put(key, logicalKeys(row, batch.get(key), relation == null)));
+                selected.forEach((key, row) -> resolved.put(key, NestReplicaKeys.logicalKeys(row, batch.get(key), relation == null)));
             } catch (SrsReplicaRows.Failure invalid) {
                 throw new TapstateException(IoError.SRS_REPLICA_IMAGE_UNPROVEN,
                         Map.of("source", id.sourceId(), "table", id.table()), invalid);

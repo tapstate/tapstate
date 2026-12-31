@@ -343,6 +343,8 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         Object payload = input(box);
         var cached = refreshedBoxes.get(box);
         if (cached != null && cached.payload() == payload) return cached.result();
+        // A child codec can replace this very payload while converting it.
+        reads.add(new Read(field, view, box, payload, revision));
         revision++;
         var result = refresh.apply(value, path);
         refreshedBoxes.put(box, new Refreshed(payload, result));
