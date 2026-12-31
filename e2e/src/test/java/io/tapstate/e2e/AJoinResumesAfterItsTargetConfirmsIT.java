@@ -2,6 +2,9 @@ package io.tapstate.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.mongodb.client.MongoClients;
+import com.mongodb.client.model.Aggregates;
+import com.mongodb.client.model.Filters;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.spi.store.IoError;
 import org.bson.Document;
@@ -14,7 +17,9 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -28,6 +33,52 @@ class AJoinResumesAfterItsTargetConfirmsIT {
     @BeforeAll
     static void requireDocker() {
         DockerGate.require();
+    }
+
+    // Endpoint matchers cannot tell whether each new fact required a separate CACHE commit.
+    @Test
+    void aSingleWriterSnapshotCommitsNewFactsInBatches(@TempDir Path directory) throws Exception {
+        Path source = Files.createDirectory(directory.resolve("source"));
+        Path target = Files.createDirectory(directory.resolve("target"));
+        int facts = 32;
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var files = new FileEndpoints(); var client = MongoClients.create(storage.cacheUri())) {
+            var input = EndpointAddress.uri(source.toString());
+            files.seed(input, "orders", SeedRows.generated(facts));
+            var customers = SeedRows.generated(facts - 1);
+            customers.forEach(row -> row.put("seq", 100L + (long) row.get("id")));
+            files.seed(input, "customers", customers);
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var resources = workspace(source, target);
+            resources.compute("pipeline.tap.yml", (key, yaml) -> yaml
+                    .replace("[ { id: src, srs: true } ]", "src")
+                    .replace("snapshot_and_cdc", "snapshot_only"));
+            control.apply(resources);
+            control.discoverSchema("src", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+
+            var mirrors = SystemCollections.CACHE_JOIN_FACTS.on(client.getDatabase(storage.cacheDatabase()));
+            var inserts = Aggregates.match(Filters.eq("operationType", "insert"));
+            try (var changes = mirrors.watch(List.of(inserts)).maxAwaitTime(250, TimeUnit.MILLISECONDS).cursor()) {
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("the snapshot Join to complete", BOUND,
+                        () -> control.state(PIPELINE).filter(PipelineState.COMPLETED::equals).isPresent(),
+                        () -> control.pipelineStatus(PIPELINE).toString());
+                var destination = EndpointAddress.uri(target.toString());
+                assertThat(files.count(destination, "orders")).isEqualTo(customers.size());
+                for (var customer : customers) {
+                    assertThat(files.fetch(destination, "orders", Map.of("id", customer.get("id")))).contains(customer);
+                }
+
+                var commits = new LinkedHashMap<List<Object>, Integer>();
+                for (var change = changes.tryNext(); change != null; change = changes.tryNext()) {
+                    commits.merge(List.of(change.getLsid(), change.getTxnNumber()), 1, Integer::sum);
+                }
+                assertThat(commits.values().stream().mapToInt(Integer::intValue).sum()).isEqualTo(facts);
+                assertThat(commits.size()).as("CACHE transactions for %d new facts", facts).isLessThan(facts);
+            }
+        }
     }
 
     @ParameterizedTest
