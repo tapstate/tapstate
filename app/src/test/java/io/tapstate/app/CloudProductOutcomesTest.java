@@ -136,6 +136,9 @@ class CloudProductOutcomesTest {
                 assertThat(wire).isNotNull().doesNotContain("private-", "test-token", settings.getClusterId());
                 var body = json.readTree(wire);
                 assertThat(body.path("type").asText()).isEqualTo("cluster.product." + event);
+                if (event.startsWith("pipeline_")) {
+                    assertThat(body.at("/payload/amplitude_owner").isMissingNode()).isTrue();
+                }
                 if (event.equals("pipeline_created")) {
                     assertThat(body.at("/payload/pipeline_type").asText()).isEqualTo("view");
                 }
@@ -229,6 +232,8 @@ class CloudProductOutcomesTest {
             for (int index : List.of(0, 2)) {
                 var start = requests.get(index).path("payload");
                 var terminal = requests.get(index + 1).path("payload");
+                assertThat(start.path("amplitude_owner").asText()).isEqualTo("cluster_console");
+                assertThat(terminal.path("amplitude_owner").asText()).isEqualTo("cluster_console");
                 assertThat(start.get("operation_id")).isEqualTo(terminal.get("operation_id"));
                 assertThat(start.get("attempt_id")).isEqualTo(terminal.get("attempt_id"));
                 assertThat(start.get("attempt_id")).isNotEqualTo(start.get("operation_id"));
