@@ -1355,9 +1355,23 @@ jobs:
           if [[ "$IMAGE_ARCH" == amd64 ]]; then
             builder_owned=0
             cancel_status=0
+            stage_pid=
+            stage_stop_requested=0
+            stage_directory="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/image-smoke-stage.XXXXXXXX")"
+            stage_result="$stage_directory/status"
+            stage_cancel="$stage_directory/cancel"
+            stage_signalled="$stage_directory/signalled"
+            stop_running_stage() {
+              if [[ -n "$stage_pid" ]] && (( ! stage_stop_requested )); then
+                stage_stop_requested=1
+                python3 .github/scripts/image-smoke-stage.py stop "$stage_directory" "$stage_pid"
+              fi
+            }
             record_cancellation() {
               if (( cancel_status == 0 )); then
                 cancel_status=$1
+                touch "$stage_cancel"
+                stop_running_stage
               fi
             }
             check_cancellation() {
@@ -1365,14 +1379,45 @@ jobs:
                 exit "$cancel_status"
               fi
             }
-            # A stage inherits any cancellation the step recorded before launching it.
-            run_stage() (
+            run_stage() {
               check_cancellation
-              "$@"
-            )
+              rm -f "$stage_result" "$stage_signalled"
+              stage_stop_requested=0
+              local status=0
+              # An asynchronous wait wakes immediately when the step shell is cancelled.
+              python3 .github/scripts/image-smoke-stage.py run "$stage_directory" "$@" &
+              stage_pid=$!
+              if (( cancel_status != 0 )); then
+                stop_running_stage
+              fi
+              wait "$stage_pid" || status=$?
+              if (( cancel_status != 0 )); then
+                # An interrupted wait can return before the supervisor sees the cancel marker.
+                # Reap it before EXIT removes that marker and the stage directory.
+                while kill -0 "$stage_pid" 2>/dev/null; do
+                  wait "$stage_pid" || status=$?
+                done
+              fi
+              stage_pid=
+              if [[ -s "$stage_result" ]]; then
+                read -r status < "$stage_result"
+                if (( status >= 0 )); then
+                  return "$status"
+                fi
+                if [[ ! -e "$stage_signalled" ]]; then
+                  return "$((128 - status))"
+                fi
+              fi
+              if (( cancel_status != 0 )); then
+                return "$cancel_status"
+              fi
+              return "$status"
+            }
             cleanup_builder() {
               local step_status=$?
               local cleanup_status=0
+              rm -f "$stage_result" "$stage_result.tmp" "$stage_cancel" "$stage_signalled" || true
+              rmdir "$stage_directory" || true
               if (( builder_owned )); then
                 docker buildx rm "$builder" || cleanup_status=$?
                 if (( cleanup_status != 0 )); then
