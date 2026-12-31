@@ -27,6 +27,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         return thread;
     });
     private final CaptureObservation.Factory observations;
+    private final java.util.function.Consumer<CaptureConfig> beforeReader;
     // Only the timer is shared. A slow database call must never occupy the timer thread.
     private final java.util.concurrent.ExecutorService checkpointWorkers = java.util.concurrent.Executors.newCachedThreadPool(
             Thread.ofPlatform().daemon().name("tapstate-srs-flush-", 0).factory());
@@ -95,7 +96,13 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
 
     public NativeSrsCaptureRunUnit(CacheBusinessScope scope, SrsStores stores, HazelcastInstance member,
             CaptureObservation.Factory observations) {
+        this(scope, stores, member, observations, null);
+    }
+
+    public NativeSrsCaptureRunUnit(CacheBusinessScope scope, SrsStores stores, HazelcastInstance member,
+            CaptureObservation.Factory observations, java.util.function.Consumer<CaptureConfig> beforeReader) {
         this.observations = Objects.requireNonNull(observations, "observations");
+        this.beforeReader = beforeReader;
         Objects.requireNonNull(scope,"scope"); Objects.requireNonNull(stores,"stores");
         this.member = Objects.requireNonNull(member,"member");
         this.views = (expected,guard) -> {
@@ -167,7 +174,8 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                     if (port instanceof AutoCloseable opening) owned.opening = () -> closeOpening(opening, state.captureId());
                     long servingEpoch = epoch.publish() == null ? state.epoch() : 1;
                     var source = observe(config, state.captureId(), state.miningChainId(), servingEpoch, originalCapture,
-                            observation -> writer.start(port, config, epoch.start(), health, observation));
+                            observation -> writer.start(port, config, epoch.start(), health, observation,
+                                    beforeReader == null ? null : () -> beforeReader.accept(config)));
                     owned.subscription = source;
                     fixed.run();
                     owned.opening = null;
@@ -536,6 +544,10 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
 
         public boolean differsFrom(Map<String, SourceTable> expected) {
             return writer.differsFrom(expected);
+        }
+
+        public boolean usesSampledModels() {
+            return writer.usesSampledModels();
         }
 
         /** Pause source releases before sampling a new seam. Appends and checkpoints may continue. */

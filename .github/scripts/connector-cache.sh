@@ -47,7 +47,7 @@ def module_selection(value):
     selected = []
     for entry in value.split(','):
         if not re.fullmatch(r'[a-z][a-z0-9-]*=connectors/[a-z0-9-]+', entry):
-            fail(f'invalid connector module entry: {entry}')
+            fail('invalid connector module entry')
         selected.append(entry.split('=', 1))
     if len({entry[0] for entry in selected}) != len(selected) or len({entry[1] for entry in selected}) != len(selected):
         fail('connector module IDs and paths must be unique')
@@ -143,14 +143,39 @@ def key(manifest):
     return 'real-connectors-v2-' + hashlib.sha256(canonical(manifest)).hexdigest()
 
 
-def load(path):
-    data = json.loads(path.read_text())
-    if data.get('schema') != 2 or not data.get('snapshots') or not data.get('roots') or not data.get('source_sha') or not data.get('inputs'):
+def validate_manifest(data):
+    fields = (('snapshots', dict), ('roots', list), ('inputs', dict))
+    if (not isinstance(data, dict) or data.get('schema') != 2 or not data.get('source_sha')
+            or any(not isinstance(data.get(name), kind) or not data[name] for name, kind in fields)):
         fail('incomplete connector cache manifest')
-    if set(data['source_sha']) != {'oss', 'enterprise'} or any(not re.fullmatch('[0-9a-f]{40}', sha) for sha in data['source_sha'].values()):
+    source = data.get('source_sha')
+    if (not isinstance(source, dict) or set(source) != {'oss', 'enterprise'}
+            or any(not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha) for sha in source.values())):
         fail('connector cache manifest needs OSS and enterprise revisions')
     module_selection(data.get('modules'))
     return data
+
+
+def load(path):
+    return validate_manifest(json.loads(path.read_text()))
+
+
+def read_restored_stamp(directory):
+    try:
+        stamp = json.loads((directory / STAMP).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        fail('restored connector cache record is missing')
+    except OSError:
+        fail('could not read restored connector cache record')
+    except (ValueError, RecursionError):
+        fail('restored connector cache record is not valid JSON')
+    if not isinstance(stamp, dict):
+        fail('restored connector cache record must be an object')
+    if 'provenance' not in stamp:
+        fail('restored connector cache record is missing provenance')
+    if not isinstance(stamp['provenance'], dict):
+        fail('restored connector cache provenance must be an object')
+    return stamp
 
 
 def jars_at(directory, modules):
@@ -166,6 +191,13 @@ def jars_at(directory, modules):
     return {path.name: digest(path) for path in paths}
 
 
+def verify_cache(stamp, manifest, directory, manifest_key):
+    if (stamp.get('key') != manifest_key or stamp.get('provenance') != manifest
+            or stamp.get('jars') != jars_at(directory, manifest['modules'])):
+        fail('cached connector jars do not match the requested provenance and file hashes')
+    print('connector cache provenance and jar hashes verified')
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 sub = parser.add_subparsers(dest='command', required=True)
 prepare = sub.add_parser('prepare')
@@ -175,7 +207,12 @@ prepare.add_argument('--output', type=Path, required=True)
 prepare.add_argument('--modules', default=MODULES)
 for name in ('key', 'seal', 'verify'):
     command = sub.add_parser(name)
-    command.add_argument('--manifest', type=Path, required=True)
+    if name == 'verify':
+        identity = command.add_mutually_exclusive_group(required=True)
+        identity.add_argument('--manifest', type=Path)
+        identity.add_argument('--expected-key')
+    else:
+        command.add_argument('--manifest', type=Path, required=True)
     if name != 'key': command.add_argument('--jars', type=Path, required=True)
     if name == 'seal':
         command.add_argument('--repo-local', type=Path, required=True)
@@ -280,12 +317,23 @@ try:
             fail('PDK snapshot provenance changed between probe and connector build')
         stamp = {'key': key(manifest), 'provenance': manifest, 'jars': jars_at(args.jars, manifest['modules'])}
         (args.jars / STAMP).write_text(json.dumps(stamp, indent=2, sort_keys=True) + '\n')
+    elif args.expected_key is not None:
+        stamp = read_restored_stamp(args.jars)
+        manifest = validate_manifest(stamp['provenance'])
+        try:
+            manifest_key = key(manifest)
+            if manifest_key != args.expected_key:
+                print('::error::Restored prewarm connector contents do not match the verified producer key.')
+                sys.exit(1)
+            verify_cache(stamp, manifest, args.jars, manifest_key)
+        except OSError:
+            fail('could not read restored connector JARs')
+        except RecursionError:
+            fail('restored connector cache provenance exceeds supported nesting')
     else:
         manifest = load(args.manifest)
         stamp = json.loads((args.jars / STAMP).read_text())
-        if stamp.get('key') != key(manifest) or stamp.get('provenance') != manifest or stamp.get('jars') != jars_at(args.jars, manifest['modules']):
-            fail('cached connector jars do not match the requested provenance and file hashes')
-        print('connector cache provenance and jar hashes verified')
+        verify_cache(stamp, manifest, args.jars, key(manifest))
 except (ValueError, OSError, ET.ParseError, subprocess.CalledProcessError) as error:
     print(f'connector cache: {error}', file=sys.stderr)
     sys.exit(1)
