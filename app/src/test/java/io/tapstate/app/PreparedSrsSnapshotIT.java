@@ -3595,6 +3595,58 @@ class PreparedSrsSnapshotIT {
                     healthChecks.set(0);
                     assertThat(source.tryReadGroup(keys).orElseThrow()).containsOnlyKeys(42).containsEntry(42, latest);
                     assertThat(healthChecks.get()).isOne();
+                    // The replica retains Int32, but a carried reference addresses its logical Long key.
+                    var carried = Envelope.read(1, "t1", Map.of("_id",
+                            io.tapstate.spi.sink.internal.SourceNumbers.carry(101)), null).withOrder(SourceOrder.snapshotRow(1));
+                    var selectedKeys = Map.<Object, Map<String, Object>>of("item",
+                            Map.of("_id", io.tapstate.spi.sink.internal.SourceNumbers.carry(42)));
+                    var selectedRow = Map.<String, Object>of("_id", 42L, "order_id", 101, "qty", 3);
+                    var itemLookup = new io.tapstate.runtime.engine.nest.NestLookup(List.of("product"), "item",
+                            "item", "selections", List.of("_id"), "orders", List.of("selected"),
+                            List.of("id"), List.of(), 1);
+                    var replica = new ScopedNestReplicaLookups(Map.of("selections", input), Map.of(owner, List.of(selection)),
+                            null, Map.of(), Map.of()).bind(hz, itemLookup);
+                    assertThat(replica.discover(Set.of(List.of(42)))).containsEntry(List.of(42), Map.of("_id", 42));
+                    assertThat(replica.discover(Set.of(List.of(42L)))).containsEntry(List.of(42L), Map.of());
+                    var plain = Envelope.read(1, "t1", Map.of("_id", 101L), null).withOrder(SourceOrder.snapshotRow(1));
+                    assertThat(reader.read(List.of(plain)).orElseThrow()).isEmpty();
+                    assertThat(reader.selected(1, Map.of("item", Map.of("_id", 42L)))).containsEntry("item", latest);
+                    healthChecks.set(0);
+                    var matches = reader.read(List.of(plain, carried)).orElseThrow();
+                    assertThat(matches).hasSize(1);
+                    var match = matches.getFirst().row().after();
+                    var logical = Map.<String, Object>of("_id", 42, "order_id", 101L, "qty", 3);
+                    assertThat(ConvertedValue.unwrap(match)).isEqualTo(logical);
+                    assertThat(ConvertedValue.unwrap(reader.selected(1, selectedKeys).get("item"))).isEqualTo(selectedRow);
+                    assertThat(ConvertedValue.unwrap(source.tryReadGroup(selectedKeys).orElseThrow().get("item")))
+                            .isEqualTo(selectedRow);
+                    assertThat(healthChecks.get()).isEqualTo(3);
+
+                    // Registration must preserve the proof for a second read. A stale relation must not match.
+                    var byOrder = new io.tapstate.runtime.engine.nest.NestLookup(List.of("product"), "item",
+                            "item", "byOrder", List.of("order_id", "qty"), "orders", List.of("_id", "amount"),
+                            List.of("_id"), List.of(), 1);
+                    var registered = new ScopedNestReplicaLookups(Map.of("byOrder", input)).bind(hz, byOrder);
+                    var referenceKey = List.of(101L, 3);
+                    var stored = registered.selection(match);
+                    assertThat(registered.read(Map.of(referenceKey, stored))).containsEntry(referenceKey, logical);
+                    var wrongWidth = List.of(101L, 3L);
+                    assertThat(registered.read(Map.of(wrongWidth, stored))).containsEntry(wrongWidth, Map.of());
+                    var moved = new LinkedHashMap<>(stored);
+                    moved.put("order_id", io.tapstate.spi.sink.internal.SourceNumbers.carry(102));
+                    var stale = List.of(102L, 3);
+                    assertThat(registered.read(Map.of(stale, moved))).containsEntry(stale, Map.of());
+
+                    var compact = Map.<String, Object>of("_id", 42,
+                            "order_id", io.tapstate.spi.sink.internal.SourceNumbers.carry(101));
+                    var physical = Map.<Object, Map<String, Object>>of("item", source.physical(compact));
+                    var grouped = source.tryReadGroup(physical).orElseThrow().get("item");
+                    assertThat(ConvertedValue.unwrap(source.project(grouped))).isEqualTo(logical);
+                    var paged = source.readPhysical(physical).get("item");
+                    assertThat(ConvertedValue.unwrap(source.project(paged))).isEqualTo(logical);
+                    assertThat(source.project(paged)).containsAllEntriesOf(compact);
+                    assertThat(source.project(grouped)).containsAllEntriesOf(compact);
+
                     terminalFailure.set(failedJob);
                     assertThatThrownBy(() -> source.tryReadGroup(keys)).isSameAs(failedJob);
                     assertThatThrownBy(source::check).isSameAs(failedJob);
