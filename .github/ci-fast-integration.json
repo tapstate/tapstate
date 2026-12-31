@@ -159,6 +159,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoDirectChannelStoreIT", "method": "losingAuthorityAfterAnExistingBatchDeletionRollsBackTheWholeSettlement"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoDirectChannelStoreIT", "method": "aCrashedUnanchoredFirstProducerDoesNotAuthorizeANewUnknownBaseline"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsLogStoreIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSplitSrsLogStoreIT", "method": "aLateDuplicateRollsTheInsertBackAndTheUpsertRedoLeavesTheLogComplete"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "routeHandoffKeepsBothCheckpointsOnRefusalAndTranslatesTheConfirmedBoundaryInBothDirections"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "routeHandoffKeepsTheDirectAckWhenTheSharedBoundaryWasTrimmed"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "routeHandoffKeepsTheDirectAckWhenTheSharedIndexIsUnavailable"},
