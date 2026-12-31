@@ -126,6 +126,16 @@ public enum CardinalityBudget {
     /** How long folding rollup fields took, per nest namespace that renders any. */
     ROLLUP_FOLD_DURATION("tapstate.pipeline.nest.rollup.fold.duration", MetricAttributes.NEST_NAMESPACE, 1_000,
             Fold.ADDED),
+    /**
+     * What the durable store behind each change ring a pipeline reads has cost: one series per ring, and a
+     * pipeline reads one ring per source table, so these are budgeted like the table.
+     */
+    SRS_STORE_LOADS("tapstate.pipeline.srs.store.loads", MetricAttributes.SRS_RING, 1_000, Fold.ADDED),
+    SRS_STORE_LOAD_TIME("tapstate.pipeline.srs.store.load.time", MetricAttributes.SRS_RING, 1_000, Fold.ADDED),
+    SRS_STORE_LOAD_ROUND_TRIPS("tapstate.pipeline.srs.store.load.round_trips", MetricAttributes.SRS_RING, 1_000,
+            Fold.ADDED),
+    SRS_STORE_APPEND_DURATION("tapstate.pipeline.srs.store.append.duration", MetricAttributes.SRS_RING, 1_000,
+            Fold.ADDED),
     JOIN_RECOMPUTE_ROWS("tapstate.pipeline.join.recompute.rows", MetricAttributes.JOIN_NAMESPACE, 1_000,
             Fold.ADDED),
     JOIN_RECOMPUTE_ROWS_TOTAL("tapstate.pipeline.join.recompute.rows.total", MetricAttributes.JOIN_NAMESPACE,

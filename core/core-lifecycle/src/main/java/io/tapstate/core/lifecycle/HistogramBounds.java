@@ -80,7 +80,21 @@ public enum HistogramBounds {
      */
     ROLLUP_FOLD_DURATION("tapstate.pipeline.nest.rollup.fold.duration", List.of(
             0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1,
-            0.25, 1.0));
+            0.25, 1.0)),
+
+    /**
+     * How long one batch of changes took to be written to the durable change log behind a change ring, on the
+     * partition thread that admits them. The same range as a state commit: both are one store write.
+     */
+    SRS_APPEND_DURATION("tapstate.pipeline.srs.store.append.duration", List.of(
+            0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)),
+
+    /**
+     * How many store round trips reading one change back from the durable change log cost. Finest in the single
+     * digits, where one read transaction lands, so a read that costs a few trips more is told apart.
+     */
+    SRS_LOAD_ROUND_TRIPS("tapstate.pipeline.srs.store.load.round_trips", "{round_trip}", List.of(
+            1.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0));
 
     /** The unit every duration histogram here is measured in; their bounds are in it. */
     public static final String UNIT = "s";

@@ -32,6 +32,7 @@ import io.tapstate.core.lifecycle.StateCommitReading;
 import io.tapstate.core.lifecycle.StateWeightReading;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.SnapshotReading;
+import io.tapstate.core.lifecycle.SrsStoreReading;
 import io.tapstate.core.lifecycle.StageReading;
 import io.tapstate.core.lifecycle.TableSnapshot;
 import io.tapstate.core.lifecycle.StateJson;
@@ -222,6 +223,11 @@ public final class ObservationPublisher {
     private static final String NEST_DEAD_LETTERED_METRIC = "tapstate.pipeline.nest.dead_lettered";
     private static final String JOIN_RECOMPUTE_ROWS_METRIC = "tapstate.pipeline.join.recompute.rows";
     private static final String JOIN_RECOMPUTE_ROWS_TOTAL_METRIC = "tapstate.pipeline.join.recompute.rows.total";
+    /** What the store behind each change ring the pipeline reads has cost, one point per ring; facts only. */
+    static final String SRS_STORE_LOADS_METRIC = "tapstate.pipeline.srs.store.loads";
+    static final String SRS_STORE_LOAD_TIME_METRIC = "tapstate.pipeline.srs.store.load.time";
+    static final String SRS_STORE_LOAD_ROUND_TRIPS_METRIC = "tapstate.pipeline.srs.store.load.round_trips";
+    static final String SRS_STORE_APPEND_DURATION_METRIC = "tapstate.pipeline.srs.store.append.duration";
 
     private static final String RECORD_UNIT = "{record}";
 
@@ -471,6 +477,8 @@ public final class ObservationPublisher {
     private final AtomicReference<Function<String, CheckpointJobReadings>> checkpointJobReadings =
             new AtomicReference<>();
     private final AtomicReference<Function<String, Map<String, Long>>> aggregateReadings =
+            new AtomicReference<>(id -> Map.of());
+    private final AtomicReference<Function<String, Map<String, SrsStoreReading>>> srsStoreReadings =
             new AtomicReference<>(id -> Map.of());
     private final Function<String, Map<String, Long>> frontierGaps;
     private final Function<String, Map<String, NestStateReading>> nestStateReadings;
@@ -935,6 +943,38 @@ public final class ObservationPublisher {
         return this;
     }
 
+    /** This publisher, also reporting what the store behind each change ring a pipeline reads has cost. */
+    public ObservationPublisher withSrsStoreReadings(Function<String, Map<String, SrsStoreReading>> readings) {
+        this.srsStoreReadings.set(Objects.requireNonNull(readings, "readings"));
+        return this;
+    }
+
+    /** The ring store facts, one point per ring that reported; nothing at all for a pipeline with none. */
+    static List<MetricFact> srsStoreFacts(String pipelineId, Instant at, Map<String, SrsStoreReading> readings) {
+        if (readings.isEmpty()) {
+            return List.of();
+        }
+        List<MetricPoint> loads = new ArrayList<>();
+        List<MetricPoint> loadTime = new ArrayList<>();
+        List<MetricPoint> loadTrips = new ArrayList<>();
+        List<MetricPoint> appends = new ArrayList<>();
+        readings.forEach((ring, reading) -> {
+            Map<String, String> attributes = Map.of(PIPELINE_ID_ATTRIBUTE, pipelineId, MetricAttributes.SRS_RING, ring);
+            Instant since = reading.countingSince();
+            loads.add(MetricPoint.accumulated(attributes, since, at, reading.loads()));
+            loadTime.add(MetricPoint.accumulated(attributes, since, at, reading.loadNanos() / 1_000_000L));
+            loadTrips.add(MetricPoint.distribution(attributes, since, at, reading.loadRoundTrips()));
+            appends.add(MetricPoint.distribution(attributes, since, at, reading.appendDuration()));
+        });
+        return List.of(
+                new MetricFact(SRS_STORE_LOADS_METRIC, MetricType.COUNTER, "{load}", loads),
+                new MetricFact(SRS_STORE_LOAD_TIME_METRIC, MetricType.COUNTER, "ms", loadTime),
+                new MetricFact(SRS_STORE_LOAD_ROUND_TRIPS_METRIC, MetricType.HISTOGRAM,
+                        HistogramBounds.SRS_LOAD_ROUND_TRIPS.unit(), loadTrips),
+                new MetricFact(SRS_STORE_APPEND_DURATION_METRIC, MetricType.HISTOGRAM,
+                        HistogramBounds.SRS_APPEND_DURATION.unit(), appends));
+    }
+
     /** One fact per family that reported, one point per step. */
     static List<MetricFact> aggregateFacts(String pipelineId, Instant at, Map<String, Long> readings) {
         List<MetricFact> facts = new ArrayList<>();
@@ -1149,6 +1189,7 @@ public final class ObservationPublisher {
                     });
                 measured.addAll(aggregateFacts(pipelineId, at,
                         operators == null ? aggregateReadings.get().apply(pipelineId) : operators.aggregates()));
+                measured.addAll(srsStoreFacts(pipelineId, at, srsStoreReadings.get().apply(pipelineId)));
                 LastIncrementalEvent nextIncremental = LastIncrementalEvent.merge(
                         priorIncremental, movement.lastIncrementalEventBySource());
                 published = new Observation(pipelineId, actual,

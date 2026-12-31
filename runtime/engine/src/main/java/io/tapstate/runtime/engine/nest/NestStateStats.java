@@ -2,6 +2,7 @@ package io.tapstate.runtime.engine.nest;
 
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.core.lifecycle.HistogramBounds;
+import io.tapstate.core.lifecycle.HistogramCounter;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -324,12 +325,12 @@ public final class NestStateStats {
         }
         private void publishKeys() { if (publisher != null) publisher.accept(keyAccess()); }
         private final LongAdder rootsRendered = new LongAdder();
-        private final Distribution keys = new Distribution(HistogramBounds.STATE_COMMIT_KEYS);
-        private final Distribution roundTrips = new Distribution(HistogramBounds.STATE_COMMIT_ROUND_TRIPS);
-        private final Distribution commitDuration = new Distribution(HistogramBounds.STATE_COMMIT_DURATION);
-        private final Distribution documentBytes = new Distribution(HistogramBounds.STATE_DOCUMENT_BYTES);
-        private final Distribution commitBytes = new Distribution(HistogramBounds.STATE_COMMIT_BYTES);
-        private final Distribution foldDuration = new Distribution(HistogramBounds.ROLLUP_FOLD_DURATION);
+        private final HistogramCounter keys = new HistogramCounter(HistogramBounds.STATE_COMMIT_KEYS);
+        private final HistogramCounter roundTrips = new HistogramCounter(HistogramBounds.STATE_COMMIT_ROUND_TRIPS);
+        private final HistogramCounter commitDuration = new HistogramCounter(HistogramBounds.STATE_COMMIT_DURATION);
+        private final HistogramCounter documentBytes = new HistogramCounter(HistogramBounds.STATE_DOCUMENT_BYTES);
+        private final HistogramCounter commitBytes = new HistogramCounter(HistogramBounds.STATE_COMMIT_BYTES);
+        private final HistogramCounter foldDuration = new HistogramCounter(HistogramBounds.ROLLUP_FOLD_DURATION);
         private final LongAccumulator largestDocumentBytes = new LongAccumulator(Math::max, 0L);
 
         /**
@@ -338,53 +339,5 @@ public final class NestStateStats {
          */
         private final long countingSinceMillis = System.currentTimeMillis();
         private final LongAccumulator pendingHighWater = new LongAccumulator(Math::max, 0L);
-    }
-
-    /**
-     * Bucket counts over one instrument's registered bounds, and the sum of what was observed in the unit the
-     * caller keeps it in. Adders, for the reason the other counters are: written on every commit, read only
-     * when a reading is left.
-     */
-    private static final class Distribution {
-
-        private final java.util.List<Double> bounds;
-        private final LongAdder[] buckets;
-        private final LongAdder count = new LongAdder();
-        private final LongAdder sum = new LongAdder();
-
-        private Distribution(HistogramBounds instrument) {
-            this.bounds = instrument.bounds();
-            this.buckets = new LongAdder[instrument.buckets()];
-            for (int i = 0; i < buckets.length; i++) {
-                buckets[i] = new LongAdder();
-            }
-        }
-
-        /** One observation: {@code value} decides the bucket, in the bounds' unit; {@code kept} is summed. */
-        private void observe(double value, long kept) {
-            int bucket = 0;
-            while (bucket < bounds.size() && value > bounds.get(bucket)) {
-                bucket++;
-            }
-            buckets[bucket].increment();
-            count.increment();
-            sum.add(kept);
-        }
-
-        private long count() {
-            return count.sum();
-        }
-
-        private long sum() {
-            return sum.sum();
-        }
-
-        private long[] read() {
-            long[] read = new long[buckets.length];
-            for (int i = 0; i < buckets.length; i++) {
-                read[i] = buckets[i].sum();
-            }
-            return read;
-        }
     }
 }

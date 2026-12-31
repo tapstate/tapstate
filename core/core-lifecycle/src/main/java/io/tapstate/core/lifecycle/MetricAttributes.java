@@ -25,8 +25,9 @@ import java.util.Set;
  *       engine draws a vertex with, see {@link Stage}.</li>
  * </ul>
  *
- * <p>Three more keys name a thing the pipeline's own definition draws: the chain a frontier reading is
- * about, the namespace a nest keeps its state under, and the namespace a join rebuilds a dimension in.
+ * <p>More keys name a thing the pipeline's own definition draws: the chain a frontier reading is about, the
+ * namespace a nest keeps its state under, the namespace a join rebuilds a dimension in, and the change ring a
+ * source reads.
  * Like the table, each is a name the definition gives rather than a stable identity the product mints —
  * rename the thing and its series ends where a new one begins — and, like the table, how many of them
  * there are is decided by the definition and not by the rows that flow through it. What a point may
@@ -57,6 +58,11 @@ public final class MetricAttributes {
     public static final String JOIN_NAMESPACE = "tapstate.join.namespace";
     /** The aggregate step a reading about that step's state is about. */
     public static final String AGGREGATE_STEP = "tapstate.aggregate.step";
+    /**
+     * The change ring a reading about its durable store is about, by its full name: one per chain and table.
+     * Kept whole because a keyed chain id may itself contain dots, so the name cannot be split back.
+     */
+    public static final String SRS_RING = "tapstate.srs.ring";
     public static final String DIRECTION = "direction";
     public static final String OP = "op";
     public static final String CODE = "code";
