@@ -100,10 +100,9 @@ class SteadyStateRunningPipelineMongoBudgetIT {
                         .as("steady-state shared SRS backs off unchanged retentionSnapshot polling")
                         .isLessThanOrEqualTo(4);
 
-                var bounds = SystemCollections.SRS_LOG_BOUNDS.on(cacheDb).find().first();
-                assertThat(bounds).containsEntry("trimmedThrough", -1L);
+                assertThat(boundsDocument(cacheDb, "srs-log-tail:")).containsEntry("trimmedThrough", -1L);
                 assertThat(SystemCollections.SRS_EVENTS.on(cacheDb).countDocuments())
-                        .isEqualTo(bounds.getLong("largestSequence") + 1);
+                        .isEqualTo(boundsDocument(cacheDb, "srs-log-bounds:").getLong("largestSequence") + 1);
 
                 // Verify live CDC delivery across both shared pipelines remains intact after steady-state idling.
                 files.cdc(src, TABLE, CdcOp.INSERT, 1);
@@ -139,10 +138,16 @@ class SteadyStateRunningPipelineMongoBudgetIT {
                 """.formatted(id, SOURCE_ID, id, TABLE, id, targetId);
     }
 
+    /** The test's single ring keeps its largest sequence in one document and its retired prefix in another. */
+    private static Document boundsDocument(MongoDatabase cacheDb, String idPrefix) {
+        return SystemCollections.SRS_LOG_BOUNDS.on(cacheDb)
+                .find(new Document("_id", new Document("$regex", "^" + idPrefix))).first();
+    }
+
     private static void awaitRetentionSettled(MongoDatabase cacheDb) {
         var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cacheDb);
         Await.until("both pipelines to acknowledge the same durable tail", Duration.ofSeconds(30), () -> {
-            var bounds = SystemCollections.SRS_LOG_BOUNDS.on(cacheDb).find().first();
+            var bounds = boundsDocument(cacheDb, "srs-log-bounds:");
             if (bounds == null || bounds.getLong("largestSequence") < 0) return false;
             var floor = new Document("table", TABLE).append("sequence", bounds.getLong("largestSequence"));
             return offsets.countDocuments(new Document("ringDoneThrough", new Document("$elemMatch", floor))) == 2
