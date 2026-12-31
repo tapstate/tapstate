@@ -329,7 +329,8 @@ public final class NestDag {
         Vertex vertex = width.sized(dag.newVertex(lookup.name(), width.metaSupplier(lookup.name(),
                 new NestLookupSupplier(lookup, binding.stores(),
                         binding.settings().referrersAllowedIn(lookup.mapName()),
-                        frontier == null ? null : frontier.axes(), chains, replicas, finalPath),
+                        frontier == null ? null : frontier.axes(), chains, replicas, finalPath,
+                        preparation != null && lookup.referrerPathId().isEmpty()),
                 frontier == null ? null : frontier.axes(), chains)));
         width.buffer(vertex, new io.tapstate.runtime.engine.VertexBufferBound(
                 Math.max(DrainFolding.MAX_KEYS_HELD, (long) NestReferencePages.READ_WIDTH * NestReferencePages.ROWS)
@@ -656,15 +657,17 @@ public final class NestDag {
         private final ChainAxes axes;
         private final Map<Integer, List<String>> chainsByOrdinal;
         private final NestBinding.ReplicaLookups replicas;
+        private final boolean preparedRoot;
         private transient NestBinding.ReplicaLookup replica;
         private transient NestBinding.NestStores bound;
 
         private NestLookupSupplier(NestLookup lookup, NestBinding.NestStores stores, long referrersAllowed,
                 ChainAxes axes, Map<Integer, List<String>> chainsByOrdinal, NestBinding.ReplicaLookups replicas,
-                boolean finalPath) {
+                boolean finalPath, boolean preparedRoot) {
             this.finalPath = finalPath;
             this.lookup = lookup;
             this.replicas = replicas;
+            this.preparedRoot = preparedRoot;
             this.stores = stores;
             this.referrersAllowed = referrersAllowed;
             this.axes = axes;
@@ -684,7 +687,8 @@ public final class NestDag {
                 // A level's bounds are worked out per instance, so each processor gets its own: sharing
                 // one would combine what different partitions have seen into a single promise.
                 processors.add(LookupProcessor.bound(lookup, bound.forLookup(lookup),
-                        bound.forReferences(lookup), referrersAllowed, axes, chainsByOrdinal, replica).finalPath(finalPath));
+                        bound.forReferences(lookup), referrersAllowed, axes, chainsByOrdinal, replica, preparedRoot)
+                        .finalPath(finalPath));
             }
             return processors;
         }
