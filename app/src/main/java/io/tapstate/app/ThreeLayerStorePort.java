@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.control.core.PipelineObservationQueryService.SnapshotObservation;
 import io.tapstate.core.common.TapstateException;
@@ -13,6 +14,7 @@ import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -1223,12 +1225,17 @@ final class ThreeLayerStorePort implements StorePort {
         });
     }
 
-    private <T> Optional<T> readPublishedObservation(
-            String pipeline, BiFunction<PipelineIntentScope, Observation, T> project) {
+    private Optional<PipelineStateMapping> displayMapping(String pipeline) {
         active();
         var retained = configuration.pipelineStates().read(pipeline);
         active();
         if (retained.isPresent() && !pipeline.equals(retained.orElseThrow().pipelineId())) throw refused();
+        return retained;
+    }
+
+    private <T> Optional<T> readPublishedObservation(
+            String pipeline, BiFunction<PipelineIntentScope, Observation, T> project) {
+        var retained = displayMapping(pipeline);
         if (retained.isEmpty() || retained.orElseThrow().phase() == PipelineStateMapping.Phase.RETIRED) {
             // A retained deletion fence is not an observable run. Only CONFIG absence can
             // classify this as unknown; a live definition with a missing mapping stays fenced.
@@ -1249,7 +1256,7 @@ final class ThreeLayerStorePort implements StorePort {
         } catch (TapstateException failure) {
             boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
                     || failure.code() == IoError.CACHE_BUSINESS_FENCED;
-            if (!retiredScope || mapping.equals(currentMapping(pipeline))) throw failure;
+            if (!retiredScope || mapping.equals(recheckAfterFence(failure, () -> currentMapping(pipeline)))) throw failure;
             return Optional.empty();
         }
     }
@@ -1299,16 +1306,62 @@ final class ThreeLayerStorePort implements StorePort {
             @Override public void delete(String pipeline) { throw refused(); }
         };
     }
-    io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore.Selection selectNodeHistory(
+    /**
+     * Display reads discard a workload refusal only after a confirmed generation change.
+     * CACHE business and authentication fences belong to the binding, not the generation.
+     * Propagate them unchanged to the history query without a second mapping read.
+     */
+    Optional<MongoCacheNodeMetricsStore.Selection> selectNodeHistory(
             String pipeline, Instant from, Instant to, io.tapstate.core.lifecycle.PipelineNodeMetrics.Execution execution,
             List<String> nodes, int limit, Duration allowance) {
-        var original = scope(pipeline);
-        if (unprepared(pipeline)) return new io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore.Selection(
-                List.of(), null, List.of(), false);
-        var result = bound.cache().pipelineNodeMetrics(original, null, this::active)
-                .select(from, to, execution, nodes, limit, allowance);
-        if (!original.equals(scope(pipeline))) throw refused();
-        return result;
+        Function<PipelineIntentScope, MongoCacheNodeMetricsStore.Selection> select = original ->
+                bound.cache().pipelineNodeMetrics(original, null, this::active)
+                        .select(from, to, execution, nodes, limit, allowance);
+        if (pass != null || control != null) {
+            var original = scope(pipeline);
+            if (unprepared(pipeline)) return emptyHistory();
+            var result = select.apply(original);
+            if (!original.equals(scope(pipeline))) throw refused();
+            return Optional.of(result);
+        }
+        var retained = displayMapping(pipeline);
+        if (retained.isEmpty() || retained.get().phase() != PipelineStateMapping.Phase.ACTIVE) return Optional.empty();
+        var original = activeScope(pipeline, retained.get());
+        Optional<MongoCacheNodeMetricsStore.Selection> result;
+        try {
+            result = selectPreparedHistory(original, select);
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.WORKLOAD_CLAIM_FENCED) throw failure;
+            if (retained.equals(recheckAfterFence(failure, () -> displayMapping(pipeline)))) throw failure;
+            return Optional.empty();
+        }
+        return retained.equals(displayMapping(pipeline)) ? result : Optional.empty();
+    }
+
+    private Optional<MongoCacheNodeMetricsStore.Selection> selectPreparedHistory(PipelineIntentScope original,
+            Function<PipelineIntentScope, MongoCacheNodeMetricsStore.Selection> select) {
+        active();
+        var prepared = configuration.preparations().read(original.pipelineId());
+        if (prepared.isEmpty()) return Optional.empty();
+        var preparation = prepared.orElseThrow();
+        if (preparation.phase() == PipelinePreparation.Phase.UNASSIGNED) return emptyHistory();
+        if (!original.equals(preparation.scope())) return Optional.empty();
+        if (preparation.phase() == PipelinePreparation.Phase.ISSUED) return emptyHistory();
+        return Optional.of(select.apply(original));
+    }
+
+    private static <T> T recheckAfterFence(TapstateException failure, Supplier<T> readMapping) {
+        try {
+            return readMapping.get();
+        } catch (RuntimeException recheck) {
+            // Report why the mapping could not be verified and retain the triggering fence.
+            if (failure != recheck) recheck.addSuppressed(failure);
+            throw recheck;
+        }
+    }
+
+    private static Optional<MongoCacheNodeMetricsStore.Selection> emptyHistory() {
+        return Optional.of(new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), false));
     }
 
     @Override public RateHistoryStore rateHistory() {

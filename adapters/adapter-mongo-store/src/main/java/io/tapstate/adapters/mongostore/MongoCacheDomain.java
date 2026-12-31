@@ -549,6 +549,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return replicaTables(expected, requireActive);
     }
 
+    public boolean hasSrsReplicaControl(CacheBusinessScope expected, String capture, Runnable requireActive) {
+        return replicaTables(expected, requireActive).hasControlForCapture(capture);
+    }
+
     /** Prepares log accounting and its checkpoint index before starting a retained cache. */
     public void prepareSrsLogManagement(CacheBusinessScope expected, Runnable requireActive) {
         Runnable active = () -> { businessActive(); requireActive.run(); };

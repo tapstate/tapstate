@@ -21,6 +21,8 @@ import com.sun.jdi.request.EventRequestManager;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.e2e.mongowitness.WriteTableWitness;
 import io.tapstate.runtime.engine.OperatorMapCoordinates;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.core.lifecycle.LifecycleVerb;
@@ -129,6 +131,29 @@ class ANestFirstFilingPublishesEachDocumentOnceIT {
             updateCustomer(mysql, "after-restart");
             awaitCustomerName(mongo, target, "after-restart");
             assertThat(mongo.count(target, ORDERS)).isEqualTo(ROWS);
+
+            int missingCustomer = ROWS + 1;
+            try (Connection connection = SharedMySql.connect(mysql);
+                    PreparedStatement update = connection.prepareStatement("UPDATE orders SET customer_id = ? WHERE id = 1")) {
+                update.setInt(1, missingCustomer);
+                assertThat(update.executeUpdate()).isEqualTo(1);
+            }
+            Await.until("the changed order to drop its former customer",
+                    () -> mongo.fetch(target, ORDERS, Map.of("id", 1))
+                            .map(order -> ((Number) order.get("customer_id")).intValue() == missingCustomer
+                                    && !order.containsKey("customer")).orElse(false),
+                    () -> String.valueOf(mongo.fetch(target, ORDERS, Map.of("id", 1))));
+            try (Connection connection = SharedMySql.connect(mysql);
+                    PreparedStatement insert = connection.prepareStatement("INSERT INTO customers (id, name) VALUES (?, ?)")) {
+                insert.setInt(1, missingCustomer);
+                insert.setString(2, "late-customer");
+                assertThat(insert.executeUpdate()).isEqualTo(1);
+            }
+            awaitCustomerName(mongo, target, "late-customer");
+            assertThat(mongo.fetch(target, ORDERS, Map.of("id", 1))).hasValueSatisfying(order ->
+                    assertThat(order.get("customer")).isInstanceOfSatisfying(Document.class, customer ->
+                            assertThat(customer).containsEntry("id", (long) missingCustomer)));
+            assertThat(mongo.count(target, ORDERS)).isEqualTo(ROWS);
         }
     }
 
@@ -157,9 +182,15 @@ class ANestFirstFilingPublishesEachDocumentOnceIT {
                     return current >= ROWS && System.nanoTime() - unchangedSince[0] >= Duration.ofSeconds(8).toNanos();
                 }, () -> "reference accesses " + settled[0]);
         long accesses = settled[0];
-        // Registrations still cost one access each. Customer wake reads must fold across rows; the
-        // old row-at-a-time path costs another ROWS accesses while producing identical target data.
-        assertThat(accesses).as("reference accesses after the customer-first snapshot")
+        double extraPerOrder = (accesses - ROWS) / (double) ROWS;
+        System.out.printf(Locale.ROOT, "NEST customer-first reference cost pipeline=%s namespace=%s rows=%d "
+                        + "settled-accesses=%d extra-accesses-per-order=%.3f%n",
+                pipelineId, namespace, ROWS, accesses, extraPerOrder);
+        // Each order needs one reverse registration. Duplicate prepared registrations and row-at-a-time
+        // wake reads both add another ROWS accesses; the total alone cannot identify the operation.
+        assertThat(accesses).as("reference accesses after the customer-first snapshot, namespace=%s, "
+                        + "extra accesses per order=%.3f, inspect registration and wake reads to attribute excess",
+                namespace, extraPerOrder)
                 .isGreaterThanOrEqualTo(ROWS).isLessThanOrEqualTo(ROWS + ROWS / 2);
     }
 
@@ -216,7 +247,7 @@ class ANestFirstFilingPublishesEachDocumentOnceIT {
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
             control.registerConnector("mongodb",
-                    ObservedMongoConnectorJar.build(ConnectorJars.bytesFor("mongodb"), witness));
+                    ObservedMongoConnectorJar.observeFirstFiling(ConnectorJars.bytesFor("mongodb"), witness));
 
             Map<String, String> resources = new LinkedHashMap<>();
             resources.put("src_orders.tap.yml", sourceYaml("src_orders", ORDERS, mysql));
@@ -244,7 +275,9 @@ class ANestFirstFilingPublishesEachDocumentOnceIT {
                     () -> control.state(pipelineId).filter(PipelineState.COMPLETED::equals).isPresent(),
                     () -> String.valueOf(control.state(pipelineId)));
 
-            WriteLedger ledger = readWriteLedger(witness);
+            WriteLedger ledger = readWriteLedger(witness, replicaTables(storage),
+                    WriteTableWitness.connectionIdentity(targetUri, null),
+                    WriteTableWitness.connectionIdentity(storage.cacheUri(), storage.cacheDatabase()));
             if (server instanceof RealProcessServer process) {
                 var metrics = control.metricsNamed(pipelineId, "");
                 try (var log = Files.lines(process.output())) {
@@ -426,17 +459,52 @@ class ANestFirstFilingPublishesEachDocumentOnceIT {
                         .containsEntry("name", "customer-" + id));
     }
 
-    private static WriteLedger readWriteLedger(Path witness) throws Exception {
+    private static Map<String, String> replicaTables(PreparedNativeStore storage) {
+        try (var documents = new NativeSrsDocuments(storage);
+                var client = com.mongodb.client.MongoClients.create(storage.cacheUri())) {
+            var scope = documents.scope();
+            var expected = Map.of("src_orders", ORDERS, "src_customers", CUSTOMERS);
+            var controls = SystemCollections.SRS_REPLICA_CONTROL.on(client.getDatabase(storage.cacheDatabase()))
+                    .find(new Document("_id.clusterId", scope.clusterId()).append("_id.cacheIncarnation", scope.cacheIncarnation())
+                            .append("_id.sourceId", new Document("$in", List.copyOf(expected.keySet()))))
+                    .into(new ArrayList<>());
+            assertThat(controls).as("the two original source replica mappings").hasSize(2);
+            var seen = new java.util.HashSet<String>();
+            var tables = new LinkedHashMap<String, String>();
+            for (var control : controls) {
+                var id = control.get("_id", Document.class);
+                String source = id.getString("sourceId");
+                assertThat(seen.add(source)).as("one replica per original source").isTrue();
+                assertThat(id.getString("table")).isEqualTo(expected.get(source));
+                String table = control.getString("collection");
+                assertThat(table).isNotBlank().isNotEqualTo(ORDERS);
+                assertThat(tables.put(table, source.equals("src_orders") ? "_id,customer_id,id" : "_id,id,name")).isNull();
+            }
+            return Map.copyOf(tables);
+        }
+    }
+
+    private static WriteLedger readWriteLedger(Path witness, Map<String, String> replicas,
+            String target, String cache) throws Exception {
         assertThat(witness).as("the real Mongo connector's write ledger").isRegularFile();
         List<String> calls = Files.readAllLines(witness);
         long records = 0;
+        int targetCalls = 0;
+        assertThat(cache).as("the isolated CACHE and target destinations").isNotEqualTo(target);
         for (String call : calls) {
             String[] fields = call.split("\\t", -1);
-            assertThat(fields).as("one observed Mongo write callback").hasSize(3);
+            assertThat(fields).as("one observed Mongo write callback").hasSize(4);
+            if (fields[3].equals(cache)) {
+                assertThat(replicas).as("a write to an original CACHE replica").containsKey(fields[0]);
+                assertThat(fields[2]).as("the original replica model").isEqualTo(replicas.get(fields[0]));
+                continue;
+            }
+            assertThat(fields[3]).as("the business write destination").isEqualTo(target);
+            targetCalls++;
             assertThat(fields[0]).as("the table handed to the Mongo connector").isEqualTo(ORDERS);
             records += Long.parseLong(fields[1]);
         }
-        return new WriteLedger(calls.size(), records);
+        return new WriteLedger(targetCalls, records);
     }
 
     private record WriteLedger(int calls, long records) {}

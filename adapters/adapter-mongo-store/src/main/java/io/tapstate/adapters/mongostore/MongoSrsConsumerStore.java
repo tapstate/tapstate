@@ -362,9 +362,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore, SrsPublish
                 || state.resumeOverride() != null || state.checkpoint() == null
                 || !state.servingTables().equals(state.requestedTables())
                 || !state.servingTables().equals(live.servingTables())
-                || SystemCollections.SRS_REPLICA_CONTROL.on(database).find(session,
-                        new Document(CACHE_INCARNATION_PATH, scope.cacheIncarnation())
-                                .append("_id.captureBinding", state.captureId())).limit(1).first() != null)
+                || MongoSrsReplicaControlStore.hasControlForCapture(session, database, scope, state.captureId()))
             throw fullUnproven(chain);
         var root = new Document(held.root()).append(EPOCH_FIELD, state.epoch() + 1);
         return new View(root, chains.state(session, root), held.members(), held.cursors(), held.membershipRows(), held.cursorRows());
