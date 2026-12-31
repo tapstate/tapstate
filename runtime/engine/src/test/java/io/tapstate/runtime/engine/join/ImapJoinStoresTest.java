@@ -2,8 +2,24 @@ package io.tapstate.runtime.engine.join;
 
 import com.hazelcast.config.Config;
 import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.jet.core.test.TestInbox;
+import com.hazelcast.jet.core.test.TestOutbox;
+import com.hazelcast.jet.core.test.TestProcessorContext;
 import com.hazelcast.map.IMap;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.sql.JoinKey;
+import io.tapstate.core.sql.JoinKind;
+import io.tapstate.runtime.engine.OperatorMapBinding;
+import io.tapstate.runtime.engine.OperatorMapBindings;
+import io.tapstate.runtime.engine.OperatorMapCapacity;
+import io.tapstate.runtime.engine.OperatorMapConfigurations;
+import io.tapstate.runtime.engine.OperatorMapCoordinates;
+import io.tapstate.runtime.engine.OperatorRunManifest;
+import io.tapstate.runtime.engine.SettledPositions;
+import io.tapstate.spi.store.OperatorPlacement;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.KeyedStateStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -13,7 +29,6 @@ import org.junit.jupiter.api.TestInfo;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -72,6 +87,131 @@ class ImapJoinStoresTest {
         if (member != null) {
             member.shutdown();
         }
+    }
+
+    private ImapJoinStores scopedWriter() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", PIPELINE, 1);
+        var bindings = java.util.stream.Stream.of(OperatorPlacement.Resource.JOIN_FACTS,
+                OperatorPlacement.Resource.JOIN_INDEXES, OperatorPlacement.Resource.JOIN_DIMENSIONS,
+                OperatorPlacement.Resource.JOIN_WRITERS)
+                .map(kind -> OperatorMapCoordinates.join(scope, "cache", STEP, kind, DIMENSION))
+                .map(place -> new OperatorMapBinding(place, "run", "a".repeat(64))).toList();
+        var manifest = new OperatorRunManifest(PIPELINE, "run", bindings);
+        OperatorMapBindings.bindTo(member, (binding, active) -> cold);
+        OperatorMapConfigurations.install(member, manifest,
+                bindings.stream().map(b -> new OperatorMapCapacity(b.placement(), 1024)).toList());
+        var writer = new JoinStoresBinding.Snapshot(manifest).bind(member, PIPELINE, STEP);
+        assertThat(writer.snapshotBatches()).isFalse();
+        writer.enableSnapshotBatches();
+        return writer;
+    }
+
+    private static Envelope order(long id, long customer) {
+        return Envelope.read(1L, "orders", Map.of("id", id, "cust_id", customer), null);
+    }
+
+    private static String key(long id) {
+        return JoinKey.of(List.of(id)).name();
+    }
+
+    @Test
+    void snapshotReplaysPartiallySavedPagesAndMatchesALateDimensionOnce() {
+        var writer = scopedWriter();
+        var plan = JoinDriverTest.planOf(JoinKind.INNER);
+        var first = new JoinDriver(plan, List.of("id"), STEP, writer);
+        first.absorb(List.of(new SourceChange("o", order(1, 7)), new SourceChange("o", order(2, 8))));
+        assertThat(cold.filings).containsExactly(2, 2);
+        var next = List.of(new SourceChange("o", order(3, 7)), new SourceChange("o", order(4, 8)),
+                new SourceChange("o", order(5, 7)));
+        cold.rejectAfterFirstPage = true;
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> first.absorb(next))
+                .isInstanceOf(IllegalStateException.class).hasMessage("partial index write");
+        assertThat(writer.indexPage("c", key(7), 0)).containsExactly(key(1), key(3), key(5));
+        assertThat(writer.indexPage("c", key(8), 0)).containsExactly(key(2));
+        var replay = new JoinDriver(plan, List.of("id"), STEP, writer);
+        replay.absorb(next);
+        assertThat(writer.indexPage("c", key(7), 0)).containsExactly(key(1), key(3), key(5));
+        assertThat(writer.indexPage("c", key(8), 0)).containsExactly(key(2), key(4));
+        assertThat(replay.hasPending()).isFalse();
+        List<Envelope> delivered = new ArrayList<>();
+        replay.apply(List.of(new SourceChange("c", Envelope.read(2L, "customers",
+                Map.of("id", 7L, "name", "Ada"), null))), delivered::add);
+        assertThat(delivered).extracting(row -> row.after().get("order_id"))
+                .containsExactlyInAnyOrder(1L, 3L, 5L);
+    }
+
+    @Test
+    void coldHeadsInOnePartitionStillCommitTogether() {
+        var writer = scopedWriter();
+        var additions = new LinkedHashMap<String, List<String>>();
+        var partitions = member.getPartitionService();
+        int partition = partitions.getPartition(key(1)).getPartitionId();
+        for (long id = 1; additions.size() < 16; id++) {
+            String bucket = key(id);
+            if (partitions.getPartition(bucket).getPartitionId() == partition) {
+                additions.put(bucket, List.of(key(10)));
+            }
+        }
+        writer.appendNewFacts("c", additions);
+        additions.replaceAll((bucket, ignored) -> List.of(key(11)));
+        writer.appendNewFacts("c", additions);
+        assertThat(cold.filings).containsExactly(16, 16);
+        additions.keySet().forEach(bucket ->
+                assertThat(writer.indexPage("c", bucket, 0)).containsExactly(key(10), key(11)));
+    }
+
+    @Test
+    void snapshotKeepsThePageBoundaryAndCannotPublishFromARetiredBinding() {
+        var writer = scopedWriter();
+        String bucket = key(7);
+        var prefix = java.util.stream.LongStream.range(1, ReverseIndex.DEFAULT_PAGE_SIZE)
+                .mapToObj(ImapJoinStoresTest::key).toList();
+        writer.appendNewFacts("c", Map.of(bucket, prefix));
+        writer.appendNewFacts("c", Map.of(bucket, List.of(key(1000), key(1001))));
+        assertThat(writer.indexPageCount("c", bucket)).isEqualTo(2);
+        assertThat(writer.indexPage("c", bucket, 0)).hasSize(1000).endsWith(key(1000));
+        assertThat(writer.indexPage("c", bucket, 1)).containsExactly(key(1001));
+
+        var registry = OperatorMapBindings.resolve(member, true);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", PIPELINE, 1);
+        var successor = registry.originals(scope).stream()
+                .map(old -> new OperatorMapBinding(old.placement(), "next", "b".repeat(64))).toList();
+        registry.install(successor);
+        int before = cold.filings.size();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                writer.appendNewFacts("c", Map.of(key(9), List.of(key(1002)))))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        assertThat(cold.filings).hasSize(before);
+    }
+
+    @Test
+    void refusedSnapshotOutputKeepsTheMarkerBehindTheRowsWithoutReappending() throws Exception {
+        var writer = scopedWriter();
+        var driver = new JoinDriver(JoinDriverTest.planOf(JoinKind.LEFT), List.of("id"), STEP, writer);
+        var processor = new JoinProcessor(driver, Map.of(0, "o"));
+        var outbox = new TestOutbox(new int[]{2}, 2);
+        processor.init(outbox, new TestProcessorContext().setVertexName("joined"));
+        var marker = new SettledPositions(Map.of("orders",
+                new ChainPosition(new SourceOrder(1, 4), "p4")));
+        var inbox = new TestInbox(List.of(order(1, 7), order(2, 7), order(3, 8), order(1, 8), marker));
+        List<Object> emitted = new ArrayList<>();
+        processor.process(0, inbox);
+        assertThat(inbox.isEmpty()).isFalse();
+        for (int attempt = 0; attempt < 8 && !inbox.isEmpty(); attempt++) {
+            outbox.drainQueueAndReset(0, emitted, false);
+            processor.process(0, inbox);
+        }
+        outbox.drainQueueAndReset(0, emitted, false);
+        assertThat(inbox.isEmpty()).isTrue();
+        assertThat(emitted).extracting(item -> item instanceof JoinUpdate update
+                        ? update.event().op() : item)
+                .containsExactly(io.tapstate.core.event.Op.INSERT, io.tapstate.core.event.Op.INSERT,
+                        io.tapstate.core.event.Op.INSERT, io.tapstate.core.event.Op.DELETE,
+                        io.tapstate.core.event.Op.INSERT, marker);
+        assertThat(cold.filings).containsExactly(3, 2);
+        assertThat(writer.indexPage("c", key(7), 0)).containsExactly(key(2));
+        assertThat(writer.indexPage("c", key(8), 0)).containsExactly(key(3), key(1));
+        processor.close();
     }
 
     @Test
@@ -445,7 +585,21 @@ class ImapJoinStoresTest {
     /** A cold layer that says what it was asked, and how. */
     private static final class RecordingColdLayer implements KeyedStateStore {
 
-        private final Map<String, byte[]> entries = new HashMap<>();
+        private final Map<String, byte[]> entries = new java.util.concurrent.ConcurrentHashMap<>();
+        private final List<Integer> filings = new ArrayList<>();
+        private boolean rejectAfterFirstPage;
+
+        @Override
+        public void saveAll(String namespace, Map<String, byte[]> values) {
+            filings.add(values.size());
+            for (var entry : values.entrySet()) {
+                save(namespace, entry.getKey(), entry.getValue());
+                if (rejectAfterFirstPage && entry.getKey().startsWith("0/")) {
+                    rejectAfterFirstPage = false;
+                    throw new IllegalStateException("partial index write");
+                }
+            }
+        }
         private final List<String> singles = new ArrayList<>();
         private final List<Collection<String>> batches = new ArrayList<>();
 

@@ -284,6 +284,10 @@ public final class JoinDag {
             if (projection) {
                 return;
             }
+            if (binding instanceof JoinStoresBinding.Snapshot && context.memberCount() == 1
+                    && context.totalParallelism() == 1) {
+                ((ImapJoinStores) stores).enableSnapshotBatches();
+            }
             boundDisplaced = displaced.bind(pipelineId, stepId);
             // Metered from here and nowhere else: this is the one place a job is what the state is
             // being bound for, and a reading can only be left from a thread running its processors.

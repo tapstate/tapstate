@@ -31,7 +31,7 @@ import java.util.Set;
  * takes three orders of magnitude longer on a large recompute - the run is merely slow, and the slowness
  * points at the store rather than at the caller.
  *
- * <p><b>Every write is one change to one entry, applied where that entry lives.</b> Reading a value,
+ * <p><b>With concurrent writers each change is applied where the entry lives.</b> Reading a value,
  * changing it and putting it back is the protocol measured to lose updates whenever two writers touch a
  * key at once, and both writers exist here: fact rows are routed by their own key while dimension rows
  * are routed by theirs, so the two reach one bucket from two members. An entry processor runs on the
@@ -62,6 +62,50 @@ public final class ImapJoinStores implements JoinStores {
     private final String stepId;
     private final int pageSize;
     private final OperatorStepMaps names;
+    private boolean snapshotBatches;
+
+    void enableSnapshotBatches() {
+        snapshotBatches = names != null;
+    }
+
+    boolean snapshotBatches() {
+        return snapshotBatches;
+    }
+
+    void putNewFacts(Map<String, Map<String, Object>> rows) {
+        var writes = new SnapshotJoinWrites<>(member, facts());
+        rows.forEach(writes::add);
+        writes.flush();
+    }
+
+    void appendNewFacts(String source, Map<String, List<String>> additions) {
+        if (additions.isEmpty()) return;
+        var pages = index(source);
+        var writes = new SnapshotJoinWrites<>(member, pages);
+        var keys = new LinkedHashSet<ReverseBucket.At>();
+        additions.keySet().forEach(key -> keys.add(new ReverseBucket.At(key, 0)));
+        var heads = pages.getAll(keys);
+        var hot = member.getMap(pages.getName());
+        for (var at : keys) {
+            var head = heads.get(at);
+            var added = additions.get(at.dimensionKey());
+            // Only the sole writer reads this index. Evict the old image before saving, so
+            // partial commits reload from CACHE. LRU may already have evicted it during getAll.
+            boolean paged = head != null && head.furtherPages() != 0;
+            int size = head == null ? 0 : head.factKeys().size();
+            if (paged || size + added.size() > pageSize
+                    || (head != null && !hot.evict(at) && hot.isLocked(at))) {
+                // Leave overflow, existing tails and their hint protocol to the page owner.
+                for (String key : added) indexAdd(source, at.dimensionKey(), key);
+                continue;
+            }
+            var grown = new ArrayList<String>(size + added.size());
+            if (head != null) grown.addAll(head.factKeys());
+            grown.addAll(added);
+            writes.add(at, new ReverseBucket(grown));
+        }
+        writes.flush();
+    }
 
     public ImapJoinStores(HazelcastInstance member, String pipelineId, String stepId) {
         this(member, pipelineId, stepId, ReverseIndex.DEFAULT_PAGE_SIZE);
