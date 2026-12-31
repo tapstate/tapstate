@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
@@ -134,10 +135,12 @@ class KeylessTableIsRefusedAtApplyIT {
 
             control.discoverSchema(SOURCE_ID, "mysql", config);
 
-            var keylessObject = nestDefinitions(config, target, "nest_cases", KEYLESS, EmbedAs.OBJECT, false);
+            var keylessObject = nestDefinitions(
+                    config, target, "nest_cases", KEYLESS, EmbedAs.OBJECT, "nested_upsert_pipeline", false);
             assertKeylessNestChildRefusedWithoutPublication(control, keylessObject);
 
-            var keylessArray = nestDefinitions(config, target, "nest_cases", KEYLESS, EmbedAs.ARRAY, false);
+            var keylessArray = nestDefinitions(
+                    config, target, "nest_cases", KEYLESS, EmbedAs.ARRAY, "nested_upsert_pipeline", false);
             assertKeylessNestChildRefusedWithoutPublication(control, keylessArray);
 
             Map<String, String> keylessRootNest = new LinkedHashMap<>(keylessObject);
@@ -170,14 +173,17 @@ class KeylessTableIsRefusedAtApplyIT {
             ControlPlane.Refusal refusal = control.applyExpectingRefusal(keylessRootNest);
             assertThat(refusal.code()).isEqualTo(UPSERT_NEEDS_KEY);
             assertThat(refusal.params()).containsEntry("table", KEYLESS);
+            assertThat(control.artifactIds()).doesNotContain(SOURCE_ID, TARGET_ID, "keyless_root_nest_pipeline");
         }
     }
 
     @Test
+    @DisplayName("a keyed OBJECT snapshot writes one root to an empty upsert target")
     void aNestWithAnIndependentlyKeyedObjectWritesTheRootOnUpsert() throws Exception {
         SharedMySql.grantReplication(mysql);
         String root = "nest_keyed_cases";
         String child = "nest_keyed_events";
+        String pipeline = "keyed_object_snapshot_" + UUID.randomUUID().toString().replace("-", "");
         String targetDatabase = "keyed_child_nest_target";
         String targetUri = SharedMongo.replicaSetUrl(targetDatabase);
         var target = EndpointAddress.uri(targetUri);
@@ -198,12 +204,12 @@ class KeylessTableIsRefusedAtApplyIT {
             var control = NumericSource.connected(server, storage);
             var config = NumericSource.config(mysql);
             control.discoverSchema(SOURCE_ID, "mysql", config);
-            control.apply(nestDefinitions(config, targetUri, root, child, EmbedAs.OBJECT, true));
-            control.lifecycle("nested_upsert_pipeline", LifecycleVerb.START);
+            control.apply(nestDefinitions(config, targetUri, root, child, EmbedAs.OBJECT, pipeline, true));
+            control.lifecycle(pipeline, LifecycleVerb.START);
 
             Await.until("the keyed OBJECT snapshot to finish",
-                    () -> control.state("nested_upsert_pipeline").filter(PipelineState.COMPLETED::equals).isPresent(),
-                    () -> control.state("nested_upsert_pipeline") + " " + control.failure("nested_upsert_pipeline"));
+                    () -> control.state(pipeline).filter(PipelineState.COMPLETED::equals).isPresent(),
+                    () -> control.state(pipeline) + " " + control.failure(pipeline));
             var row = mongo.fetch(target, root, Map.of("seq", 7L)).orElseThrow();
             assertThat(row).containsEntry("seq", 7L).containsEntry("label", "root");
             assertThat(row.get("event_detail")).isInstanceOfSatisfying(Document.class,
@@ -223,7 +229,8 @@ class KeylessTableIsRefusedAtApplyIT {
     }
 
     private static Map<String, String> nestDefinitions(
-            Map<String, Object> config, String target, String root, String child, EmbedAs shape, boolean snapshot) {
+            Map<String, Object> config, String target, String root, String child,
+            EmbedAs shape, String pipeline, boolean snapshot) {
         // Nest snapshot-only runs still require a CDC-capable source with shared reading.
         String settings = snapshot ? "\nsettings: { read_mode: snapshot_only }" : "";
         var definitions = new LinkedHashMap<String, String>();
@@ -247,7 +254,7 @@ class KeylessTableIsRefusedAtApplyIT {
         definitions.put("pipeline.tap.yml", """
                 version: tapstate/v1
                 kind: pipeline
-                id: nested_upsert_pipeline
+                id: %s
                 source: %s%s
                 transforms:
                   - id: case_nest
@@ -268,7 +275,7 @@ class KeylessTableIsRefusedAtApplyIT {
                     - id: out
                       source: %s
                       write_mode: upsert
-                """.formatted(SOURCE_ID, settings, SOURCE_ID, root, SOURCE_ID, child, shape.yaml(), TARGET_ID));
+                """.formatted(pipeline, SOURCE_ID, settings, SOURCE_ID, root, SOURCE_ID, child, shape.yaml(), TARGET_ID));
         return definitions;
     }
 

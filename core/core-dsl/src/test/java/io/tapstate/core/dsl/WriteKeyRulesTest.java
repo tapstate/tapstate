@@ -211,8 +211,9 @@ class WriteKeyRulesTest {
     }
 
     @Test
-    @DisplayName("nest with a keyed root and a keyless embedded child is allowed on upsert")
-    void nestWithKeyedRootAndKeylessEmbeddedChildIsAllowed() {
+    @DisplayName("nest write-key validation uses the root key for the sink, not the embedded child key")
+    void nestWriteKeyValidationUsesTheRootKey() {
+        // Nest validation separately requires a row identity for a gathered child.
         String p = """
                 version: tapstate/v1
                 kind: pipeline
