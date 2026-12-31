@@ -59,7 +59,7 @@ final class PipelineDagProjection {
                     sourceNodes, edges, usedEdgeIds, edgeCounts);
         }
         // Reuse the resolved physical destinations. A selector is only a fallback before discovery.
-        if (pipeline.serve() != null) {
+        if (pipeline.serve() != null && pipeline.view() == null && transforms.isEmpty()) {
             record Sink(String id, String connection) {}
             var destinations = new LinkedHashMap<Sink, Set<String>>();
             var from = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.from()
@@ -75,30 +75,16 @@ final class PipelineDagProjection {
                 identities.put(sink, TableRename.apply(declared.getFirst(), sync.rename()));
             }
             if (resolved != null) for (var output : resolved.outputs()) {
-                if (pipeline.view() != null && output.element().equals(viewId(pipeline.view()))
-                        && output.element().equals(output.identity())) continue;
                 destinations.computeIfAbsent(new Sink(output.element(), output.connection()), ignored -> new LinkedHashSet<>())
                         .add(output.table());
             }
             if (syncs != null) {
                 var pending = new LinkedHashSet<String>();
-                var pendingSteps = new LinkedHashSet<String>();
-                // Keep the original declaration behind a step until that branch resolves.
-                if (projection != null && from instanceof FromClause.Flow flow)
-                    for (var ref : projection.unmatchedSelectors()) {
-                        if (!flow.refs().contains(ref) || ref instanceof FromRef.Literal literal && stepsById.containsKey(literal.ref()))
-                            collectTablesForRef(ref, stepsById, new LinkedHashSet<>(), pendingSteps);
-                        else pending.add(referenceLabel(ref));
-                    }
+                if (projection != null) projection.unmatchedSelectors().forEach(ref -> pending.add(referenceLabel(ref)));
                 for (SyncElement sync : syncs) {
                     String key = io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync);
                     var names = destinations.get(new Sink(key, sync.source()));
                     names.addAll(pending);
-                    for (String table : pendingSteps) {
-                        String proposed = table.startsWith("/") && table.endsWith("/") ? table
-                                : TableRename.apply(table, sync.rename());
-                        names.add(proposed.isBlank() ? table : proposed);
-                    }
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
                         declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
                     if (names.isEmpty()) names.addAll(declared);
@@ -114,10 +100,13 @@ final class PipelineDagProjection {
                         names.size() > 1 ? List.copyOf(names) : List.of()));
                 addWiring(from, id, upstreamNodes, sourceSummaries, sourceNodes, edges, usedEdgeIds, edgeCounts, sink.id());
             });
-            if (pipeline.serve() instanceof ServeBlock.Inline serve) {
-                addPushTerminals(serve, upstreamNodes, sourceSummaries, sourceNodes, targetNodes,
-                        edges, usedEdgeIds, edgeCounts);
-            }
+        } else if (pipeline.serve() instanceof ServeBlock.Inline serve) {
+            addLegacySyncTerminals(serve, stepsById, upstreamNodes, sourceSummaries, sourceNodes, targetNodes,
+                    edges, usedEdgeIds, edgeCounts);
+        }
+        if (pipeline.serve() instanceof ServeBlock.Inline serve) {
+            addPushTerminals(serve, upstreamNodes, sourceSummaries, sourceNodes, targetNodes,
+                    edges, usedEdgeIds, edgeCounts);
         }
 
         List<PipelineDagNode> nodes = new ArrayList<>(sourceNodes.values());
@@ -238,6 +227,33 @@ final class PipelineDagProjection {
         return "use";
     }
 
+    private static void addLegacySyncTerminals(
+            ServeBlock.Inline serve,
+            Map<String, Step> stepsById,
+            Map<String, String> upstreamNodes,
+            List<PipelineSourceSummary> sourceSummaries,
+            Map<String, PipelineDagNode> sourceNodes,
+            Map<String, PipelineDagNode> targetNodes,
+            List<PipelineDagEdge> edges,
+            Set<String> usedEdgeIds,
+            Map<String, Integer> edgeCounts) {
+        if (serve.sync() != null) {
+            for (SyncElement sync : serve.sync()) {
+                List<String> sourceTables = tablesForTerminal(serve.from(), stepsById);
+                List<String> targetTables = sourceTables.stream()
+                        .map(table -> TableRename.apply(table, sync.rename()))
+                        .toList();
+                String targetTable = targetTables.getFirst();
+                String targetNodeId = targetNodeId(sync.source(), targetTable);
+                targetNodes.putIfAbsent(targetNodeId,
+                        new PipelineDagNode(targetNodeId, "target", targetTable, sync.source(),
+                                targetTables.size() > 1 ? targetTables : List.of()));
+                addWiring(serve.from(), targetNodeId, upstreamNodes, sourceSummaries,
+                        sourceNodes, edges, usedEdgeIds, edgeCounts, sync.id());
+            }
+        }
+    }
+
     private static void addPushTerminals(
             ServeBlock.Inline serve,
             Map<String, String> upstreamNodes,
@@ -319,47 +335,47 @@ final class PipelineDagProjection {
     private static List<String> tablesForTerminal(FromClause from, Map<String, Step> stepsById) {
         Set<String> tables = new LinkedHashSet<>();
         collectTablesForClause(from, stepsById, new LinkedHashSet<>(), tables);
-        // A stored cycle has no leaf. Keep its terminal visible until it can be repaired.
-        if (tables.isEmpty()) collectTablesForClause(from, Map.of(), Set.of(), tables);
         return List.copyOf(tables);
     }
 
     private static void collectTablesForClause(FromClause from, Map<String, Step> stepsById,
-            Set<String> visited, Set<String> tables) {
+            Set<String> visiting, Set<String> tables) {
         List<FromRef> refs = switch (from) {
             case FromClause.Flow flow -> flow.refs();
             case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
         };
         for (FromRef reference : refs) {
-            collectTablesForRef(reference, stepsById, visited, tables);
+            collectTablesForRef(reference, stepsById, visiting, tables);
         }
     }
 
     private static void collectTablesForRef(FromRef reference, Map<String, Step> stepsById,
-            Set<String> visited, Set<String> tables) {
+            Set<String> visiting, Set<String> tables) {
         if (!(reference instanceof FromRef.Literal literal)) {
             tables.add(tableForTerminal(reference));
             return;
         }
         String name = literal.ref();
         Step step = stepsById.get(name);
-        if (!(step instanceof Step.Inline inline)) {
+        if (!(step instanceof Step.Inline inline) || !visiting.add(name)) {
             tables.add(tableForTerminal(reference));
             return;
         }
-        // The result is a set. Shared predecessors contribute only once per traversal.
-        if (!visited.add(name)) return;
-        switch (inline.body()) {
-            case TransformBody.Aggregate ignored -> tables.add(name);
-            case TransformBody.Nest nest -> {
-                FromRef root = aliasRef(inline.from(), nest.root().from());
-                tables.add(root == null ? name : nestRootTable(root, stepsById));
+        try {
+            switch (inline.body()) {
+                case TransformBody.Aggregate ignored -> tables.add(name);
+                case TransformBody.Nest nest -> {
+                    FromRef root = aliasRef(inline.from(), nest.root().from());
+                    tables.add(root == null ? name : nestRootTable(root, stepsById));
+                }
+                case TransformBody.Join join -> {
+                    FromRef fact = joinFactRef(inline.from(), join.sql());
+                    tables.add(fact == null ? name : tableForTerminal(fact));
+                }
+                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables);
             }
-            case TransformBody.Join join -> {
-                FromRef fact = joinFactRef(inline.from(), join.sql());
-                tables.add(fact == null ? name : tableForTerminal(fact));
-            }
-            default -> collectTablesForClause(inline.from(), stepsById, visited, tables);
+        } finally {
+            visiting.remove(name);
         }
     }
 

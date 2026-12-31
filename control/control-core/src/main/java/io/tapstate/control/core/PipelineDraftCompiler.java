@@ -1769,7 +1769,7 @@ public final class PipelineDraftCompiler {
     }
 
     private static boolean directCopy(GraphInputs graph, String target) {
-        return graph.nodes().keySet().stream().allMatch(id -> id.equals(target) || graph.bindings().containsKey(id));
+        return graph.nodes().values().stream().allMatch(node -> node.id().equals(target) || FIELD_SOURCE.equals(node.type()));
     }
 
     private static RenameSpec graphTargetNames(PipelineDraft.Node target, GraphInputs graph,

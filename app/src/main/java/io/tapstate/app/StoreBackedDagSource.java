@@ -939,7 +939,7 @@ final class StoreBackedDagSource implements DagSource {
         LinkedHashSet<String> inputs = new LinkedHashSet<>();
         for (FromRef ref : refsOf(terminal)) {
             collectPreviewSourceKeys(pipeline, ref, sourceKeyByTable, sourceKeysById,
-                    vertices, steps, inputs, new HashSet<>(), null);
+                    vertices, steps, inputs, new HashSet<>());
         }
         return Set.copyOf(inputs);
     }
@@ -1738,23 +1738,19 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, SourceVertex> vertices,
             Set<String> steps,
             Set<String> into,
-            Set<String> visited, Map<FromRef, TapstateException> failures) {
-        List<String> keys;
-        try {
-            keys = upstreams(ref, sourceKeyByTable, sourceKeysById, vertices, steps);
-        } catch (TapstateException failure) {
-            if (failures == null) throw failure;
-            failures.put(ref, failure);
-            return;
-        }
-        for (String key : keys) {
-            if (vertices.containsKey(key)) into.add(key);
-            else if (visited.add(key)) {
-                Step step = stepOf(pipeline, key);
-                if (step == null) continue;
-                for (FromRef upstream : refsOf(step.from()))
+            Set<String> visiting) {
+        for (String key : upstreams(ref, sourceKeyByTable, sourceKeysById, vertices, steps)) {
+            if (vertices.containsKey(key)) {
+                into.add(key);
+                continue;
+            }
+            Step step = stepOf(pipeline, key);
+            if (step != null && visiting.add(key)) {
+                for (FromRef upstream : refsOf(step.from())) {
                     collectPreviewSourceKeys(pipeline, upstream, sourceKeyByTable,
-                            sourceKeysById, vertices, steps, into, visited, failures);
+                            sourceKeysById, vertices, steps, into, visiting);
+                }
+                visiting.remove(key);
             }
         }
     }
@@ -2587,18 +2583,18 @@ final class StoreBackedDagSource implements DagSource {
             terminal = serve.from();
         if (terminal == null && pipeline.serve() instanceof ServeBlock.Use use) terminal = use.from();
         var steps = stepIds(pipeline);
-        if (terminal != null && (editTerminal != null || pipeline.view() == null && steps.isEmpty())
+        if (terminal != null && pipeline.view() == null && steps.isEmpty()
                 && vertices.values().stream().map(SourceVertex::stream).distinct().count() < vertices.size()) {
             var keys = sourceKeyByTable(vertices);
             var sources = sourceKeysById(vertices);
             var selected = new HashSet<String>();
-            var visited = new HashSet<String>();
             for (var ref : refsOf(terminal)) {
-                var view = inlineViewNamed(pipeline, ref);
-                var input = pipeline.view() instanceof ViewBlock.Use use && ref instanceof FromRef.Literal literal
-                        && use.id().equals(literal.ref()) ? use.from() : view == null ? ref : view.from();
-                collectPreviewSourceKeys(pipeline, input, keys, sources,
-                        vertices, steps, selected, visited, selectorFailures);
+                try {
+                    selected.addAll(upstreams(ref, keys, sources, vertices, steps));
+                } catch (TapstateException failure) {
+                    if (selectorFailures == null) throw failure;
+                    selectorFailures.put(ref, failure);
+                }
             }
             // Keep the complete capture roster for the execution fence. An unselected
             // dotted table must not shadow the stream chosen by a qualified reference.
@@ -6815,9 +6811,11 @@ final class StoreBackedDagSource implements DagSource {
                     qualifiedTables = qualifiedTables(pipeline, partial);
                     // Reserve literal and disambiguated capture labels so another table cannot
                     // claim them as a source-qualified alias for its lag or snapshot.
-                    for (var vertex : partial.vertices.values())
-                        if (!vertex.stream().equals(vertex.sourceId() + "." + vertex.table()))
-                            physicalTables.add(vertex.stream());
+                    if (pipeline.view() == null && stepIds(pipeline).isEmpty()) {
+                        for (var vertex : partial.vertices.values())
+                            if (!vertex.stream().equals(vertex.sourceId() + "." + vertex.table()))
+                                physicalTables.add(vertex.stream());
+                    }
                     nestMeasurements = nestMeasurements(pipeline, partial, inputs, outputs, outputStreams);
                 }
             } catch (TapstateException unavailable) {
@@ -6941,19 +6939,20 @@ final class StoreBackedDagSource implements DagSource {
         Set<String> streams = new LinkedHashSet<>();
         for (FromRef ref : refsOf(serve.from())) {
             Set<String> matched = new LinkedHashSet<>();
-            partial.collect(ref, matched, new HashSet<>(), unmatchedSelectors);
+            partial.collect(ref, matched, new HashSet<>());
+            if (directCopy && matched.isEmpty()) unmatchedSelectors.add(ref);
             streams.addAll(matched);
         }
         boolean check = serve.sync().stream().anyMatch(sync -> TargetModelResolver.checksDestinations(pipeline, sync));
         if (directCopy || check) rejectDuplicateStreams(vertices, streams, partial::record);
         Map<String, TargetTable> names = outputModelsWithoutColumns(pipeline, vertices, streams);
-        if (check && !partial.forwardedStreams.isEmpty())
-            streams = landing(pipeline.id(), streams, names, partial.forwardedStreams);
         Map<String, String> owners = sourceIdByTable(pipeline, vertices, partial.assemblies);
         String kind = pipeline.transforms() == null || pipeline.transforms().isEmpty() ? "replica" : "view";
         List<PipelineOutputNames.Output> outputs = new ArrayList<>();
         Map<SyncElement, Map<String, TargetTable>> resolved = new java.util.IdentityHashMap<>();
-        for (SyncElement sync : serve.sync()) resolved.put(sync, partial.catalogTargets(names, streams, sync, owners));
+        for (SyncElement sync : serve.sync()) resolved.put(sync, directCopy
+                ? partial.catalogTargets(names, streams, sync, owners)
+                : TargetModelResolver.renameAll(names, streams, sync.rename(), owners));
         var conflicts = check
                 ? TargetModelResolver.conflictingDestinations(pipeline, serve.sync(), streams, names, owners,
                         (sync, stream) -> resolved.get(sync).get(stream), (destination, failure) -> partial.record(failure))
@@ -7001,7 +7000,6 @@ final class StoreBackedDagSource implements DagSource {
         private final Set<String> assemblies = new HashSet<>();
         private final Map<String, Set<String>> forwardedStreams = new HashMap<>();
         private final Map<String, List<String>> resolvedSteps = new LinkedHashMap<>();
-        private final Map<String, Set<FromRef>> pendingByStep = new HashMap<>();
 
         private PartialOutputStreams(PipelineResource pipeline, List<PipelineOutputNames.Unresolved> unresolved) {
             this(pipeline, unresolved, null);
@@ -7020,25 +7018,20 @@ final class StoreBackedDagSource implements DagSource {
         }
 
         private void collect(FromRef ref, Set<String> streams, Set<String> visiting) {
-            collect(ref, streams, visiting, null);
-        }
-
-        private void collect(FromRef ref, Set<String> streams, Set<String> visiting, Set<FromRef> pending) {
             try {
-                collectAvailable(ref, streams, visiting, pending);
+                collectAvailable(ref, streams, visiting);
             } catch (TapstateException unavailable) {
                 // An empty match against an incomplete universe is not evidence that the selector is empty.
                 if (unavailable.code() != ActuationError.FROM_REGEX_EMPTY || failures.isEmpty()) record(unavailable);
             }
-            if (pending != null && streams.isEmpty()
-                    && !(ref instanceof FromRef.Literal literal && pendingByStep.containsKey(literal.ref()))) pending.add(ref);
         }
 
-        private void collectAvailable(FromRef ref, Set<String> streams, Set<String> visiting, Set<FromRef> pending) {
+        private void collectAvailable(FromRef ref, Set<String> streams, Set<String> visiting) {
             ViewBlock.Inline view = inlineViewNamed(pipeline, ref);
-            // Keep pending step inputs, but report the view itself if no stream resolves.
-            Set<FromRef> branch = view != null && pending != null ? new LinkedHashSet<>() : pending;
-            if (view != null) ref = view.from();
+            if (view != null) {
+                collect(view.from(), streams, visiting);
+                return;
+            }
             requireAvailableReference(ref);
             if (selectorFailures.containsKey(ref)) throw selectorFailures.get(ref);
             for (String key : upstreams(ref, keys, sources, vertices, steps)) {
@@ -7047,10 +7040,8 @@ final class StoreBackedDagSource implements DagSource {
                     streams.add(source.stream());
                 } else {
                     collectStep(key, streams, visiting);
-                    if (branch != null) branch.addAll(pendingByStep.getOrDefault(key, Set.of()));
                 }
             }
-            if (branch != pending && !streams.isEmpty()) pending.addAll(branch);
         }
 
         private void collectStep(String key, Set<String> streams, Set<String> visiting) {
@@ -7087,14 +7078,7 @@ final class StoreBackedDagSource implements DagSource {
                 }
                 streams.add(step.id());
             } else {
-                // A forwarding step can have both resolved streams and pending inputs.
-                Set<FromRef> pending = new LinkedHashSet<>();
-                for (FromRef upstream : refsOf(step.from())) {
-                    Set<String> matched = new LinkedHashSet<>();
-                    collect(upstream, matched, visiting, pending);
-                    streams.addAll(matched);
-                }
-                if (!pending.isEmpty()) pendingByStep.put(step.id(), pending);
+                for (FromRef upstream : refsOf(step.from())) collect(upstream, streams, visiting);
             }
         }
 

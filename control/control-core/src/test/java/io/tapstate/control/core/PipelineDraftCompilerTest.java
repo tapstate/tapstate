@@ -1322,6 +1322,10 @@ class PipelineDraftCompilerTest {
         var rename = ((ServeBlock.Inline) stored.serve()).sync().getFirst().rename();
 
         assertThat(rename).isEqualTo(preview);
+        var nodes = new java.util.ArrayList<>(draft.graph().nodes());
+        nodes.add(new PipelineDraft.Node("incomplete", "source", null, null, Map.of(), Map.of()));
+        var editing = dagDraft(new PipelineDraft.Graph(nodes, draft.graph().edges(), draft.graph().viewport()));
+        assertThat(compiler.compileGraphModelBranch(editing, "target").rename()).isEqualTo(rename);
         assertThat(rename.map()).containsExactlyEntriesOf(Map.of("old_items", "Keep_AS_IS"));
         assertThat(TableRename.apply("old_orders", rename)).isEqualTo("ODS_orders_V1");
         assertThat(TableRename.apply("old_items", rename)).isEqualTo("Keep_AS_IS");

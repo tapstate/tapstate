@@ -772,21 +772,6 @@ class PipelineOutputNamesTest {
     }
 
     @Test
-    void reusableSyncKeepsItsOutputWhenTheViewHasTheSameId() {
-        var store = sources();
-        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: serve\nid: publish\n"
-                + "sync: [{id: orders_view, source: target, rename: {prefix: out_}}]"));
-        pipeline(store, "view: {id: orders_view, from: src.orders, primary_key: id}\nserve: {use: publish, from: '/^orders$/'}");
-        var service = views(store);
-        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
-            assertThat(view.outputTargets().outputs()).extracting(PipelineOutputNames.Output::element)
-                    .containsExactly("orders_view", "orders_view");
-            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target"))
-                    .extracting(node -> node.label()).containsExactly("out_orders");
-        }
-    }
-
-    @Test
     void pendingRegexDoesNotConsumeADottedPhysicalName() {
         var store = mixedSourceStore("[src.orders, '/^orders$/']");
         pipeline(store, "serve: {from: [src.src.orders, '/^orders$/'], sync: [{id: sink, source: target}]}");
@@ -917,17 +902,14 @@ class PipelineOutputNamesTest {
         var store = mixedSourceStore("[orders, '/customer.*/']");
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: serve\nid: shared\n"
                 + "sync: [{source: target, rename: {prefix: out_}}]"));
-        pipeline(store, "transforms: [{id: f, type: filter, from: [src.orders, '/^customers$/'], expr: 'true'}]\n"
-                + "serve: {use: shared, from: f}");
+        pipeline(store, "serve: {use: shared, from: [src.orders, '/^customers$/']}");
         var service = views(store);
         for (String name : List.of("/^customers$/", "out_customers")) {
             for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
                 assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
                         .satisfies(node -> assertThat(node.tableRefs()).containsExactlyInAnyOrder("out_orders", name));
             if (name.equals("out_customers")) break;
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                    new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customers",
-                            List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
+            discoverOrdersAndCustomers(store);
         }
     }
 
@@ -1002,51 +984,6 @@ class PipelineOutputNamesTest {
         var dag = new StoreBackedDagSource(store);
         assertThat(dag.outputNames(task)).extracting(row -> row.table()).containsExactlyInAnyOrder("archive", "clients");
         assertThat(dag.writeTargets(task)).extracting(row -> row.table()).containsExactlyInAnyOrder("archive", "clients");
-    }
-
-    @ParameterizedTest
-    @CsvSource({"src.orders, 'f, other.customers', other.customers",
-            "other.customers, 'src.orders, f', customers", "'[src.orders, other.customers]', f, customers",
-            "'[src.orders, other.customers]', /^f$/, customers",
-            "'[src.orders, other.customers]', managed, customers",
-            "src.orders, 'other.customers, src.orders', other.customers",
-            "reusable, 'src.orders, f', customers",
-            "direct, 'src.orders, managed', managed",
-            "other.customers, 'src.orders, managed', managed"})
-    void pendingInputStaysVisibleAlongsideResolvedTables(String inputs, String terminals, String pending) {
-        var store = sources();
-        var parser = new DslParser();
-        if (inputs.equals("reusable")) store.artifacts().save(parser.parse(
-                "version: tapstate/v1\nkind: transform\nid: keep\ntype: filter\nexpr: 'true'"));
-        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\nmode: cdc\ntables: ['/cust.*/']"));
-        store.artifacts().save(parser.parse("""
-                version: tapstate/v1
-                kind: pipeline
-                id: p
-                source: [src, other]
-                %s
-                serve: {from: [%s], sync: [{source: target}]}
-                """.formatted(inputs.equals("direct") ? "view: {id: managed, from: other.customers, primary_key: id}"
-                        : inputs.equals("reusable") ? "transforms: [{id: f, use: keep, from: other.customers}]"
-                        : "transforms: [{id: f, type: filter, from: " + inputs + ", expr: 'true'}]"
-                                + (terminals.contains("managed") ? "\nview: {id: managed, from: f, primary_key: id}" : ""), terminals)));
-        var service = views(store);
-        var initial = service.get("p").dag();
-        for (boolean discovered : List.of(false, true)) {
-            String expected = discovered ? "customers" : pending;
-            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
-                var names = discovered && terminals.startsWith("other.") ? List.of(expected, "orders") : List.of("orders", expected);
-                assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
-                        .satisfies(node -> assertThat(node.tableRefs()).containsExactlyElementsOf(names));
-                assertThat(view.dag().nodes()).extracting("id").containsExactlyElementsOf(
-                        initial.nodes().stream().map(node -> node.id()).toList());
-                assertThat(view.dag().edges()).isEqualTo(initial.edges());
-            }
-            if (discovered) break;
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("other", "mongodb", 0L,
-                    new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customers",
-                            List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
-        }
     }
 
     @Test
@@ -1161,23 +1098,6 @@ class PipelineOutputNamesTest {
     }
 
     @Test
-    void cyclicForwardingRetainsTheTerminalAndItsEdge() {
-        var store = sources();
-        pipeline(store, """
-                transforms:
-                  - {id: first, type: filter, from: second, expr: 'true'}
-                  - {id: second, type: filter, from: first, expr: 'true'}
-                serve: {from: first, sync: [{id: sink, source: target}]}
-                """);
-        var service = views(store);
-        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
-            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
-                assertThat(node.label()).isEqualTo("first");
-                assertThat(view.dag().edges()).anyMatch(edge -> edge.target().equals(node.id()));
-            });
-    }
-
-    @Test
     void reconvergingUnionDagIsResolvedWithoutEnumeratingEveryPath() {
         var store = sources();
         StringBuilder body = new StringBuilder("transforms:\n");
@@ -1193,14 +1113,6 @@ class PipelineOutputNamesTest {
             var result = new StoreBackedDagSource(store).outputNameResult(pipeline);
             assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders");
             assertThat(result.unresolved()).isEmpty();
-            store.artifacts().save(new DslParser().parse(
-                    "version: tapstate/v1\nkind: serve\nid: publish\nsync: [{id: sink, source: target, rename: {prefix: out_}}]"));
-            pipeline(store, body.substring(0, body.indexOf("serve:")) + "serve: {from: s45, use: publish}");
-            var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
-                    new StoreBackedPipelineOutputNames(store, false));
-            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
-                assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
-                        .satisfies(node -> assertThat(node.label()).isEqualTo("out_orders"));
         });
     }
 

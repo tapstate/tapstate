@@ -201,12 +201,7 @@ public final class ViewCatalogService {
     /** A physical table named src.orders owns that measurement even when src also has an orders table. */
     private record MeasurementKeys(Set<String> qualified, Set<String> literal) {
         static MeasurementKeys of(PipelineOutputNames.Description description) {
-            var physical = description.inputs().values().stream().flatMap(Set::stream)
-                    .map(PipelineInputs.Input::table).filter(Objects::nonNull)
-                    .filter(table -> !description.qualifiedTables().contains(table))
-                    .collect(java.util.stream.Collectors.toCollection(java.util.HashSet::new));
-            physical.addAll(description.physicalTables());
-            return new MeasurementKeys(description.qualifiedTables(), physical);
+            return new MeasurementKeys(description.qualifiedTables(), description.physicalTables());
         }
 
         String alias(PipelineInputs.Input input) {
