@@ -915,6 +915,107 @@ class CopySourceValueWriterTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"true,true,direct", "true,false,direct", "false,true,direct", "false,false,direct",
+            "true,true,chain", "true,false,chain", "false,true,chain", "false,false,chain",
+            "true,true,fallback", "true,false,fallback", "false,true,fallback", "false,false,fallback",
+            "true,true,nested", "true,false,nested", "false,true,nested", "false,false,nested"})
+    void aLateChildCanChangeAnEarlierSource(boolean snapshot, boolean reverse, String shape,
+            @TempDir Path directory) throws Exception {
+        boolean chained = shape.equals("chain");
+        boolean nested = shape.equals("nested");
+        var first = TapNumberValue.ofNumber(1L);
+        var middle = new ArrayList<DriverNumber>();
+        var items = new ArrayList<DriverNumber>();
+        var row = new LinkedHashMap<String, Object>();
+        var outer = new TapRawValue();
+        outer.setOriginValue(first);
+        row.put("first", switch (shape) {
+            case "nested" -> List.of(first);
+            case "fallback" -> outer;
+            default -> first;
+        });
+        if (chained) row.put("middle", new TapRawValue(middle));
+        row.put("items", new TapRawValue(items));
+        if (reverse) row = new LinkedHashMap<>(row.reversed());
+        if (nested) row.put("alias", List.of(first));
+        row.put("later", new DriverGroup(1L));
+        var calls = new ArrayList<Number>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverGroup.class, (raw, field) -> {
+            if (nested) first.setNumberValue(5L);
+            items.add(new DriverNumber(7L));
+            return new TapRawValue("other");
+        }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+            var n = ((DriverNumber) raw).value();
+            calls.add(n);
+            if (chained && n.equals(7L)) middle.add(new DriverNumber(8L));
+            else first.setNumberValue(9L);
+            return TapNumberValue.ofNumber(n);
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(calls).isEqualTo(chained ? List.of(7L, 8L) : List.of(7L));
+            assertThat(first.numberValue()).isEqualTo(9L);
+            assertThat(lastInsert()).containsEntry("first", nested ? List.of(9L) : 9L).containsEntry("items", List.of(7L));
+            if (chained) assertThat(lastInsert()).containsEntry("middle", List.of(8L));
+            if (nested) assertThat(lastInsert()).containsEntry("alias", List.of(9L));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aChainOfLateChildrenRunsEachCodecOnce(boolean snapshot, @TempDir Path directory) throws Exception {
+        var row = new LinkedHashMap<String, Object>();
+        var lists = new ArrayList<List<DriverNumber>>();
+        for (int i = 0; i < 12; i++) {
+            var list = new ArrayList<DriverNumber>();
+            lists.add(list);
+            row.put("field" + i, new TapRawValue(list));
+        }
+        row.put("later", new DriverGroup(1L));
+        var calls = new ArrayList<Integer>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverGroup.class, (raw, field) -> {
+            lists.getLast().add(new DriverNumber(lists.size() - 1));
+            return new TapRawValue("other");
+        }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+            int i = ((DriverNumber) raw).value().intValue();
+            calls.add(i);
+            if (i > 0) lists.get(i - 1).add(new DriverNumber(i - 1));
+            return TapNumberValue.ofNumber((long) i);
+        });
+        try (var writer = writer(directory)) {
+            write(writer, decode(snapshot, order(row), source));
+            assertThat(calls).containsExactly(11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+            for (int i = 0; i < lists.size(); i++) {
+                assertThat(lastInsert()).containsEntry("field" + i, List.of((long) i));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void cyclicChildEditsCannotDeliverAStaleRow(boolean snapshot) {
+        var left = new ArrayList<DriverNumber>();
+        var right = new ArrayList<DriverNumber>();
+        var row = new LinkedHashMap<String, Object>();
+        row.put("left", new TapRawValue(left));
+        row.put("right", new TapRawValue(right));
+        row.put("later", new DriverGroup(1L));
+        var source = new TapCodecsRegistry().registerToTapValue(DriverGroup.class, (raw, field) -> {
+            right.add(new DriverNumber(0));
+            return new TapRawValue("other");
+        }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+            int i = ((DriverNumber) raw).value().intValue();
+            if (i > 100) throw new AssertionError("Unbounded codec invocation");
+            var other = i % 2 == 0 ? left : right;
+            other.clear();
+            other.add(new DriverNumber(i + 1));
+            return TapNumberValue.ofNumber((long) i);
+        });
+        assertThatThrownBy(() -> decode(snapshot, order(row), source))
+                .isInstanceOf(java.util.ConcurrentModificationException.class);
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void refreshedListKeepsRepeatedConversionsInOrder(boolean snapshot, @TempDir Path directory) throws Exception {
         var child = new DriverNumber(1L);

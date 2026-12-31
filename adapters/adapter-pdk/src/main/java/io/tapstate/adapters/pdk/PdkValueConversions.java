@@ -90,7 +90,7 @@ final class PdkValueConversions {
         try (PdkSourceRow converted = new PdkSourceRow(row)) {
             source.transformToTapValueMap(converted, schema.fields());
             ReadContext context = new ReadContext(schema, origin, compatibility, converted);
-            converted.replaceAll((key, value) -> carry(value, row.get(key), key, key, context));
+            converted.carryFields((key, value) -> carry(value, row.get(key), key, key, context));
             return Optional.of(converted);
         }
     }

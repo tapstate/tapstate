@@ -25,9 +25,13 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
     private transient Map<Object, Map<?, ?>> driverEntries;
     private transient Map<TapValue<?, ?>, TapValue<?, ?>> latestResults;
     private transient Map<TapValue<?, ?>, TapValue<?, ?>> resultSources;
-    private transient Map<Object, Object> refreshedBoxes;
+    private transient Map<Object, Refreshed> refreshedBoxes;
     private transient List<Runnable> restorations;
     private transient BiFunction<Object, String, Object> refresh;
+    private transient int revision;
+    private transient String field;
+    private transient Object view;
+    private transient List<Read> reads;
 
     PdkSourceRow(Map<String, Object> row) {
         super(row);
@@ -233,22 +237,86 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         if (copies != null || payloads != null || fallbacks != null) this.refresh = refresh;
     }
 
+    private static Object input(TapValue<?, ?> box) {
+        Object payload = PdkValueConversions.payloadValue(box);
+        return payload == null ? box.getOriginValue() : payload;
+    }
+
+    private record Read(String field, Object view, Object source, Object snapshot, int revision) {
+        boolean changed() {
+            return source instanceof TapValue<?, ?> box
+                    ? input(box) != snapshot : !((Copy) snapshot).unchanged(source);
+        }
+    }
+
+    // Only a refresh can introduce new codec calls during carry. Rebuild affected
+    // fields from their converted views, never from already portable values.
+    void carryFields(BiFunction<String, Object, Object> carry) {
+        if (refresh == null) {
+            replaceAll(carry);
+            return;
+        }
+        reads = new ArrayList<>();
+        BiFunction<String, Object, Object> visit = (key, value) -> {
+            field = key;
+            view = value;
+            return carry.apply(key, value);
+        };
+        replaceAll(visit);
+        // An acyclic chain can reach each observed input once. A codec that
+        // keeps changing the row must not spin or publish a stale image.
+        int remaining = reads.size();
+        int checked = 0;
+        while (checked != revision) {
+            checked = revision;
+            var changed = new LinkedHashMap<String, Object>();
+            for (var read : reads) {
+                if (read.revision() != revision && read.changed()) changed.put(read.field(), read.view());
+            }
+            if (changed.isEmpty()) return;
+            if (remaining-- == 0) throw new java.util.ConcurrentModificationException();
+            reads.removeIf(read -> changed.containsKey(read.field()));
+            changed.forEach((key, value) -> put(key, visit.apply(key, value)));
+        }
+    }
+
+    private void observe(Object source) {
+        if (source instanceof TapValue<?, ?> box) {
+            reads.add(new Read(field, view, box, input(box), revision));
+        } else if (copies != null) {
+            var copy = copies.get(source);
+            if (copy != null) reads.add(new Read(field, view, source, copy, revision));
+        }
+    }
+
     // A sibling codec can edit a source without returning it. Recheck copies reached
     // by the final image, running child conversion only for a changed payload.
     Object current(Object value, Object original, String path) {
         if (refresh == null) return value;
+        var resolved = resolve(value, original, path);
+        observe(original);
+        if (resolved != original) observe(resolved);
+        if (resultSources != null) {
+            var source = resultSources.get(value);
+            if (source != null && source != original && source != resolved) observe(source);
+        }
+        return resolved;
+    }
+
+    private Object resolve(Object value, Object original, String path) {
         // An outer fallback may keep referring to a box whose own origin changed.
         Object link = original;
         while (fallbacks != null && link instanceof TapValue<?, ?> box && fallbacks.containsKey(box)) {
             link = fallbacks.get(box);
             if (box.getValue() != null || link != box.getOriginValue()) return refreshBox(box, path);
+            observe(link);
         }
-        if (replacedPayload(value)) return refreshBox(value, path);
-        if (resultSources != null && replacedPayload(resultSources.get(value)))
+        if (needsRefresh(value)) return refreshBox(value, path);
+        if (resultSources != null && needsRefresh(resultSources.get(value)))
             return refreshBox(resultSources.get(value), path);
         // A copied child of a returned container can also refer to the same box
         // through its original slot. Only the latest occurrence follows edits.
-        if (replacedPayload(link) && (latestResults == null || !latestResults.containsKey(link)
+        if (needsRefresh(link) && (latestResults == null || !latestResults.containsKey(link)
                 || original(value, null) != link)) return refreshBox(link, path);
         if (!(value instanceof Map<?, ?> || value instanceof Collection<?> || value instanceof Object[])) return value;
         var previous = current(value);
@@ -257,15 +325,28 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         var latest = revisit(value);
         var snapshot = copies == null ? null : copies.get(latest);
         if (previous == latest && (snapshot == null || snapshot == checked || snapshot.unchanged(latest))) return previous;
+        revision++;
         var result = refresh.apply(latest, path);
         container(latest, result);
         return result;
     }
 
+    private boolean needsRefresh(Object value) {
+        return replacedPayload(value) || refreshedBoxes != null && refreshedBoxes.containsKey(value);
+    }
+
+    private record Refreshed(Object payload, Object result) {}
+
     private Object refreshBox(Object value, String path) {
         if (refreshedBoxes == null) refreshedBoxes = new IdentityHashMap<>();
-        if (!refreshedBoxes.containsKey(value)) refreshedBoxes.put(value, refresh.apply(value, path));
-        return refreshedBoxes.get(value);
+        var box = (TapValue<?, ?>) value;
+        Object payload = input(box);
+        var cached = refreshedBoxes.get(box);
+        if (cached != null && cached.payload() == payload) return cached.result();
+        revision++;
+        var result = refresh.apply(value, path);
+        refreshedBoxes.put(box, new Refreshed(payload, result));
+        return result;
     }
 
     Object current(Object value) {
@@ -426,6 +507,10 @@ final class PdkSourceRow extends LinkedHashMap<String, Object> implements AutoCl
         resultSources = null;
         refreshedBoxes = null;
         refresh = null;
+        revision = 0;
+        reads = null;
+        field = null;
+        view = null;
         restorations = null;
         if (failure != null) throw failure;
     }
