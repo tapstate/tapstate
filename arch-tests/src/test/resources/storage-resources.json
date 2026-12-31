@@ -4785,7 +4785,7 @@
     {
       "id": "mongo.cache.join_results",
       "resourceVersion": 1,
-      "proposalVersion": 7,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4812,7 +4812,7 @@
     {
       "id": "mongo.cache.join_progress",
       "resourceVersion": 1,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
