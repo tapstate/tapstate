@@ -140,10 +140,12 @@ class CloudProductOutcomesTest {
                     assertThat(body.at("/payload/pipeline_type").asText()).isEqualTo("view");
                 }
                 if (event.equals("data_source_connection_success")) {
+                    assertThat(body.at("/payload/amplitude_owner").asText()).isEqualTo("cluster_console");
                     assertThat(body.at("/payload/source_type").asText()).isEqualTo("mongodb");
                     assertThat(body.at("/payload/connector_type").asText()).isEqualTo("mongodb-atlas");
                     assertThat(body.at("/payload/error_code").isMissingNode()).isTrue();
                 } else if (event.equals("data_source_connection_failed")) {
+                    assertThat(body.at("/payload/amplitude_owner").asText()).isEqualTo("cluster_console");
                     assertThat(body.at("/payload/source_type").asText()).isEqualTo("other");
                     assertThat(body.at("/payload/connector_type").asText()).isEqualTo("other");
                     assertThat(body.at("/payload/error_code").asText()).isEqualTo(ConnectorErrorDefinitions.TEST_FAILED.code());
@@ -331,9 +333,10 @@ class CloudProductOutcomesTest {
             for (int index : List.of(0, 2, 4)) {
                 var start = requests.get(index).path("payload");
                 var outcome = requests.get(index + 1).path("payload");
-                for (String key : List.of("operation_id", "attempt_id", "retry_count", "source_type", "connector_type")) {
+                for (String key : List.of("operation_id", "attempt_id", "retry_count", "source_type", "connector_type", "amplitude_owner")) {
                     assertThat(start.get(key)).isNotNull().isEqualTo(outcome.get(key));
                 }
+                assertThat(start.path("amplitude_owner").asText()).isEqualTo("cluster_console");
                 assertThat(outcome.toString()).doesNotContain("private-", settings.clusterId());
             }
             assertThat(Instant.parse(requests.get(1).path("occurredAt").asText())).isEqualTo(testedAt);

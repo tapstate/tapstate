@@ -145,7 +145,11 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     private static Map<String, Object> connectionDimensions(String connectorId) {
-        return sourceFields(PipelineRunAttempt.Dimensions.sources(java.util.stream.Stream.of(connectorId), null));
+        var dimensions = new LinkedHashMap<>(sourceFields(
+                PipelineRunAttempt.Dimensions.sources(java.util.stream.Stream.of(connectorId), null)));
+        // The matching Cluster Web bundle owns the Amplitude funnel; keep the runtime event for operations.
+        dimensions.put("amplitude_owner", "cluster_console");
+        return Map.copyOf(dimensions);
     }
 
     private static Map<String, Object> sourceFields(PipelineRunAttempt.Dimensions dimensions) {
