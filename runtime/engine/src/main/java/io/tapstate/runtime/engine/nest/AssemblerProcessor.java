@@ -1566,6 +1566,18 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         return bytes;
     }
 
+    private void refreshPreparedRootReferences(Map<String, Map<Object, Map<String, Object>>> resolved) {
+        // Registration is acknowledged before this callback. Read its owner's current selection
+        // here so a queued earlier wake cannot leave a root with its discovery-time image.
+        for (var slot : slots) {
+            if (!slot.isReference()) continue;
+            for (var reference : slot.references()) {
+                resolved.computeIfPresent(reference.lookupMap(),
+                        (namespace, selected) -> readReferences(namespace, selected.keySet()));
+            }
+        }
+    }
+
     private int processPrepared(NestInbound edge, Iterable<?> inbox, Envelope first) {
         var wave = new LinkedHashMap<Object, Touched>();
         var resolved = new LinkedHashMap<String, Map<Object, Map<String, Object>>>();
@@ -1593,6 +1605,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             consumed++;
         }
         if (first.op() == Op.READ) {
+            refreshPreparedRootReferences(resolved);
             var writes = new RootWrites(replicaSnapshotRows.writes());
             settle(wave, true, true, resolved, false, writes);
         } else {
