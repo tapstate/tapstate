@@ -131,6 +131,29 @@ class ANestFirstFilingPublishesEachDocumentOnceIT {
             updateCustomer(mysql, "after-restart");
             awaitCustomerName(mongo, target, "after-restart");
             assertThat(mongo.count(target, ORDERS)).isEqualTo(ROWS);
+
+            int missingCustomer = ROWS + 1;
+            try (Connection connection = SharedMySql.connect(mysql);
+                    PreparedStatement update = connection.prepareStatement("UPDATE orders SET customer_id = ? WHERE id = 1")) {
+                update.setInt(1, missingCustomer);
+                assertThat(update.executeUpdate()).isEqualTo(1);
+            }
+            Await.until("the changed order to drop its former customer",
+                    () -> mongo.fetch(target, ORDERS, Map.of("id", 1))
+                            .map(order -> ((Number) order.get("customer_id")).intValue() == missingCustomer
+                                    && !order.containsKey("customer")).orElse(false),
+                    () -> String.valueOf(mongo.fetch(target, ORDERS, Map.of("id", 1))));
+            try (Connection connection = SharedMySql.connect(mysql);
+                    PreparedStatement insert = connection.prepareStatement("INSERT INTO customers (id, name) VALUES (?, ?)")) {
+                insert.setInt(1, missingCustomer);
+                insert.setString(2, "late-customer");
+                assertThat(insert.executeUpdate()).isEqualTo(1);
+            }
+            awaitCustomerName(mongo, target, "late-customer");
+            assertThat(mongo.fetch(target, ORDERS, Map.of("id", 1))).hasValueSatisfying(order ->
+                    assertThat(order.get("customer")).isInstanceOfSatisfying(Document.class, customer ->
+                            assertThat(customer).containsEntry("id", (long) missingCustomer)));
+            assertThat(mongo.count(target, ORDERS)).isEqualTo(ROWS);
         }
     }
 

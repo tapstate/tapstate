@@ -462,7 +462,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         // Full load only visited keys that a parent actually named. Discover new references at
         // their owner. A tombstone is a filed selection and must never fall back to a former row.
         arrivals.removeAll(filed);
-        if (!arrivals.isEmpty()) {
+        if (replica != null && !arrivals.isEmpty()) {
             var selected = replica.discover(arrivals);
             if (!selected.isEmpty()) {
                 store.saveAll(selected, Set.copyOf(selected.keySet()));
