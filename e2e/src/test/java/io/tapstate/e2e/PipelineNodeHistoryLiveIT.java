@@ -72,7 +72,7 @@ class PipelineNodeHistoryLiveIT {
             Map<String, String> workspace = resources(sourceUri, targetUri);
             control.apply(Map.of("node_history_source.tap.yml", workspace.get("node_history_source.tap.yml"),
                     "node_history_target.tap.yml", workspace.get("node_history_target.tap.yml")));
-            control.discoverSchema(SOURCE, "mongodb", Map.of("uri", sourceUri, "database", sourceDatabase));
+            control.discoverSchema(SOURCE, "mongodb", Map.of("uri", sourceUri, "database", sourceDatabase, "preImage", true));
             control.apply(workspace);
             control.lifecycle(PIPELINE, LifecycleVerb.START);
 
@@ -160,7 +160,7 @@ class PipelineNodeHistoryLiveIT {
                 kind: source
                 id: node_history_source
                 connector: mongodb
-                config: { uri: "%s" }
+                config: { uri: "%s", preImage: true }
                 mode: cdc
                 tables: [ orders ]
                 """.formatted(sourceUri);
