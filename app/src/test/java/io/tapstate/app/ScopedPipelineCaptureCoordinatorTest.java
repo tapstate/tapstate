@@ -3580,6 +3580,23 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void aDeferredSecondSourceRetainsTheFirstUntilItsCleanupSucceeds() throws Exception {
+        var waiting = new RingNotOpenYet(new CaptureId("right"));
+        var cleanup = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "first source close unavailable"), null);
+        var captured = healthyCaptureRun();
+        try (var f = new Fixture(List.of("left", "right"), 2)) {
+            doReturn(captured).doThrow(waiting).when(f.runtime).beginSnapshotOnly(any(), anyLong(), any(), any(), any());
+            doThrow(cleanup).doNothing().when(f.runtime).stopSnapshot(same(captured));
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isSameAs(waiting);
+            assertThat(waiting.getSuppressed()).isEmpty();
+            assertThat(run.isCapturing("flow")).isTrue();
+            assertThat(run.stopCaptureIfPresent("flow", false)).isTrue();
+            assertThat(run.isCapturing("flow")).isFalse();
+            verify(f.runtime, times(2)).stopSnapshot(same(captured));
+        }
+    }
+
     @Test void failedStartCleanupLeavesTheSharedCaptureRegistryAvailable() throws Exception {
         var closeEntered = new CountDownLatch(1);
         var allowClose = new CountDownLatch(1);
