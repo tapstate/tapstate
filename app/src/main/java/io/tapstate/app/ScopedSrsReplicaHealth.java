@@ -19,6 +19,7 @@ import io.tapstate.spi.store.WorkloadClaimType;
 
 import java.io.Serializable;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -27,6 +28,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 /** Reads terminal replica health from the current capture owner when a consumer cannot read. */
@@ -45,8 +47,78 @@ final class ScopedSrsReplicaHealth {
         this.localHealth = localHealth;
     }
 
+    // A member shares readers across processors. Only the synchronous Nest read phase may share routing.
+    private final ThreadLocal<NestBatch> nestBatch = new ThreadLocal<>();
+
+    <T> T readNestBatch(Supplier<T> reads) {
+        var previous = nestBatch.get();
+        var batch = new NestBatch();
+        nestBatch.set(batch);
+        try {
+            T result = reads.get();
+            batch.finish();
+            return result;
+        } finally {
+            if (previous == null) nestBatch.remove();
+            else nestBatch.set(previous);
+        }
+    }
+
+    void requireNestHealthy(SrsReplicaId id, String chain) {
+        var batch = nestBatch.get();
+        if (batch == null) requireHealthy(id, chain);
+        else batch.check(id, chain);
+    }
+
+    private final class NestBatch {
+        // Each health interval covers at most 256 selected keys per table.
+        private static final int MAX_TABLES = 3;
+        private final Set<SrsReplicaId> tables = new LinkedHashSet<>();
+        private SrsReplicaId first;
+        private String chain;
+        private Owner local;
+
+        void check(SrsReplicaId id, String currentChain) {
+            boolean same = first != null && first.scope().equals(id.scope())
+                    && first.sourceId().equals(id.sourceId()) && first.captureBinding().equals(id.captureBinding())
+                    && chain.equals(currentChain);
+            // A repeated table includes polling, retries and later pages. Always refresh on those boundaries.
+            if (same && tables.size() < MAX_TABLES && tables.add(id)) {
+                checkOwner(id, currentChain, local);
+                return;
+            }
+            if (!same) finish();
+            var current = owner(id).orElse(null);
+            if (same && !local.equals(current)) {
+                recheck();
+                current = owner(id).orElse(null);
+            }
+            tables.clear();
+            first = null;
+            if (current != null && current.matches(member.getCluster().getLocalMember())) {
+                local = current;
+                first = id;
+                chain = currentChain;
+                tables.add(id);
+            }
+            checkOwner(id, currentChain, current);
+        }
+
+        void finish() {
+            if (!tables.isEmpty() && owner(first).filter(local::equals).isEmpty()) recheck();
+        }
+
+        private void recheck() {
+            // Re-route every affected table if the lease, boot or claim generation changed mid-read.
+            tables.forEach(table -> requireHealthy(table, chain));
+        }
+    }
+
     void requireHealthy(SrsReplicaId id, String chain) {
-        var owner = owner(id).orElse(null);
+        checkOwner(id, chain, owner(id).orElse(null));
+    }
+
+    private void checkOwner(SrsReplicaId id, String chain, Owner owner) {
         if (owner == null) return;
         if (owner.matches(member.getCluster().getLocalMember())) {
             try {

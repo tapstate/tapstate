@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore;
 import io.tapstate.control.core.ArtifactQueryService;
+import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.PipelineNodeHistoryQuery;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.LifecycleError;
@@ -49,14 +50,22 @@ final class NativeNodeHistoryQuery implements PipelineNodeHistoryQuery {
 
         MongoCacheNodeMetricsStore.Selection found;
         try {
-            found = store.selectNodeHistory(pipeline, begin, end, execution, nodes, MAX_NODES, READ_ALLOWANCE);
+            var selection = store.selectNodeHistory(pipeline, begin, end, execution, nodes, MAX_NODES, READ_ALLOWANCE);
+            if (selection.isEmpty()) return View.empty(Status.UNAVAILABLE, begin, end, cutoff);
+            found = selection.orElseThrow();
         } catch (TapstateException unavailable) {
-            if (unavailable.code() == IoError.DOCUMENT_UNREADABLE || unavailable.code() == IoError.STORE_UNAVAILABLE
-                    || unavailable.code() == IoError.PIPELINE_INTENT_FENCED || unavailable.code() == IoError.CACHE_BUSINESS_FENCED) {
+            if (unavailable.code() == ControlError.STORAGE_UNAVAILABLE || unavailable.code() == IoError.STORE_UNAVAILABLE
+                    || unavailable.code() == IoError.DOCUMENT_UNREADABLE
+                    || unavailable.code() == IoError.PIPELINE_INTENT_FENCED || unavailable.code() == IoError.CACHE_BUSINESS_FENCED
+                    || unavailable.code() == IoError.CACHE_AUTH_FENCED || unavailable.code() == IoError.WORKLOAD_CLAIM_FENCED) {
                 return View.empty(Status.UNAVAILABLE, begin, end, cutoff);
             }
             throw unavailable;
         }
+        return project(found, begin, end, cutoff);
+    }
+
+    private static View project(MongoCacheNodeMetricsStore.Selection found, Instant begin, Instant end, Instant cutoff) {
         var selected = found.selected();
         var executions = new ArrayList<>(found.executions().stream().map(NativeNodeHistoryQuery::graph).toList());
         if (selected != null && found.executions().stream().noneMatch(selected::equals)) executions.add(graph(selected));

@@ -70,8 +70,8 @@ public record NestLookup(
      * <p>Sized so a row sitting on the fanout limit still leaves an order of magnitude of headroom inside
      * any single entry, while a row pointed at three times costs three entries rather than sixty-four -
      * an empty bucket is never written, so a generous count costs nothing at the small end, and that is
-     * what allows it to be generous. Reading them all back is one batch of keys, so it costs nothing at
-     * the read end either.
+     * what allows it to be generous. Reads count bounded groups of pages before walking
+     * the occupied buckets in stable order.
      *
      * <p><b>A constant rather than a setting, and that is a decision rather than an omission.</b> A bucket
      * number is computed when an identity is filed and computed again when it is looked for, so changing
@@ -134,7 +134,7 @@ public record NestLookup(
 
     /** Persist the selected row identity, relation and fields required for a later departure. */
     public Map<String, Object> selection(Map<String, Object> row, List<String> replicaKey) {
-        if (row.isEmpty() || alternative && rowIdentity.isEmpty()) return row;
+        if (row.isEmpty()) return row;
         var projection = new LinkedHashMap<String, Object>();
         for (String field : replicaKey) projection.put(field, row.get(field));
         for (String field : rowIdentity) projection.put(field, row.get(field));
@@ -145,6 +145,18 @@ public record NestLookup(
     /** A current replica row can have moved since this relation selected it. */
     public boolean matchesRelation(Object relation, Map<String, Object> row) {
         return relation.equals(NestKeys.valuesOf(row, partitionKey, mapName));
+    }
+
+    /** Compare independent identities only within one bounded replica observation. */
+    public void checkSelection(Map<String, Object> held, Map<String, Object> incoming,
+            List<String> physicalKey, String table) {
+        if (alternative || held == null || held.isEmpty() || physicalKey.isEmpty()) return;
+        var previous = NestKeys.valuesOf(held, physicalKey, mapName);
+        var next = NestKeys.valuesOf(incoming, physicalKey, mapName);
+        if (previous.contains(null) || next.contains(null) || previous.equals(next)) return;
+        throw new io.tapstate.core.common.TapstateException(NestError.ROW_KEY_COLLISION, Map.of(
+                "alias", alias, "table", table, "path", NestTopology.render(pathId),
+                "fields", String.join(", ", partitionKey)), null);
     }
 
     /**

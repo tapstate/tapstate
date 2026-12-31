@@ -43,8 +43,14 @@ import java.util.Objects;
  * still redraws it. The mark follows the word through every level so the assembler can tell the two apart.
  */
 public record NestTouch(Object key, long ts, Map<String, ChainPosition> positions,
-        boolean onlyIfWaiting, boolean firstFiling)
+        boolean onlyIfWaiting, boolean firstFiling, boolean last)
         implements Serializable {
+
+    /** A registration is a copy of a parent input whose own assembly carries the checkpoint. */
+    public NestTouch(Object key, long ts, Map<String, ChainPosition> positions,
+            boolean onlyIfWaiting, boolean firstFiling) {
+        this(key, ts, positions, onlyIfWaiting, firstFiling, !onlyIfWaiting);
+    }
 
     public NestTouch {
         Objects.requireNonNull(key, "key");
@@ -53,6 +59,6 @@ public record NestTouch(Object key, long ts, Map<String, ChainPosition> position
 
     /** The same word, addressed to the level above. */
     public NestTouch routedBy(Object key) {
-        return new NestTouch(key, ts, positions, onlyIfWaiting, firstFiling);
+        return new NestTouch(key, ts, positions, onlyIfWaiting, firstFiling, last);
     }
 }

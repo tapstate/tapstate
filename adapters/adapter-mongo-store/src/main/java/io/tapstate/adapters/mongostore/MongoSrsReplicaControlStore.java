@@ -369,7 +369,7 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
 
     @Override
     public boolean replace(SrsReplicaControl original, SrsReplicaControl replacement) {
-        return replace(original, replacement, false);
+        return replace(original, replacement, false, List.of());
     }
 
     @Override
@@ -416,10 +416,20 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
         if (replacement.generation() != original.generation() + 1 || replacement.replayAnchor() == null) {
             throw new IllegalArgumentException("replica build must install its next generation and replay anchor");
         }
-        return replace(original, replacement, true);
+        return replace(original, replacement, true, List.of());
     }
 
-    private boolean replace(SrsReplicaControl original, SrsReplicaControl replacement, boolean protectAnchor) {
+    @Override
+    public boolean confirmUpdates(SrsReplicaControl pending, List<Object> physicalKeys) {
+        if (physicalKeys.isEmpty() || pending.pendingWrite() == null || pending.pendingWrite().through() < 0) {
+            throw new IllegalArgumentException("update confirmation requires a pending replay and physical identities");
+        }
+        var confirmed = pending.confirmWrite(pending.writer(), pending.pendingWrite());
+        return replace(pending, confirmed, false, physicalKeys.stream().map(SrsReplicaBson::queryValue).toList());
+    }
+
+    private boolean replace(SrsReplicaControl original, SrsReplicaControl replacement, boolean protectAnchor,
+            List<Object> updatedKeys) {
         if (!original.id().equals(replacement.id()) || !original.collection().equals(replacement.collection())
                 || replacement.revision() != original.revision() + 1
                 || original.placement() != null && (replacement.placement() == null
@@ -433,6 +443,14 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
             if (replacement.equals(held)) return true;
             if (!original.equals(held)) return false;
             if (protectAnchor) protectAnchor(session, replacement);
+            if (!updatedKeys.isEmpty()) {
+                var filter = new Document(ID, new Document("$in", updatedKeys));
+                var options = new com.mongodb.client.model.CountOptions().hint(new Document(ID, 1));
+                var rows = SystemCollections.replicaRowsOn(database, original);
+                if (rows.countDocuments(session, filter, options) != updatedKeys.size()) {
+                    throw unreadable(original.id(), "replicaUpdateMatch", null);
+                }
+            }
             return install(session, original, replacement);
         }));
     }
@@ -469,6 +487,16 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
         return bounds == null ? new SrsLogBounds(-1, -1) : MongoSrsLogStore.decodeSplitBounds(bounds);
     }
 
+    boolean hasControlForCapture(String capture) {
+        return StoreIo.call(() -> transact(false, session -> hasControlForCapture(session, database, scope, capture)));
+    }
+
+    static boolean hasControlForCapture(ClientSession session, MongoDatabase database, CacheBusinessScope scope,
+            String capture) {
+        var binding = new Document("_id.cacheIncarnation", scope.cacheIncarnation()).append("_id.captureBinding", capture);
+        return SystemCollections.SRS_REPLICA_CONTROL.on(database).find(session, binding).limit(1).first() != null;
+    }
+
     static long limitOrdinaryTrim(ClientSession session, MongoDatabase database, CacheBusinessScope scope,
             SrsModelKey table, long requested) {
         var query = anchors(scope, table.miningChainId()).append("replayAnchor.table", table.table());
@@ -501,6 +529,10 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
 
     private <T> T transact(SrsReplicaId replica, boolean mutate, Function<ClientSession, T> action) {
         if (!scope.equals(replica.scope())) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        return transact(mutate, action);
+    }
+
+    private <T> T transact(boolean mutate, Function<ClientSession, T> action) {
         requireActive.run();
         try (var session = client.startSession()) {
             T result = session.withTransaction(() -> {
