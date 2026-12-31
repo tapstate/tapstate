@@ -10,6 +10,7 @@ import io.tapstate.core.model.EmbedAs;
 import io.tapstate.testsupport.DockerGate;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.sql.Statement;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.SystemCollections;
@@ -61,11 +62,8 @@ class KeylessTableIsRefusedAtApplyIT {
     private static final String UNIQUELY_INDEXED = "accounts";
 
     /**
-     * One database for all three cases, started once. Each case reads the same two tables and never
-     * writes them, so they do not need one apiece - and a container apiece is not free: this module
-     * runs long, container-heavy witnesses side by side, and the ones that measure behaviour under
-     * memory pressure are sensitive to how much else is running. Three databases where one will do
-     * spends that budget for nothing.
+     * One MySQL container for this class. The refusal cases leave the seeded rows alone. The keyed
+     * snapshot creates and removes its own two tables in the class database.
      */
     private static MySQLContainer<?> mysql;
 
@@ -135,13 +133,14 @@ class KeylessTableIsRefusedAtApplyIT {
 
             control.discoverSchema(SOURCE_ID, "mysql", config);
 
+            String pipeline = "nested_upsert_pipeline";
             var keylessObject = nestDefinitions(
-                    config, target, "nest_cases", KEYLESS, EmbedAs.OBJECT, "nested_upsert_pipeline", false);
-            assertKeylessNestChildRefusedWithoutPublication(control, keylessObject);
+                    config, target, "nest_cases", KEYLESS, EmbedAs.OBJECT, pipeline, false);
+            assertKeylessNestChildRefusedWithoutPublication(control, keylessObject, pipeline);
 
             var keylessArray = nestDefinitions(
-                    config, target, "nest_cases", KEYLESS, EmbedAs.ARRAY, "nested_upsert_pipeline", false);
-            assertKeylessNestChildRefusedWithoutPublication(control, keylessArray);
+                    config, target, "nest_cases", KEYLESS, EmbedAs.ARRAY, pipeline, false);
+            assertKeylessNestChildRefusedWithoutPublication(control, keylessArray, pipeline);
 
             Map<String, String> keylessRootNest = new LinkedHashMap<>(keylessObject);
             keylessRootNest.put("pipeline.tap.yml", """
@@ -189,13 +188,13 @@ class KeylessTableIsRefusedAtApplyIT {
         var target = EndpointAddress.uri(targetUri);
         try (var sql = DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
                 var ddl = sql.createStatement();
+                AutoCloseable tables = () -> dropKeyedSnapshotTables(ddl);
                 var storage = PreparedNativeStore.create();
                 var server = Tiers.IN_PROCESS.launch(storage);
                 var mongo = new MongoEndpoints();
                 var output = MongoClients.create(targetUri)) {
             output.getDatabase(targetDatabase).getCollection(root).drop();
-            ddl.execute("DROP TABLE IF EXISTS nest_keyed_events");
-            ddl.execute("DROP TABLE IF EXISTS nest_keyed_cases");
+            dropKeyedSnapshotTables(ddl);
             ddl.execute("CREATE TABLE nest_keyed_cases (seq BIGINT PRIMARY KEY, label VARCHAR(64))");
             ddl.execute("CREATE TABLE nest_keyed_events (event_id BIGINT PRIMARY KEY, seq BIGINT, payload VARCHAR(64))");
             ddl.execute("INSERT INTO nest_keyed_cases VALUES (7, 'root')");
@@ -220,13 +219,18 @@ class KeylessTableIsRefusedAtApplyIT {
         }
     }
 
+    private static void dropKeyedSnapshotTables(Statement ddl) throws SQLException {
+        ddl.execute("DROP TABLE IF EXISTS nest_keyed_events");
+        ddl.execute("DROP TABLE IF EXISTS nest_keyed_cases");
+    }
+
     private static void assertKeylessNestChildRefusedWithoutPublication(
-            ControlPlane control, Map<String, String> definitions) {
+            ControlPlane control, Map<String, String> definitions, String pipeline) {
         var refusal = control.applyExpectingRefusal(definitions);
         assertThat(refusal.status()).isEqualTo(400);
         assertThat(refusal.code()).isEqualTo(NestErrorDefinitions.ARRAY_KEY_UNRESOLVABLE.code());
         assertThat(refusal.params()).containsEntry("embedPath", "event_detail").containsEntry("table", KEYLESS);
-        assertThat(control.artifactIds()).doesNotContain(SOURCE_ID, TARGET_ID, "nested_upsert_pipeline");
+        assertThat(control.artifactIds()).doesNotContain(SOURCE_ID, TARGET_ID, pipeline);
     }
 
     private static Map<String, String> nestDefinitions(
