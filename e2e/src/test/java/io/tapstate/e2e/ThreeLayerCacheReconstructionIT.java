@@ -85,6 +85,10 @@ class ThreeLayerCacheReconstructionIT {
                 control.discoverSchema("input", "mongodb", Map.of("isUri", true, "uri", sourceUri));
                 control.lifecycle("join_rebuild", LifecycleVerb.START);
                 completed(control, "join_rebuild");
+                Await.until("the first server to publish both node history collections", BOUND,
+                        () -> cache.listCollectionNames().into(new ArrayList<>())
+                                .containsAll(List.of("pipeline_node_minutes", "pipeline_execution_graphs")),
+                        () -> "cache collections=" + cache.listCollectionNames().into(new ArrayList<>()));
             }
             assertThat(first.isAlive()).isFalse();
             assertThat(cache.listCollectionNames().into(new ArrayList<>()))
