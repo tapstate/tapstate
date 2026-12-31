@@ -89,9 +89,15 @@ final class MongoSrsLogBounds {
         return pairs.bounds().get(ring);
     }
 
-    /** As above, sharing the point reads of {@code facts} when the caller has them. */
+    /**
+     * As above, sharing the rows of {@code facts} when the caller has them. A pair they lack is fetched in one query that
+     * {@code facts} keep when it finds exactly both documents; otherwise the query above decides, with its own checks.
+     * Like that query, two rows need no liveness check between them.
+     */
     static SrsLogBounds read(MongoSrsReadFacts facts, ClientSession session, MongoDatabase database, String ring) {
-        if (facts == null) return read(session, SystemCollections.SRS_LOG_BOUNDS.on(database), ring);
+        var bounds = SystemCollections.SRS_LOG_BOUNDS.on(database);
+        if (facts == null || !facts.prefetchExactIds(SystemCollections.SRS_LOG_BOUNDS, ids(List.of(ring)), () -> {}))
+            return read(session, bounds, ring);
         return read(filter -> MongoSrsReadFacts.find(facts, session, database, SystemCollections.SRS_LOG_BOUNDS, filter), ring);
     }
 

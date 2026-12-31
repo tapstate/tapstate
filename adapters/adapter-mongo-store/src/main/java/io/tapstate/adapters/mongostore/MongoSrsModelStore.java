@@ -794,9 +794,13 @@ public final class MongoSrsModelStore implements SrsModelStore, SrsPublishedMode
     void beforeSession() { requireActive.run(); }
     void checkActive() { requireActive.run(); }
 
-    void beforeAttempt(ClientSession session) { requireActive.run(); requireStructure.run(); checkDomain(session); }
+    void beforeAttempt(ClientSession session, MongoSrsReadFacts facts) { requireActive.run(); requireStructure.run(); checkDomain(session, facts); }
 
-    void checkDomain(ClientSession session) { requireActive.run(); requireBusiness(session); }
+    /** Without {@code facts} every call reads the business identity; with them it is read once per attempt's snapshot. */
+    void checkDomain(ClientSession session, MongoSrsReadFacts facts) { requireActive.run(); requireBusiness(session, facts); }
+
+    /** The facts one attempt of a read-only transaction shares; a retry reads in a new snapshot and needs new ones. */
+    MongoSrsReadFacts readFacts(ClientSession session) { return new MongoSrsReadFacts(session, database, scope, false); }
 
     /** Proves only the original ring's isolated control and ordering anchor, without model payload IO. */
     boolean isolatedRingForInitialization(ClientSession session,String ring) {

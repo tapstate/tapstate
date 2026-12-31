@@ -265,8 +265,11 @@ class MongoSrsModelStoreIT {
                 assertThat(updateOrder.getFirst()).isEqualTo("update:workload_claims");
                 assertThat(updateOrder.get(1)).isEqualTo("update:srs_chains");
                 assertThat(pointwise.get("srs_chains:" + new Document("_id", CHAIN).toJson())).isOne();
-                assertThat(pointwise.get("srs_log_bounds:" + MongoSrsLogBounds.headKey(RING).toJson())).isOne();
-                assertThat(pointwise.get("srs_log_bounds:" + MongoSrsLogBounds.tailKey(RING).toJson())).isOne();
+                // The ring's head and tail come from one query, and neither is read again on its own.
+                assertThat(pointwise.get("srs_log_bounds:" + new Document("_id",
+                        new Document("$in", MongoSrsLogBounds.ids(List.of(RING)))).toJson())).isOne();
+                assertThat(pointwise).doesNotContainKeys("srs_log_bounds:" + MongoSrsLogBounds.headKey(RING).toJson(),
+                        "srs_log_bounds:" + MongoSrsLogBounds.tailKey(RING).toJson());
                 long held = TimeUnit.NANOSECONDS.toMillis(committedAt.get() - claimAt.get());
                 System.out.printf("RETENTION_FACTS consumers=6 contexts=10 closed=9 pinned=6 deleted=%d delay_ms=%d commands=%d elapsed_ms=%d claim_hold_ms=%d ledger=%s%n",
                         deleted, delayMillis, commands.size(), elapsed, held, commands);

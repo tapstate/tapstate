@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.LongSupplier;
 
 import static io.tapstate.adapters.mongostore.MongoSrsLogBounds.LARGEST_SEQUENCE;
@@ -425,12 +426,12 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
         }
         ProvenModels[] standing = {null};
         var proven = new java.util.HashMap<ProvenModel, MongoSrsModelStore.EventModelRange>();
-        transaction(fence, true, localAppend, before -> {
+        transaction(fence, true, localAppend, false, before -> {
             var known = provenModels.get();
             if (known == null || known.lease() != before || !Objects.equals(known.fence(), fence)) return false;
             standing[0] = known;
             return known.ranges().keySet().containsAll(named);
-        }, (session, proving) -> {
+        }, (session, proving, facts) -> {
             if (proving) {
                 splitBounds(session, ring);
                 proven.clear();
@@ -599,9 +600,9 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
     @Override
     public Optional<SrsLogRecord> load(String ring, long seq) {
         Objects.requireNonNull(ring, "ring");
-        if (split) return transaction(null, session -> {
-            splitBounds(session, ring);
-            return Optional.ofNullable(collection.find(session, new Document("_id", key(ring, seq))).first()).map(row -> checkedRecord(session, ring, row, null));
+        if (split) return reading((session, facts) -> {
+            splitBounds(session, ring, facts);
+            return loadInSession(session, ring, seq, facts);
         });
         Document document = StoreIo.call(() -> collection.find(new Document("_id", key(ring, seq))).first());
         return document == null ? Optional.empty() : Optional.of(toRecord(document));
@@ -693,8 +694,8 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
         if (firstSeq < 0 || maxSize < 1) {
             throw new IllegalArgumentException("an SRS log read requires a non-negative sequence and positive size");
         }
-        if (split) return transaction(null, session -> {
-            SrsLogBounds observed = splitBounds(session, ring);
+        if (split) return reading((session, facts) -> {
+            SrsLogBounds observed = splitBounds(session, ring, facts);
             if (firstSeq > observed.largestSequence()) return new SrsLogBatch(observed, Map.of());
             long last = Math.min(observed.largestSequence(), firstSeq + Math.min(Long.MAX_VALUE - firstSeq, maxSize - 1L));
             Document range = new Document("_id", new Document("$gte", key(ring, firstSeq)).append("$lte", key(ring, last)));
@@ -706,7 +707,7 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
                 long at = splitSequence(row);
                 if (models != null) {
                     var identity = new ModelIdentity(event.epoch(), event.schemaVer(), event.captureFence());
-                    var modelRange = ranges.computeIfAbsent(identity, ignored -> models.requireEvent(session, ring, event, false));
+                    var modelRange = ranges.computeIfAbsent(identity, ignored -> models.requireEvent(session, ring, event, false, facts));
                     modelRange.requireAt(at, ring, event);
                 }
                 records.put(at, event);
@@ -1116,18 +1117,36 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
     }
 
     private <T> T transaction(WorkloadClaimFence fence, java.util.function.Function<ClientSession, T> action) {
-        return transaction(fence, false, false, before -> false, (session, proving) -> action.apply(session), (before, published) -> {});
+        return transaction(fence, false, false, false, before -> false, (session, proving, facts) -> action.apply(session),
+                (before, published) -> {});
+    }
+
+    /**
+     * A read-only transaction whose checks share one attempt's facts: the business identity, exact chain, context and
+     * bounds rows are read once in its snapshot. A retry starts a new snapshot, so it starts with new facts.
+     */
+    private <T> T reading(BiFunction<ClientSession, MongoSrsReadFacts, T> action) {
+        return transaction(null, false, false, true, before -> false, (session, proving, facts) -> action.apply(session, facts),
+                (before, published) -> {});
+    }
+
+    /** One attempt of a transaction: its session, whether it proves, and the read facts it shares, if any. */
+    @FunctionalInterface
+    private interface Attempt<T> {
+        T run(ClientSession session, boolean proving, MongoSrsReadFacts facts);
     }
 
     /**
      * One transaction of this store. It proves (structure, identity, the action's own checks, identity again)
      * unless it is a {@code leasable} fenced write under a standing append lease, which carries the claim
      * compare-and-set and its payload alone. A proving leasable write publishes the lease once it has
-     * committed; whatever a leasable write throws ends the lease, so the next one proves again.
+     * committed; whatever a leasable write throws ends the lease, so the next one proves again. With
+     * {@code shareFacts} each attempt gets its own read facts, and the closing identity check reuses the opening one
+     * from that attempt's snapshot while still checking that this process is active.
      */
-    private <T> T transaction(WorkloadClaimFence fence, boolean leasable, boolean localAppend,
+    private <T> T transaction(WorkloadClaimFence fence, boolean leasable, boolean localAppend, boolean shareFacts,
             java.util.function.Predicate<MongoSrsLease.Lease> covers,
-            java.util.function.BiFunction<ClientSession, Boolean, T> action,
+            Attempt<T> action,
             java.util.function.BiConsumer<MongoSrsLease.Lease, MongoSrsLease.Lease> proved) {
         return MongoStructureFailureScope.inspectOnFailure(client, () -> {
             boolean leased = leasable && fence != null && models != null && lease.enabled();
@@ -1142,9 +1161,10 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
                             boolean[] validated = {false};
                             T result = session.withTransaction(() -> {
                                 MongoStructureFailureScope.beginCallback();
+                                MongoSrsReadFacts facts = shareFacts && models != null ? models.readFacts(session) : null;
                                 if (models != null) {
                                     if (leased) models.checkActive();
-                                    else models.beforeAttempt(session);
+                                    else models.beforeAttempt(session, facts);
                                 }
                                 if (localAppend) {
                                     if (!lease.ownsAppend(fence)) throw MongoCacheWorkloadClaimStore.claimFenced();
@@ -1156,12 +1176,12 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
                                 // A retry or an intervening model publication must not use an invalidated proof.
                                 boolean proving = !leased || !lease.stands(before) || !covers.test(before);
                                 validated[0] = proving;
-                                if (leased && proving) models.beforeAttempt(session);
+                                if (leased && proving) models.beforeAttempt(session, null);
                                 if (leased && proving) claimRemaining[0] = localAppend ? Long.MAX_VALUE
                                         : MongoSrsLease.remainingMillis(workloadClaims, session, fence);
-                                T value = action.apply(session, proving);
+                                T value = action.run(session, proving, facts);
                                 if (models != null) {
-                                    if (proving) models.checkDomain(session);
+                                    if (proving) models.checkDomain(session, facts);
                                     else models.checkActive();
                                 }
                                 return value;
