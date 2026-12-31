@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import io.tapstate.core.common.NestErrorDefinitions;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.EmbedAs;
 import io.tapstate.testsupport.DockerGate;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -118,6 +119,10 @@ class KeylessTableIsRefusedAtApplyIT {
     @Test
     @DisplayName("a nest with a keyed root and a keyless embedded child is refused at apply")
     void aNestWithAKeyedRootAndKeylessEmbeddedChildIsAcceptedOnUpsert() throws Exception {
+        assertKeyedRootWithKeylessChildIsRefusedAtApply();
+    }
+
+    private void assertKeyedRootWithKeylessChildIsRefusedAtApply() throws Exception {
         try (var sql = DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
                 var ddl = sql.createStatement();
                 var storage = PreparedNativeStore.create();
@@ -129,13 +134,11 @@ class KeylessTableIsRefusedAtApplyIT {
 
             control.discoverSchema(SOURCE_ID, "mysql", config);
 
-            var keylessObject = nestDefinitions(config, target, "nest_cases", KEYLESS, false);
-            assertKeylessNestChildRefused(control.applyExpectingRefusal(keylessObject));
-            assertThat(control.artifactIds()).doesNotContain(SOURCE_ID, TARGET_ID, "nested_upsert_pipeline");
+            var keylessObject = nestDefinitions(config, target, "nest_cases", KEYLESS, EmbedAs.OBJECT, false);
+            assertKeylessNestChildRefusedWithoutPublication(control, keylessObject);
 
-            var keylessArray = new LinkedHashMap<>(keylessObject);
-            keylessArray.put("pipeline.tap.yml", keylessObject.get("pipeline.tap.yml").replace("as: object", "as: array"));
-            assertKeylessNestChildRefused(control.applyExpectingRefusal(keylessArray));
+            var keylessArray = nestDefinitions(config, target, "nest_cases", KEYLESS, EmbedAs.ARRAY, false);
+            assertKeylessNestChildRefusedWithoutPublication(control, keylessArray);
 
             Map<String, String> keylessRootNest = new LinkedHashMap<>(keylessObject);
             keylessRootNest.put("pipeline.tap.yml", """
@@ -175,13 +178,18 @@ class KeylessTableIsRefusedAtApplyIT {
         SharedMySql.grantReplication(mysql);
         String root = "nest_keyed_cases";
         String child = "nest_keyed_events";
-        String targetUri = SharedMongo.replicaSetUrl("keyed_child_nest_target");
+        String targetDatabase = "keyed_child_nest_target";
+        String targetUri = SharedMongo.replicaSetUrl(targetDatabase);
         var target = EndpointAddress.uri(targetUri);
         try (var sql = DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
                 var ddl = sql.createStatement();
                 var storage = PreparedNativeStore.create();
                 var server = Tiers.IN_PROCESS.launch(storage);
-                var mongo = new MongoEndpoints()) {
+                var mongo = new MongoEndpoints();
+                var output = MongoClients.create(targetUri)) {
+            output.getDatabase(targetDatabase).getCollection(root).drop();
+            ddl.execute("DROP TABLE IF EXISTS nest_keyed_events");
+            ddl.execute("DROP TABLE IF EXISTS nest_keyed_cases");
             ddl.execute("CREATE TABLE nest_keyed_cases (seq BIGINT PRIMARY KEY, label VARCHAR(64))");
             ddl.execute("CREATE TABLE nest_keyed_events (event_id BIGINT PRIMARY KEY, seq BIGINT, payload VARCHAR(64))");
             ddl.execute("INSERT INTO nest_keyed_cases VALUES (7, 'root')");
@@ -190,7 +198,7 @@ class KeylessTableIsRefusedAtApplyIT {
             var control = NumericSource.connected(server, storage);
             var config = NumericSource.config(mysql);
             control.discoverSchema(SOURCE_ID, "mysql", config);
-            control.apply(nestDefinitions(config, targetUri, root, child, true));
+            control.apply(nestDefinitions(config, targetUri, root, child, EmbedAs.OBJECT, true));
             control.lifecycle("nested_upsert_pipeline", LifecycleVerb.START);
 
             Await.until("the keyed OBJECT snapshot to finish",
@@ -205,14 +213,17 @@ class KeylessTableIsRefusedAtApplyIT {
         }
     }
 
-    private static void assertKeylessNestChildRefused(ControlPlane.Refusal refusal) {
+    private static void assertKeylessNestChildRefusedWithoutPublication(
+            ControlPlane control, Map<String, String> definitions) {
+        var refusal = control.applyExpectingRefusal(definitions);
         assertThat(refusal.status()).isEqualTo(400);
         assertThat(refusal.code()).isEqualTo(NestErrorDefinitions.ARRAY_KEY_UNRESOLVABLE.code());
         assertThat(refusal.params()).containsEntry("embedPath", "event_detail").containsEntry("table", KEYLESS);
+        assertThat(control.artifactIds()).doesNotContain(SOURCE_ID, TARGET_ID, "nested_upsert_pipeline");
     }
 
     private static Map<String, String> nestDefinitions(
-            Map<String, Object> config, String target, String root, String child, boolean snapshot) {
+            Map<String, Object> config, String target, String root, String child, EmbedAs shape, boolean snapshot) {
         // Nest snapshot-only runs still require a CDC-capable source with shared reading.
         String settings = snapshot ? "\nsettings: { read_mode: snapshot_only }" : "";
         var definitions = new LinkedHashMap<String, String>();
@@ -249,7 +260,7 @@ class KeylessTableIsRefusedAtApplyIT {
                       embed:
                         - from: child
                           on: { seq: seq }
-                          as: object
+                          as: %s
                           path: event_detail
                 serve:
                   from: case_nest
@@ -257,7 +268,7 @@ class KeylessTableIsRefusedAtApplyIT {
                     - id: out
                       source: %s
                       write_mode: upsert
-                """.formatted(SOURCE_ID, settings, SOURCE_ID, root, SOURCE_ID, child, TARGET_ID));
+                """.formatted(SOURCE_ID, settings, SOURCE_ID, root, SOURCE_ID, child, shape.yaml(), TARGET_ID));
         return definitions;
     }
 
