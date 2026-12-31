@@ -5,6 +5,7 @@ import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -55,12 +56,14 @@ final class PreviewDocumentStorage {
             if (!(path instanceof String pointer) || !(kind instanceof String type)) {
                 throw new IllegalStateException("preview materializer stored incomplete type metadata");
             }
+            Carrier outer = carriers.get(pointer);
             Carrier carrier = new Carrier(type, raw.get("originType"), raw.get("value"),
                     optionalString(raw.get("valueKind")), optionalString(raw.get("typeDescription")),
-                    optionalString(raw.get("temporalDescription")));
-            if (carriers.put(pointer, carrier) != null) {
+                    optionalString(raw.get("temporalDescription")), outer);
+            if (outer != null && !outer.accepts(carrier)) {
                 throw new IllegalStateException("preview materializer stored duplicate type metadata");
             }
+            carriers.put(pointer, carrier);
         }
         Object restored = restore(document, "", carriers);
         return stringKeyedMap((Map<?, ?>) restored);
@@ -112,10 +115,14 @@ final class PreviewDocumentStorage {
     private static Object restore(Object value, String pointer, Map<String, Carrier> carriers) {
         Carrier carrier = carriers.get(pointer);
         if (carrier != null) {
-            Object restoredValue = readWireValue(carrier.kind(), carrier.value());
-            return new ConvertedValue(restoreMembers(restoredValue, pointer, carriers),
-                    carrier.originType() instanceof String origin ? origin : null,
-                    carrier.valueKind(), carrier.typeDescription(), carrier.temporalDescription());
+            // The encoder records boxes outside-in. Restore child paths once at
+            // the innermost value, then rebuild the recorded stack in reverse.
+            Object payload = readWireValue(carrier.kind(), carrier.value());
+            payload = restoreMembers(payload, pointer, carriers);
+            for (; carrier != null; carrier = carrier.outer()) {
+                payload = carrier.wrap(payload);
+            }
+            return payload;
         }
         return restoreMembers(value, pointer, carriers);
     }
@@ -172,7 +179,8 @@ final class PreviewDocumentStorage {
         return switch (value) {
             case Bytes bytes -> Map.of("tag", bytes.tag(), "base64", Base64.getEncoder().encodeToString(bytes.value()));
             case BigInteger integer -> integer.toString();
-            case BigDecimal decimal -> decimal.toPlainString();
+            // Plain text would discard a negative scale and change the logical JSON view.
+            case BigDecimal decimal -> decimal.scale() < 0 ? decimal.toString() : decimal.toPlainString();
             case Date date -> date.getTime();
             case byte[] bytes -> Base64.getEncoder().encodeToString(bytes);
             case Character character -> character.toString();
@@ -189,7 +197,7 @@ final class PreviewDocumentStorage {
             }
             case "datetime" -> PdkPreviewDateTimes.fromIsoString(requireString(value));
             case "string" -> requireString(value);
-            case "double" -> number(value).doubleValue();
+            case "double" -> value instanceof Double d ? d : number(value).doubleValue();
             case "big-decimal" -> new BigDecimal(requireString(value));
             case "big-integer" -> new BigInteger(requireString(value));
             case "integer" -> number(value).intValueExact();
@@ -273,6 +281,38 @@ final class PreviewDocumentStorage {
     }
 
     private record Carrier(String kind, Object originType, Object value,
-            String valueKind, String typeDescription, String temporalDescription) {
+            String valueKind, String typeDescription, String temporalDescription, Carrier outer) {
+        boolean accepts(Carrier inner) {
+            if (!"json".equals(kind) || temporalDescription != null) return false;
+            // Compare the logical JSON view. Typed wire data, including decimal
+            // text and instants, is decoded before the outer box can accept it.
+            var payload = readWireValue(inner.kind(), inner.value());
+            if ("TapRawValue".equals(valueKind)) {
+                if ("json".equals(inner.kind())) return java.util.Objects.equals(value, payload);
+                var logical = PreviewJsonValues.normalize(payload);
+                if (java.util.Objects.equals(value, logical)) return true;
+                if (value instanceof Number && logical instanceof Number
+                        && number(value).compareTo(number(logical)) == 0) return true;
+                return java.util.Objects.equals(value, JsonReader.parse(JsonWriter.write(logical)));
+            }
+            if (!"RawNumber".equals(valueKind) && !"ExactNumber".equals(valueKind)) return false;
+            var number = inner.wrap(payload);
+            return SourceNumbers.marked(number) && java.util.Objects.equals(value, number.value());
+        }
+
+        ConvertedValue wrap(Object payload) {
+            // JSON renders clocks as text. Only a recorded source kind can turn the text back into a clock.
+            if (payload instanceof String text && "json".equals(kind)) {
+                payload = switch (valueKind) {
+                    case "LocalDateTime" -> java.time.LocalDateTime.parse(text);
+                    case "LocalDate" -> java.time.LocalDate.parse(text);
+                    case "LocalTime" -> java.time.LocalTime.parse(text);
+                    case "OffsetTime" -> java.time.OffsetTime.parse(text);
+                    case null, default -> text;
+                };
+            }
+            return new ConvertedValue(payload, originType instanceof String origin ? origin : null,
+                    valueKind, typeDescription, temporalDescription);
+        }
     }
 }

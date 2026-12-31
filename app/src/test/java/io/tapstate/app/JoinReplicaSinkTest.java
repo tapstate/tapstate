@@ -71,12 +71,13 @@ class JoinReplicaSinkTest {
         when(prepared.inputs()).thenReturn(inputs);
         when(prepared.matches()).thenReturn(mock(JoinReplicaMatches.class));
         when(results.beginEvent(any(), anyLong())).thenReturn(true);
+        when(results.beginEvent(any(), anyLong(), eq(false))).thenReturn(true);
         when(prepared.pipeline()).thenReturn("shop");
         when(results.admit(any(), any(), any(), any())).thenReturn(checkpoint);
         when(results.checkpoint()).thenReturn(checkpoint);
         var load = mock(JoinReplicaFullLoad.class);
         when(load.fact(any(), any())).thenReturn(true);
-        when(load.fact(any(), any(), any())).thenReturn(true);
+        when(load.encodedFact(any(), any(), any(), any(), anyBoolean())).thenReturn(true);
         when(load.beginScan()).thenReturn(2L);
         when(prepared.openHandle(any(), any(), any(), any())).thenReturn(load);
         if (rejected) when(prepared.openHandle(any(), any(), any(), any())).thenThrow(ThreeLayerStorePort.refused());
@@ -103,10 +104,9 @@ class JoinReplicaSinkTest {
                 doThrow(cleanup).when(second).close();
                 var matches = prepared.matches();
                 var otherStore = mock(MongoJoinResultStore.class);
-                when(prepared.openHandle(any(), any(), any(), any())).thenReturn(
-                        new JoinReplicaFullLoad("shop", matches, results, List.of(), first, Runnable::run, null),
-                        new JoinReplicaFullLoad("shop", matches, otherStore,
-                                List.of(), second, Runnable::run, null));
+                var primary = new JoinReplicaFullLoad("shop", matches, results, List.of(), first, Runnable::run, null);
+                var peer = new JoinReplicaFullLoad("shop", matches, otherStore, List.of(), second, Runnable::run, null);
+                when(prepared.openHandle(any(), any(), any(), any())).thenReturn(primary, peer);
                 var outputs = List.of(factory.current().getFirst(), new JoinReplicaSink.Output(sink, "peer"));
                 var multi = new JoinReplicaSink("wide", plan, List.of("id"), factory.inputs(), factory.stores(), outputs);
                 try (var writer = multi.getEx()) {
@@ -126,15 +126,20 @@ class JoinReplicaSinkTest {
                     return;
                 }
                 if (missing) {
-                    when(results.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 0)));
+                    var outage = new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE,
+                            Map.of("detail", "MongoTimeoutException"), null);
+                    when(results.openEvent()).thenThrow(outage).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 0)));
+                    var attempt = writer.write(List.of(row)).toCompletableFuture();
+                    org.assertj.core.api.Assertions.assertThatThrownBy(attempt::join).cause().isSameAs(outage);
                     var stores = mock(io.tapstate.spi.store.SrsStores.class);
                     var log = mock(io.tapstate.spi.store.SrsLogStore.class);
                     when(prepared.stores()).thenReturn(stores);
                     when(stores.log()).thenReturn(log);
                     when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
                             new io.tapstate.spi.store.SrsLogBounds(0, 0), Map.of()));
-                    org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.write(List.of(row)))
-                            .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                    var result = writer.write(List.of(row)).toCompletableFuture();
+                    org.assertj.core.api.Assertions.assertThatThrownBy(result::join)
+                            .cause().isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                                     failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
                     verify(load, never()).beginScan();
                     verify(results, never()).finishEvent(any());
@@ -178,7 +183,8 @@ class JoinReplicaSinkTest {
                 var delivery = writer.write(List.of(change)).toCompletableFuture().join();
                 assertThat(delivery.acknowledgedRows()).isOne();
                 var ordered = inOrder(load, results);
-                ordered.verify(load).fact(anyString(), eq(change.after()), isNull());
+                ordered.verify(load).encodedFact(anyString(), eq(change.after()), isNull(),
+                        eq(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(change.after())), eq(true));
                 ordered.verify(results).finishEvent(new MongoJoinResultStore.Event("orders", 2, 0));
             }
         }

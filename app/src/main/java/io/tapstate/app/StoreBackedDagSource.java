@@ -75,7 +75,6 @@ import io.tapstate.runtime.engine.nest.DurableNestDeadLetter;
 import io.tapstate.runtime.engine.nest.NestBinding;
 import io.tapstate.runtime.engine.nest.NestClock;
 import io.tapstate.runtime.engine.nest.NestDeadLetter;
-import io.tapstate.runtime.engine.nest.NestStateLedger;
 import io.tapstate.runtime.engine.nest.NestSettings;
 import io.tapstate.runtime.engine.nest.NestTable;
 import io.tapstate.runtime.engine.nest.NestTopology;
@@ -3386,7 +3385,6 @@ final class StoreBackedDagSource implements DagSource {
         return false;
     }
 
-
     /** Carries source metadata through a column alias; computed output keeps its unresolved type. */
     private static TargetField joinField(CompiledJoin compiled, String output, boolean primaryKey,
             Map<String, TargetTable> bySourceTable) {
@@ -3394,7 +3392,8 @@ final class StoreBackedDagSource implements DagSource {
             if (!field.name().equals(output)) {
                 continue;
             }
-            if (!(field.from() instanceof io.tapstate.core.sql.Expr.Column reference)) {
+            var reference = io.tapstate.runtime.engine.join.JoinProjection.directColumn(compiled.plan(), field.from());
+            if (reference == null) {
                 return field.type() == io.tapstate.core.common.TapstateType.DECIMAL
                         ? new TargetField(output, null, primaryKey, field.type())
                         : new TargetField(output, null, primaryKey);

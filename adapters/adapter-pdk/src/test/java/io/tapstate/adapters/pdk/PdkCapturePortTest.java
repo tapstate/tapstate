@@ -4,6 +4,7 @@ import io.tapstate.adapters.pdk.fixture.CdcStartBoundarySource;
 import io.tapstate.adapters.pdk.fixture.StopAwaitingReadSource;
 import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.capture.CaptureBatch;
@@ -374,8 +375,8 @@ class PdkCapturePortTest {
         });
         // The synthetic source emits an int; the decode boundary carries it into the value model, so
         // what the port yields is the one integer width every reader downstream binds to.
-        assertThat(got.get(0).after()).containsEntry("id", 1L);
-        assertThat(got.get(1).after()).containsEntry("id", 2L);
+        assertThat(ConvertedValue.unwrapRow(got.get(0).after())).containsEntry("id", 1L);
+        assertThat(ConvertedValue.unwrapRow(got.get(1).after())).containsEntry("id", 2L);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -396,14 +397,14 @@ class PdkCapturePortTest {
                     .withReplayableSnapshotTables("t1"::equals)) {
                 var ids = new ArrayList<>();
                 try (var batch = port.snapshotOnly(config("t1"))) {
-                    while (batch.hasNext()) ids.add(batch.next().after().get("id"));
+                    while (batch.hasNext()) ids.add(ConvertedValue.unwrap(batch.next().after().get("id")));
                 }
                 assertThat(ids).containsExactlyElementsOf(expected);
                 assertThat(calls).hasValue(2);
                 assertThat(preparations).hasValue(1);
                 ids.clear();
                 try (var session = port.snapshotSession(config("t1")); var batch = session.read("t1")) {
-                    while (batch.hasNext()) ids.add(batch.next().after().get("id"));
+                    while (batch.hasNext()) ids.add(ConvertedValue.unwrap(batch.next().after().get("id")));
                 }
                 assertThat(ids).containsExactlyElementsOf(expected);
                 assertThat(calls).hasValue(4);
@@ -411,7 +412,7 @@ class PdkCapturePortTest {
                 if (!withOffset) {
                     port.withReplayableSnapshotTables(table -> false);
                     try (var batch = port.snapshotOnly(config("t1"))) {
-                        assertThat(batch.next().after()).containsEntry("id", 1L);
+                        assertThat(ConvertedValue.unwrapRow(batch.next().after())).containsEntry("id", 1L);
                         assertThatThrownBy(batch::hasNext).hasRootCauseInstanceOf(java.io.IOException.class);
                     }
                     assertThat(calls).hasValue(5);
@@ -439,7 +440,7 @@ class PdkCapturePortTest {
                     .withReadRetries(ignored -> new io.tapstate.core.common.RetryPolicy(true,
                             Duration.ofMillis(1), Duration.ofSeconds(30)));
                     var batch = port.snapshotOnly(config("t1"))) {
-                while (batch.hasNext()) ids.add(batch.next().after().get("id"));
+                while (batch.hasNext()) ids.add(ConvertedValue.unwrap(batch.next().after().get("id")));
             }
             assertThat(ids).containsExactly(1L, 2L);
             assertThat(calls).hasValue(2);
@@ -473,7 +474,7 @@ class PdkCapturePortTest {
             PdkCapturePort port = new PdkCapturePort(provisioner(jar, "synthetic.LargeSource", null));
             try (CaptureBatch batch = port.snapshot(config("t1"))) {
                 assertThat(batch.hasNext()).isTrue();
-                assertThat(batch.next().after()).containsEntry("id", 1L);
+                assertThat(ConvertedValue.unwrapRow(batch.next().after())).containsEntry("id", 1L);
                 Thread.sleep(300);
 
                 assertThat(handed.get())
@@ -783,8 +784,8 @@ class PdkCapturePortTest {
                 })) {
             assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(batches).satisfiesExactly(
-                    batch -> assertThat(batch).extracting(row -> row.after().get("id")).containsExactly(3L, 4L),
-                    batch -> assertThat(batch).extracting(row -> row.after().get("id")).containsExactly(5L));
+                    batch -> assertThat(batch).extracting(row -> ConvertedValue.unwrap(row.after().get("id"))).containsExactly(3L, 4L),
+                    batch -> assertThat(batch).extracting(row -> ConvertedValue.unwrap(row.after().get("id"))).containsExactly(5L));
         }
     }
 
@@ -844,7 +845,7 @@ class PdkCapturePortTest {
                 resumed.countDown();
             })) {
                 assertThat(resumed.await(5, TimeUnit.SECONDS)).isTrue();
-                assertThat(delivered).extracting(row -> row.after().get("id"))
+                assertThat(delivered).extracting(row -> ConvertedValue.unwrap(row.after().get("id")))
                         .containsExactly(1L, 2L, 3L, 4L, 5L);
             }
         }
@@ -1228,7 +1229,7 @@ class PdkCapturePortTest {
         assertThat(got).hasSize(1);
         // The entry carries the discovered table rather than a bare name: its column count is the one
         // discovery reported, so a map walked before the schemas were filled in would read zero here.
-        assertThat(got.get(0).after()).containsEntry("name", "t1").containsEntry("columns", 1L);
+        assertThat(ConvertedValue.unwrapRow(got.get(0).after())).containsEntry("name", "t1").containsEntry("columns", 1L);
     }
 
     @Test
@@ -2189,7 +2190,7 @@ class PdkCapturePortTest {
         assertThat(rows).singleElement().satisfies(row -> {
             assertThat(row.op()).isEqualTo(Op.READ);
             assertThat(row.src()).isEqualTo("t1");
-            assertThat(row.after()).containsEntry("id", 1L);
+            assertThat(ConvertedValue.unwrapRow(row.after())).containsEntry("id", 1L);
         });
     }
 
