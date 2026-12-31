@@ -54,6 +54,62 @@ class ThreeLayerCacheReconstructionIT {
         reconstruct(CacheLoss.RECOVERY_QUEUE);
     }
 
+    @Test @Timeout(420)
+    void managedNodeHistoryAllowsPlanningAfterQueueLoss() throws Exception {
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String configDb = "history_cfg_" + suffix, cacheDb = "history_cache_" + suffix;
+        String sourceDb = "history_source_" + suffix, targetDb = "history_target_" + suffix;
+        String cluster = "history-" + suffix;
+        String configUri = CONFIG.getReplicaSetUrl(configDb);
+        String sourceUri = DATA.getReplicaSetUrl(sourceDb);
+        try (var configClient = MongoClients.create(CONFIG.getReplicaSetUrl());
+                var cacheClient = MongoClients.create(CACHE.getReplicaSetUrl());
+                var dataClient = MongoClients.create(DATA.getReplicaSetUrl());
+                var cleanup = ownTestDatabases(Map.of(configClient, List.of(configDb),
+                        cacheClient, List.of(cacheDb), dataClient, List.of(sourceDb, targetDb)))) {
+            var cache = cacheClient.getDatabase(cacheDb);
+            var source = dataClient.getDatabase(sourceDb);
+            NativeMongoStorageFixture.prepare(configUri, new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                    CACHE.getReplicaSetUrl(cacheDb), cacheDb, null), DATA.getReplicaSetUrl(targetDb), cluster);
+            source.getCollection("orders").insertOne(row(100).append("customer_id", 1L).append("qty", 3L));
+            source.getCollection("customers").insertOne(row(1).append("name", "Ada"));
+            source.getCollection("order_items").insertOne(row(11).append("order_id", 100L));
+            var first = start(configUri, cluster, work.resolve("first-plugins"));
+            try (first) {
+                var control = login(first);
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                var definitions = resources(sourceUri, null);
+                definitions.remove("nest_rebuild.tap.yml");
+                definitions.put("views.tap.yml", control.artifact("views").orElseThrow().canonicalForm());
+                control.apply(definitions);
+                control.discoverSchema("input", "mongodb", Map.of("isUri", true, "uri", sourceUri));
+                control.lifecycle("join_rebuild", LifecycleVerb.START);
+                completed(control, "join_rebuild");
+            }
+            assertThat(first.isAlive()).isFalse();
+            assertThat(cache.listCollectionNames().into(new ArrayList<>()))
+                    .contains("pipeline_node_minutes", "pipeline_execution_graphs");
+            var queue = cache.getCollection("cluster_recovery_queue");
+            assertThat(queue.deleteOne(new Document("state", "IDLE")).getDeletedCount()).isEqualTo(1);
+            try (var replacement = start(configUri, cluster, work.resolve("replacement-plugins"))) {
+                var control = login(replacement);
+                var selection = Map.of("scope", "CLUSTER_HISTORY_RESET", "pipelineIds", List.of());
+                var probe = cache.getCollection("unmanaged_history_reset_probe");
+                var marker = new Document("_id", "retained");
+                probe.insertOne(marker);
+                var refusal = control.sourceRequest("POST", "/api/storage/recovery/plan", selection, null, 503);
+                assertThat(((Map<?, ?>) JsonReader.parse(refusal.body())).get("code"))
+                        .isEqualTo(ControlError.STORAGE_UNAVAILABLE.code());
+                assertThat(probe.find().first()).isEqualTo(marker);
+                probe.drop();
+                var plan = recovery(control, "plan", selection);
+                assertThat(plan.get("phase")).isEqualTo("PLANNED");
+                assertThat(plan.get("missingResources")).isEqualTo(List.of("cluster_recovery_queue"));
+                assertThat(plan.get("affectedPipelineIds")).isEqualTo(List.of("join_rebuild"));
+            }
+        }
+    }
+
     private enum CacheLoss { WHOLE_DATABASE, RECOVERY_QUEUE }
 
     private void reconstruct(CacheLoss fault) throws Exception {
