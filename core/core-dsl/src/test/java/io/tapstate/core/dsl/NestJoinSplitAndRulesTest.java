@@ -134,7 +134,7 @@ class NestJoinSplitAndRulesTest {
     }
 
     @Test
-    void validatesSiblingAgreementIgnoringExtraPredicatesAndRefusesTrueDisagreement() {
+    void acceptsIndependentSiblingsEvenUnderALegacyLocalElementKey() {
         Map<String, NestTableMeta> meta = Map.of(
                 "c", new NestTableMeta("cpi_case", List.of("hospital_code", "case_no"), List.of(),
                         Set.of("hospital_code", "case_no", "last_specialty")),
@@ -164,13 +164,11 @@ class NestJoinSplitAndRulesTest {
         Embed right = new Embed("right", Map.of("b", "b"), EmbedAs.ARRAY, "right", null, null, null, null, null);
         Embed mid = new Embed("mid", Map.of("root_id", "id"), EmbedAs.ARRAY, "mid", null, List.of("a"),
                 null, null, List.of(left, right));
-        TransformBody.Nest siblingConflict = new TransformBody.Nest(null, null,
+        TransformBody.Nest siblings = new TransformBody.Nest(null, null,
                 new NestRoot("root", List.of("id"), null, null, List.of(mid)));
 
-        assertThatThrownBy(() -> NestTopologyRules.validateNest(siblingConflict, keylessParent::get, true))
-                .isInstanceOfSatisfying(TapstateException.class, e ->
-                        assertThat(e.code().code())
-                                .isEqualTo(NestErrorDefinitions.SIBLING_EMBEDS_TARGET_DIFFERENT_PARENT_KEYS.code()));
+        assertThatCode(() -> NestTopologyRules.validateNest(siblings, keylessParent::get, true))
+                .doesNotThrowAnyException();
     }
 
     @Test
@@ -189,12 +187,13 @@ class NestJoinSplitAndRulesTest {
                 "amb", new NestTableMeta("ambiguous_tbl", List.of(),
                         List.of(List.of("u1"), List.of("u2")), Set.of("u1", "u2", "hospital_code", "case_no")));
 
-        // TS0490002: missing composite parent key
+        // Partial composite keys are valid equality conditions.
         TransformBody.Nest missingParentKey = new TransformBody.Nest(null, null,
                 new NestRoot("c", null, null, null, List.of(
                         new Embed("d", Map.of("case_no", "case_no"), EmbedAs.ARRAY, "Discharge",
                                 List.of("hospital_code", "case_no"), null, null, null, null))));
-        assertNestError(missingParentKey, meta, false, NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY.code());
+        NestTopologyRules.validateNest(missingParentKey, meta::get, false);
+        NestTopologyRules.validateNest(missingParentKey, meta::get, true);
 
         // TS0490003: overlapping embed paths
         TransformBody.Nest overlappingPath = new TransformBody.Nest(null, null,
@@ -238,22 +237,23 @@ class NestJoinSplitAndRulesTest {
                                 EmbedAs.ARRAY, "Amb", null, null, null, null, null))));
         assertNestError(ambiguous, meta, false, NestErrorDefinitions.KEY_AMBIGUOUS.code());
 
-        // TS0490009: referenced level carrying child embed
+        // A shared patient can have its own children.
         Embed nestedHospital = new Embed("h", Map.of("hospital_code", "hospital_code"),
                 EmbedAs.OBJECT, "Hospital", null, null, null, null, null);
         TransformBody.Nest refWithChildren = new TransformBody.Nest(null, null,
                 new NestRoot("c", null, null, null, List.of(
                         new Embed("p", orderedMap("patient_key", "patient_key", "hospital_code", "hospital_code"),
                                 EmbedAs.OBJECT, "Patient", null, null, null, null, List.of(nestedHospital)))));
-        assertNestError(refWithChildren, meta, false, NestErrorDefinitions.REFERENCED_LEVEL_CARRIES_EMBEDS.code());
+        NestTopologyRules.validateNest(refWithChildren, meta::get, false);
+        NestTopologyRules.validateNest(refWithChildren, meta::get, true);
 
-        // TS0490012: append mode conflicts with key tracking
+        // TS0490045: append mode has been retired
         TransformBody.Nest appendTracked = new TransformBody.Nest(null, null,
                 new NestRoot("c", List.of("hospital_code", "case_no"), "append", Boolean.TRUE, List.of(
                         new Embed("p", Map.of("patient_key", "patient_key"), EmbedAs.OBJECT, "Patient",
                                 null, null, null, null, null))));
         assertNestError(appendTracked, alias -> null, false,
-                NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING.code());
+                NestErrorDefinitions.APPEND_MODE_REMOVED.code());
 
         // TS0490028: orOn alternative covering parentKey (superset)
         TransformBody.Nest orOnParent = new TransformBody.Nest(null, null,
@@ -264,15 +264,58 @@ class NestJoinSplitAndRulesTest {
                                         "case_no", "case_no", "extra", "extra"))))));
         assertNestError(orOnParent, meta, false, NestErrorDefinitions.OR_ON_NOT_A_REFERENCE.code());
 
-        // TS0490029: rollup on referenced embed uses RollupError.ON_REFERENCE_EMBED directly
+        // Matching the child key does not preclude aggregation.
         TransformBody.Nest rollupOnRef = new TransformBody.Nest(null, null,
                 new NestRoot("c", null, null, null, List.of(
                         new Embed("p", orderedMap("patient_key", "patient_key", "hospital_code", "hospital_code"),
                                 EmbedAs.ARRAY, "Patient", null, null, null, null, null,
                                 Map.of("cnt", RollupField.of(RollupFunction.COUNT, true, null, null, null))))));
-        assertThatThrownBy(() -> NestTopologyRules.validateNest(rollupOnRef, meta::get, false))
-                .isInstanceOfSatisfying(TapstateException.class, e ->
-                        assertThat(e.code()).isSameAs(RollupError.ON_REFERENCE_EMBED));
+        NestTopologyRules.validateNest(rollupOnRef, meta::get, true);
+    }
+
+    @Test
+    void legacyLocalIdentityDoesNotRequireSelectingAGlobalUniqueIndex() {
+        var table = new NestTableMeta("lines", List.of(), List.of(List.of("u1"), List.of("u2")),
+                Set.of("owner", "line_no", "u1", "u2"));
+        var lines = new Embed("rows", Map.of("owner", "id"), EmbedAs.ARRAY, "lines",
+                List.of("line_no"), null, null, null);
+        var tree = new TransformBody.Nest(null, null, new NestRoot("orders", List.of("id"), null, null,
+                List.of(lines)));
+        for (boolean strict : List.of(false, true)) {
+            var result = NestTopologyRules.analyze(tree, alias -> table, strict, error -> {
+                throw new AssertionError(error.code());
+            });
+            var node = result.nodes().get(List.of("lines"));
+            assertThat(node.identity()).isEmpty();
+            assertThat(node.arrayKey()).containsExactly("line_no");
+        }
+    }
+
+    @Test
+    void typedSingleValueShapesCannotBypassRollupValidation() {
+        for (var shape : List.of(EmbedAs.OBJECT, EmbedAs.FLAT)) {
+            var row = new Embed("p", Map.of("id", "patient_id"), shape, shape == EmbedAs.FLAT ? null : "patient",
+                    List.of("id"), null, null, null, null,
+                    Map.of("n", RollupField.of(RollupFunction.COUNT, true, null, null, null)));
+            var tree = new TransformBody.Nest(null, null, new NestRoot("cases", List.of("id"), null, null, List.of(row)));
+            assertThatThrownBy(() -> NestTopologyRules.validateNest(tree, alias -> null, false))
+                    .isInstanceOfSatisfying(DslException.class, e -> {
+                        assertThat(e.code()).isEqualTo(DslError.ROLLUP_ON_SINGLE_ROW_EMBED);
+                        assertThat(e.path()).isEqualTo(row.treeSegment());
+                    });
+        }
+    }
+
+    @Test
+    void aMissingEqualityIsNeverACrossJoin() {
+        var rows = new Embed("rows", Map.of(), EmbedAs.ARRAY, "lines", List.of("line_no"), null, null, null);
+        var tree = new TransformBody.Nest(null, null, new NestRoot("orders", List.of("id"), null, null,
+                List.of(rows)));
+        assertThatThrownBy(() -> NestTopologyRules.validateNest(tree, alias -> null, false))
+                .isInstanceOfSatisfying(DslException.class, e -> {
+                    assertThat(e.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                    assertThat(e.path()).isEqualTo("lines.on");
+                });
     }
 
     @Test

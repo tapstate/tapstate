@@ -53,11 +53,18 @@ public record RollupScope(
         }
 
         public void addChild(Embed embed, Map<String, ValueType> types, boolean referenced) {
+            addChild(embed, ofColumns(types, !types.isEmpty()), referenced);
+        }
+
+        public void addChild(Embed embed, RollupScope child, boolean referenced) {
             if (embed.as() == EmbedAs.FLAT) {
-                types.forEach(columns::putIfAbsent);
+                child.columns().forEach(columns::putIfAbsent);
+                objects.putAll(child.referenceObjects());
+                arrays.putAll(child.referenceArrays());
+                gathered.putAll(child.gathered());
             } else if (embed.path() != null) {
                 boolean array = embed.as() == EmbedAs.ARRAY;
-                if (referenced) (array ? arrays : objects).put(embed.path(), ofColumns(types, !types.isEmpty()));
+                if (referenced) (array ? arrays : objects).put(embed.path(), child);
                 else gathered.put(embed.path(), array);
             }
         }

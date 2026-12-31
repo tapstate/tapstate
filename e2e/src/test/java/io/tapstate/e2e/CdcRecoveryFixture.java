@@ -195,7 +195,8 @@ public final class CdcRecoveryFixture {
 
         @Override
         public void init(TapConnectionContext context) {
-            if (Files.exists(directory(context).resolve(REJECT_SOURCE_INIT))) {
+            Path source = directory(context);
+            if (Files.exists(source.resolve(REJECT_SOURCE_INIT))) {
                 throw new IllegalStateException(SOURCE_INIT_FAILURE);
             }
             super.init(context);

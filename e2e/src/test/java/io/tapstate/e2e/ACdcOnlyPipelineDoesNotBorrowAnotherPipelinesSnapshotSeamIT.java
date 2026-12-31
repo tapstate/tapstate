@@ -114,7 +114,7 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
         Path gateJournal = temporary.resolve("mongo-writes.newcomer-gate");
         Path delegateJournal = temporary.resolve("mongo-writes.delegate-calls");
         Path oldReopenHold = temporary.resolve("mongo-writes.hold-old-only-reopen");
-        if (clearState) Files.createFile(delegateJournal);
+        Files.createFile(delegateJournal);
         byte[] connector = ObservedMongoConnectorJar.build(ConnectorJars.bytesFor("mongodb"), witness);
 
         try (PreparedNativeStore storage = PreparedNativeStore.create(); MongoClient source = MongoClients.create(sourceUri);
@@ -274,7 +274,11 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
             }
             Files.writeString(newcomerHold, SECOND_COLLECTION);
             HeldDelivery delivery = null;
-            ClearedNewTail newTail = null;
+            ClearedNewTail newTail;
+            String priorClearedToken = cleared
+                    ? sealedClearedToken(documents.chain(chain)).orElseThrow(
+                            () -> new AssertionError("the original shared checkpoint is missing before expansion"))
+                    : null;
             try {
                 control.apply(newcomer);
                 control.discoverSchema(
@@ -285,7 +289,7 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                     held = Await.answered("the Source expansion to hold its physical resume position", TIMEOUT,
                             () -> heldInvocation(tailLines(gateJournal), SECOND_COLLECTION));
                     var expanded = documents.chain(chain);
-                    assertThat(cleared ? pinnedClearedResume(held, expanded, oldTail.epoch())
+                    assertThat(cleared ? pinnedClearedResume(held, expanded, oldTail.epoch(), priorClearedToken)
                             : pinnedExpansion(held, expanded, ownerMarker.get()))
                             .as("the expanded tail uses the sealed checkpoint before the pre-start write")
                             .isTrue();
@@ -311,22 +315,22 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                             if (candidates.size() != 1) return Optional.empty();
                             return candidates.stream().findFirst();
                         });
-                if (retained == null) {
-                    if (freshCapture) assertThat(newcomerChain).isNotEqualTo(chain);
-                    else assertThat(newcomerChain).isEqualTo(chain);
-                    newTail = Await.answered("the held newcomer delegate and its physical execution", TIMEOUT, () ->
-                            heldInvocation(tailLines(gateJournal), SECOND_COLLECTION).flatMap(opening ->
-                                    currentLogExecution(jobs.lines(), newcomerChain).map(execution ->
-                                            new ClearedNewTail(newcomerChain, documents.chain(newcomerChain).getLong("epoch"),
-                                                    execution, opening))));
+                if (freshCapture) assertThat(newcomerChain).isNotEqualTo(chain);
+                else assertThat(newcomerChain).isEqualTo(chain);
+                newTail = Await.answered("the held newcomer delegate and its physical execution", TIMEOUT, () ->
+                        heldInvocation(tailLines(gateJournal), SECOND_COLLECTION).flatMap(opening ->
+                                currentLogExecution(jobs.lines(), newcomerChain).map(execution ->
+                                        new ClearedNewTail(newcomerChain, documents.chain(newcomerChain).getLong("epoch"),
+                                                execution, opening))));
+                if (oldTail != null) {
                     assertThat(newTail.execution()).isNotEqualTo(oldTail.execution());
                     assertThat(newTail.held().call()).isNotEqualTo(oldTail.call());
-                    if (freshCapture) {
-                        assertThat(documents.chain(newcomerChain).getList("servingTables", String.class))
-                                .containsExactly(SECOND_COLLECTION);
-                        assertThat(newTail.held().startSecond()).as("the fresh connector's own start second")
-                                .isNotNull().isGreaterThan(preStartSourceSecond);
-                    }
+                }
+                if (freshCapture) {
+                    assertThat(documents.chain(newcomerChain).getList("servingTables", String.class))
+                            .containsExactly(SECOND_COLLECTION);
+                    assertThat(newTail.held().startSecond()).as("the fresh connector's own start second")
+                            .isNotNull().isGreaterThan(preStartSourceSecond);
                 }
                 if (!freshCapture) {
                     assertThat(newcomerChain).isEqualTo(chain);
@@ -336,11 +340,11 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                     assertThat(hasInitialCursor(membership, cursor, chain, newcomerScope))
                             .as("the membership and initial cursor still identify the same newcomer state").isTrue();
                     var expanded = documents.chain(chain);
-                    assertThat(cleared ? pinnedClearedResume(held, expanded, oldTail.epoch())
+                    assertThat(cleared ? pinnedClearedResume(held, expanded, oldTail.epoch(), priorClearedToken)
                             : pinnedExpansion(held, expanded, ownerMarker.get()))
                             .as("the captured resume position still belongs to the live expansion").isTrue();
                     assertThat(expanded.getLong("epoch")).isEqualTo(heldEpoch);
-                    if (cleared) assertThat(newTail.held()).isEqualTo(held);
+                    assertThat(newTail.held()).isEqualTo(held);
                     delivery = new HeldDelivery(held, heldEpoch, membership.get("_id", Document.class),
                             newcomerScope, membership.getLong("revision"),
                             cursor.getList("ringDoneThrough", Document.class).getFirst().getLong("sequence"));
@@ -369,9 +373,14 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                                 + ", logs=" + control.logs(SECOND_PIPELINE));
             } else {
                 awaitNewcomerDelivery(storage, documents, events, chain, delivery, gateJournal, mongo, target,
-                        cleared, () -> !cleared || enteredInExecution(tailLines(delegateJournal), jobs.lines(),
-                                actual.held().call(), SECOND_COLLECTION, actual.chain(), actual.execution())
-                                && currentLogExecution(jobs.lines(), actual.chain()).filter(actual.execution()::equals).isPresent());
+                        cleared, () -> {
+                            var calls = tailLines(delegateJournal);
+                            var jobLines = jobs.lines();
+                            return enteredInExecution(calls, jobLines, actual.held().call(),
+                                    SECOND_COLLECTION, actual.chain(), actual.execution())
+                                    && currentLogExecution(jobLines, actual.chain()).filter(actual.execution()::equals).isPresent()
+                                    && (cleared || onlyNewcomerEntered(calls, actual.held().call(), SECOND_COLLECTION));
+                        });
             }
 
             if (freshCapture) {
@@ -433,8 +442,18 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                 && checkpointCovers(chain, FIRST_COLLECTION, marker);
     }
 
-    static boolean pinnedClearedResume(HeldTail held, Document chain, long oldEpoch) {
-        if (chain == null || "-".equals(held.token())) return false;
+    private static Optional<String> sealedClearedToken(Document chain) {
+        if (chain == null || chain.get("resumeOverride") != null) return Optional.empty();
+        var checkpoint = chain.get("checkpoint", Document.class);
+        if (checkpoint == null || !(checkpoint.get("epoch") instanceof Long savedEpoch)
+                || !(chain.get("epoch") instanceof Long activeEpoch) || savedEpoch < 1 || savedEpoch > activeEpoch) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(checkpoint.getString("token")).filter(token -> !token.isBlank() && !"-".equals(token));
+    }
+
+    static boolean pinnedClearedResume(HeldTail held, Document chain, long oldEpoch, String priorToken) {
+        if (chain == null || priorToken == null || "-".equals(held.token()) || !held.token().equals(priorToken)) return false;
         var checkpoint = chain.get("checkpoint", Document.class);
         return checkpoint != null && held.token().equals(checkpoint.getString("token"))
                 && chain.get("epoch") instanceof Long epoch && epoch > oldEpoch
@@ -476,7 +495,8 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                             && ackedAfter(pre.get(), original.cursor(), original.epoch(), ack)
                             && ackedAfter(post.get(), original.cursor(), original.epoch(), ack)
                             && ringSequence(pre.get()) < ringSequence(post.get())
-                            && names(mongo, target, SECOND_COLLECTION).containsAll(List.of(preName, AFTER_START));
+                            && names(mongo, target, SECOND_COLLECTION).containsAll(List.of(preName, AFTER_START))
+                            && physicalEntered.getAsBoolean();
                     if (cleared && delivered) {
                         System.out.printf("Cleared rows acknowledged: call=%s epoch=%d membershipRevision=%d stateGeneration=%d cursor=%d preSeq=%d postSeq=%d ackSeq=%d%n",
                                 original.tail().call(), original.epoch(), original.membershipRevision(),
@@ -617,6 +637,13 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                 .filter(row -> row.length == 4 && row[0].equals("ENTER") && row[1].equals(call)).toList();
         if (entries.size() != 1 || !List.of(entries.getFirst()[3].split(",")).contains(table)) return Optional.empty();
         return Optional.of(Instant.parse(entries.getFirst()[2]));
+    }
+
+    static boolean onlyNewcomerEntered(List<String> calls, String expectedCall, String table) {
+        var entries = calls.stream().map(line -> line.split(" ", 4))
+                .filter(row -> row.length == 4 && row[0].equals("ENTER") && List.of(row[3].split(",")).contains(table))
+                .map(row -> row[1]).toList();
+        return entries.equals(List.of(expectedCall));
     }
 
     static boolean enteredInExecution(List<String> calls, List<String> jobs, String call, String table,

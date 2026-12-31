@@ -1313,6 +1313,29 @@ class MongoSrsConsumerStoreIT {
         });
     }
 
+    @Test void modelPointReadsKeepEachDecodedBodyPrivate() {
+        withBusiness(f -> {
+            var key = publishSnapshotModels(f, Set.of("orders")).get("orders");
+            var filter = new Document("_id", MongoSrsModelStore.key(key));
+            var models = SystemCollections.SRS_MODELS;
+            var expected = models.on(f.database()).find(filter).first();
+            try (var reads = new MongoCommandWitness(MONGO.getReplicaSetUrl(), f.database().getName(), "find", "srs_models");
+                    var session = reads.client.startSession()) {
+                session.withTransaction(() -> {
+                    var facts = new MongoSrsReadFacts(session, reads.database, SCOPE, false);
+                    var first = MongoSrsReadFacts.find(facts, session, reads.database, models, filter);
+                    first.remove("contentHash");
+                    var second = MongoSrsReadFacts.find(facts, session, reads.database, models, filter);
+                    assertThat(second).isEqualTo(expected);
+                    second.get("_id", Document.class).clear();
+                    assertThat(MongoSrsReadFacts.find(facts, session, reads.database, models, filter)).isEqualTo(expected);
+                    return null;
+                });
+                assertThat(reads.confirmedCommands()).isOne();
+            }
+        });
+    }
+
     @ParameterizedTest
     @CsvSource({"false,1", "true,1", "false,4", "true,4"})
     void retainedProgressSharesModelProofBetweenCheckpointAndSnapshot(boolean planning, int tables) {
@@ -1338,11 +1361,20 @@ class MongoSrsConsumerStoreIT {
             }
             try (var reads = new MongoCommandWitness(MONGO.getReplicaSetUrl(), f.database().getName(), "find", "srs_models")) {
                 var consumer = new MongoSrsConsumerStore(reads.client, reads.database, SCOPE);
-                var retained = planning ? consumer.planningProgress(positionScope(A), CHAIN, Set.of(A.key().sourceId()))
-                        .orElseThrow().consumers().getFirst() : consumer.progress(A).orElseThrow();
-                assertThat(retained.snapshot()).isEqualTo(pin);
+                java.util.function.Supplier<SrsSnapshotPin> read = () -> planning
+                        ? consumer.planningProgress(positionScope(A), CHAIN, Set.of(A.key().sourceId()))
+                                .orElseThrow().consumers().getFirst().snapshot()
+                        : consumer.progress(A).orElseThrow().snapshot();
+                assertThat(read.get()).isEqualTo(pin);
                 assertThat(reads.confirmedCommands()).as("both proofs share exact model bodies; history requires a distinct ring existence check")
                         .isEqualTo(tables == 1 ? 2 : 1);
+
+                var before = cursor(f, A);
+                var id = MongoSrsModelStore.key(refs.get("table_0"));
+                assertThat(SystemCollections.SRS_MODELS.on(f.database()).updateOne(new Document("_id", id),
+                        new Document("$set", new Document("contentHash", "damaged"))).getModifiedCount()).isOne();
+                assertThatThrownBy(read::get).satisfies(failure -> code(failure, IoError.DOCUMENT_UNREADABLE));
+                assertThat(cursor(f, A)).isEqualTo(before);
             }
         });
     }

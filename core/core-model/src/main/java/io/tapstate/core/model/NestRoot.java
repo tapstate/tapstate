@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Root of a nest tree: parent stream alias, upsert key, optional append-only mode, and the
+ * Root of a nest tree: parent stream alias, upsert key, legacy mode setting, and the
  * embedded children.
  */
 @Doc("Root of a nest tree: the parent stream, its upsert key, write mode, and the embedded child streams.")
@@ -13,7 +13,7 @@ public record NestRoot(
         String from,
         @Doc("Upsert key fields that identify a parent document for updates.")
         List<String> key,
-        @Doc("Write mode for the parent stream, such as append-only or upsert.")
+        @Doc("Omit for final-state synchronization. The legacy append mode is rejected.")
         String mode,
         @Doc(value = "When true, changes to the root key are tracked so the whole document is moved "
                 + "to its new identity. The root declares its own because nothing above it does. "
