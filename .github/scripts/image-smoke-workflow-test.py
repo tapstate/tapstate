@@ -40,6 +40,12 @@ docker() {
   esac
 }
 bash() { stage smoke; }
+if [[ -n "$CANCEL_BEFORE" ]]; then
+  trap 'if [[ "${BASH_COMMAND#run_stage }" == "$CANCEL_BEFORE"* ]]; then
+    trap - DEBUG
+    kill -s "$CANCEL_SIGNAL" "$$"
+  fi' DEBUG
+fi
 """
 
 
@@ -50,7 +56,7 @@ def workflow_step():
 
 
 class ImageSmokeWorkflowTest(unittest.TestCase):
-    def run_step(self, expected, *, cleanup=True, smoke=True, **settings):
+    def run_step(self, expected, *, cleanup=True, smoke=True, forbidden_stage=None, **settings):
         with tempfile.TemporaryDirectory() as directory:
             mock = Path(directory) / "probe"
             mock.write_text('#!/bin/bash\nif [[ "$0" == */uname && "$PROBE_TERM" == 1 ]]; then kill -TERM "$$"; fi\n')
@@ -61,13 +67,15 @@ class ImageSmokeWorkflowTest(unittest.TestCase):
                        IMAGE_ARCH="amd64", GITHUB_RUN_ID="fixture", GITHUB_RUN_ATTEMPT="1",
                        TAPSTATE_TEST_CLOUD_RELEASE_DIR=directory, CANCEL_AT="", CANCEL_SIGNAL="TERM",
                        CREATE_EXIT="0", BOOTSTRAP_EXIT="0", SMOKE_EXIT="0", CLEANUP_EXIT="0",
-                       PROBE_TERM="0")
+                       PROBE_TERM="0", CANCEL_BEFORE="")
             env.update(settings)
             result = subprocess.run(["bash", "-e", "-c", COMMANDS + workflow_step()], env=env,
                                     capture_output=True, text=True, timeout=15, check=False)
         events = result.stdout.splitlines()
         self.assertEqual(result.returncode, expected, (events, result.stderr))
         self.assertEqual("stage:smoke" in events, smoke, events)
+        if forbidden_stage:
+            self.assertNotIn(f"stage:{forbidden_stage}", events)
         self.assertEqual(events.count("stage:cleanup"), int(cleanup), events)
         owned = [event.removeprefix("owned:") for event in events if event.startswith("owned:")]
         removed = [event.removeprefix("removed:") for event in events if event.startswith("removed:")]
@@ -75,8 +83,24 @@ class ImageSmokeWorkflowTest(unittest.TestCase):
         self.assertEqual(len(removed), int(cleanup), events)
         return result.stderr
 
+    def test_recorded_cancellation_prevents_the_next_command(self):
+        for signal, status in (("INT", 130), ("TERM", 143)):
+            with self.subTest(signal=signal, stage="create"):
+                self.run_step(status, CANCEL_BEFORE="docker buildx create",
+                              CANCEL_SIGNAL=signal, cleanup=False, smoke=False,
+                              forbidden_stage="create")
+            with self.subTest(signal=signal, stage="smoke"):
+                self.run_step(status, CANCEL_BEFORE="bash deploy/docker/image-smoke.sh",
+                              CANCEL_SIGNAL=signal, smoke=False)
+
     def test_creation_failure_has_no_cleanup(self):
         self.run_step(19, CREATE_EXIT="19", cleanup=False, smoke=False)
+
+    def test_creation_failure_survives_cancellation_without_cleanup(self):
+        for signal in ("INT", "TERM"):
+            with self.subTest(signal=signal):
+                self.run_step(19, CREATE_EXIT="19", CANCEL_AT="create", CANCEL_SIGNAL=signal,
+                              cleanup=False, smoke=False)
 
     def test_bootstrap_failure_survives_cleanup_failure(self):
         error = self.run_step(18, BOOTSTRAP_EXIT="18", CLEANUP_EXIT="24", smoke=False)
