@@ -3,6 +3,8 @@ package io.tapstate.app;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
+import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.control.core.ArtifactError;
 import io.tapstate.control.core.LivePipelines;
 import io.tapstate.core.common.JsonWriter;
@@ -21,8 +23,11 @@ final class SharedSrsRecoveryInspector {
     private final MongoCacheDomain cache;
     private final CacheBusinessScope business;
     private final Runnable active;
+    private final ConnectorProvisioner connectors;
 
-    SharedSrsRecoveryInspector(MongoConfigurationDomain configuration,MongoCacheDomain cache,CacheBusinessScope business,Runnable active) {
+    SharedSrsRecoveryInspector(MongoConfigurationDomain configuration,MongoCacheDomain cache,CacheBusinessScope business,
+            Runnable active, ConnectorProvisioner connectors) {
+        this.connectors = Objects.requireNonNull(connectors);
         this.configuration=Objects.requireNonNull(configuration);this.cache=Objects.requireNonNull(cache);
         this.business=Objects.requireNonNull(business);this.active=Objects.requireNonNull(active);
     }
@@ -44,25 +49,46 @@ final class SharedSrsRecoveryInspector {
     }
 
     StorageRecoveryCommands.Manifest manifest(StorageRecoveryCommands.Selection selection,SharedSrsRecoverySnapshot observed,long revision) {
+        return manifest(selection, observed, revision, true);
+    }
+
+    private StorageRecoveryCommands.Manifest manifest(StorageRecoveryCommands.Selection selection,
+            SharedSrsRecoverySnapshot observed, long revision, boolean verifyArtifact) {
         active.run();requireSelection(selection,observed.previous());
         var artifacts=ReadOnlyArtifactSnapshot.capture(configuration.artifacts());
         var definitions=definitions(artifacts,observed);
         var token=configuration.requiredNotes().guardedBy(active).open(new RequiredNoteOwner(business.bindingVersion(),
                 "pdk.chain."+selection.canonicalChain(),RequiredNoteOwner.Kind.CHAIN,selection.canonicalChain(),0));
         var origin=configuration.requiredNotes().guardedBy(active).origin(token);ConnectorNoteOrigin.requireReadable(origin);
+        var retainedTables = new HashMap<String, Map<String, Set<String>>>();
         for(var consumer:observed.consumers()) {
             var key=consumer.context().key();
             var pipeline=StoredArtifacts.requirePipeline(artifacts,key.pipelineId());
             if (!pipeline.sourceBindings().contains(key.sourceId())) throw fenced();
-            var ref=pipeline.sourceReference(key.sourceId());
+            // The observed member still owns this shared cursor during a direct interval.
+            var current = pipeline.sourceReference(key.sourceId());
+            var ref = SourceRef.of(current.id(), true, current.nodeConfig(), current.alias(), current.startFrom());
             var source=StoredArtifacts.requireSource(artifacts,ref.id());
             var settings=io.tapstate.core.model.PipelineSourceConfig.settings(ref,source);
             String canonical=io.tapstate.core.model.PipelineSourceConfig.chain(ref,source);
             var retained = io.tapstate.core.model.PipelineSourceConfig.directCoordinate(ref, source);
-            if ((!canonical.equals(selection.canonicalChain()) && !retained.equals(selection.canonicalChain()))
+            var authored = PipelineSourceConfig.authoredChain(ref, source);
+            var selected = canonical.equals(selection.canonicalChain()) ? PipelineSourceConfig.sharedReference(ref, source) : ref;
+            if ((!canonical.equals(selection.canonicalChain()) && !retained.equals(selection.canonicalChain())
+                    && !authored.equals(selection.canonicalChain()))
                     || !SourceCaptureIdentity.physical(source.connector(),settings).equals(observed.previous().sourceIdentityHash())
-                    || !ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),settings,ref.nodeConfig()))throw fenced();
+                    || !ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),settings,selected.nodeConfig()))throw fenced();
+            if (!verifyArtifact) continue;
+            retainedTables.computeIfAbsent(key.pipelineId(), ignored -> new HashMap<>()).put(key.sourceId(), consumer.tables());
+            if (selected != ref && !returning(PipelineInlining.inline(pipeline, artifacts), current)) {
+                var artifact = connectors.resolve(source.connector(), origin.artifactHash());
+                if (!ConnectorNoteOrigin.inheritsNodeSettings(source.connector(), artifact, settings, ref.nodeConfig())
+                        || !ConnectorNoteOrigin.sourcePreImageMatches(origin, artifact, settings, ref.nodeConfig()))
+                    throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
+                            "capture", observed.previous().captureId(), "pipelines", key.pipelineId()), null);
+            }
         }
+        if (verifyArtifact) requireSubscriptions(artifacts, observed, retainedTables, origin);
         for(var resource:artifacts.list())if(resource instanceof SourceResource source) {
             String key = source.srs() == null ? null : source.srs().key();
             String canonical = SourceCaptureIdentity.pipelineShared(source.connector(), source.config(), key, Map.of());
@@ -79,7 +105,11 @@ final class SharedSrsRecoveryInspector {
 
     /** No SRS/CACHE business reads, connector calls or member RPC: usable inside the original CONFIG guard. */
     void requireConfiguration(StorageRecoveryCommands.Manifest original) {
-        var actual=manifest(original.selection(),original.sharedSrs(),original.configurationRevision());
+        requireConfiguration(original, false);
+    }
+
+    void requireConfiguration(StorageRecoveryCommands.Manifest original, boolean verifyArtifact) {
+        var actual=manifest(original.selection(),original.sharedSrs(),original.configurationRevision(),verifyArtifact);
         if(!original.definitionHashes().equals(actual.definitionHashes()) || !original.dependencyHash().equals(actual.dependencyHash()))throw fenced();
         for(var pipeline:original.sharedSrs().pipelines().values()) {
             String id=pipeline.scope().pipelineId();
@@ -123,6 +153,71 @@ final class SharedSrsRecoveryInspector {
         }
         return hashes;
     }
+    private static boolean returning(PipelineResource pipeline, SourceRef ref) {
+        return ref instanceof SourceRef.Spec spec && Boolean.TRUE.equals(spec.srs())
+                && !SourceCaptureResolution.privateSnapshot(pipeline);
+    }
+
+    // Clearing the affected Pipeline removes its entire binding roster, including inputs on healthy chains.
+    private void requireSubscriptions(ReadOnlyArtifactSnapshot artifacts, SharedSrsRecoverySnapshot observed,
+            Map<String, Map<String, Set<String>>> retainedTables, RequiredNoteOrigin origin) {
+        record Destination(String identity, Optional<RequiredNoteOrigin> origin) {}
+        var destinations = new HashMap<String, Destination>();
+        destinations.put(observed.previous().canonicalChainId(),
+                new Destination(observed.previous().sourceIdentityHash(), Optional.of(origin)));
+        var artifactsByConnector = new HashMap<String, ConnectorRef>();
+        var discoveries = new HashMap<String, Optional<DiscoveredSourceModel>>();
+        for (var affected : observed.pipelines().values()) {
+            var scope = affected.scope();
+            var authored = StoredArtifacts.requirePipeline(artifacts, scope.pipelineId());
+            var pipeline = PipelineInlining.inline(authored, artifacts);
+            PipelinePreparationInputs routes = null;
+            for (var ref : pipeline.sources()) {
+                if (!returning(pipeline, ref)) continue;
+                var source = StoredArtifacts.requireSource(artifacts, ref.id());
+                // Explicit names survive a discovery gap. Membership alone does not select an input after a graph edit.
+                var declared = SourceTableSelection.forOutputNames(source, null);
+                var tables = PipelineTableSelection.forOutputNames(pipeline, ref, declared.tables());
+                if (tables.isEmpty() && !declared.unresolved().isEmpty()) {
+                    var model = discoveries.computeIfAbsent(source.id(), id -> cache.schemas(business, active).get(id));
+                    var names = SourceTableSelection.forOutputNames(source, SourceDiscovery.matched(model, source));
+                    tables = PipelineTableSelection.forOutputNames(pipeline, ref, names.tables());
+                    // A different table can satisfy the regex while a selected table is absent.
+                    if (tables.isEmpty()) {
+                        var retained = retainedTables.getOrDefault(scope.pipelineId(), Map.of()).get(ref.binding());
+                        if (retained == null) {
+                            if (routes == null) routes = cache.retainedSourceRoutes(scope, active);
+                            if (!routes.pipelineHash().equals(CanonicalHash.of(authored))
+                                    || !CanonicalHash.of(source).equals(routes.sourceHashes().get(ref.binding()))) {
+                                if (!names.unresolved().isEmpty()) throw fenced();
+                                continue;
+                            }
+                            retained = routes.selectedTables().get(ref.binding());
+                        }
+                        tables = PipelineTableSelection.forOutputNames(pipeline, ref, retained.stream()
+                                .filter(table -> SourceTableSelection.selectsTableName(source, table)).toList());
+                    }
+                }
+                var selection = SourceCaptureResolution.forSelectedTables(pipeline, ref, source, tables);
+                if (selection.isEmpty()) continue;
+                var node = StoreBackedDagSource.captureConnectorNode(pipeline, ref, source, selection.orElseThrow(), false);
+                var artifact = PipelineConnectorExecutions.subscriptionArtifact(scope, node,
+                        id -> artifactsByConnector.computeIfAbsent(id, connectors::resolve));
+                var chain = node.sourceSharedChain();
+                var identity = SourceCaptureIdentity.physical(node.connectorId(), node.settings());
+                var destination = destinations.computeIfAbsent(chain, ignored -> new Destination(identity,
+                        configuration.capturePreparations().inspectSharedOrigin(business, ref.binding(),
+                                CanonicalHash.of(source), authored.id(), CanonicalHash.of(authored))));
+                var target = destination.origin();
+                if (!identity.equals(destination.identity()) || target.isPresent()
+                        && (!target.get().artifactHash().equals(artifact.contentHash())
+                        || !ConnectorNoteOrigin.sourcePreImageMatches(target.get(), artifact, node.settings(), node.subscription().nodeConfig())))
+                    throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
+                            "capture", SourceCaptureIdentity.sharedCapture(chain), "pipelines", scope.pipelineId()), null);
+            }
+        }
+    }
+
     private void requireSelection(StorageRecoveryCommands.Selection selected,CapturePreparation previous) {
         if(selected.extent()!=StorageRecoveryCommands.Extent.SHARED_SRS || previous.mode()!=CapturePreparation.Mode.SHARED_SRS
                 || !business.equals(previous.scope()) || !selected.canonicalChain().equals(previous.canonicalChainId())

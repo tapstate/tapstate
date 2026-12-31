@@ -95,7 +95,7 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
         try {
             var resolution = SourceCaptureResolution.forPipeline(pipeline, pipeline.sourceReference(binding), source,
                     SourceDiscovery.model(storePort, source));
-            return nativeScope ? resolution.map(value -> value.forNativeScope(pipeline)) : resolution;
+            return nativeScope ? resolution.map(value -> value.forNativeScope(pipeline, source)) : resolution;
         } catch (TapstateException unresolved) {
             // A selection awaiting discovery has no position to sample.
             if (unresolved.code() == ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED) return Optional.empty();

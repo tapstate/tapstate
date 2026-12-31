@@ -255,7 +255,7 @@ class FirstClearingStopIT {
     }
 
     @Test
-    void aPastStartOnAnArtifactSwitchLeavesOnlyTheOriginalSharedChain(@TempDir Path directory) throws Exception {
+    void anExistingReaderKeepsItsPastStartAndOriginalArtifactOnRestart(@TempDir Path directory) throws Exception {
         DockerGate.require();
         var input = Files.createDirectory(directory.resolve("input"));
         FileEndpoints.replaceTable(input.resolve(TABLE + ".csv"), "id,priority\n1,Low\n");
@@ -271,7 +271,7 @@ class FirstClearingStopIT {
             control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
             assertThat(startCdc(control, "peer")).isEqualTo("CDC_READY");
 
-            // The timestamp is inside the peer's history. The new artifact will have no history of its own.
+            // The timestamp is inside the peer's history and remains valid on the retained artifact.
             var target = Workspaces.targetYaml("output", Files.createDirectory(directory.resolve("output")));
             control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
                     PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, Instant.now().toString())));
@@ -291,7 +291,7 @@ class FirstClearingStopIT {
 
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
                     Files.readAllBytes(E2eConnectorJar.buildVersionInto(Files.createDirectory(directory.resolve("upgrade")), "2.0")));
-            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+            assertThat(startCdc(control, PIPELINE)).isEqualTo("CDC_READY");
             var config = mongo.getDatabase(storage.configurationDatabase());
             assertThat(documents.miningChainIds()).isEqualTo(original);
             assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(config).countDocuments()).isOne();
@@ -321,7 +321,7 @@ class FirstClearingStopIT {
             assertCleared(control);
             assertNoSharedReservation(storage, documents);
 
-            // The peer owns the canonical chain, so the new connector needs a versioned chain.
+            // The peer retains the original artifact. A cleared reader cannot open a second log.
             control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
                     "peer.tap.yml", sharedCdc("peer", TABLE, "latest")));
             assertThat(startCdc(control, "peer")).isEqualTo("CDC_READY");
@@ -333,7 +333,7 @@ class FirstClearingStopIT {
                     PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, "latest")));
             var result = startInClearedGeneration(storage, control);
             assertThat(result).as("shared chains %s", documents.miningChainIds())
-                    .isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+                    .isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT.code());
             assertThat(documents.miningChainIds()).isEqualTo(original);
             var config = mongo.getDatabase(storage.configurationDatabase());
             assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(config).countDocuments()).isOne();
@@ -380,14 +380,15 @@ class FirstClearingStopIT {
             ((InProcessServer) server).deferSourceLogReconciliation();
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
             var source = Workspaces.cdcSourceYaml("input", input);
+            if (removeNodeSetting) source = source.replace("config: {", "config: { preImage: false,");
             var target = Workspaces.targetYaml("output", output);
             var prior = sharedCdc(PIPELINE, TABLE, Instant.now().minusSeconds(120).toString());
-            if (removeNodeSetting) prior = prior.replace("srs: true", "srs: true, nodeConfig: {fail_cdc: false}");
+            if (removeNodeSetting) prior = prior.replace("srs: true", "srs: true, nodeConfig: {preImage: false}");
             control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, PIPELINE + ".tap.yml", prior));
             control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
             var parser = new DslParser();
             var original = (PipelineResource) parser.parse(control.artifact(PIPELINE).orElseThrow().canonicalForm());
-            if (removeNodeSetting) assertThat(original.sourceReference("input").nodeConfig()).containsEntry("fail_cdc", false);
+            if (removeNodeSetting) assertThat(original.sourceReference("input").nodeConfig()).containsEntry("preImage", false);
             var sourceHash = control.contentHash("input");
             var targetHash = control.contentHash("output");
             assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
@@ -432,7 +433,7 @@ class FirstClearingStopIT {
                         () -> "STOPPED".equals(control.pipelineStatus(PIPELINE).get("displayState")),
                         () -> control.pipelineStatus(PIPELINE).toString());
                 // Restoring the node setting leaves only the start edit, but the first intent is spent.
-                var retry = sharedCdc(PIPELINE, TABLE, "latest").replace("srs: true", "srs: true, nodeConfig: {fail_cdc: false}");
+                var retry = sharedCdc(PIPELINE, TABLE, "latest").replace("srs: true", "srs: true, nodeConfig: {preImage: false}");
                 control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, PIPELINE + ".tap.yml", retry));
                 assertThat(startInClearedGeneration(storage, control)).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
                 assertNoSharedReservation(storage, documents);

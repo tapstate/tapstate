@@ -106,12 +106,57 @@ class PipelineDirectPreparationIT {
     @Test void aQuarantinedSharedRingReopensAtItsActualHighWatermarkWithoutRestoringBusinessAccess() {
         nativeSharedRecoveryCase("ring-reopen");
     }
+    @Test void sharedRecoveryRefusesAnOriginWithoutTheRequiredPreImageBeforeRetiringOffsets() {
+        nativeSharedRecoveryCase("incompatible");
+    }
+    @ParameterizedTest @ValueSource(strings={"catalog-plan","catalog-run"})
+    void sharedRecoveryRejectsAnotherActiveArtifactBeforeRetiringOffsets(String mode) {
+        nativeSharedRecoveryCase(mode);
+    }
+    @ParameterizedTest @ValueSource(strings={"omitted-plan","omitted-run","legacy-plan","second-plan","second-run","second-missing-plan","second-missing-run",
+            "second-missing-regex-plan","second-missing-regex-run","prior-plan","prior-run"})
+    void sharedRecoveryChecksTheSubscriptionAfterClearingState(String mode) {
+        nativeSharedRecoveryCase(mode);
+    }
     private void nativeSharedRecoveryCase(String mode) {
         withFixture(true, f -> {
             f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.SNAPSHOT_AND_CDC,"latest",null));
-            var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
-            f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());
+            if (mode.equals("legacy-plan"))
+                f.configuration.artifacts().save(new PipelineResource("flow", null,
+                        List.of(new SourceRef.Spec("input", true, Map.of("preImage", false))),
+                        null, null, null, f.pipeline().settings(), null));
+            if (mode.equals("incompatible") || mode.startsWith("omitted-")) {
+                var source = f.source();
+                var settings = new LinkedHashMap<>(source.config());
+                settings.put("preImage", true);
+                f.configuration.artifacts().save(new SourceResource(source.id(), source.metadata(), source.connector(),
+                        settings, source.mode(), source.tables(), source.srs(), source.execution(), source.experimental()));
+            }
+            boolean multiple = mode.startsWith("second-");
+            var sources = new LinkedHashMap<String, SourceResource>();
+            sources.put("input", f.source());
+            if (multiple) {
+                var other = source("second", "second", null);
+                var settings = new LinkedHashMap<>(other.config());
+                settings.put("preImage", true);
+                boolean regex = mode.startsWith("second-missing-regex-");
+                if (regex) {
+                    var discovered = List.of("orders", "quiet").stream().map(name -> new SourceTable(name,
+                            List.of(new SourceField("id", "INT")), List.of("id"), List.of())).toList();
+                    f.cache.schemas(f.business(), ACTIVE).save(new DiscoveredSourceModel("second", "mongodb", 0,
+                            new SourceModel(discovered)));
+                }
+                var second = new SourceResource(other.id(), null, other.connector(), settings, other.mode(),
+                        regex ? List.of(TableRef.regex("orders|quiet")) : other.tables(),
+                        new Srs("second-key", null, null, null, true), null);
+                sources.put("second", second);
+                f.configuration.artifacts().saveAll(List.of(second, new PipelineResource("flow", null,
+                        List.of(f.pipeline().sourceReference("input"), new SourceRef.Spec("second", true, Map.of())),
+                        null, null, null, f.pipeline().settings(), null)));
+            }
+            var models=SourceModelSnapshot.capture("flow",sources.values(),f.cache.schemas(f.business(),ACTIVE));
+            f.preparer(f.configuration,f.cache).prepare(f.scope,models.preparationInputs(f.scope,f.pipeline(),f.pipeline(),sources));
             var claims=f.cache.workloadClaims(f.business());
             var fence=WorkloadClaimFence.from(claims.advanceExecution(claims.readPipeline(f.scope).orElseThrow().claim(),1,Set.of(OWNER.nodeId())).orElseThrow());
             var stores=f.cache.srs(f.business(),ACTIVE);var member=sharedMember(stores.log(),true);var ports=new CopyOnWriteArrayList<NativeSharedPort>();
@@ -131,9 +176,12 @@ class PipelineDirectPreparationIT {
                 var bindings=io.tapstate.runtime.engine.OperatorMapBindings.bindTo(member,(ignored,guard) -> {throw new AssertionError("no operator maps in this fixture");})) {
                 HazelcastOperatorReadiness.bindRetirement(member,coordinator,ACTIVE);
                 var run=coordinator.forRun(f.scope,fence,new ExecutionFence(f.scope,fence));
-                run.startCapture("flow",ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),models);awaitLoadedCounts(run);
+                run.startCapture("flow",ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),models);
+                if (!multiple) awaitLoadedCounts(run);
                 var chain=run.captureBindings().logged().get("input").run().miningChainId();
-                var stream=ports.stream().filter(port -> port.stream!=null).findFirst().orElseThrow();
+                var secondChain = multiple ? run.captureBindings().logged().get("second").run().miningChainId() : null;
+                var stream=ports.stream().filter(port -> port.stream != null
+                        && (!multiple || !port.config.settings().containsKey("preImage"))).findFirst().orElseThrow();
                 stream.listener.get().onBatch(List.of(Envelope.insert(1,"orders",Map.of("id",2),null)),Optional.of(new SourcePosition("before-loss")));
                 if(mode.equals("ring-reopen"))stream.listener.get().onBatch(List.of(Envelope.insert(2,"orders",Map.of("id",3),null),
                         Envelope.insert(3,"orders",Map.of("id",4),null)),Optional.of(new SourcePosition("retained-old-high-watermark")));
@@ -146,8 +194,99 @@ class PipelineDirectPreparationIT {
                 assertThat(bodies).hasSize(2);for(var body:bodies)f.cacheDatabase.getCollection("srs_models").deleteOne(new Document("_id",body.get("_id")));
                 var auth=f.configuration.bindings().cachePreparation().orElseThrow().authScope();
                 var selection=new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.SHARED_SRS,Set.of(),chain,chain);
+                var catalog = fixtureProvisioner();
                 try(var recovery=new NativeSharedSrsRecovery(configuration,f.cache,auth,ownership,() -> f.node,ACTIVE,engine,actuator,
-                        new HazelcastOperatorReadiness(member,Duration.ofSeconds(10)),mock(HazelcastExecutionPlans.class),coordinator,member)) {
+                        new HazelcastOperatorReadiness(member,Duration.ofSeconds(10)),mock(HazelcastExecutionPlans.class),coordinator,member,catalog)) {
+                    if (mode.equals("incompatible")) {
+                        var reader = new PipelineResource("flow", null,
+                                List.of(new SourceRef.Spec("input", true, Map.of("preImage", true))),
+                                null, null, null, f.pipeline().settings(), null);
+                        f.configuration.artifacts().save(reader);
+                    }
+                    if (mode.equals("incompatible") || mode.endsWith("-plan") || mode.endsWith("-run")) {
+                        SourceResource priorSource = null;
+                        if (mode.startsWith("prior-")) {
+                            var other = source("second", "other", null);
+                            var settings = new LinkedHashMap<>(other.config());
+                            settings.put("preImage", true);
+                            priorSource = new SourceResource("second", null, other.connector(), settings, other.mode(), other.tables(),
+                                    new Srs("other-key", null, null, null, true), null);
+                            f.configuration.artifacts().saveAll(List.of(priorSource, new PipelineResource("flow", null,
+                                    List.of(f.pipeline().sourceReference("input"), new SourceRef.Spec("second", true, Map.of("preImage", true))),
+                                    null, null, null, f.pipeline().settings(), null)));
+                            var hash = catalog.resolve("mongodb").contentHash();
+                            var declared = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "not.loaded", "2.0.8", null,
+                                    "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", hash, false);
+                            when(catalog.resolve("mongodb")).thenReturn(declared);
+                        }
+                        StorageRecoveryCommands.Plan confirmedPlan = null;
+                        if (mode.endsWith("-run")) {
+                            var initial = recovery.inspect(selection);
+                            var planned = f.configuration.recoveryCommands().guardedBy(() -> recovery.requirePlanningCurrent(initial))
+                                    .plan(auth, initial, null, null);
+                            var ready = recovery.prepared(planned, ACTIVE);
+                            confirmedPlan = f.configuration.recoveryCommands().guardedBy(() -> recovery.requireFinalized(ready.manifest())).confirm(ready);
+                        }
+                        if (mode.startsWith("catalog-")) {
+                            var next = fixtureProvisioner("d".repeat(64)).resolve("mongodb");
+                            when(catalog.resolve("mongodb")).thenReturn(next);
+                        }
+                        if (mode.startsWith("second-missing-")) {
+                            f.cache.schemas(f.business(), ACTIVE).save(new DiscoveredSourceModel("second", "mongodb", 1,
+                                    new SourceModel(List.of(new SourceTable("changed", List.of(new SourceField("id", "INT")),
+                                            List.of("id"), List.of())))));
+                        }
+                        if (mode.startsWith("omitted-") || multiple) {
+                            // Model an older origin without inherited node values, including an already confirmed plan.
+                            var hash = catalog.resolve("mongodb").contentHash();
+                            var declared = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "not.loaded", "2.0.8", null,
+                                    "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", hash, false);
+                            when(catalog.resolve("mongodb")).thenReturn(declared);
+                            when(catalog.resolve("mongodb", hash)).thenReturn(declared);
+                        }
+                        if (priorSource != null) {
+                            var destination = PipelineSourceConfig.chain(f.pipeline(), priorSource);
+                            var capture = io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(destination);
+                            var controls = f.configDatabase.getCollection("capture_preparations");
+                            var original = new Document(Objects.requireNonNull(controls.find(new Document("mode", "SHARED_SRS")).first()));
+                            var encoder = Base64.getUrlEncoder().withoutPadding();
+                            var utf = java.nio.charset.StandardCharsets.UTF_16BE;
+                            original.get("_id", Document.class).put("cacheIncarnation", "previous");
+                            original.get("_id", Document.class).put("capture", encoder.encodeToString(capture.getBytes(utf)));
+                            original.put("captureId", capture);
+                            original.put("chain", encoder.encodeToString(destination.getBytes(utf)));
+                            original.put("preparationId", UUID.randomUUID().toString());
+                            controls.insertOne(original);
+                            var second = priorSource;
+                            assertCode(() -> configuration.capturePreparations().inspectSharedOrigin(f.business(), second.id(),
+                                    io.tapstate.core.model.canonical.CanonicalHash.of(second), "flow",
+                                    io.tapstate.core.model.canonical.CanonicalHash.of(f.pipeline())), IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                        }
+                        // A normal cursor read would require the model bodies removed by this fixture.
+                        var retained = List.of("srs_consumers", "srs_consumer_offsets", "srs_events", "srs_chains");
+                        var rows = new LinkedHashMap<String, List<Document>>();
+                        for (var name : retained) {
+                            var before = f.cacheDatabase.getCollection(name).find().into(new ArrayList<>());
+                            assertThat(before).isNotEmpty();
+                            rows.put(name, before);
+                        }
+                        if (multiple) {
+                            for (var name : List.of("srs_consumers", "srs_consumer_offsets"))
+                                assertThat(rows.get(name)).extracting(row -> row.get("_id", Document.class).getString("chain"))
+                                        .contains(chain, secondChain);
+                        }
+                        var plan = confirmedPlan;
+                        if (plan == null) {
+                            assertCode(() -> recovery.inspect(selection), IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                            assertThat(configuration.recoveryCommands().current(auth)).isEmpty();
+                        } else {
+                            assertCode(() -> recovery.run(plan), IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                            assertThat(configuration.recoveryCommands().current(auth)).contains(plan);
+                        }
+                        rows.forEach((name, before) -> assertThat(f.cacheDatabase.getCollection(name).find()
+                                .into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(before));
+                        return;
+                    }
                     var manifest=recovery.inspect(selection);var h0=f.configuration.recoveryCommands().guardedBy(() -> recovery.requirePlanningCurrent(manifest)).plan(auth,manifest,null,null);
                     assertThatThrownBy(() -> recovery.requireFinalized(h0.manifest())).isInstanceOf(TapstateException.class);
                     var h1=recovery.prepared(h0,ACTIVE);assertThat(h1.operationId()).isEqualTo(h0.operationId());

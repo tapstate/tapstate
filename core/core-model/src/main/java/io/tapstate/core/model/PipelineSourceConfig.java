@@ -17,6 +17,22 @@ public final class PipelineSourceConfig {
     }
 
     public static String chain(SourceRef reference, SourceResource source) {
+        return authoredChain(sharedReference(reference, source), source);
+    }
+
+    /** Only the saved boolean PreImage default is inherited by the connector's node form. */
+    public static SourceRef sharedReference(SourceRef reference, SourceResource source) {
+        var local = overrides(reference, source);
+        if (reference instanceof SourceRef.Spec spec && !Boolean.FALSE.equals(spec.srs())
+                && local.size() == 1 && local.get("preImage") instanceof Boolean value
+                && value.equals(source.config().get("preImage"))) {
+            return SourceRef.of(reference.id(), spec.srs(), Map.of(), reference.alias(), reference.startFrom());
+        }
+        return reference;
+    }
+
+    /** The exact coordinate of a subscription made before equivalent settings shared a log. */
+    public static String authoredChain(SourceRef reference, SourceResource source) {
         return SourceCaptureIdentity.pipelineShared(source.connector(),
                 settings(reference, source), source.srs() == null ? null : source.srs().key(), overrides(reference, source));
     }
