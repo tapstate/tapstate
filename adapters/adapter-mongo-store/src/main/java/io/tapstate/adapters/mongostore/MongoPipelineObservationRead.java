@@ -205,8 +205,9 @@ final class MongoPipelineObservationRead {
         var pairs = new MongoSrsLogBounds.Pairs(rings);
         for (var row : rows(root, "heads")) if (!pairs.add(row)) return false;
         for (var row : rows(root, "tails")) if (!pairs.add(row)) return false;
+        // A missing head or tail leaves the view unavailable, as a missing bounds document did.
+        if (!pairs.complete()) return false;
         var bounds = pairs.bounds();
-        if (!bounds.keySet().equals(rings)) return false;
         if (checkpoint != null) {
             var events = new HashMap<Document, Document>();
             for (var row : rows(root, "events")) events.put(row.get("_id", Document.class), row);

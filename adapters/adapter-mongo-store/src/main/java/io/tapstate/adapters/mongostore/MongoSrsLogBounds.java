@@ -71,7 +71,13 @@ final class MongoSrsLogBounds {
 
     /** One ring's bounds through exact {@code _id} point reads; null when the ring has neither document. */
     static SrsLogBounds read(Function<Document, Document> find, String ring) {
-        return decode(find.apply(headKey(ring)), find.apply(tailKey(ring)));
+        return decode(exact(find.apply(headKey(ring)), headId(ring)), exact(find.apply(tailKey(ring)), tailId(ring)));
+    }
+
+    /** A collating collection can answer an exact {@code _id} filter with another ring's document. */
+    private static Document exact(Document row, String id) {
+        if (row != null && !id.equals(row.get("_id"))) throw unreadable();
+        return row;
     }
 
     /** One ring's bounds in one query of this session; null when the ring has neither document. */
@@ -99,7 +105,19 @@ final class MongoSrsLogBounds {
     static SrsLogBounds decode(Document head, Document tail) {
         if (head == null && tail == null) return null;
         if (head == null || tail == null || !validHead(head) || !validTail(tail)) throw unreadable();
-        long largest = head.getLong(LARGEST_SEQUENCE);
+        return bounds(head.getLong(LARGEST_SEQUENCE), tail);
+    }
+
+    /**
+     * The retired prefix of a stored tail, without its ring's head. The tail is checked as decode checks it, against
+     * the smallest largest sequence it allows; comparing it with the head needs both documents from one snapshot.
+     */
+    static long trimmedThrough(Document tail) {
+        if (!validTail(tail)) throw unreadable();
+        return bounds(Math.max(-1L, tail.getLong(TRIMMED_THROUGH)), tail).trimmedThrough();
+    }
+
+    private static SrsLogBounds bounds(long largest, Document tail) {
         long trimmed = tail.getLong(TRIMMED_THROUGH);
         try {
             if (tail.containsKey(MAX_TRIMMED_EVENT_TIME)) {
@@ -107,12 +125,6 @@ final class MongoSrsLogBounds {
             }
             return new SrsLogBounds(largest, trimmed);
         } catch (IllegalArgumentException invalid) { throw unreadable(); }
-    }
-
-    /** The retired prefix of a stored tail, without its ring's head. */
-    static long trimmedThrough(Document tail) {
-        if (!validTail(tail) || tail.getLong(TRIMMED_THROUGH) < -1) throw unreadable();
-        return tail.getLong(TRIMMED_THROUGH);
     }
 
     private static boolean validHead(Document head) {

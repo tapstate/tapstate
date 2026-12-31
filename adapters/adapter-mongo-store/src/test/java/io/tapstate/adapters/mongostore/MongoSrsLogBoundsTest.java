@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -46,6 +47,29 @@ class MongoSrsLogBoundsTest {
         unreadable(() -> MongoSrsLogBounds.decode(head, new Document(tail).append(MongoSrsAppendFences.FIELD, MongoSrsAppendFences.stamp(FENCE))));
         unreadable(() -> MongoSrsLogBounds.decode(head, MongoSrsLogBounds.tailKey(RING).append("trimmedThrough", 6L)));
         unreadable(() -> MongoSrsLogBounds.trimmedThrough(new Document(tail).append("largestSequence", 5L)));
+    }
+
+    @Test void aTailReadWithoutItsHeadStillRefusesInvalidRetiredTimeEvidence() {
+        var tail = MongoSrsLogBounds.tailKey(RING).append("trimmedThrough", 2L);
+        assertThat(MongoSrsLogBounds.trimmedThrough(MongoSrsLogBounds.emptyTail(RING))).isEqualTo(-1);
+        assertThat(MongoSrsLogBounds.trimmedThrough(new Document(tail).append("maxTrimmedEventTime", 0L)
+                .append("trimmedTimeComplete", false))).isEqualTo(2);
+        unreadable(() -> MongoSrsLogBounds.trimmedThrough(MongoSrsLogBounds.tailKey(RING).append("trimmedThrough", -2L)));
+        unreadable(() -> MongoSrsLogBounds.trimmedThrough(new Document(tail).append("maxTrimmedEventTime", 0L)
+                .append("trimmedTimeComplete", true)));
+        unreadable(() -> MongoSrsLogBounds.trimmedThrough(MongoSrsLogBounds.emptyTail(RING).append("maxTrimmedEventTime", 5L)
+                .append("trimmedTimeComplete", true)));
+    }
+
+    @Test void aPointReadRefusesADocumentOfAnotherRingReturnedForItsId() {
+        String alias = RING.toUpperCase(Locale.ROOT);
+        var head = MongoSrsLogBounds.headKey(RING).append("largestSequence", 5L);
+        var tail = MongoSrsLogBounds.tailKey(RING).append("trimmedThrough", 2L);
+        // A case-insensitive collation answers the alias's ids with the stored ring's documents.
+        Function<Document, Document> collating = filter ->
+                filter.getString("_id").toLowerCase(Locale.ROOT).equals(MongoSrsLogBounds.headId(RING)) ? head : tail;
+        assertThat(MongoSrsLogBounds.read(collating, RING)).isEqualTo(new SrsLogBounds(5, 2));
+        unreadable(() -> MongoSrsLogBounds.read(collating, alias));
     }
 
     @Test void pairsRefuseForeignAndRepeatedDocumentsAndReportIncompleteRings() {
