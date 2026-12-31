@@ -28,6 +28,11 @@ final class ObservedMongoConnectorJar {
         return build(original, witness, delegate, "mongo-write-witness-path.txt", wrapperVersion);
     }
 
+    static byte[] observeFirstFiling(byte[] original, Path witness) throws IOException, URISyntaxException {
+        Path delegate = witness.resolveSibling(witness.getFileName() + ".mongodb.jar");
+        return build(original, witness, delegate, "mongo-first-filing-write-witness-path.txt", null);
+    }
+
     static byte[] observeRoots(byte[] original, Path file) throws IOException, URISyntaxException {
         return build(original, file, file.resolveSibling("roots-mongodb.jar"), "mongo-root-writes.txt", null);
     }

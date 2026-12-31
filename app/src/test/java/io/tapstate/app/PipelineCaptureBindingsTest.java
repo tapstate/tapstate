@@ -16,6 +16,21 @@ class PipelineCaptureBindingsTest {
     private static final WorkloadClaimFence CLAIM=new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.PIPELINE_ACTUATION,"flow"),new WorkloadOwner("node","boot"),3,8,2);
     private static final ExecutionFence ORIGINAL=new ExecutionFence(SCOPE,CLAIM);
     private static PipelineCaptureBindings.SnapshotOnlySource bounded(long epoch) { return new PipelineCaptureBindings.SnapshotOnlySource("same-chain",Set.of("orders"),epoch); }
+    @Test void aPreparedSnapshotRefusesAnUncoveredDeclaredBranchBeforeOpeningAReader() {
+        var root = mock(io.tapstate.runtime.engine.nest.NestVertex.class);
+        when(root.name()).thenReturn("root");
+        var branch = mock(io.tapstate.runtime.engine.nest.NestTopology.Branch.class);
+        var member = mock(com.hazelcast.core.HazelcastInstance.class);
+        var ordinary = new ScopedNestReplicaLookups(Map.of());
+        assertThat(ordinary.snapshotWidth("root")).isZero();
+        assertThat(ordinary.bindSnapshot(member, root)).isNull();
+        var missing = new ScopedNestReplicaLookups(Map.of(), Map.of("root", List.of()), null,
+                Map.of("root", List.of(branch)), Map.of("root", 1));
+        assertThat(missing.snapshotWidth("root")).isEqualTo(1);
+        assertThatThrownBy(() -> missing.bindSnapshot(member, root)).isInstanceOf(NoSuchElementException.class);
+        verifyNoInteractions(member);
+    }
+
     @Test void distinctSourceNodesOnTheSamePhysicalChainHaveSeparateOriginalHandoffs() {
         var bindings=new PipelineCaptureBindings(ORIGINAL,Map.of(),Map.of(),Map.of("left",bounded(11),"right",bounded(11)),true);
         assertThat(bindings.bufferKey("left")).isNotEqualTo(bindings.bufferKey("right"));

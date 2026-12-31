@@ -28,8 +28,15 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -731,6 +738,49 @@ final class InProcessServer implements ServerHandle {
         var forget = sampling.getClass().getDeclaredMethod("forget", String.class);
         forget.setAccessible(true);
         forget.invoke(sampling, pipeline);
+    }
+
+    /** Serialize a profiler window with this server's startup and hourly catalog scans. */
+    void betweenStorageInspections(Runnable observation) throws Exception {
+        var inspection = field(nativeBusiness(), "storageInspection");
+        var timer = (ScheduledThreadPoolExecutor) field(inspection, "timer");
+        betweenStorageInspections(timer, Duration.ofMinutes(1), observation);
+    }
+
+    static void betweenStorageInspections(ScheduledThreadPoolExecutor timer, Duration timeout, Runnable observation)
+            throws Exception {
+        if (timer.getCorePoolSize() != 1) throw new AssertionError("storage inspections must be serial");
+        // A cancelled FutureTask discards late failures. The outer future still tracks cleanup.
+        var observationFailure = new AtomicReference<Throwable>();
+        var window = new FutureTask<>(() -> {
+            try {
+                observation.run();
+            } catch (RuntimeException | Error failure) {
+                observationFailure.set(failure);
+                throw failure;
+            }
+        }, null);
+        var finished = timer.submit(window);
+        try {
+            window.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
+            if (failure.getCause() instanceof Error error) throw error;
+            throw failure;
+        } catch (TimeoutException | InterruptedException aborted) {
+            window.cancel(true);
+            try {
+                finished.get(5, TimeUnit.SECONDS);
+                var cleanup = observationFailure.get();
+                if (cleanup != null) aborted.addSuppressed(cleanup);
+            } catch (InterruptedException interrupted) {
+                aborted.addSuppressed(interrupted);
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException | TimeoutException cleanup) {
+                aborted.addSuppressed(cleanup);
+            }
+            throw aborted;
+        }
     }
 
     /** Leave the first shared reservation to the Pipeline while other maintenance continues. */
