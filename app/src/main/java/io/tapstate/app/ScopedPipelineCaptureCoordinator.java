@@ -74,7 +74,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     enum SourceScan { NONE, PERIODIC, REQUESTED, RETRY }
     private final AtomicReference<SourceScan> sourceRecheck = new AtomicReference<>(SourceScan.NONE);
     private long nextStoppedPrune;
+    private long stoppedScanRetry;
     private String stoppedPruneCursor;
+    private volatile boolean pruningStopped;
     private final SnapshotBuffer buffer;
     private final ConnectorProvisioner connectors;
     private final Ports ports;
@@ -3477,6 +3479,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private void maintenanceTick() {
         retireNestEffects();
         reconcileSavedSources();
+        scheduleStoppedPrune();
         maintain();
         List<DemandCheck> due = new ArrayList<>();
         synchronized (this) {
@@ -3565,7 +3568,6 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     LOG.debug("Could not reconcile shared logging for Source {}", source.id(), unavailable);
                 }
             }
-            pruneStoppedLogs(now);
         } catch (RuntimeException unavailable) {
             LOG.debug("Could not read enabled SRS Sources", unavailable);
         }
@@ -3576,7 +3578,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || source.mode() == null && source.srs() != null && Boolean.TRUE.equals(source.srs().enabled()));
     }
 
-    private void admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
+    void admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
         admitSourceLog(source, selected, null);
     }
 
@@ -3639,30 +3641,72 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
-    private void pruneStoppedLogs(long now) {
-        if (nextStoppedPrune != 0 && now - nextStoppedPrune < 0) return;
-        nextStoppedPrune = now + Duration.ofSeconds(30).toNanos();
-        var chains = stores.sources().srs(stores.scope(), this::active).chains();
-        var page = chains.trimOnlyChains(stoppedPruneCursor, 8);
-        for (var retained : page.chains()) pruneStoppedLog(chains, retained);
-        stoppedPruneCursor = page.nextChain();
+    private synchronized void scheduleStoppedPrune() {
+        if (pruningStopped || savedSources.get() == null || hostClosing || closed.get()) return;
+        long now = System.nanoTime();
+        if (stoppedScanRetry != 0 && now - stoppedScanRetry < 0) return;
+        if (stoppedPruneCursor == null && nextStoppedPrune != 0 && now - nextStoppedPrune < 0) return;
+        pruningStopped = true;
+        ownerOperations.execute(() -> {
+            try {
+                active();
+                nextStoppedPrune = pruneStoppedLogs();
+                stoppedScanRetry = 0;
+            } catch (RuntimeException unavailable) {
+                // Keep both the failed page cursor and the earliest wakeup from preceding pages.
+                stoppedScanRetry = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                LOG.debug("Could not maintain stopped SRS logs", unavailable);
+            } finally {
+                pruningStopped = false;
+            }
+        });
     }
 
-    private void pruneStoppedLog(SrsChainStore chains, SrsChainStore.TrimOnlyChain retained) {
+    long pruneStoppedLogs() {
+        var chains = stores.sources().srs(stores.scope(), this::active).chains();
+        var page = chains.trimOnlyChains(stoppedPruneCursor, 8);
+        long wakeup = stoppedPruneCursor == null ? System.nanoTime() + TimeUnit.MINUTES.toNanos(1) : nextStoppedPrune;
+        for (var retained : page.chains()) {
+            long delay;
+            try {
+                delay = runtime.expiryDelayNanos(stores.scope(), retained.chain(), retained.policy());
+                if (delay == 0) delay = pruneStoppedChain(chains, retained);
+            } catch (RuntimeException unavailable) {
+                // The failed ring remains behind the other pending rings on this chain.
+                LOG.debug("Could not maintain stopped SRS chain {}", retained.chain(), unavailable);
+                delay = TimeUnit.SECONDS.toNanos(5);
+            }
+            // A busy chain must not postpone another chain's scheduled idle check.
+            long next = System.nanoTime() + delay;
+            if (next - wakeup < 0) wakeup = next;
+        }
+        stoppedPruneCursor = page.nextChain();
+        if (stoppedPruneCursor == null) runtime.completeStoppedScan();
+        return wakeup;
+    }
+
+    private long pruneStoppedChain(SrsChainStore chains, SrsChainStore.TrimOnlyChain retained) {
+        // Position edits wait for this capture through claim release. Other captures remain available.
         var attempt = new CompletableFuture<Void>();
         synchronized (this) {
             if (owners.containsKey(retained.captureId()) || positionEdits.contains(retained.captureId())
-                    || captureOperations.containsKey(retained.captureId()) || closed.get()) return;
+                    || captureOperations.containsKey(retained.captureId()) || hostClosing || closed.get()) {
+                return TimeUnit.MINUTES.toNanos(1);
+            }
             captureOperations.put(retained.captureId(), attempt);
         }
         try {
             var permit = execution.ownership().acquireInitial(new CaptureId(retained.captureId()));
-            if (!permit.acquired() || permit.fence() == null) return;
+            if (!permit.acquired() || permit.fence() == null) return TimeUnit.MINUTES.toNanos(1);
             try {
                 var policy = retained.policy();
-                chains.setRetentionPolicy(retained.chain(), policy.revision(), policy.daysByTable(), true, permit.fence())
-                        .ifPresent(current -> runtime.retainStopped(stores.scope(), retained.chain(), current, permit.fence(), this::active));
-            } finally { execution.ownership().release(permit.claim()); }
+                var current = chains.setRetentionPolicy(retained.chain(), policy.revision(), policy.daysByTable(), true, permit.fence());
+                if (current.isEmpty()) return TimeUnit.MINUTES.toNanos(1);
+                runtime.retainStopped(stores.scope(), retained.chain(), current.get(), permit.fence(), this::active);
+                return runtime.expiryDelayNanos(stores.scope(), retained.chain(), current.get());
+            } finally {
+                execution.ownership().release(permit.claim());
+            }
         } finally {
             synchronized (this) { captureOperations.remove(retained.captureId(), attempt); }
             attempt.complete(null);
@@ -4040,7 +4084,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             return;
         }
         try {
-            // An epoch change replaces the physical tail. Read retention floors again for the new epoch.
+            // An epoch change replaces the physical tail. Read the retention snapshot again for the new epoch.
             if (snapshot != null && owner.physical == original) {
                 var effective = effectiveRetention(owner, current, snapshot, savedSources.get());
                 runtime.retain(stores.scope(), chainId, owner.fence, owner::require, effective);
@@ -4052,7 +4096,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         } catch (TapstateException unavailable) {
             resetRetentionBackoff(owner);
             if (unavailable.code()!=IoError.STORE_UNAVAILABLE) throw unavailable;
-            // Cleanup can retry from current confirmed floors; capture and ownership failures remain fatal.
+            // Cleanup can retry from the durable trim boundary; capture and ownership failures remain fatal.
             owner.require();
             LOG.warn("Retention for capture {} was deferred [{}]",owner.prepared.captureId(),unavailable.code().code());
         }
@@ -4092,7 +4136,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             resetRetentionBackoffLocked(owner);
             return;
         }
-        if (sameRetentionInput(owner.lastSettledSnapshot, snapshot) && owner.lastRetentionDemandRevision == revision) {
+        var policy = snapshot.policy();
+        boolean backlog = policy != null && !policy.trimOnly()
+                && runtime.expiryDelayNanos(stores.scope(), owner.prepared.chainId(), policy) == 0;
+        if (!backlog && sameRetentionInput(owner.lastSettledSnapshot, snapshot) && owner.lastRetentionDemandRevision == revision) {
             owner.retentionBackoffNanos = Math.min(RETENTION_IDLE_MAX_NANOS, owner.retentionBackoffNanos * 2);
         } else {
             owner.lastSettledSnapshot = snapshot;

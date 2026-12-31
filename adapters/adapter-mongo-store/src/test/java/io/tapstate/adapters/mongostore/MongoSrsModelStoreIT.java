@@ -360,6 +360,7 @@ class MongoSrsModelStoreIT {
         var chains = new MongoSrsChainStore(f.client(), f.database(), SCOPE);
         var log = modelLog(f);
         chains.requestTables(CHAIN, java.util.Set.of("orders"), f.fence());
+        chains.setRetentionPolicy(CHAIN, 0, Map.of("orders", 7), false, f.fence()).orElseThrow();
         var all = new java.util.ArrayList<SrsModelKey>();
         for (int index = 0; index < 10; index++) {
             long epoch = 7 + index;
@@ -462,6 +463,7 @@ class MongoSrsModelStoreIT {
             try (var copies = f.models().openPublishedModels()) {
                 copies.remember(first);
                 var chains=new MongoSrsChainStore(f.client(),f.database(),SCOPE);chains.requestTables(CHAIN,java.util.Set.of("orders"),f.fence());
+                chains.setRetentionPolicy(CHAIN, 0, Map.of("orders", 7), false, f.fence()).orElseThrow();
                 chains.publishServingTables(CHAIN,7,java.util.Set.of("orders"),f.fence());log.store(RING,0,event(0,7,f.fence()));
                 var checkpoint=new io.tapstate.spi.store.SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(7,0),"first"),
                         Map.of("orders",new io.tapstate.spi.store.SrsTableCheckpoint(first.key(),0)));
@@ -698,9 +700,16 @@ class MongoSrsModelStoreIT {
         return new SrsLogRecord("initial", Op.INSERT, 0, null, Map.of("id", 0), 0, f.fence(), 7);
     }
 
+    private static void publishTrimPolicy(Fixture f) {
+        var chains = new MongoSrsChainStore(f.client(), f.database(), SCOPE);
+        chains.requestTables(CHAIN, java.util.Set.of("orders"), f.fence());
+        chains.setRetentionPolicy(CHAIN, 0, Map.of("orders", 7), false, f.fence()).orElseThrow();
+    }
+
     private static void verifyEpochTrim(boolean contiguous) {
         withBusiness(f -> {
             f.models().publish(model(0, table("id", null)), f.fence());
+            publishTrimPolicy(f);
             var log = modelLog(f);
             if (contiguous) log.store(RING, 0, unknownTimeEvent(f));
             log.store(RING, 1, event(0, 7, f.fence()));
@@ -998,6 +1007,7 @@ class MongoSrsModelStoreIT {
     void modelAwareReadsAndWritesRefuseLostBoundsEvenWhenAllEventsWereTrimmed() {
         withBusiness(f -> {
             f.models().publish(model(0, table("id", null)), f.fence()); var log = modelLog(f);
+            publishTrimPolicy(f);
             log.store(RING, 0, unknownTimeEvent(f));
             log.store(RING, 1, event(0, 7, f.fence()));
             log.trim(RING, 1, f.fence());
