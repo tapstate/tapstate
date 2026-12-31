@@ -132,7 +132,11 @@ class NativeValidationCommandsIT {
                 };};
             var commands=new NativeValidationCommands(f.owners,runs,f.member,processors,f.process,factory);
             var ownerGone = new AtomicBoolean();
-            Commands route = command -> ownerGone.get() ? commandUnavailable(command, Outcome.REJECTED, null) : commands.execute(command);
+            Commands route = command -> {
+                if (ownerGone.get()) return commandUnavailable(command, Outcome.REJECTED, null);
+                if (command.action() != Action.CANCEL_UNUSED) return commands.execute(command);
+                return cancelUnderControl(f, commands, command);
+            };
             try(var router=new ValidationOwnerRouter(f.member,f.gate,()->WorkloadClaimFence.from(f.node),f.owners::readOwner,f.owners,route,()->{},Duration.ofSeconds(5))){
                 try{
                 var request=f.request("FULL",1);var reservation=router.reserve(request);assertThat(reservation.outcome()).isEqualTo(Outcome.ACCEPTED);
@@ -161,6 +165,17 @@ class NativeValidationCommandsIT {
                 }finally{releaseCount.countDown();allowDrain.set(true);}
             }
         }
+    }
+
+    private static CommandReply cancelUnderControl(NativeValidationOwnerReservationsIT.Fixture f,
+            Commands commands, Command command) {
+        // The waiting run polls readiness under the same pipeline lock used by pending().
+        // Wait only for that lock, then execute once so an ownership failure stays visible.
+        var reply = new AtomicReference<CommandReply>();
+        org.awaitility.Awaitility.await("pipeline control for unused cancellation").pollInSameThread()
+                .pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(2))
+                .until(() -> f.owners.control(command.request().pipeline(), () -> reply.set(commands.execute(command))));
+        return reply.get();
     }
 
     private static void verifyRepeatedActivation(NativeValidationOwnerReservationsIT.Fixture f,
