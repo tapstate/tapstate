@@ -31,11 +31,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private final Executor cleanup;
     private final JoinStores privateState;
     private List<JoinReplicaFullLoad> targets = List.of(this);
-    private boolean keyedRescan;
-
-    boolean keyedRescan() {
-        return keyedRescan;
-    }
 
     void onFailure(java.util.function.Consumer<io.tapstate.core.common.FailureFact> observer) {
         targets.forEach(target -> target.writer.onFailure(observer));
@@ -68,6 +63,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             requireIdentity(selectedIdentity(proposed), selectedIdentity(previous));
             writer.requireSameKey(previous, proposed);
         });
+        if (!keys.isEmpty()) store.checkOtherOwner(this::checkOtherOwner);
         this.writer = writer;
         this.cleanup = cleanup;
     }
@@ -92,7 +88,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             if (!resume(saved.fact(), image)) throw refused();
         }
         long scan = saved.complete() ? saved.scan() : store.startScan().scan();
-        keyedRescan = scan > 1 && hasKeyedTarget();
         if (saved.complete()) scheduleCleanup();
         return scan;
     }
@@ -103,15 +98,16 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     boolean fact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin) {
         matches.requireFactAssociations(pipeline, image);
-        return encodedFact(instance, image, origin, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image));
+        return encodedFact(instance, image, origin, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image), false);
     }
 
-    boolean encodedFact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin, byte[] encoded) {
-        var initial = store.beginInitialFact(instance, encoded, origin);
+    boolean encodedFact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin, byte[] encoded,
+            boolean update) {
+        var initial = store.beginInitialFact(instance, encoded, origin, update);
         try {
             if (!stageReplacement(instance, image)) return false;
         } catch (TapstateException failure) {
-            if (failure.code() == RowValueError.DECIMAL_NOT_EXACT || failure.code() == IoError.DOCUMENT_TOO_LARGE
+            if (failure instanceof NumericOwnerConflict || failure.code() == RowValueError.DECIMAL_NOT_EXACT || failure.code() == IoError.DOCUMENT_TOO_LARGE
                     || failure.code() == ConnectorError.TARGET_IDENTITY_CHECK_FAILED
                     && "target key equivalence conflict".equals(failure.args().get("detail"))) {
                 try {
@@ -269,6 +265,37 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             selected.put(key, logicalValue(row.get(key)));
         }
         return digest(JoinStateEncoding.encodeRow(selected));
+    }
+
+    private static final class NumericOwnerConflict extends TapstateException {
+        NumericOwnerConflict(String pipeline) {
+            super(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
+        }
+    }
+
+    // Only classify a proven collision with another active owner, never a duplicate in this page.
+    private void checkOtherOwner(byte[] previous, byte[] candidate) {
+        if (keys.size() != 1) return;
+        var key = keys.getFirst();
+        var a = physicalNumber(resultRow(previous).get(key));
+        var b = physicalNumber(resultRow(candidate).get(key));
+        if (expandedPair(a, b) || expandedPair(b, a)) throw new NumericOwnerConflict(pipeline);
+    }
+
+    private static Object physicalNumber(Object value) {
+        while (value instanceof ConvertedValue carrier) {
+            if ("Float32".equals(carrier.valueKind()) && SourceNumbers.marked(carrier))
+                return SourceNumbers.restore(carrier);
+            value = carrier.value();
+        }
+        return value;
+    }
+
+    private static boolean expandedPair(Object a, Object b) {
+        if (a instanceof Float f && b instanceof Double d)
+            return Float.isFinite(f) && Double.compare(f.doubleValue(), d) == 0;
+        return a instanceof java.math.BigInteger integer && integer.bitLength() >= Long.SIZE
+                && b instanceof java.math.BigDecimal decimal && new java.math.BigDecimal(integer).compareTo(decimal) == 0;
     }
 
     private void drainCandidates() {

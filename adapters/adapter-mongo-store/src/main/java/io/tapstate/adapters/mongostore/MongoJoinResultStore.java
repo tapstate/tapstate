@@ -45,6 +45,11 @@ public final class MongoJoinResultStore {
     private Function<byte[], byte[]> countedIdentity;
     private BiConsumer<String, byte[]> checkPeer;
     private BiConsumer<byte[], byte[]> checkReplacement;
+    private BiConsumer<byte[], byte[]> checkOtherOwner;
+
+    public void checkOtherOwner(BiConsumer<byte[], byte[]> check) {
+        checkOtherOwner = Objects.requireNonNull(check);
+    }
 
     /** Verify changed images against the active contribution before creating any target intent. */
     public void checkKeyedReplacements(BiConsumer<byte[], byte[]> check) {
@@ -448,13 +453,22 @@ public final class MongoJoinResultStore {
         });
     }
 
+    public record FactOrigins(long scan, Event origin, Event retryOrigin) {}
+
     public Optional<Event> origin(String fact) {
+        return origins(fact).map(FactOrigins::origin);
+    }
+
+    public Optional<FactOrigins> origins(String fact) {
         return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
             requireWriter(session);
             var id = new Document("run", run).append("fact", fact).append("coverage", true);
             var marker = results.find(session, new Document("_id", id)).first();
-            return marker == null ? Optional.empty()
-                    : Optional.ofNullable(checked(marker).get("origin", Document.class)).map(Event::read);
+            if (marker == null) return Optional.empty();
+            var saved = checked(marker);
+            return Optional.of(new FactOrigins(saved.getLong("scan"),
+                    saved.containsKey("origin") ? Event.read(saved.get("origin", Document.class)) : null,
+                    saved.containsKey("retryOrigin") ? Event.read(saved.get("retryOrigin", Document.class)) : null));
         });
     }
 
@@ -466,19 +480,23 @@ public final class MongoJoinResultStore {
         beginFact(fact, input, null);
     }
 
-    private static Document recoveryHead(String fact, byte[] input, Event origin) {
+    private static Document recoveryHead(String fact, byte[] input, Event origin, boolean update) {
         var head = new Document("fact", fact).append("image", new Binary(input));
-        if (origin != null) head.put("origin", origin.document());
+        if (origin != null) head.put(update ? "retryOrigin" : "origin", origin.document());
         return head;
     }
 
     /** Reject an unrepresentable fact change before opening an event or withdrawing the old key. */
     public void requireRecoverySize(String fact, int bytes, Event origin) {
-        // The fixed fields, including the reservation and optional origin, occupy less than
-        // 128 bytes. Each UTF-16 code unit needs at most three UTF-8 bytes.
+        requireRecoverySize(fact, bytes, origin, false);
+    }
+
+    public void requireRecoverySize(String fact, int bytes, Event origin, boolean update) {
+        // The fixed fields, including the reservation and either position, occupy less than
+        // 144 bytes. Each UTF-16 code unit needs at most three UTF-8 bytes.
         long characters = (long) fact.length() + (origin == null ? 0 : origin.stream().length());
-        if (bytes + 128L + 3 * characters <= PAGE_BYTES) return;
-        var header = recoveryHead(fact, new byte[0], origin).append("size", 0L);
+        if (bytes + 144L + 3 * characters <= PAGE_BYTES) return;
+        var header = recoveryHead(fact, new byte[0], origin, update).append("size", 0L);
         requirePageSize((long) bytes + encodedSize(header));
     }
 
@@ -488,6 +506,10 @@ public final class MongoJoinResultStore {
 
     /** The caller receives a proof for this exact invocation, never for a resumed fact. */
     public InitialFact beginInitialFact(String fact, byte[] input, Event origin) {
+        return beginInitialFact(fact, input, origin, false);
+    }
+
+    public InitialFact beginInitialFact(String fact, byte[] input, Event origin, boolean update) {
         var opening = freshEvent;
         freshEvent = null;
         Map<MongoJoinResultStore, String> attempts;
@@ -501,7 +523,7 @@ public final class MongoJoinResultStore {
             if (state.getBoolean("complete") != state.containsKey("event")
                     || state.getLong("scan") == 0 || state.containsKey("fact")) throw refused();
             if (input != null) {
-                var head = recoveryHead(fact, input, origin);
+                var head = recoveryHead(fact, input, origin, update);
                 target.reserve(session, state, head);
                 state.put("input", head);
             }
@@ -738,6 +760,10 @@ public final class MongoJoinResultStore {
         var replacement = result.replacement();
         if (replacement == null) return result.effect();
         // Reverse codecs belong to the connector. A metadata transaction can retry its body.
+        if (!change.fact().equals(replacement.prior().get("fact"))) {
+            checkOtherOwner.accept(replacement.prior().get("row", Binary.class).getData(), change.row());
+            throw keyConflict();
+        }
         verifyReplacement(replacement.prior(), replacement.proposed().getData());
         return dispatch(change, replacement).effect();
     }
@@ -768,7 +794,10 @@ public final class MongoJoinResultStore {
                         }
                         continue;
                     }
-                    if (change.keyed()) throw keyConflict();
+                    if (change.keyed()) {
+                        if (verified != null || checkOtherOwner == null || change.count() == 0) throw keyConflict();
+                        return new Dispatch(null, new Replacement(contribution, row, state.getString("attempt"), batch, fragment));
+                    }
                     desired = addCount(desired, contribution.getLong("count"));
                 }
             }
@@ -1468,8 +1497,15 @@ public final class MongoJoinResultStore {
                 var value = new Document("version", 1).append("run", target.run).append("fact", fact)
                         .append("coverage", true).append("scan", state.getLong("scan"));
                 var input = state.get("input", Document.class);
-                if (input != null && input.containsKey("origin")) value.put("origin", input.get("origin"));
-                target.results.updateOne(session, key, new Document("$set", value),
+                var update = new Document("$set", value);
+                if (input != null && input.containsKey("origin")) {
+                    value.put("origin", input.get("origin"));
+                    update.put("$unset", new Document("retryOrigin", ""));
+                } else if (input != null && input.containsKey("retryOrigin")) {
+                    // An update can be retried at its own position without creating a new incarnation.
+                    value.put("retryOrigin", input.get("retryOrigin"));
+                }
+                target.results.updateOne(session, key, update,
                         new com.mongodb.client.model.UpdateOptions().upsert(true));
             } else target.results.deleteOne(session, key);
             if (state.remove("input") instanceof Document head) release(state, 1, head.getLong("size"));

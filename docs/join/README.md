@@ -154,8 +154,13 @@ precision loss. Missing digits and type information cannot be recovered.
 
 A computed decimal outside Decimal128 precision (`TS0430003`), a projected
 candidate above the 1 MiB limit (`TS0480037`), or a conflicting native key
-(`TS0060003`) can stop the first attempt before any target operation. The
-original writer discards only that attempt's temporary work when it can prove
+(`TS0060003`) can stop the first attempt before any target operation.
+The same rule applies when another fact owns a selected numeric key
+(`TS0480073`) and the two values are a Float and its exact Double expansion
+or a wide integer and its equal decimal. Null keys, duplicates within one
+batch and other ownership conflicts do not qualify.
+
+The original writer discards only that attempt's temporary work when it can prove
 that every destination is still at the same boundary with no issued operation,
 settled fragment or earlier fact in this event. Existing target rows and
 confirmed contributions stay intact. The input remains unacknowledged.

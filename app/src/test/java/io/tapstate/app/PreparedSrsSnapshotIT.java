@@ -238,7 +238,7 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"UPDATE_SUCCESSOR", "UPDATE_GAP", "UPDATE_END", "INSERT_SUCCESSOR", "MOVE_SUCCESSOR"})
+    @EnumSource(value = JoinScenario.class, names = {"UPDATE_SUCCESSOR", "UPDATE_GAP", "UPDATE_END", "INSERT_SUCCESSOR", "MOVE_SUCCESSOR", "REUSED_OWNER"})
     void aRescanUpdateDoesNotProveAnIncarnation(JoinScenario scenario, @TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
     }
@@ -498,7 +498,7 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"FLOAT_KEY", "DOUBLE_KEY", "FLOAT_OWNER", "DOUBLE_OWNER",
+    @EnumSource(value = JoinScenario.class, names = {"FLOAT_KEY", "DOUBLE_KEY", "FLOAT_OWNER", "DOUBLE_OWNER", "IDENTICAL_OWNER",
             "FLOAT_NEIGHBOR", "DOUBLE_NEIGHBOR"})
     void aSelectedFloatAndItsExpansionHaveOneOwner(JoinScenario scenario,
             @TempDir Path dir) throws Exception {
@@ -616,7 +616,7 @@ class PreparedSrsSnapshotIT {
         SHARED_DECIMAL_LONG, SHARED_SCALE, KEY_LONG_DOUBLE, KEY_DOUBLE_LONG, KEY_LONG_DECIMAL, KEY_DECIMAL_LONG,
         KEY_SCALE, COUNT_LONG_DOUBLE, COUNT_DOUBLE_LONG, COUNT_LONG_DECIMAL, COUNT_DECIMAL_LONG, COUNT_SCALE,
         BAD_WITHDRAWAL, BAD_COUNTED, BAD_FROZEN, BAD_TOTAL, BAD_OWNER, BINARY_FIRST, DECIMAL_FIRST, MIXED_ARRAYS,
-        FLOAT_KEY, DOUBLE_KEY, FLOAT_OWNER, DOUBLE_OWNER, FLOAT_NEIGHBOR, DOUBLE_NEIGHBOR, ZONE_NATIVE, OFFSET_NATIVE,
+        FLOAT_KEY, DOUBLE_KEY, FLOAT_OWNER, DOUBLE_OWNER, IDENTICAL_OWNER, FLOAT_NEIGHBOR, DOUBLE_NEIGHBOR, ZONE_NATIVE, OFFSET_NATIVE,
         WIDEN_COUNT, REVERSE_WIDEN_COUNT, RECEIPT, MISSING_RECEIPT, BEFORE_COMMIT, ARRAY_DIGEST, SHARED_DIGEST,
         KEYED_ATTEMPT, COUNTED_ATTEMPT, NATIVE_MAP, ARRAY_PEERS, ARRAY_ORDER, UNREADABLE, NESTED_MATCH, ORDERED_KEY,
         ORDERED_COUNT, REVERSE_KEY, REVERSE_COUNT, WIDTH_KEY, REVERSE_WIDTH_KEY, WIDTH_COUNT, REVERSE_WIDTH_COUNT,
@@ -624,7 +624,7 @@ class PreparedSrsSnapshotIT {
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK, MISSING_KEY,
         NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT, SHARED_REWRITE, EXCESS_COUNT,
         WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, FALSE_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR, ADJACENT,
-        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, KEYED_LIMIT, MISSING_CHANGE, MISSING_DIMENSION, MISSING_RECORD, WRONG_EPOCH, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, HOT_DECIMAL_UPDATE, LARGE_SUCCESSOR, UPDATE_SUCCESSOR, UPDATE_GAP, UPDATE_END, INSERT_SUCCESSOR, MOVE_SUCCESSOR, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
+        EMPTY, OVERSIZED, OVERSIZED_CHANGE, OVERSIZED_UPDATE, KEYED_LIMIT, MISSING_CHANGE, MISSING_DIMENSION, MISSING_RECORD, WRONG_EPOCH, OFFSET_ASSOCIATION, OFFSET_CHANGE, NATIVE_KEY, EVICTED_KEY, EVICTED_ACK, REPLAY, REPLAY_DIMENSION, ZONE, WIDTH, HOT_DECIMAL, HOT_DECIMAL_KEY, HOT_DECIMAL_UPDATE, LARGE_SUCCESSOR, UPDATE_SUCCESSOR, UPDATE_GAP, UPDATE_END, INSERT_SUCCESSOR, MOVE_SUCCESSOR, REUSED_OWNER, COMPUTED, DUPLICATED, MISSING_END, MISSING_START,
         PRIOR_ROW_KEY, PRIOR_ROW_COUNT, SETTLED_KEY, PRIOR_RECEIPT_KEY, PRIOR_RECEIPT_COUNT, MIXED, UNSIGNED, WIDE_KEY,
         JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL,
         MAP_ORDER, FENCE_ROLLBACK, AUTH_ROLLBACK, CLAIM_ROLLBACK, STORE_ROLLBACK, SUCCESS_ROLLBACK, VARIANT_READ,
@@ -714,7 +714,8 @@ class PreparedSrsSnapshotIT {
         boolean localClock = scenario == JoinScenario.LOCAL_CLOCK;
         boolean widened = scenario == JoinScenario.FLOAT_FIRST || scenario == JoinScenario.DOUBLE_FIRST;
         boolean widthKey = scenario == JoinScenario.WIDTH_KEY || scenario == JoinScenario.REVERSE_WIDTH_KEY;
-        boolean otherOwner = scenario == JoinScenario.FLOAT_OWNER || scenario == JoinScenario.DOUBLE_OWNER;
+        boolean identicalOwner = scenario == JoinScenario.IDENTICAL_OWNER;
+        boolean otherOwner = identicalOwner || scenario == JoinScenario.FLOAT_OWNER || scenario == JoinScenario.DOUBLE_OWNER;
         boolean neighbor = scenario == JoinScenario.FLOAT_NEIGHBOR || scenario == JoinScenario.DOUBLE_NEIGHBOR;
         boolean selectedFloat = otherOwner || neighbor || scenario == JoinScenario.FLOAT_KEY || scenario == JoinScenario.DOUBLE_KEY;
         boolean sharedPredicate = scenario == JoinScenario.EXCESS_COUNT || scenario.name().startsWith("SHARED_") || scenario == JoinScenario.REVERSE_SHARED_HALF;
@@ -753,7 +754,9 @@ class PreparedSrsSnapshotIT {
         boolean hotUpdate = scenario == JoinScenario.HOT_DECIMAL_UPDATE;
         boolean hotKey = hotUpdate || scenario == JoinScenario.HOT_DECIMAL_KEY;
         boolean keyedLimit = scenario == JoinScenario.KEYED_LIMIT;
-        boolean rescanUpdate = scenario == JoinScenario.INSERT_SUCCESSOR || scenario == JoinScenario.MOVE_SUCCESSOR
+        boolean reusedOwner = scenario == JoinScenario.REUSED_OWNER;
+        boolean rescanUpdate = reusedOwner || scenario == JoinScenario.INSERT_SUCCESSOR
+                || scenario == JoinScenario.MOVE_SUCCESSOR
                 || scenario == JoinScenario.UPDATE_SUCCESSOR || scenario == JoinScenario.UPDATE_GAP
                 || scenario == JoinScenario.UPDATE_END;
         boolean nativeKey = rescanUpdate || keyedLimit || hotKey || alias && !countedAlias || keyedNumbers || badWithdrawal || clockKey
@@ -1117,13 +1120,19 @@ class PreparedSrsSnapshotIT {
                 var ring = SrsRingbuffer.ringName(f.chain(), "t1");
                 var records = new ArrayList<SrsLogRecord>();
                 boolean inserted = scenario == JoinScenario.INSERT_SUCCESSOR;
+                var other = Map.<String, Object>of("id", 42L, "code", 7L, "amount", 11L);
+                if (reusedOwner) records.add(new SrsLogRecord("first", Op.INSERT, 0L, null, prior, 0, f.capture, 1));
                 records.add(inserted ? new SrsLogRecord("insert", Op.INSERT, 1L, null, row, 0, f.capture, 1)
                         : new SrsLogRecord("update", Op.UPDATE, 1L, prior, row, 0, f.capture, 1));
                 records.add(new SrsLogRecord("delete", Op.DELETE, 2L, row, null, 0, f.capture, 1));
                 if (scenario == JoinScenario.UPDATE_GAP)
                     records.add(new SrsLogRecord("gap", Op.UPDATE, 3L, Map.of("id", 42L), null, 0, f.capture, 1));
+                if (reusedOwner) {
+                    records.add(new SrsLogRecord("owner", Op.INSERT, 3L, null, other, 0, f.capture, 1));
+                    records.add(new SrsLogRecord("release", Op.DELETE, 4L, other, null, 0, f.capture, 1));
+                }
                 if (scenario != JoinScenario.UPDATE_END)
-                    records.add(new SrsLogRecord("next", Op.INSERT, 4L, null, row, 0, f.capture, 1));
+                    records.add(new SrsLogRecord("next", Op.INSERT, 5L, null, row, 0, f.capture, 1));
                 f.stores.log().storeAll(ring, 0, records);
                 try (load) {
                     long nextScan = load.beginScan();
@@ -1132,6 +1141,34 @@ class PreparedSrsSnapshotIT {
                     results.finishScan(nextScan);
                     var changes = new JoinReplicaChanges(prepared, load, privateState, "o", List.of("id"),
                             image -> image.get("id").toString(), () -> {});
+                    if (reusedOwner) {
+                        for (int i = 0; i < records.size(); i++) {
+                            var entry = records.get(i);
+                            var change = switch (entry.op()) {
+                                case INSERT -> Envelope.insert(entry.ts(), "t1", entry.after(), null);
+                                case UPDATE -> Envelope.update(entry.ts(), "t1", entry.before(), entry.after(), null);
+                                case DELETE -> Envelope.delete(entry.ts(), "t1", entry.before(), null);
+                                default -> throw new AssertionError();
+                            };
+                            changes.accept(change.withOrder(new SourceOrder(1, i)));
+                            if (i == 1) {
+                                var coverage = results.origins("41").orElseThrow();
+                                assertThat(coverage.origin()).isEqualTo(new MongoJoinResultStore.Event("t1", 1, 0));
+                                assertThat(coverage.retryOrigin()).isEqualTo(new MongoJoinResultStore.Event("t1", 1, 1));
+                            }
+                            if (i == 3) {
+                                assertThat(privateState.fact("41")).isNull();
+                                assertThat(privateState.fact("42")).containsEntry("amount", 11L);
+                            }
+                            assertThat(results.openEvent()).isEmpty();
+                        }
+                        assertThat(privateState.fact("42")).isNull();
+                        assertThat(privateState.fact("41")).containsEntry("amount", 11L);
+                        assertThat(results.origins("41").orElseThrow().retryOrigin()).isNull();
+                        assertThat(targetRows).containsExactly(Map.of("code", 11L));
+                        assertThat(results.pending()).isEmpty();
+                        return;
+                    }
                     var start = inserted ? Envelope.insert(1L, "t1", row, null) : Envelope.update(1L, "t1", prior, row, null);
                     changes.accept(start.withOrder(new SourceOrder(1, 0)));
                     assertThat(targetRows).containsExactly(Map.of("code", 11L));
@@ -1998,7 +2035,7 @@ class PreparedSrsSnapshotIT {
                                 || scenario == JoinScenario.DOUBLE_OWNER || scenario == JoinScenario.DOUBLE_NEIGHBOR)
                             values = values.reversed();
                         var original = values.getFirst();
-                        var replacement = values.getLast();
+                        var replacement = identicalOwner ? original : values.getLast();
                         var firstImage = projected.apply(original);
                         assertThat(load.fact("41", firstImage)).isTrue();
                         calls.clear();
@@ -2037,6 +2074,18 @@ class PreparedSrsSnapshotIT {
                         assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
                         assertThat(targetRows).containsExactly(Map.of("code", original));
                         assertThat(owners.find(active).into(new ArrayList<>())).containsExactly(priorOwner);
+                        if (identicalOwner) {
+                            assertThat(results.checkpoint().fact()).isEqualTo("42");
+                            assertThatThrownBy(() -> signAndSubmit(open.get().orElseThrow().results(),
+                                    MongoJoinResultStore.retirementContract("out"), expires, issuer, signer))
+                                    .isInstanceOfSatisfying(TapstateException.class,
+                                            failure -> assertThat(failure.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+                        } else if (otherOwner) {
+                            org.junit.jupiter.api.Assertions.assertAll(
+                                    () -> assertThat(results.checkpoint().fact()).isNull(),
+                                    () -> signAndSubmit(open.get().orElseThrow().results(), MongoJoinResultStore.retirementContract("out"),
+                                            expires, issuer, signer));
+                        }
                         if (scenario == JoinScenario.KEY_SCALE) {
                             signAndSubmit(open.get().orElseThrow().results(), destination.contract(), expires, issuer, signer);
                             var takeover = submitted.get();
@@ -2188,6 +2237,10 @@ class PreparedSrsSnapshotIT {
                 assertThat(owners.find(active).into(new ArrayList<>())).containsExactly(priorOwner);
                 assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
                 assertThat(results.pending()).isEmpty();
+                org.junit.jupiter.api.Assertions.assertAll(
+                        () -> assertThat(results.checkpoint().fact()).isNull(),
+                        () -> signAndSubmit(open.get().orElseThrow().results(), MongoJoinResultStore.retirementContract("out"),
+                                expires, issuer, signer));
                 assertPinned.run();
                 load.close();
                 return;

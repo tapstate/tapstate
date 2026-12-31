@@ -77,7 +77,7 @@ class JoinReplicaSinkTest {
         when(results.checkpoint()).thenReturn(checkpoint);
         var load = mock(JoinReplicaFullLoad.class);
         when(load.fact(any(), any())).thenReturn(true);
-        when(load.encodedFact(any(), any(), any(), any())).thenReturn(true);
+        when(load.encodedFact(any(), any(), any(), any(), anyBoolean())).thenReturn(true);
         when(load.beginScan()).thenReturn(2L);
         when(prepared.openHandle(any(), any(), any(), any())).thenReturn(load);
         if (rejected) when(prepared.openHandle(any(), any(), any(), any())).thenThrow(ThreeLayerStorePort.refused());
@@ -180,7 +180,7 @@ class JoinReplicaSinkTest {
                 assertThat(delivery.acknowledgedRows()).isOne();
                 var ordered = inOrder(load, results);
                 ordered.verify(load).encodedFact(anyString(), eq(change.after()), isNull(),
-                        eq(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(change.after())));
+                        eq(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(change.after())), eq(true));
                 ordered.verify(results).finishEvent(new MongoJoinResultStore.Event("orders", 2, 0));
             }
         }

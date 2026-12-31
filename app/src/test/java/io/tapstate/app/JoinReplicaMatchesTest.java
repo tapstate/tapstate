@@ -1048,14 +1048,14 @@ class JoinReplicaMatchesTest {
             return new io.tapstate.spi.store.SrsLogBatch(bounds, records);
         });
         var load = mock(JoinReplicaFullLoad.class);
-        when(load.encodedFact(any(), any(), any(), any())).thenReturn(true);
+        when(load.encodedFact(any(), any(), any(), any(), anyBoolean())).thenReturn(true);
         var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"),
                 row -> row.get("id").toString(), () -> {});
         changes.accept(Envelope.delete(1, "orders", Map.of("id", 42), null).withOrder(new SourceOrder(2, 0)));
         var successor = new MongoJoinResultStore.Event("orders", 2, 257);
         var encoded = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(current);
         verify(store).requireRecoverySize("42", encoded.length, successor);
-        verify(load).encodedFact("42", current, successor, encoded);
+        verify(load).encodedFact("42", current, successor, encoded, false);
         verify(store).finishEvent(event);
         assertThat(reads).hasSizeBetween(2, 5).allMatch(size -> size <= 256);
         verify(models, atMost(10)).requireEvent(any(), anyString(), anyLong(), any());

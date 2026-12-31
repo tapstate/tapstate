@@ -706,6 +706,9 @@ class MongoCacheSrsStoresIT {
             other.stage(next);
             var staged = new Document("active", false).append("fact", "41");
             if (scenario.equals("fresh")) {
+                // A duplicate in this batch must not be classified as a competing owner.
+                other.checkOtherOwner((before, after) -> { throw new AssertionError(); });
+                code(() -> other.stage(next), IoError.JOIN_RESULT_KEY_CONFLICT);
                 initial.discardUnissued();
                 assertThat(owners.countDocuments(staged)).isZero();
                 assertThat(owners.find(live).into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(saved);
@@ -714,6 +717,26 @@ class MongoCacheSrsStoresIT {
                     assertThat(store.openEvent()).isEmpty();
                     assertThat(store.pending()).isEmpty();
                 }
+                assertThat(leader.beginEvent(event, 10)).isTrue();
+                var competing = new MongoJoinResultStore.Change("42", prior.identity(), new byte[]{4}, 1, true);
+                var attempt = leader.beginInitialFact("42", competing.row(), event);
+                leader.stage(competing);
+                other.stage(competing);
+                var observed = new java.util.concurrent.atomic.AtomicBoolean();
+                other.checkOtherOwner((before, after) -> {
+                    assertThat(before).isEqualTo(prior.row());
+                    assertThat(after).isEqualTo(competing.row());
+                    observed.set(true);
+                });
+                code(() -> other.dispatch(competing), IoError.JOIN_RESULT_KEY_CONFLICT);
+                assertThat(observed).isTrue();
+                attempt.discardUnissued();
+                for (var store : List.of(leader, other)) {
+                    assertThat(store.checkpoint()).isEqualTo(original);
+                    assertThat(store.openEvent()).isEmpty();
+                    assertThat(store.pending()).isEmpty();
+                }
+                assertThat(owners.find(live).into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(saved);
                 assertThat(leader.beginEvent(event, 10)).isTrue();
                 leader.beginFact("41", prior.row());
                 code(initial::discardUnissued, IoError.JOIN_TARGET_UNPROVEN);

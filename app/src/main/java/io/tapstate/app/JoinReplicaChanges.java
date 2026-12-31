@@ -162,12 +162,13 @@ final class JoinReplicaChanges {
         if (fact && replacement.old != null && !replacement.old.equals(replacement.next)) {
             var current = state.fact(replacement.old);
             if (current != null) {
-                var origin = store.origin(replacement.old).orElse(null);
+                var covered = store.origins(replacement.old).orElse(null);
+                var origin = covered == null ? null : covered.origin();
                 if (!olderThanOrigin(origin, event)) {
                     Event successor = null;
-                    if (origin == null ? store.checkpoint().scan() > 1 : load.keyedRescan()) {
+                    if (origin == null && (covered == null ? store.checkpoint().scan() : covered.scan()) > 1) {
                         if (!needsOriginal && !store.beginEvent(event, floor, false)) return;
-                        successor = retainedReplacement(input, event, replacement.old, current, origin);
+                        successor = retainedReplacement(input, event, replacement.old, current);
                     }
                     withdrawal = new Withdrawal(replacement.old, successor == null ? null : current, successor);
                 }
@@ -216,7 +217,7 @@ final class JoinReplicaChanges {
 
         private void apply() {
             guard.run();
-            if (!load.encodedFact(key, image, origin, encoded)) throw unavailable();
+            if (!load.encodedFact(key, image, origin, encoded, false)) throw unavailable();
         }
     }
 
@@ -264,26 +265,30 @@ final class JoinReplicaChanges {
         if (old == null && next == null) throw unavailable();
         byte[] encoded = row == null ? null : JoinStateEncoding.encodeRow(row);
         Event origin = next != null && (!next.equals(old) || load.hasKeyedTarget()) ? event : null;
-        if (next != null) prepared.results().requireRecoverySize(next, encoded.length, origin);
+        if (next != null) prepared.results().requireRecoverySize(next, encoded.length, origin, next.equals(old));
         return new FactChange(old, next, row, encoded, origin);
     }
 
     private void replaceFact(Event event, FactChange change) {
         var next = change.next;
         if (next == null) return;
-        var origin = prepared.results().origin(next).orElse(null);
-        if (olderThanOrigin(origin, event)) return;
+        var positions = prepared.results().origins(next).orElse(null);
+        if (positions != null && olderThanOrigin(positions.origin(), event)) return;
+        boolean update = next.equals(change.old);
         guard.run();
         // Replaying the same source event can otherwise change a native key's scale.
         // A different source position must still pass the ordinary replacement predicate.
-        if (event.equals(origin) && load.hasKeyedTarget()) {
+        if (positions != null && event.equals(update ? positions.retryOrigin() : positions.origin())
+                && load.hasKeyedTarget()) {
             var saved = state.fact(next);
             if (saved != null && !saved.equals(change.row) && sameStoredValue(saved, change.row)) {
-                settle(next, saved, origin);
+                prepared.matches().requireFactAssociations(prepared.pipeline(), saved);
+                if (!load.encodedFact(next, saved, event, JoinStateEncoding.encodeRow(saved), update))
+                    throw unavailable();
                 return;
             }
         }
-        if (!load.encodedFact(next, change.row, change.origin, change.encoded))
+        if (!load.encodedFact(next, change.row, change.origin, change.encoded, update))
             throw unavailable();
     }
 
@@ -311,20 +316,11 @@ final class JoinReplicaChanges {
     /** An interrupted rescan may already contain a later incarnation. Look ahead without moving
      * the consumer or suppressing any intervening change for a different key. */
     private Event retainedReplacement(JoinReplicaPreparation.Input input, Event event,
-            String key, Map<String, Object> current, Event origin) {
+            String key, Map<String, Object> current) {
         String ring = SrsRingbuffer.ringName(input.binding().run().miningChainId(), input.table());
         var log = prepared.stores().log();
         var bounds = log.bounds(ring);
         long through = bounds.largestSequence();
-        // A keyed UPDATE records its position for exact retries. Only an insertion or
-        // a move to this key proves that the rescan image has already been replaced.
-        if (origin != null && through > event.sequence() && origin.sequence() > bounds.trimmedThrough()) {
-            var prior = log.load(ring, origin.sequence()).orElse(null);
-            if (prior != null && prior.epoch() == origin.epoch()) {
-                if (prior.op() == Op.INSERT || prior.op() == Op.UPDATE && !missingKey(prior.before())
-                        && !key.equals(identity.apply(prior.before()))) return null;
-            }
-        }
         long cursor = event.sequence();
         while (cursor < through) {
             guard.run();
