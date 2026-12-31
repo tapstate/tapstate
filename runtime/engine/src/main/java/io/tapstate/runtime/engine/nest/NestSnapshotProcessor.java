@@ -226,7 +226,8 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
         var referrers = new LinkedHashMap<List<Object>, List<List<Object>>>();
         for (var parent : parents) {
             var row = parent.event().after();
-            var key = NestKeys.valuesOf(row, lookup.referenceFields(), lookup.mapName());
+            var key = NestKeys.stateKeyOf(row, lookup.referenceFields(), lookup.mapName(),
+                    parent.event().src(), "reference link", lookup.alternative());
             if (lookup.alternative() && key.contains(null)) continue;
             referrers.computeIfAbsent(key, k -> new ArrayList<>()).add(
                     NestKeys.stateKeyOf(row, lookup.referrerIdentity(), lookup.mapName(), parent.event().src(), "referrer"));

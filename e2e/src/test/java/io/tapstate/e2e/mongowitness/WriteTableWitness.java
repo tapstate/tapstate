@@ -60,6 +60,29 @@ public final class WriteTableWitness {
         };
     }
 
+    /** Identify the physical destination without recording URI credentials. */
+    public static String connectionIdentity(String uri, String database) throws java.security.NoSuchAlgorithmException {
+        var connection = new com.mongodb.ConnectionString(uri);
+        String selected = database == null || database.isBlank() ? connection.getDatabase() : database;
+        String identity = connection.getHosts().stream().sorted().toList() + "\n" + selected;
+        return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    /** The first-filing witness observes both the destination and CACHE replica callbacks. */
+    public static WriteRecordFunction recordScoped(Path file, WriteRecordFunction delegate) {
+        return (context, events, table, consumer) -> {
+            var config = context.getConnectionConfig();
+            String identity = connectionIdentity(config.getString("uri"), config.getString("database"));
+            String fields = table.getNameFieldMap() == null ? "" : String.join(",", new TreeSet<>(table.getNameFieldMap().keySet()));
+            synchronized (WriteTableWitness.class) {
+                Files.writeString(file, table.getId() + "\t" + events.size() + "\t" + fields + "\t" + identity + "\n",
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            }
+            delegate.writeRecord(context, events, table, consumer);
+        };
+    }
+
     public static WriteRecordFunction record(Path file, WriteRecordFunction delegate) {
         return (context, events, table, consumer) -> {
             String fields = table.getNameFieldMap() == null ? "" : String.join(",", new TreeSet<>(table.getNameFieldMap().keySet()));
