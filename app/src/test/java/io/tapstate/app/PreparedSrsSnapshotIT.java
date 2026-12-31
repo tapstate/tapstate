@@ -3633,7 +3633,9 @@ class PreparedSrsSnapshotIT {
                 }).when(lookup).matching(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyLong(),
                         org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
                         org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList());
+                var snapshotQueries = new java.util.concurrent.atomic.AtomicInteger();
                 org.mockito.Mockito.doAnswer(invocation -> {
+                    snapshotQueries.incrementAndGet();
                     var result = ((io.tapstate.spi.store.SrsReplicaLookup.Bounded) actualRows).matchingWithin(
                             invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2),
                             invocation.getArgument(3), invocation.getArgument(4), invocation.getArgument(5),
@@ -3785,6 +3787,26 @@ class PreparedSrsSnapshotIT {
                     assertThat(replica.discover(Set.of(List.of(42L)))).containsEntry(List.of(42L), Map.of());
                     var plain = Envelope.read(1, "t1", Map.of("_id", 101L), null).withOrder(SourceOrder.snapshotRow(1));
                     assertThat(reader.read(List.of(plain)).orElseThrow()).isEmpty();
+
+                    var int32 = new io.tapstate.core.common.NumericType(32, null, false, null, null, null, 10, 0);
+                    var declared = new SourceTable(table, List.of(
+                            new SourceField("_id", "int", TapstateType.INT64, null, int32),
+                            new SourceField("order_id", "int", TapstateType.INT64, null, int32),
+                            new SourceField("qty", "int")), List.of("_id"), List.of());
+                    var associations = NativeSrsReplicaCoordinator.int32Associations(declared, List.of("order_id", "qty"));
+                    assertThat(associations).containsExactly("order_id");
+                    var typed = new ScopedNestReplicaLookups.SnapshotInput(input, 1, table, ready.generation(),
+                            1, 16, 8192, associations);
+                    var typedReader = new ScopedNestReplicaLookups(Map.of(), Map.of(owner, List.of(typed)), null,
+                            Map.of(owner, tree.snapshotBranches()), Map.of(owner, 1)).bindSnapshot(hz, tree.assembler());
+                    snapshotQueries.set(0);
+                    var typedRows = typedReader.read(List.of(plain)).orElseThrow();
+                    assertThat(snapshotQueries.get()).isOne();
+                    assertThat(typedRows).singleElement().satisfies(found -> assertThat(found.row().after())
+                            .containsEntry("order_id", io.tapstate.spi.sink.internal.SourceNumbers.carry(101))
+                            .containsEntry("_id", 42).containsEntry("qty", 3));
+                    var absent = Envelope.read(1, "t1", Map.of("_id", (1L << 32) + 101L), null).withOrder(SourceOrder.snapshotRow(1));
+                    assertThat(typedReader.read(List.of(absent)).orElseThrow()).isEmpty();
                     assertThat(reader.selected(1, Map.of("item", Map.of("_id", 42L)))).containsEntry("item", latest);
                     healthChecks.set(0);
                     var matches = reader.read(List.of(plain, carried)).orElseThrow();

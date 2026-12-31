@@ -13,6 +13,7 @@ import io.tapstate.runtime.engine.nest.NestVertex;
 import io.tapstate.runtime.engine.nest.NestTopology;
 import io.tapstate.runtime.srs.SrsReplicaLookup;
 import io.tapstate.runtime.srs.SrsReplicaRows;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsConsumerRun;
@@ -63,8 +64,14 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
     /** Bound by the full-load preparation to one child in the same captured source as the root. */
     record SnapshotInput(Input replica, int inboundOrdinal, String stream, long generation, long epoch,
-            int maxRows, long maxBsonBytes) implements Serializable {
+            int maxRows, long maxBsonBytes, Set<String> int32Keys) implements Serializable {
+        SnapshotInput(Input replica, int inboundOrdinal, String stream, long generation, long epoch,
+                int maxRows, long maxBsonBytes) {
+            this(replica, inboundOrdinal, stream, generation, epoch, maxRows, maxBsonBytes, Set.of());
+        }
+
         SnapshotInput {
+            int32Keys = Set.copyOf(int32Keys);
             if (generation < 1 || epoch < 1 || maxRows < 1 || maxBsonBytes < 1) {
                 throw new IllegalArgumentException("invalid replica snapshot binding");
             }
@@ -324,6 +331,15 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             if (branch.matches(keys, row)) return row;
             for (var key : keys) {
                 var logical = NestReplicaKeys.logicalKeys(row, key, true);
+                // A BIGINT parent has no width marker. Only a declared INT association
+                // can recover the child's logical Long from its physical replica value.
+                for (var field : child.int32Keys()) {
+                    if (key.get(field) instanceof Long requested && row.get(field) instanceof Integer stored
+                            && requested.longValue() == stored.longValue()) {
+                        if (logical == row) logical = new LinkedHashMap<>(row);
+                        logical.put(field, SourceNumbers.carry(stored));
+                    }
+                }
                 if (logical != row && branch.matches(List.of(key), logical)) return logical;
             }
             return Map.of();
