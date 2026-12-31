@@ -85,7 +85,6 @@ public final class ImapJoinStores implements JoinStores {
         var keys = new LinkedHashSet<ReverseBucket.At>();
         additions.keySet().forEach(key -> keys.add(new ReverseBucket.At(key, 0)));
         var heads = pages.getAll(keys);
-        var hot = member.getMap(pages.getName());
         for (var at : keys) {
             var head = heads.get(at);
             var added = additions.get(at.dimensionKey());
@@ -94,7 +93,7 @@ public final class ImapJoinStores implements JoinStores {
             boolean paged = head != null && head.furtherPages() != 0;
             int size = head == null ? 0 : head.factKeys().size();
             if (paged || size + added.size() > pageSize
-                    || (head != null && !hot.evict(at) && hot.isLocked(at))) {
+                    || (head != null && !pages.evict(at) && pages.isLocked(at))) {
                 // Leave overflow, existing tails and their hint protocol to the page owner.
                 for (String key : added) indexAdd(source, at.dimensionKey(), key);
                 continue;

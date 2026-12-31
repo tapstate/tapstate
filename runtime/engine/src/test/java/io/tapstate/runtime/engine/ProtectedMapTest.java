@@ -12,6 +12,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -46,11 +47,25 @@ class ProtectedMapTest {
 
     @Test
     void aRefusalThatLastsTheWholeBoundEndsTheRunWithACode() {
+        assertSustainedRefusal(map -> map.get("k"));
+    }
+
+    @Test
+    void sustainedEvictionRefusalEndsTheRunWithACode() {
+        assertSustainedRefusal(map -> map.evict("k"));
+    }
+
+    @Test
+    void sustainedLockCheckRefusalEndsTheRunWithACode() {
+        assertSustainedRefusal(map -> map.isLocked("k"));
+    }
+
+    private void assertSustainedRefusal(Consumer<ProtectedMap<String, String>> operation) {
         for (int ask = 0; ask < 10_000; ask++) {
             answers.add(ProtectedMapTest::refused);
         }
 
-        assertThatThrownBy(() -> map().get("k"))
+        assertThatThrownBy(() -> operation.accept(map()))
                 .isInstanceOfSatisfying(TapstateException.class, error -> {
                     assertThat(error.code()).isEqualTo(EngineError.CLUSTER_REFUSED_THE_STATE);
                     assertThat(error.args())

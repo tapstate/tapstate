@@ -6,6 +6,7 @@ import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
 import com.hazelcast.map.IMap;
+import com.hazelcast.splitbrainprotection.SplitBrainProtectionException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -90,6 +92,10 @@ class ImapJoinStoresTest {
     }
 
     private ImapJoinStores scopedWriter() {
+        return scopedWriter(member);
+    }
+
+    private ImapJoinStores scopedWriter(HazelcastInstance writerMember) {
         var scope = new PipelineIntentScope("cluster", 1, "cache", PIPELINE, 1);
         var bindings = java.util.stream.Stream.of(OperatorPlacement.Resource.JOIN_FACTS,
                 OperatorPlacement.Resource.JOIN_INDEXES, OperatorPlacement.Resource.JOIN_DIMENSIONS,
@@ -100,7 +106,7 @@ class ImapJoinStoresTest {
         OperatorMapBindings.bindTo(member, (binding, active) -> cold);
         OperatorMapConfigurations.install(member, manifest,
                 bindings.stream().map(b -> new OperatorMapCapacity(b.placement(), 1024)).toList());
-        var writer = new JoinStoresBinding.Snapshot(manifest).bind(member, PIPELINE, STEP);
+        var writer = new JoinStoresBinding.Snapshot(manifest).bind(writerMember, PIPELINE, STEP);
         assertThat(writer.snapshotBatches()).isFalse();
         writer.enableSnapshotBatches();
         return writer;
@@ -138,6 +144,50 @@ class ImapJoinStoresTest {
                 Map.of("id", 7L, "name", "Ada"), null))), delivered::add);
         assertThat(delivered).extracting(row -> row.after().get("order_id"))
                 .containsExactlyInAnyOrder(1L, 3L, 5L);
+    }
+
+    @Test
+    void snapshotRetriesOnlyTheRefusedHeadOperationAfterAnOverflowAppend() {
+        var calls = new ArrayList<String>();
+        var writer = scopedWriter(refusingHeadOperations(calls));
+        var full = java.util.stream.LongStream.rangeClosed(1, ReverseIndex.DEFAULT_PAGE_SIZE)
+                .mapToObj(ImapJoinStoresTest::key).toList();
+        writer.appendNewFacts("c", Map.of(key(7), full, key(8), List.of(key(1001))));
+        var driver = new JoinDriver(JoinDriverTest.planOf(JoinKind.LEFT), List.of("id"), STEP, writer);
+        List<Envelope> delivered = new ArrayList<>();
+        driver.apply(List.of(new SourceChange("o", order(1002, 7)), new SourceChange("o", order(1003, 8))),
+                delivered::add);
+
+        assertThat(calls).containsExactly("evict", "evict", "isLocked", "isLocked");
+        assertThat(writer.indexPage("c", key(7), 1)).containsExactly(key(1002));
+        assertThat(writer.indexPage("c", key(8), 0)).containsExactly(key(1001), key(1003));
+        assertThat(delivered).extracting(row -> row.after().get("order_id")).containsExactly(1002L, 1003L);
+    }
+
+    private HazelcastInstance refusingHeadOperations(List<String> calls) {
+        var head = new ReverseBucket.At(key(8), 0);
+        return (HazelcastInstance) Proxy.newProxyInstance(
+                HazelcastInstance.class.getClassLoader(), new Class<?>[]{HazelcastInstance.class},
+                (proxy, method, args) -> {
+                    Object result = method.invoke(member, args);
+                    if (!(result instanceof IMap<?, ?> map)) return result;
+                    return Proxy.newProxyInstance(IMap.class.getClassLoader(), new Class<?>[]{IMap.class},
+                            (ignored, operation, inputs) -> {
+                                String name = operation.getName();
+                                if (name.equals("evict") || name.equals("isLocked")) {
+                                    assertThat(inputs[0]).isEqualTo(head);
+                                    boolean first = !calls.contains(name);
+                                    calls.add(name);
+                                    if (first) throw new SplitBrainProtectionException("refused");
+                                }
+                                Object answer = operation.invoke(map, inputs);
+                                if (name.equals("getAll") && ((Map<?, ?>) answer).containsKey(head)) {
+                                    // LRU removed the head between the batch read and explicit eviction.
+                                    member.getMap(map.getName()).evict(head);
+                                }
+                                return answer;
+                            });
+                });
     }
 
     @Test
