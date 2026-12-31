@@ -752,6 +752,27 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         return null;
     }
+
+    @Override public void beforeOrderlyClose() {
+        if (root.mode() != StorageBinding.Mode.OP || context == null) return;
+        var captures = context.getBeanFactory().getSingleton("pipelineCaptureCoordinator");
+        if (!(captures instanceof ScopedPipelineCaptureCoordinator coordinator)) return;
+        var owners = ShutdownOwners.capture(context);
+        if (nodeEngineAlerts != null) nodeEngineAlerts.orderlyShutdown();
+        active.set(false);
+        long deadline = ShutdownAwait.deadline();
+        ShutdownAwait.stage("OP capture drain", () -> {
+            if (owners.driver() != null) owners.driver().stopForShutdown();
+            if (owners.pipelines() != null) owners.pipelines().stopForShutdown();
+            // The planning scheduler must not keep polling a fenced host during reader shutdown.
+            var alerts = alertRuntime.get();
+            if (alerts != null) alerts.close();
+            if (owners.driver() != null) owners.driver().awaitStopped(deadline);
+            if (owners.pipelines() != null) owners.pipelines().awaitStopped(deadline);
+            coordinator.closeForOrderlyStop(deadline);
+        });
+    }
+
     @Override public void close() { close(ShutdownAwait.deadline()); }
     void close(long deadline) {
         shutdown.complete(deadline, () -> closeOwned(deadline));
@@ -1116,8 +1137,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             return new DataPlaneActuationConfiguration().validationCaptureObservations(member, cluster);
         }
         @Bean(destroyMethod = "close") NativeSrsCaptureRunUnit nativeSrsCaptureRunUnit(NativeBusinessContext owner, SrsStores sources,
-                HazelcastInstance member, ValidationCaptureObservations observations) {
-            return new NativeSrsCaptureRunUnit(owner.original.preparation().businessScope(), sources, member, observations);
+                HazelcastInstance member, ValidationCaptureObservations observations,
+                @org.springframework.beans.factory.annotation.Qualifier("sharedCdcBeforeReader")
+                @org.springframework.lang.Nullable java.util.function.Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
+            return new NativeSrsCaptureRunUnit(owner.original.preparation().businessScope(), sources, member,
+                    observations, beforeReader);
         }
         @Bean io.tapstate.control.core.ConnectorUsageQuery pipelineConnectorUsage(NativeBusinessContext owner) {
             return new PipelineConnectorUsage(owner.configuration.intents(), owner.configuration.drafts(), owner.original::requireBusiness);
@@ -1148,6 +1172,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     .withSavedSources(owner.configuration.artifacts(), owner.port.schemas())
                     .withBoundedPdkDeliveries(cluster.getProfile() != ClusterProperties.Profile.SINGLE)
                     .withReadRetries(new RetryPolicies(owner.configuration.retrySettings())::policy);
+            if (owner.root.mode() == StorageBinding.Mode.OP)
+                coordinator.withOrderlyCaptureShutdown(new io.tapstate.adapters.pdk.PdkCapturePort.HostShutdown());
             owner.port.attachSrsCapture(coordinator);
             return coordinator;
         }
@@ -1162,7 +1188,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             member.getUserContext().put(ScopedSrsReplicaHealth.CONTEXT, health);
             member.getUserContext().put(ScopedNestReplicaLookups.STORES, (ScopedNestReplicaLookups.OpenStores) (expected, active) ->
                     new ScopedNestReplicaLookups.Stores(cache.srsReplicaControls(expected, active),
-                            cache.srsReplicaLookup(expected, active), replicas::requireHealthy));
+                            cache.srsReplicaLookup(expected, active), health::requireNestHealthy));
             owner.port.attachSrsReplicas(replicas);
             return replicas;
         }
@@ -1241,11 +1267,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 PipelineChains chains, LivePipelines live, AuditGate audit, PipelineActuationOwnership ownership,
                 CaptureOwnership captures, NodeSessionLease node, Engine engine, EngineLifecycleActuator actuator,
                 HazelcastInstance member, HazelcastExecutionPlans plans, Clock clock,
-                ArtifactMutationService.PipelineDeletion retirement) {
+                ArtifactMutationService.PipelineDeletion retirement, PipelineCaptureCoordinator coordinator) {
+            if (!(coordinator instanceof ScopedPipelineCaptureCoordinator nativeCaptures)) throw ThreeLayerStorePort.refused();
             var reading = new PipelinePositionService(chains, owner.port.meta(), owner.port.artifacts(), live, audit);
             return new NativeSourcePositionEdits(owner.configuration, owner.original.cache(), owner.original.preparation().businessScope(),
                     owner.port, reading, ownership, captures, () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused),
-                    owner.memberStorage::requireNode, engine, actuator, new HazelcastOperatorReadiness(member, Duration.ofSeconds(30)), plans, clock);
+                    owner.memberStorage::requireNode, engine, actuator, new HazelcastOperatorReadiness(member, Duration.ofSeconds(30)), plans, clock, nativeCaptures);
         }
         @Bean RebuildAdmission rebuildAdmission(NativeBusinessContext owner, ClusterProperties cluster,
                 HazelcastProperties hazelcast, PipelineActuationOwnership ownership, Engine engine,

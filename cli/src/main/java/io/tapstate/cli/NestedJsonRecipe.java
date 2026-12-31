@@ -31,7 +31,7 @@ import java.util.Set;
  * then sits there: a script that needs children spread over three databases edits the file.
  *
  * <p>Each embedded table's own key is not knowable without discovery, so a one-to-many child is
- * written with {@code arrayKey: [id]} and the summary says so; a one-to-one child needs none.
+ * written with {@code key: [id]} and the summary says so; a one-to-one child needs none.
  */
 final class NestedJsonRecipe {
 
@@ -51,7 +51,7 @@ final class NestedJsonRecipe {
 
     /** What the summary says beside the pipeline, because the children's keys were not discovered. */
     /** What every one-to-many embed assumes without asking, as the summary names it beside the file. */
-    static final String ASSUMED_ARRAY_KEY = "arrayKey: [id]";
+    static final String ASSUMED_CHILD_KEY = "key: [id]";
 
     /** One connection: where a table is read from. */
     record Database(String connector, Map<String, Object> config) {}
@@ -236,7 +236,7 @@ final class NestedJsonRecipe {
             boolean array = child.as() == EmbedAs.ARRAY;
             anyArray |= array;
             embeds.add(new Embed(child.table(), child.on(), child.as(), child.path(),
-                    array ? List.of(DEFAULT_KEY) : null, null, null, null));
+                    array ? List.of(DEFAULT_KEY) : null, null, null, null, null));
         }
         NestRoot root = new NestRoot(answers.rootTable(), List.of(answers.key()), null, null, embeds);
         Step assemble = Step.inline("assemble", FromClause.aliases(aliases),
@@ -245,6 +245,6 @@ final class NestedJsonRecipe {
         PipelineResource pipeline = new PipelineResource(RecipeSupport.identifier(answers.rootTable()) + "_sync", null,
                 sources.stream().<SourceRef>map(s -> SourceRef.bare(s.resource().id())).toList(),
                 List.of(assemble), view, null, null, null);
-        return RecipeSupport.outputs(sources, pipeline, anyArray ? ASSUMED_ARRAY_KEY : null, workspace);
+        return RecipeSupport.outputs(sources, pipeline, anyArray ? ASSUMED_CHILD_KEY : null, workspace);
     }
 }

@@ -39,7 +39,8 @@ class DefaultKeyMoveRecoveryIT {
         }
 
         boolean shared() {
-            return this == SHARED_CONFIRMED || this == SHARED_NEST_UNACKED || this == SHARED_NEST_CONFIRMED;
+            return this == SHARED_CONFIRMED || this == SHARED_NEST_UNACKED || this == SHARED_NEST_CONFIRMED
+                    || this == NEST_HANDOVER_UNACKED;
         }
 
         boolean confirmed() {
@@ -167,7 +168,9 @@ class DefaultKeyMoveRecoveryIT {
             var consumer = membership.getString("consumer");
             var windows = client.getDatabase(storage.configurationDatabase()).getCollection("pipeline_key_move_windows");
             var interval = new Document("_id", PIPELINE);
-            var expected = new Document(original).append("ROW_ID", 51L).append("VAL", 21L);
+            // Item 7 still names 41. The root update alone cannot cascade its foreign key.
+            var expected = new Document(original).append("ROW_ID", 51L).append("VAL", 21L)
+                    .append("items", List.of());
             var profile = target.getCollection("system.profile");
             var targetOperations = new Document("ns", database + "." + TABLE)
                     .append("op", new Document("$in", List.of("insert", "update", "remove")));
@@ -370,7 +373,7 @@ class DefaultKeyMoveRecoveryIT {
     @EnumSource(RootDeleteWindow.class)
     void aRootDeleteAfterMoveRetirementUsesItsOriginalTargetDocument(RootDeleteWindow window) throws Exception {
         DockerGate.require();
-        RealConnectorGate.require("mysql", "mongodb-atlas");
+        RealConnectorGate.require("mysql", "mongodb-atlas", "mongodb");
         String database = "root_delete_" + UUID.randomUUID().toString().replace("-", "");
         String application = "root-delete-" + database;
         var mysql = SharedMySql.settings(database);
@@ -402,6 +405,7 @@ class DefaultKeyMoveRecoveryIT {
                     storage.loginAndAwaitBusiness(control);
                     control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
                     control.registerConnector("mongodb-atlas", ConnectorJars.bytesFor("mongodb-atlas"));
+                    control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                     var definitions = new java.util.LinkedHashMap<>(workspace(mysql, uri, PIPELINE, "recovery-mongo",
                             "mongodb-atlas", Crash.SHARED_NEST_CONFIRMED));
                     definitions.compute("pipeline.tap.yml", (name, pipeline) ->
@@ -454,10 +458,18 @@ class DefaultKeyMoveRecoveryIT {
                             assertThat(rootProgress(log, consumer)).isZero();
                             assertThat(log.largestSequence(consumer.getString("chain"), TABLE)).isEqualTo(1);
                         }
-                        assertThat(SystemCollections.CACHE_NEST_STATE.on(cache).find().into(new ArrayList<>()))
-                                .anySatisfy(state -> assertThat(new String(state.get("state", org.bson.types.Binary.class)
-                                        .getData(), java.nio.charset.StandardCharsets.US_ASCII))
-                                        .endsWith("/" + original.getObjectId("_id").toHexString()));
+                        String receiptPrefix = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+                                io.tapstate.core.common.NestDeleteReceiptKey.PREFIX
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_16BE));
+                        var receiptScope = new Document("_id.placement.scope.pipelineId", PIPELINE)
+                                .append("_id.key", new Document("$regex", "^" + receiptPrefix));
+                        var receipts = SystemCollections.CACHE_NEST_STATE.on(cache).find(receiptScope);
+                        assertThat(receipts.into(new ArrayList<>())).anySatisfy(receipt -> {
+                            assertThat(receipt).containsEntry("formatVersion", 2);
+                            assertThat(receipt.get("state")).isInstanceOfSatisfying(org.bson.types.Binary.class,
+                                    state -> assertThat(new String(state.getData(), java.nio.charset.StandardCharsets.US_ASCII))
+                                            .endsWith("/" + original.getObjectId("_id").toHexString()));
+                        });
                         boot = originalBoot(storage, cache);
                         first.kill();
                     } finally {
@@ -528,11 +540,15 @@ class DefaultKeyMoveRecoveryIT {
         boolean handover = crash == Crash.NEST_HANDOVER_UNACKED;
         DockerGate.require();
         String connector = explicit ? "mongodb-atlas" : "mongodb";
+        boolean needsReplicaSink = crash.nested() && crash.shared();
         RealConnectorGate.require("mysql", connector);
+        if (needsReplicaSink) {
+            RealConnectorGate.require("mongodb");
+        }
         var mysql = SharedMySql.settings(database);
         boolean profileTarget = externalUri == null;
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
-                var faultServer = NetworkedMongo.startWithTestCommands();
+                var faultServer = handover ? NetworkedMongo.startForHostWithTestCommands() : NetworkedMongo.startWithTestCommands();
                 var storage = (confirmed ? PreparedNativeStore.createOn(faultServer) : PreparedNativeStore.create())
                         .retainingConnectorDirectory();
                 var targetClient = MongoClients.create(profileTarget ? faultServer.uriForThisHost(database) : externalUri);
@@ -567,6 +583,9 @@ class DefaultKeyMoveRecoveryIT {
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
                 control.registerConnector(connector, ConnectorJars.bytesFor(connector));
+                if (needsReplicaSink) {
+                    control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                }
                 var definitions = workspace(mysql, targetUri, PIPELINE, "recovery-mongo", connector, crash);
                 if (explicit) {
                     control.apply(Map.of("source.tap.yml", definitions.get("source.tap.yml"),
@@ -641,8 +660,12 @@ class DefaultKeyMoveRecoveryIT {
                             : rows.find(new Document("_id", originalId)).first();
                     assertThat(moved).containsEntry("ID", 2L);
                     if (explicit) assertThat(moved).containsEntry("ROW_ID", handover ? 303L : 101L);
-                    if (crash.nested()) assertThat(moved.getList("items", Document.class)).singleElement()
-                            .satisfies(item -> assertThat(item).containsEntry("ITEM_ID", 7L));
+                    if (handover) {
+                        assertThat(moved.getList("items", Document.class)).isEmpty();
+                    } else if (crash.nested()) {
+                        assertThat(moved.getList("items", Document.class)).singleElement()
+                                .satisfies(item -> assertThat(item).containsEntry("ITEM_ID", 7L));
+                    }
                     pending = windows.find(new Document("_id", PIPELINE)).first();
                     assertThat(pending).as("the original CONFIG interval must still exist").isNotNull();
                     originalBoot = originalBoot(storage, cacheClient.getDatabase(storage.cacheDatabase()));
@@ -676,7 +699,7 @@ class DefaultKeyMoveRecoveryIT {
 
             // A separate legitimate writer reuses A while Tapstate is down. Its source row agrees with it.
             if (handover) {
-                // The old root address is free again. The original child belongs to the moved order.
+                // The child joins the moved order only after its foreign key changes.
                 assertThat(sql.executeUpdate("UPDATE MOVE_ITEMS SET PARENT_ID=303 WHERE ITEM_ID=7")).isOne();
             }
             long replacementRoot = handover ? 101L : 202L;

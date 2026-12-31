@@ -8,7 +8,10 @@ import io.tapstate.core.lifecycle.LifecycleMachine;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.core.dsl.NestTopologyRules;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.DesiredStore;
 import io.tapstate.spi.store.IoError;
@@ -172,10 +175,22 @@ public final class PipelineLifecycleService {
         return latestArtifact;
     }
 
-    private static void requireRunnable(String pipelineId, PipelineResource pipeline) {
+    private void requireRunnable(String pipelineId, PipelineResource pipeline) {
         if (pipeline.sources().isEmpty() || pipeline.view() == null && pipeline.serve() == null) {
             throw new TapstateException(
                     LifecycleError.PIPELINE_NOT_RUNNABLE, Map.of("pipeline", pipelineId), null);
+        }
+        if (pipeline.transforms() == null) return;
+        var uses = new java.util.LinkedHashSet<String>();
+        for (var step : pipeline.transforms()) {
+            if (step instanceof Step.Inline inline) NestTopologyRules.requireSupportedMode(inline.body());
+            else if (step instanceof Step.Use use) uses.add(use.use());
+        }
+        if (!uses.isEmpty()) {
+            for (var stored : artifacts.resourceInventory("transform", uses).resources()) {
+                if (stored.resource() instanceof TransformResource transform)
+                    NestTopologyRules.requireSupportedMode(transform.body());
+            }
         }
     }
 

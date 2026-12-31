@@ -28,8 +28,15 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -154,6 +161,17 @@ final class InProcessServer implements ServerHandle {
 
     private static InProcessServer startPrepared(PreparedNativeStore storage, List<String> additionalArguments,
             io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics) {
+        return startPrepared(storage, additionalArguments, provider, diagnostics, null);
+    }
+
+    static InProcessServer startPreparedBeforeSharedReader(PreparedNativeStore storage, List<String> arguments,
+            Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
+        return startPrepared(storage, arguments, null, null, beforeReader);
+    }
+
+    private static InProcessServer startPrepared(PreparedNativeStore storage, List<String> additionalArguments,
+            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics,
+            Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
         var arguments = new java.util.ArrayList<String>();
         for (String value : List.of("--tapstate.cluster.id=" + storage.clusterId(),
                 "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2")) {
@@ -161,7 +179,7 @@ final class InProcessServer implements ServerHandle {
             if (additionalArguments.stream().noneMatch(argument -> argument.startsWith(key))) arguments.add(value);
         }
         arguments.addAll(additionalArguments);
-        return start(storage.configurationUri(), null, arguments, provider, diagnostics, storage.connectorDirectory());
+        return start(storage.configurationUri(), null, arguments, provider, diagnostics, storage.connectorDirectory(), beforeReader);
     }
 
     /** Boots the assembly with an explicit operator-state database. */
@@ -176,17 +194,18 @@ final class InProcessServer implements ServerHandle {
 
     static InProcessServer start(String storeUri, String operatorStateDatabase, List<String> additionalArguments,
             io.tapstate.control.core.AiProviderClient provider) {
-        return start(storeUri, operatorStateDatabase, additionalArguments, provider, null, null);
+        return start(storeUri, operatorStateDatabase, additionalArguments, provider, null, null, null);
     }
 
     private static InProcessServer start(String storeUri, String operatorStateDatabase, List<String> additionalArguments,
-            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics, Path retainedDirectory) {
+            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics, Path retainedDirectory,
+            Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
         boolean ownsStagingDirectory = retainedDirectory == null;
         Path stagingDirectory = ownsStagingDirectory ? ServerHandle.privateStagingDirectory() : retainedDirectory;
         ConfigurableApplicationContext context;
         var refreshed = new java.util.concurrent.CopyOnWriteArrayList<ConfigurableApplicationContext>();
         try {
-            context = boot(storeUri, operatorStateDatabase, stagingDirectory, additionalArguments, refreshed, provider, diagnostics);
+            context = boot(storeUri, operatorStateDatabase, stagingDirectory, additionalArguments, refreshed, provider, diagnostics, beforeReader);
         } catch (RuntimeException e) {
             // Nothing is handed back to close, so nothing else will ever clear this up. Attached rather
             // than thrown: why the assembly did not boot is the thing a reader needs.
@@ -206,7 +225,8 @@ final class InProcessServer implements ServerHandle {
     private static ConfigurableApplicationContext boot(String storeUri, String operatorStateDatabase,
             Path stagingDirectory, List<String> additionalArguments,
             java.util.concurrent.CopyOnWriteArrayList<ConfigurableApplicationContext> refreshedContexts,
-            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics) {
+            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics,
+            Consumer<io.tapstate.spi.capture.CaptureConfig> beforeReader) {
         var arguments = new java.util.ArrayList<>(additionalArguments);
         if (arguments.stream().noneMatch(value -> value.startsWith("--server.address="))) {
             arguments.add("--server.address=127.0.0.1");
@@ -225,6 +245,9 @@ final class InProcessServer implements ServerHandle {
                         ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + E2eConnectorJar.CONNECTOR_ID));
         if (operatorStateDatabase != null) defaults.add(ServerHandle.OPERATOR_STATE_DATABASE_SETTING + "=" + operatorStateDatabase);
         var builder = new SpringApplicationBuilder(Bootstrap.class);
+        if (beforeReader != null) {
+            builder.initializers(context -> context.getBeanFactory().registerSingleton("sharedCdcBeforeReader", beforeReader));
+        }
         String advertiseSetting = "--" + MongoRenewedTopology.CONTROL_ADVERTISE_URL + "=";
         if (arguments.stream().anyMatch(argument -> argument.startsWith(advertiseSetting) && argument.endsWith(":0"))) {
             builder.listeners((ApplicationListener<WebServerInitializedEvent>) event -> {
@@ -717,6 +740,49 @@ final class InProcessServer implements ServerHandle {
         forget.invoke(sampling, pipeline);
     }
 
+    /** Serialize a profiler window with this server's startup and hourly catalog scans. */
+    void betweenStorageInspections(Runnable observation) throws Exception {
+        var inspection = field(nativeBusiness(), "storageInspection");
+        var timer = (ScheduledThreadPoolExecutor) field(inspection, "timer");
+        betweenStorageInspections(timer, Duration.ofMinutes(1), observation);
+    }
+
+    static void betweenStorageInspections(ScheduledThreadPoolExecutor timer, Duration timeout, Runnable observation)
+            throws Exception {
+        if (timer.getCorePoolSize() != 1) throw new AssertionError("storage inspections must be serial");
+        // A cancelled FutureTask discards late failures. The outer future still tracks cleanup.
+        var observationFailure = new AtomicReference<Throwable>();
+        var window = new FutureTask<>(() -> {
+            try {
+                observation.run();
+            } catch (RuntimeException | Error failure) {
+                observationFailure.set(failure);
+                throw failure;
+            }
+        }, null);
+        var finished = timer.submit(window);
+        try {
+            window.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
+            if (failure.getCause() instanceof Error error) throw error;
+            throw failure;
+        } catch (TimeoutException | InterruptedException aborted) {
+            window.cancel(true);
+            try {
+                finished.get(5, TimeUnit.SECONDS);
+                var cleanup = observationFailure.get();
+                if (cleanup != null) aborted.addSuppressed(cleanup);
+            } catch (InterruptedException interrupted) {
+                aborted.addSuppressed(interrupted);
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException | TimeoutException cleanup) {
+                aborted.addSuppressed(cleanup);
+            }
+            throw aborted;
+        }
+    }
+
     /** Leave the first shared reservation to the Pipeline while other maintenance continues. */
     void deferSourceLogReconciliation() throws Exception {
         var context = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
@@ -728,6 +794,32 @@ final class InProcessServer implements ServerHandle {
             next.setLong(coordinator, System.nanoTime() + java.time.Duration.ofHours(1).toNanos());
             return null;
         }).get(10, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    /** Hold one scheduled start between registration and control submission until real maintenance reclaims it. */
+    AutoCloseable awaitValidationReclamation(java.util.concurrent.atomic.AtomicBoolean reclaimed)
+            throws ReflectiveOperationException {
+        var business = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
+        var coordinator = business.getBean("nativeValidationStartCoordinator");
+        var entries = (java.util.Map<?, ?>) field(coordinator, "entries");
+        var resources = field(coordinator, "resources");
+        var active = resources.getClass().getDeclaredField("active");
+        active.setAccessible(true);
+        var original = (Runnable) active.get(resources);
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        active.set(resources, (Runnable) () -> {
+            original.run();
+            if (!armed.get() || !StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                    frame.getClassName().equals(coordinator.getClass().getName())
+                            && frame.getMethodName().equals("scheduled"))) || !armed.compareAndSet(true, false)) return;
+            synchronized (entries) {
+                if (entries.size() != 1) throw new AssertionError("expected one pending scheduled start");
+            }
+            Await.until("expired validation memo reclamation", java.time.Duration.ofSeconds(40),
+                    () -> { synchronized (entries) { return entries.isEmpty(); } }, () -> "memo still present");
+            reclaimed.set(true);
+        });
+        return () -> active.set(resources, original);
     }
 
     /** Stop the next snapshot after registration, before the caller can hand off its first row. */

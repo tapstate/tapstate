@@ -52,6 +52,14 @@
       <version>${revision}</version>
       <scope>test</scope>
     </dependency>
+    <!-- Reuse the isolated connector fixture for physical stop failures. -->
+    <dependency>
+      <groupId>io.tapstate</groupId>
+      <artifactId>adapter-pdk</artifactId>
+      <version>${revision}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
     <!-- Shared test scaffolding: the Docker gate these suites are held to. A test-jar in test
          scope - nothing from it reaches the shipped artifact. -->
     <dependency>
@@ -360,6 +368,7 @@
             <!-- Where this module's output goes, so the witness ledger is written where the release
                  gate reads it rather than wherever the JVM happened to be started. -->
             <tapstate.e2e.build-directory>${project.build.directory}</tapstate.e2e.build-directory>
+            <tapstate.e2e.nest-examples>${project.basedir}/../docs/nest/examples</tapstate.e2e.nest-examples>
             <tapstate.e2e.dummy-example>${project.basedir}/../docs/tutorials/qualifying-dummy-pipelines</tapstate.e2e.dummy-example>
           </systemPropertyVariables>
         </configuration>

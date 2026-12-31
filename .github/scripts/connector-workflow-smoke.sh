@@ -5,7 +5,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 CONNECTOR_WORKFLOW_ROOT="$(cd "$here/../.." && pwd)"
 export CONNECTOR_WORKFLOW_ROOT
 python3 -B - <<'PY'
-import os,pathlib,re
+import os,pathlib,re,runpy
 root=pathlib.Path(os.environ['CONNECTOR_WORKFLOW_ROOT'])
 workflow=(root/'.github/workflows/real-connectors.yml').read_text()
 workflow=workflow.replace('${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} ', '')
@@ -85,8 +85,10 @@ assert workflow.index('branch=$(python3 -B "$resolver" bom/pom.xml)') < workflow
 
 import importlib.util
 import io
+import json
 import subprocess
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 from unittest.mock import patch
 from xml.etree import ElementTree
 
@@ -241,6 +243,262 @@ except AssertionError:
 else:
     raise AssertionError('Removing the lane grouping survived the test-entry guard check')
 
+def check_blocked_connector_verdict(text):
+    aggregate = text.split('\n  real-connectors:\n', 1)[1]
+    steps = re.split(r'^      - ', aggregate, flags=re.M)[1:]
+    plan, = (step for step in steps if '}}connector-shard-plan' in step)
+    identity, = (step for step in steps if '}}connector-input-identity' in step)
+    blocked = next((step for step in steps if step.startswith('name: Report blocked connector witnesses')), None)
+    assert blocked is not None, 'The collector downloads connector identity before it can report blocked witnesses'
+    plan_guard, = (step for step in steps if step.startswith('name: Require a published connector plan'))
+    assert steps.index(plan_guard) < steps.index(plan) < steps.index(blocked) < steps.index(identity)
+    for step, job in ((plan_guard, 'connector-plan'), (blocked, 'connector-jars')):
+        condition = re.split(r'\n        (?:env|shell):', step.split('if: >-', 1)[1], maxsplit=1)[0]
+        producer_failed = (
+            f"needs.{job}.result != 'success' || "
+            f"(inputs.artifact-lane != '' && needs.{job}.outputs.artifact-prefix == '')"
+        )
+        expected = ("!cancelled() && steps.connector-plan-download.outcome == 'success' && "
+                    f"({producer_failed})") if job == 'connector-jars' else producer_failed
+        assert ' '.join(condition.split()) == expected, 'Blocked report must survive a failed tool checkout'
+
+    assert 'PLAN_RESULT: ${{ needs.connector-plan.result }}' in plan_guard
+    assert 'JARS_RESULT: ${{ needs.connector-jars.result }}' in blocked
+    assert "MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}" in blocked
+    assert not any('continue-on-error:' in step for step in (plan_guard, plan, blocked, identity))
+    assert 'if:' not in identity and not any('always()' in step for step in steps[steps.index(identity):])
+    inventory = next(step for step in steps if 'id: connector-inventory' in step)
+    tools, = (step for step in steps if 'path: .nightly-artifact-tools' in step)
+    assert 'id: connector-plan-download' in plan
+    assert 'id: connector-tools' in tools
+    assert 'TOOLS_OUTCOME: ${{ steps.connector-tools.outcome }}' in blocked
+    assert 'ref: ${{ github.workflow_sha }}' in tools
+    assert '/.github/scripts/_ci-shards.py' in tools and '/.github/scripts/nightly-artifact-results.py' in tools
+    assert steps[1:7] == [plan_guard, plan, tools, blocked, identity, inventory]
+    assert "if: inputs.artifact-lane != ''" in inventory
+    assert "if: inputs.artifact-lane == '' || steps.connector-inventory.outputs.result-ids != ''" in steps[7]
+    assert "MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}" in blocked
+    for step, producer in ((plan, 'connector-plan'), (identity, 'connector-jars')):
+        assert 'name: ${{ needs.' + producer + '.outputs.artifact-prefix }}connector-' in step
+        assert step.startswith('uses: actions/download-artifact@v4\n') and 'if:' not in step
+    assert not any(re.search(r'\b(?:failure|cancelled)\(', step) for step in steps[2:] if step != blocked)
+    scripts = [dedent(step.split('run: |\n', 1)[1]) for step in (plan_guard, blocked)]
+    return scripts, [plan, blocked, identity, inventory, steps[7]]
+
+(plan_script, blocked_script), collection_steps = check_blocked_connector_verdict(workflow)
+
+# Simulate artifact availability and default success gating in workflow order.
+# The producer guards and inventory conditions above constrain this small fixture.
+def collect(prefix, available, cancelled=False, tools_outcome='success', job_cancelled=False):
+    calls = []
+    jar_prefix = '' if cancelled else prefix
+    for step in collection_steps:
+        if step.startswith('name: Report blocked connector witnesses'):
+            if job_cancelled:
+                return calls, 'job cancelled'
+            if cancelled:
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work,
+                                        env=dict(mismatch_env, TOOLS_OUTCOME=tools_outcome),
+                                        capture_output=True, text=True)
+                assert result.returncode == 1, result
+                wanted = '' if tools_outcome == 'success' else 'Connector shard plan validation tools unavailable.'
+                assert result.stderr.strip() == wanted, result
+                return calls, result.stdout.strip()
+            if tools_outcome != 'success':
+                return calls, 'tool checkout failed'
+        elif 'id: connector-inventory' in step:
+            if prefix:
+                return calls, 'inventory'
+        elif 'connector-results-*' in step:
+            return calls, 'unscoped results'
+        else:
+            template = re.search(r'^          name: (.+)$', step, re.M).group(1)
+            name = template.replace('${{ needs.connector-plan.outputs.artifact-prefix }}', prefix)
+            name = name.replace('${{ needs.connector-jars.outputs.artifact-prefix }}', jar_prefix)
+            calls.append(name)
+            if name not in available:
+                return calls, 'download failed'
+            if name.endswith('connector-shard-plan'):
+                plan.write_text(available[name])
+    raise AssertionError('Collector did not reach reconciliation')
+
+with TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    checkout = work/'checkout'
+    checkout.mkdir()
+    (checkout/'.nightly-artifact-tools').symlink_to(root, target_is_directory=True)
+    runner = work/'runner'
+    runner.mkdir()
+    work = runner
+    plan = work/'connector-shards.json'
+    summary = work/'summary.md'
+    selectors = [
+        {'module': 'e2e', 'class': 'sample.ConnectorIT'},
+        {'module': 'e2e', 'class': 'sample.PublishedExamplesIT', 'example': 'examples/one/case.e2e.yml'},
+    ]
+    for status in ('failure', 'success'):
+        result = subprocess.run(['bash', '-e', '-c', plan_script], cwd=work,
+                                env=dict(os.environ, PLAN_RESULT=status), capture_output=True, text=True)
+        assert result.returncode == 1, result
+        assert result.stdout.strip() == f'::error::Connector shard plan unavailable (connector-plan: {status}).'
+        assert not list(work.iterdir())
+    cohort = runpy.run_path(str(root/'.github/scripts/_ci-shards.py'))['cohort']
+
+    def modern(tests):
+        return dict(schema=1, cohort_hash=cohort(tests), expected=tests, shards=assignments(tests))
+
+    def assignments(tests):
+        return [dict(id='one', tests=tests[1:]), dict(id='two', tests=tests[:1])]
+
+    method = {'module': 'e2e', 'kind': 'it', 'class': 'sample.OtherIT', 'method': 'runCase'}
+    scoped = [dict(test, kind='it') for test in selectors]
+    for lane in ('basic', 'feature'):
+        plan_data = dict(source_sha=revision, nightly_lane=lane,
+                         connector_input_mode='upstream', **modern(scoped))
+        plan.write_text(json.dumps(plan_data))
+        env = dict(os.environ, RUNNER_TEMP=str(work), GITHUB_WORKSPACE=str(checkout), TOOLS_OUTCOME='success', GITHUB_STEP_SUMMARY=str(summary), SOURCE_SHA=revision,
+                   NIGHTLY_LANE=lane, CONNECTOR_INPUT_MODE='upstream')
+        for status, missing_prefix, message in (
+            ('failure', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: failure).'),
+            ('failure', 'false', 'Connector JAR producer did not succeed (connector-jars: failure).'),
+            ('success', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: success).'),
+            ('cancelled', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: cancelled).'),
+        ):
+            case_env = dict(env, JARS_RESULT=status, MISSING_IDENTITY_PREFIX=missing_prefix)
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work, env=case_env,
+                                    capture_output=True, text=True)
+            assert result.returncode == 1, result
+            assert result.stdout.strip() == '::error::' + message, result
+            assert summary.read_text().splitlines() == [
+                '## Blocked connector witnesses',
+                message,
+                '- Not covered: e2e/sample.ConnectorIT',
+                '- Not covered: e2e/sample.PublishedExamplesIT#examples/one/case.e2e.yml',
+            ]
+            assert set(work.iterdir()) == {plan, summary}, 'Blocked witnesses must not produce test reports'
+            summary.unlink()
+        mismatch_env = dict(env, JARS_RESULT='cancelled', MISSING_IDENTITY_PREFIX='true')
+        cancelled_message = 'Connector input identity unavailable: missing artifact prefix (connector-jars: cancelled).'
+        marker = 'PRIVATE_FIXTURE_VALUE'
+        def payload(**changes):
+            return json.dumps(dict(plan_data, private=marker, **changes))
+
+        complete = payload()
+        invalid = 'Invalid connector shard plan'
+        for data, error in (
+            (payload(source_sha='a' * 40), 'plan does not match'),
+            (payload(nightly_lane='wrong'), 'plan does not match'),
+            (payload(connector_input_mode='release'), 'plan does not match'),
+            (complete[:-1], 'parse error'),
+            (complete + '\n' + complete[:-1], 'parse error'),
+            (complete + '\n' + complete, invalid),
+            (payload(expected=[scoped[0], 17]), invalid),
+            (payload(expected=[scoped[0], dict(scoped[1], method=False)]), invalid),
+            (payload(expected=scoped + [method]), invalid),
+            (payload(schema=2), invalid),
+            (payload(cohort_hash='f' * 64), invalid),
+            (json.dumps({k: v for k, v in plan_data.items() if k != 'schema'}), invalid),
+            (json.dumps({k: v for k, v in plan_data.items() if k != 'cohort_hash'}), invalid),
+            (payload(shards=assignments(scoped + [method])), invalid),
+            (payload(shards=assignments(scoped + scoped[:1])), invalid),
+            (payload(shards=assignments([dict(scoped[0], method=None), scoped[1]])), invalid),
+            (payload(shards=assignments([dict(scoped[0], example=None), scoped[1]])), invalid),
+            (payload(expected=scoped * 2, shards=assignments(scoped * 2)), invalid),
+            (payload(shards=[dict(id='one', tests=[test]) for test in scoped]), invalid),
+            (payload(shards=[dict(id='one', tests=scoped), dict(id='two', tests=[])]), invalid),
+            (payload(shards=[dict(id='one', tests=scoped), dict(id='two')]), invalid),
+            (payload(shards=[]), invalid),
+            (payload(shards=None), invalid),
+            (json.dumps({k: v for k, v in plan_data.items() if k != 'shards'}), invalid),
+            *((payload(shards=assignments([scoped[0], dict(scoped[1], **change)])), invalid)
+              for change in ({'class': 'sample.OtherIT'}, dict(kind='test'), dict(module='other'),
+                             dict(example='other'), dict(method='other'))),
+        ):
+            plan.write_text(data)
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work, env=mismatch_env,
+                                    capture_output=True, text=True)
+            assert result.returncode != 0 and error in result.stderr, result
+            assert marker not in result.stdout + result.stderr + summary.read_text()
+            assert summary.read_text().splitlines() == ['## Blocked connector witnesses', cancelled_message]
+            assert result.stdout.strip() == '::error::' + cancelled_message
+            assert 'Not covered:' not in summary.read_text()
+            summary.unlink()
+
+        prefix = lane + '-1-'
+        scoped_plan = prefix + 'connector-shard-plan'
+        data = payload(**modern(scoped + [method]))
+        calls, annotation = collect(prefix, {scoped_plan: data}, cancelled=True)
+        assert calls == [scoped_plan] and annotation == '::error::' + cancelled_message
+        assert summary.read_text().splitlines() == [
+            '## Blocked connector witnesses', cancelled_message,
+            '- Not covered: e2e/sample.ConnectorIT',
+            '- Not covered: e2e/sample.PublishedExamplesIT#examples/one/case.e2e.yml',
+            '- Not covered: e2e/sample.OtherIT#runCase',
+        ]
+        assert set(work.iterdir()) == {plan, summary}
+        summary.unlink()
+        plan.unlink()
+
+        calls, annotation = collect(prefix, {scoped_plan: data}, cancelled=True, tools_outcome='failure')
+        assert calls == [scoped_plan] and annotation == '::error::' + cancelled_message
+        assert summary.read_text().splitlines() == ['## Blocked connector witnesses', cancelled_message]
+        assert set(work.iterdir()) == {plan, summary}, 'No selector or report may escape failed tool checkout'
+        summary.unlink()
+        plan.unlink()
+
+        assert collect(prefix, {}, cancelled=True, tools_outcome='failure') == ([scoped_plan], 'download failed')
+        assert not list(work.iterdir())
+        assert collect(prefix, {scoped_plan: data}, cancelled=True, job_cancelled=True) == ([scoped_plan], 'job cancelled')
+        assert set(work.iterdir()) == {plan}
+        plan.unlink()
+        print(lane, 'collector tool checkout: retained producer cause, suppressed selectors and XML')
+        print(lane, 'collector: mismatched and malformed plans rejected, cancelled producer stopped after plan')
+
+    for prefix, count, outcome in (('basic-1-', 0, 'download failed'), ('basic-1-', 1, 'download failed'),
+                                   ('basic-1-', 2, 'inventory'), ('', 2, 'unscoped results')):
+        names = [prefix + 'connector-shard-plan', prefix + 'connector-input-identity']
+        available = dict.fromkeys(names[:count], '{}')
+        trace = collect(prefix, available)
+        assert trace == (names[:count+1], outcome), trace
+        assert not summary.exists() and plan.exists() == (count > 0)
+        if plan.exists():
+            plan.unlink()
+        print('Collector download boundary:', *trace)
+
+    # Historical unscoped plans predate the input mode and lane fields.
+    legacy = dict(source_sha=revision, expected=selectors)
+    for fields, mode, accepted in (
+        ({}, 'upstream', True),
+        ({'nightly_lane': None, 'connector_input_mode': 'upstream'}, 'upstream', True),
+        (dict(expected=[dict(selectors[0], method=None, example=None), selectors[1]]), 'upstream', True),
+        ({'nightly_lane': False}, 'upstream', False),
+        ({'connector_input_mode': None}, 'upstream', False),
+        ({'connector_input_mode': False}, 'upstream', False),
+        ({'connector_input_mode': 'invalid'}, 'upstream', False),
+        ({}, 'release', False),
+        ({'connector_input_mode': 'upstream'}, 'release', False),
+        ({'connector_input_mode': 'release'}, 'release', True),
+        (modern(scoped), 'upstream', True),
+        (dict(modern(scoped), connector_input_mode='release'), 'release', True),
+    ):
+        plan.write_text(json.dumps(dict(legacy, **fields)))
+        case_env = dict(os.environ, RUNNER_TEMP=str(work), GITHUB_WORKSPACE=str(checkout), TOOLS_OUTCOME='success', GITHUB_STEP_SUMMARY=str(summary),
+                        SOURCE_SHA=revision, NIGHTLY_LANE='', CONNECTOR_INPUT_MODE=mode,
+                        JARS_RESULT='failure', MISSING_IDENTITY_PREFIX='false')
+        result = subprocess.run(['bash', '-eo', 'pipefail', '-c', blocked_script], cwd=work, env=case_env,
+                                capture_output=True, text=True)
+        assert result.returncode != 0, result
+        lines = summary.read_text().splitlines()
+        assert result.stdout.strip() == '::error::Connector JAR producer did not succeed (connector-jars: failure).'
+        assert lines[:2] == ['## Blocked connector witnesses', result.stdout.strip().removeprefix('::error::')]
+        if accepted:
+            assert result.returncode == 1 and not result.stderr, result
+            assert lines[2:] == ['- Not covered: e2e/sample.ConnectorIT',
+                                 '- Not covered: e2e/sample.PublishedExamplesIT#examples/one/case.e2e.yml']
+        else:
+            assert 'plan does not match' in result.stderr and not lines[2:], result
+        summary.unlink()
+
 maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
 
 def check_shared_java_and_budget(maven, publisher, connectors, reactor, images, release):
@@ -264,7 +522,7 @@ def check_shared_java_and_budget(maven, publisher, connectors, reactor, images, 
         assert 'actions/setup-java@' not in block
     assert "ref: ${{ github.workflow_sha }}" in maven and "/.github/actions/setup-ci-java/action.yml" in maven
     assert "ref: ${{ github.workflow_sha }}" in jars and "            .github/actions/setup-ci-java\n" in jars
-    assert "timeout-minutes: 30" in jars
+    assert "timeout-minutes: ${{ inputs.connector-inputs == 'upstream' && 60 || 30 }}" in jars
 
     def check_tool_checkout(block, tool_path):
         checkouts = [step for step in re.split(r'(?m)(?=^      - )', block)
@@ -320,11 +578,19 @@ def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "needs: [source, maven-inputs]" in nightly and "needs: [prepare, maven-inputs]" in nightly
     assert "github.run_attempt != 1" in maven and "github.run_attempt == 1" in maven
     assert "name: connector-maven-inputs" in maven and "name: connector-maven-inputs" in reactor
-    assert maven.index("restore-maven-dependencies") < maven.index("connector-maven-inputs.sh prepare")
+    resolve = 'connector-maven-inputs.sh "$phase"'
+    assert maven.index("restore-maven-dependencies") < maven.index(resolve)
+    assert 'phase=prepare' in maven and 'if [[ "$IMAGE_ONLY" == true ]]; then phase=prepare-image; fi' in maven
+    assert 'IMAGE_ONLY: ${{ inputs.image-only }}' in maven
     assert "cache-mode: read" in maven and "actions/cache/save@" not in maven
     assert "artifact-ids: ${{ inputs.maven-input-id }}" in reactor
     assert 'connector-maven-inputs.sh restore' in reactor and 'mvn -B -T 2 -o' in reactor
     assert 'MAVEN_ARGS="-o ' in reactor and 'cache: maven' not in reactor
+    push = publisher.split('\n  push:\n', 1)[1].split('\n  schedule:', 1)[0]
+    paths = re.findall(r"^      - '([^']+)'$", push.split('    paths:', 1)[1], re.M)
+    for source in (root / '.github/scripts/maven-central').iterdir():
+        if source.is_file():
+            assert any(source.relative_to(root).match(pattern) for pattern in paths), source.name
     assert "group: shared-maven-dependency-publisher" in publisher and "queue: max" in publisher
     assert "fail-on-cache-miss: true" in publisher and "maven-cache-state.py promote" in publisher
     assert publisher.index("id: readback") < publisher.index("maven-cache-state.py promote")
@@ -406,7 +672,7 @@ def check(text):
     assert jars.index('connector-cache.sh verify') < jars.index('name: Cache verified remote PDK dependencies')
     assert "if: env.CONNECTOR_INPUT_MODE == 'upstream' && (steps.pdk.outputs.cache-hit != 'true')" in jars
     assert 'connector-cache.sh prepare' in jars and 'connector-cache.sh seal' in jars and 'connector-cache.sh verify' in jars
-    assert 'timeout-minutes: 30' in jars
+    assert "timeout-minutes: ${{ inputs.connector-inputs == 'upstream' && 60 || 30 }}" in jars
     assert jars.index('Build current connector jars on a miss') < jars.index('prepare-oracle-protoc')
     assert jars.index('prepare-oracle-protoc') < jars.index('scripts/build-real-connectors.sh --modules')
     selected = re.findall(r'^      CONNECTOR_MODULES: (.+)$', jars, re.M)
@@ -524,9 +790,218 @@ except AssertionError:
     pass
 else:
     raise AssertionError('Moving the connector cap away from the plan step survived')
+# Exercise the same Bash steps Actions runs using an isolated producer substitute.
+import shutil
+import time
+
+def producer_step(name):
+    block = workflow.split(f'      - name: {name}\n', 1)[1].split('\n      - ', 1)[0]
+    run = block.split('        run: ', 1)[1]
+    return run[2:] if run.startswith('|\n') else run
+
+start = producer_step('Start the upstream connector production budget')
+copy_runner = producer_step('Preserve the budget runner across source checkouts')
+resolve = producer_step('Resolve current snapshot artifacts')
+build = producer_step('Build current connector jars on a miss')
+
+# GitHub's implicit success gate must protect every consumer of the verified jars.
+producer = workflow.split('\n  connector-jars:\n', 1)[1].split('\n  connector-witnesses:', 1)[0]
+verified = producer.index('Verify exact connector jar evidence')
+for target in ('actions/cache/save@v4', 'Record upstream connector inputs',
+               'Verify selected input identities', 'actions/upload-artifact@v4'):
+    assert producer.index(target) > verified
+for step in producer.split('\n      - ')[1:]:
+    if 'continue-on-error:' in step:
+        assert any(f'id: {step_id}\n' in step for step_id in (
+            'prior-producer', 'jars', 'producer-attestation', 'save-connector-generation', 'upload-producer-attestation'))
+    assert not any(gate in step for gate in ('always()', 'failure()', 'cancelled()'))
+
+producer_steps = {step.split('id: ', 1)[1].splitlines()[0]: step
+                  for step in producer.split('\n      - ') if '\n        id: ' in step}
+for step_id in ('producer-attestation', 'save-connector-generation', 'upload-producer-attestation'):
+    assert 'continue-on-error: true' in producer_steps[step_id]
+assert "steps.producer-attestation.outcome == 'success'" in producer_steps['save-connector-generation']
+assert "steps.save-connector-generation.outcome == 'success'" in producer_steps['upload-producer-attestation']
+assert 'steps.producer-attestation' not in producer.split('      - name: Record upstream connector inputs', 1)[1]
+assert 'steps.upload-producer-attestation' not in producer
+
+# The child may already have returned success after a slow spawn crossed the cutoff.
+import importlib.util
+import signal
+import sys
+from unittest.mock import Mock
+spec = importlib.util.spec_from_file_location(
+    'connector_deadline', root/'.github/scripts/connector-production-deadline.py')
+deadline = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(deadline)
+for child_exit, expected in ((0, 124), (47, 47)):
+    child = Mock()
+    order = []
+    child.wait.side_effect = lambda: order.append('reap') or child_exit
+    with patch.object(deadline.time, 'clock_gettime_ns', side_effect=(99, 101, 102)), \
+         patch.object(deadline.signal, 'signal'), \
+         patch.object(deadline.subprocess, 'Popen', return_value=child), \
+         patch.object(deadline, 'observed_exit', return_value=child_exit), \
+         patch.object(deadline.os, 'killpg', side_effect=lambda pid, sig: order.append(sig)), \
+         patch.object(sys, 'argv', ['deadline', 'build', '100', 'fixture']):
+        assert deadline.main() == expected
+    assert order == [signal.SIGTERM, signal.SIGKILL, 'reap']
+
+# Real nonzero exit leaves a TERM-ignoring descendant in the same group.
+# It must not reach its marker, and the original producer exit code must survive.
+with TemporaryDirectory() as tmp:
+    marker = pathlib.Path(tmp) / 'survived'
+    leader = '''
+import pathlib, subprocess, sys, time
+marker = pathlib.Path(sys.argv[1])
+child = "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); p=pathlib.Path(sys.argv[1]); p.with_suffix('.ready').touch(); time.sleep(.7); p.touch()"
+subprocess.Popen([sys.executable, '-c', child, str(marker)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not marker.with_suffix('.ready').exists():
+    time.sleep(.005)
+raise SystemExit(47)
+'''
+    command = [sys.executable, '-B', str(root/'.github/scripts/connector-production-deadline.py'),
+               'key', 'job', sys.executable, '-c', leader, str(marker)]
+    failed = subprocess.run(command, capture_output=True, timeout=8)
+    assert failed.returncode == 47, failed.stderr
+    assert marker.with_suffix('.ready').exists()
+    time.sleep(.9)
+    assert not marker.exists(), 'producer descendant survived the failed build'
+
+with TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    scripts = work / '.github/scripts'
+    scripts.mkdir(parents=True)
+    (work / 'scripts').mkdir()
+    deadline_helpers = ('connector-production-deadline.py', 'connector-production-deadline.sh')
+    for filename in deadline_helpers + ('connector-cache-attestation.py', 'connector-cache-receipt.py'):
+        shutil.copyfile(root / '.github/scripts' / filename, scripts / filename)
+    (scripts / 'nightly-maven-releases.py').write_text('raise SystemExit(0)\n')
+    fake_build = work / 'scripts/build-real-connectors.sh'
+    fake_build.write_text('#!/bin/bash\n: > "$RUNNER_TEMP/started"\nif [[ "$BUILD_STATUS" == 143 ]]; then kill -TERM "$PPID"; fi\nsleep "$BUILD_DELAY"\nexit "$BUILD_STATUS"\n')
+    fake_build.chmod(0o700)
+    seal = scripts / 'connector-cache.sh'
+    seal.write_text('#!/bin/bash\ntest "$1" = seal && test "$BUNDLE_FILES" -eq 7 && : > "$RUNNER_TEMP/sealed"\n')
+    seal.chmod(0o700)
+    env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_ENV=str(work / 'github-env'), CONNECTOR_MODULES='fixture')
+    subprocess.run(['bash', '-eo', 'pipefail', '-c', start + '\n' + copy_runner], cwd=work, env=env, check=True)
+    deadline_name, value = (work / 'github-env').read_text().strip().split('=')
+    clock = lambda: time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    assert deadline_name == 'CONNECTOR_PRODUCER_DEADLINE_NS'
+    assert 2990 * 10**9 < int(value) - clock() <= 3000 * 10**9
+    # Only the runner copy in RUNNER_TEMP survives checkout of a historical source.
+    for filename in deadline_helpers:
+        (scripts / filename).unlink()
+    for seconds, delay, status, files, expected, started, sealed in (
+        (10, 0, 0, 7, 0, True, True),
+        (10, 0, 47, 7, 47, True, False),
+        (10, 0, 143, 7, 143, True, False),
+        (10, 0, 0, 6, 1, True, False),
+        (2, 20, 0, 7, 124, True, False),
+        (-1, 0, 0, 7, 124, False, False),
+    ):
+        run_env = dict(env, BUILD_DELAY=str(delay), BUILD_STATUS=str(status), BUNDLE_FILES=str(files))
+        run_env[deadline_name] = str(clock() + seconds * 10**9)
+        for name in ('started', 'sealed'):
+            (work / name).unlink(missing_ok=True)
+        result = subprocess.run(['bash', '-eo', 'pipefail', '-c', build],
+                                cwd=work, env=run_env, capture_output=True, timeout=12)
+        assert result.returncode == expected, result.stderr
+        assert (work / 'started').exists() == started
+        assert (work / 'sealed').exists() == sealed
+
+    # Run the exact step scripts, with only the external producer commands substituted.
+    output = work / 'step-output'
+    resolve_file = work / 'resolve-step.sh'
+    resolve_file.write_text(resolve)
+    build_file = work / 'build-step.sh'
+    build_file.write_text(build)
+    bash = ['bash', '--noprofile', '--norc', '-eo', 'pipefail']
+    env.update(GITHUB_OUTPUT=str(output), LC_ALL='C', BUILD_DELAY='0', BUILD_STATUS='0', BUNDLE_FILES='7',
+               FIXTURE_KEY='real-connectors-v2-' + 'a' * 64)
+    seal.write_text("""#!/bin/bash
+case "$1" in
+  prepare) exit 0 ;;
+  seal) : > "$RUNNER_TEMP/sealed"; exit ;;
+esac
+case "$KEY_CASE" in
+  exact) printf '%s\\n' "$FIXTURE_KEY" ;;
+  empty) ;;
+  missing-lf) printf '%s' "$FIXTURE_KEY" ;;
+  extra-lf) printf '%s\\n\\n' "$FIXTURE_KEY" ;;
+  crlf) printf '%s\\r\\n' "$FIXTURE_KEY" ;;
+  nul) printf '%s\\000\\n' "$FIXTURE_KEY" ;;
+  nul-after-lf) printf '%s\\n\\000' "$FIXTURE_KEY" ;;
+  extra-line) printf '%s\\nextra\\n' "$FIXTURE_KEY" ;;
+  failure) echo 'key fixture failed' >&2; exit 47 ;;
+esac
+""")
+    failures = []
+    for case, status, diagnostic in (
+        ('exact', 0, ''), ('empty', 1, 'invalid cache key'),
+        ('missing-lf', 1, 'invalid cache key'), ('extra-lf', 1, 'invalid cache key'),
+        ('crlf', 1, 'invalid cache key'), ('nul', 1, 'invalid cache key'),
+        ('nul-after-lf', 1, 'invalid cache key'),
+        ('extra-line', 1, 'invalid cache key'), ('failure', 47, 'key fixture failed'),
+    ):
+        output.unlink(missing_ok=True)
+        run_env = dict(env, KEY_CASE=case, **{deadline_name: str(clock() + 10**10)})
+        result = subprocess.run(bash + [str(resolve_file)], cwd=work, env=run_env,
+                                capture_output=True, text=True, timeout=12)
+        expected = f'key={env["FIXTURE_KEY"]}\n' if status == 0 else None
+        published = output.read_text() if output.exists() else None
+        messages = result.stdout + result.stderr
+        ok = (result.returncode == status and published == expected and diagnostic in messages
+              and env['FIXTURE_KEY'] not in messages)
+        print(f'connector key {case}: exit {result.returncode} output={published is not None} {"PASS" if ok else "FAIL"}')
+        if not ok:
+            failures.append(f'key {case}: {result.returncode}, output={published!r}, {messages.strip()!r}')
+
+    for phase, entry, command in (('prepare', resolve_file, seal), ('build', build_file, fake_build)):
+        original = command.read_bytes()
+        for case, status, reason in (('missing', 127, 'No such file or directory'),
+                                     ('non-executable', 126, 'Permission denied')):
+            command.unlink(missing_ok=True)
+            if case == 'non-executable':
+                command.write_bytes(original)
+                command.chmod(0o600)
+            for name in ('started', 'sealed', 'step-output'):
+                (work / name).unlink(missing_ok=True)
+            run_env = dict(env, KEY_CASE='exact', **{deadline_name: str(clock() + 10**10)})
+            result = subprocess.run(bash + [str(entry)], cwd=work, env=run_env,
+                                    capture_output=True, text=True, timeout=12)
+            messages = result.stdout + result.stderr
+            diagnostic = f'Connector producer could not start during {phase}: {reason}.'
+            ok = (result.returncode == status and diagnostic in messages
+                  and 'Traceback' not in messages and str(work) not in messages
+                  and not any((work / name).exists() for name in ('started', 'sealed', 'step-output')))
+            print(f'connector start {phase}/{case}: exit {result.returncode} {"PASS" if ok else "FAIL"}')
+            if not ok:
+                failures.append(f'{phase}/{case}: {result.returncode}, {messages.strip()!r}')
+        command.chmod(0o700)
+    assert not failures, '\n'.join(failures)
+
+# A runner signal may arrive while the operating system rejects the launch.
+handlers = {}
+
+
+def fail_spawn(*args, **kwargs):
+    handlers[signal.SIGTERM](signal.SIGTERM, None)
+    raise FileNotFoundError(2, 'No such file or directory')
+
+
+with patch.object(deadline.signal, 'signal', side_effect=handlers.__setitem__), \
+     patch.object(deadline.subprocess, 'Popen', side_effect=fail_spawn), \
+     patch.object(deadline.os, 'killpg') as kill, \
+     patch.object(sys, 'argv', ['deadline', 'key', 'job', 'fixture']):
+    assert deadline.main() == 143
+    kill.assert_not_called()
+
+
 print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations) + 11} mutations passed')
 PY
 bash "$here/connector-maven-inputs-smoke.sh"
 python3 -B "$here/nightly-artifact-results-test.py"
 
 python3 -B "$here/nightly-maven-releases-smoke.py"
+python3 -B "$here/connector-maven-download-smoke.py"

@@ -2,6 +2,7 @@ package io.tapstate.adapters.pdk;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -33,6 +34,15 @@ public record ConnectorRef(
     @FunctionalInterface
     interface LoaderAccess {
         ConnectorClassLoader.SharedUse acquire(List<Path> classpath);
+
+        // Only host-side evidence for this loaded implementation and configuration can authorize re-entry.
+        default boolean verifiedStopRetry(Class<?> entry, Map<String, Object> settings) {
+            return false;
+        }
+    }
+
+    boolean verifiedStopRetry(Class<?> entry, Map<String, Object> settings) {
+        return loaderAccess != null && loaderAccess.verifiedStopRetry(entry, settings);
     }
 
     ConnectorClassLoader.SharedUse acquireLoader() {

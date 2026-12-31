@@ -38,6 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs-only: ${{ steps.scope.outputs.docs-only }}
+      transport-changed: ${{ steps.transport.outputs.changed }}
       matrix: ${{ steps.scope.outputs.matrix || steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +62,23 @@ jobs:
             echo 'CI scope: full CI selected (no verified PR base classifier)'
             echo 'docs-only=false' >> "$GITHUB_OUTPUT"
           fi
+      - name: Select pull requests changing the Central transport
+        id: transport
+        if: steps.scope.outputs.docs-only != 'true'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TIP: ${{ github.event.pull_request.head.sha }}
+        run: |
+          selected=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$TIP" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            changed=$(git diff --name-only --no-renames "$BASE...$TIP" -- \
+              .github/scripts/maven-central/ .github/scripts/setup-ci-maven.sh .mvn/wrapper/maven-wrapper.properties)
+            binding=$(git diff --name-only --no-renames -G 'MAVEN_VERSION|MAVEN_SHA512' "$BASE...$TIP" -- \
+              .github/workflows/maven-dependency-cache.yml)
+            if [[ -n "$changed$binding" ]]; then selected=true; fi
+          fi
+          echo "changed=$selected" >> "$GITHUB_OUTPUT"
       - name: CI change-scope controls
         if: steps.scope.outputs.docs-only != 'true'
         run: python3 .github/scripts/ci-change-scope-smoke.py
@@ -161,10 +179,14 @@ jobs:
       - name: Set up pinned Maven
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME" --verify
       - uses: ./.github/actions/restore-maven-dependencies
         id: seed
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
       - name: Resolve and seal this run's dependencies
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
@@ -218,6 +240,9 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - uses: actions/download-artifact@v4
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
@@ -444,6 +469,9 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - name: Check secret availability
         if: needs.shard-plan.outputs.docs-only != 'true'
         id: guard
@@ -959,6 +987,7 @@ jobs:
         run: |
           bash deploy/docker/image-smoke-test.sh
           bash deploy/docker/image-smoke-fixture-test.sh
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/image-smoke-workflow-test.py
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/docker/native-install-smoke-test.py
       - name: Web asset packaging cases
         if: needs.shard-plan.outputs.docs-only != 'true'
@@ -1207,6 +1236,14 @@ jobs:
       # Not a script's cases -- the release workflow's own shape. The three acts that cannot be
       # taken back are all downstream of the approval, and every one of them is one line from
       # moving; a rejected release is otherwise the only thing that would find out.
+      - name: Packaged Web browser artifact and completion cases
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: |
+          python3 -B .github/scripts/web-artifact-verification-test.py
+          python3 -B .github/scripts/web-source-verification-test.py
+          python3 -B .github/scripts/nightly-candidate-source-test.py
+          python3 -B .github/scripts/reverify-web-archive-test.py
+
       - name: The release workflow still puts every irreversible act after the approval
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/release-shape-smoke.sh
@@ -1287,6 +1324,9 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - uses: ./.github/actions/download-maven-inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
@@ -1304,6 +1344,7 @@ jobs:
       - name: image smoke (builds the boot jar + image, then runs the black-box checks)
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
+          IMAGE_ARCH: ${{ matrix.arch }}
           TAPSTATE_TEST_CLOUD_RELEASE_DIR: ${{ runner.temp }}/image-test-release
           TAPSTATE_IMAGE_SMOKE_MAVEN_CACHE_HIT: ${{ needs.snapshot-lock.outputs.seed-hit }}
           TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS: ${{ runner.temp }}/connector-maven/mirror-settings.xml
@@ -1311,4 +1352,158 @@ jobs:
           TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK: ${{ runner.temp }}/connector-maven/run/snapshots.json
         run: |
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
-          bash deploy/docker/image-smoke.sh --build
+          if [[ "$IMAGE_ARCH" == amd64 ]]; then
+            builder_owned=0
+            cancel_status=0
+            stage_pid=
+            stage_stop_requested=0
+            stage_directory="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/image-smoke-stage.XXXXXXXX")"
+            stage_result="$stage_directory/status"
+            stage_cancel="$stage_directory/cancel"
+            stage_signalled="$stage_directory/signalled"
+            stop_running_stage() {
+              if [[ -n "$stage_pid" ]] && (( ! stage_stop_requested )); then
+                stage_stop_requested=1
+                python3 .github/scripts/image-smoke-stage.py stop "$stage_directory" "$stage_pid"
+              fi
+            }
+            record_cancellation() {
+              if (( cancel_status == 0 )); then
+                cancel_status=$1
+                if [[ -d "$stage_directory" ]]; then
+                  touch "$stage_cancel"
+                fi
+                stop_running_stage
+              fi
+            }
+            check_cancellation() {
+              if (( cancel_status != 0 )); then
+                exit "$cancel_status"
+              fi
+            }
+            run_stage() {
+              check_cancellation
+              rm -f "$stage_result" "$stage_signalled"
+              stage_stop_requested=0
+              local status=0
+              # An asynchronous wait wakes immediately when the step shell is cancelled.
+              python3 .github/scripts/image-smoke-stage.py run "$stage_directory" "$@" &
+              stage_pid=$!
+              if (( cancel_status != 0 )); then
+                stop_running_stage
+              fi
+              wait "$stage_pid" || status=$?
+              if (( cancel_status != 0 )); then
+                # An interrupted wait can return before the supervisor sees the cancel marker.
+                # Reap it before EXIT removes that marker and the stage directory.
+                while kill -0 "$stage_pid" 2>/dev/null; do
+                  wait "$stage_pid" || status=$?
+                done
+              fi
+              stage_pid=
+              if [[ -s "$stage_result" ]]; then
+                read -r status < "$stage_result"
+                if (( status >= 0 )); then
+                  return "$status"
+                fi
+                if [[ ! -e "$stage_signalled" ]]; then
+                  return "$((128 - status))"
+                fi
+              fi
+              if (( cancel_status != 0 )); then
+                return "$cancel_status"
+              fi
+              return "$status"
+            }
+            cleanup_builder() {
+              local step_status=$?
+              local cleanup_status=0
+              rm -f "$stage_result" "$stage_result.tmp" "$stage_cancel" "$stage_signalled" || true
+              rmdir "$stage_directory" || true
+              if (( builder_owned )); then
+                docker buildx rm "$builder" || cleanup_status=$?
+                if (( cleanup_status != 0 )); then
+                  printf 'Image smoke builder cleanup failed (exit %s): %s\n' "$cleanup_status" "$builder" >&2
+                fi
+              fi
+              # A known step failure stays primary, even when cancellation or cleanup also fails.
+              if (( step_status != 0 )); then
+                exit "$step_status"
+              fi
+              check_cancellation
+              exit "$cleanup_status"
+            }
+            trap cleanup_builder EXIT
+            trap 'record_cancellation 130' INT
+            trap 'record_cancellation 143' TERM
+            observe() {
+              python3 - "$@" <<'PYTHON'
+          import subprocess
+          import sys
+
+          command = sys.argv[1:]
+          try:
+              status = subprocess.run(command, check=False).returncode
+          except OSError as error:
+              print(f"Image smoke diagnostic could not run: {command!r}: {error}", file=sys.stderr)
+              sys.exit(0)
+
+          if status < 0:
+              print(f"Image smoke diagnostic interrupted (signal {-status}): {command!r}", file=sys.stderr)
+              sys.exit(0)
+          if status:
+              print(f"Image smoke diagnostic failed (exit {status}): {command!r}", file=sys.stderr)
+          PYTHON
+              check_cancellation
+            }
+            observe uname -r
+            observe docker version
+            observe docker info --format 'Storage={{.Driver}} DriverStatus={{json .DriverStatus}}'
+            observe docker buildx version
+            observe docker buildx inspect
+            observe containerd --version
+            for store in / /var/lib/docker /var/lib/containerd; do
+              if [[ -d "$store" ]]; then
+                observe df -h "$store"
+                observe df -i "$store"
+              fi
+            done
+
+            # The preceding expected failed solve retains the default builder.
+            # Build the runtime image with a separate BuildKit state directory.
+            # Its fresh content store can require Docker Hub pulls for BuildKit and base images.
+            builder="image-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$"
+            create_status=0
+            run_stage docker buildx create --name "$builder" --driver docker-container \
+              --driver-opt image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c || create_status=$?
+            if (( create_status != 0 )); then
+              exit "$create_status"
+            fi
+            builder_owned=1
+            run_stage docker buildx inspect "$builder" --bootstrap
+            export TAPSTATE_IMAGE_SMOKE_BUILDER="$builder"
+            run_stage bash deploy/docker/image-smoke.sh --build
+          else
+            bash deploy/docker/image-smoke.sh --build
+          fi
+
+      - name: Check Central proxy routing on both Maven distributions (amd64)
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.event_name == 'pull_request') }}
+        env:
+          TRANSPORT_CHANGED: ${{ needs.shard-plan.outputs.transport-changed }}
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          case "$TRANSPORT_CHANGED:$IMAGE_ARCH" in
+            true:amd64)
+              log=$(mktemp "$RUNNER_TEMP/central-routes.XXXXXXXX")
+              bash .github/scripts/maven-central/proxy-smoke.sh "$MAVEN_HOME" > "$log" || { cat "$log"; exit 1; }
+              cat "$log"
+              for version in 3.10.0 3.9.16; do
+                for route in settings system; do
+                  grep -Fxq "Maven $version: $route loopback CONNECT and HTTP 403 verified" "$log"
+                done
+              done
+              ;;
+            false:amd64|false:arm64|true:arm64) echo 'No proxy checks on this leg' ;;
+            *) echo 'Invalid transport selection or architecture' >&2; exit 1 ;;
+          esac

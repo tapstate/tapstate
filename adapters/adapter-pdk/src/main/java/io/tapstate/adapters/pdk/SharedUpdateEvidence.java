@@ -31,12 +31,14 @@ final class SharedUpdateEvidence {
             if (name.isBlank() || name.contains(".") || name.contains("$") || name.indexOf(0) >= 0
                     || column.getValue() == null) return decoded;
             if (Boolean.TRUE.equals(column.getValue().getPrimaryKey())) {
-                if (stable != null) return decoded;
-                stable = name;
+                if (ConvertedValue.unwrap(decoded.before().get(name)) == null
+                        || !Objects.deepEquals(decoded.before().get(name), decoded.after().get(name))) return decoded;
+                // A complete-image delta names one unchanged field. Replica identity still
+                // comes from the full configured key, including every component checked here.
+                if (stable == null) stable = name;
             }
         }
-        if (stable == null || ConvertedValue.unwrap(decoded.before().get(stable)) == null
-                || !Objects.deepEquals(decoded.before().get(stable), decoded.after().get(stable))) return decoded;
+        if (stable == null) return decoded;
         var assignments = new java.util.ArrayList<>(fields.keySet());
         assignments.remove(stable);
         return decoded.withRowDelta(new RowDelta(stable, assignments, List.of(), true));

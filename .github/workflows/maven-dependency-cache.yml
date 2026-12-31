@@ -15,6 +15,7 @@ on:
       - '**/pom.xml'
       - '.mvn/**'
       - '.github/scripts/*maven*'
+      - '.github/scripts/maven-central/**'
       - '.github/scripts/shared-maven-repository.py'
       - '.github/actions/restore-maven-dependencies/**'
       - '.github/workflows/maven-dependency-cache.yml'
@@ -48,6 +49,10 @@ jobs:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-22.04
     outputs:
+      independent-prewarm: >-
+        ${{ github.event_name == 'workflow_dispatch' &&
+            github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+            github.workflow_ref == format('{0}/.github/workflows/nightly-maven-prewarm.yml@{1}', github.repository, github.ref) }}
       sha: ${{ steps.source.outputs.sha }}
       head: ${{ steps.state.outputs.head }}
       progress-sha: ${{ steps.pilot.outputs.progress-sha || steps.source.outputs.sha }}
@@ -112,9 +117,11 @@ jobs:
         with:
           java-version: '21.0.13+9.0.LTS'
       - run: bash .github/scripts/setup-ci-maven.sh
+      - run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - uses: ./.github/actions/restore-maven-dependencies
         if: inputs.mode != 'clean'
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
       - name: Restore interrupted downloads
         if: inputs.mode == 'resume' || inputs.mode == 'pilot'
@@ -148,14 +155,26 @@ jobs:
   connector-releases:
     if: inputs.mode != 'rollback'
     needs: source
+    outputs:
+      prewarm-input-key: ${{ steps.cache-window.outputs.key }}
+      prewarm-cache-key: ${{ steps.cache-selection.outputs.key }}
+      prewarm-cache-receipt: ${{ steps.cache-selection.outputs.receipt }}
+      prewarm-cache-new: ${{ steps.cache-selection.outputs.fresh }}
     runs-on: ubuntu-22.04
     timeout-minutes: >-
       ${{ github.event_name == 'workflow_dispatch' &&
           github.workflow_ref == format('{0}/.github/workflows/nightly-maven-prewarm.yml@{1}', github.repository, github.ref) &&
           90 || 30 }}
     env:
+      SAVE_PREWARM_CONNECTOR_JARS: ${{ needs.source.outputs.independent-prewarm }}
       CONNECTOR_MODULES: mysql=connectors/mysql-connector,mongodb=connectors/mongodb-connector,postgres=connectors/postgres-connector,oracle=connectors/oracle-connector,sqlserver=connectors/mssql-connector,mongodb-atlas=connectors/mongodb-atlas-connector,aws-rds-mysql=connectors/aws-rds-mysql-connector
     steps:
+      - name: Reserve time for the prewarm cache check
+        if: env.SAVE_PREWARM_CONNECTOR_JARS == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          python3 -c 'import time; print("PREWARM_CACHE_START_BY_NS=" + str(time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 4500 * 10**9))' >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.source.outputs.sha }}
@@ -182,10 +201,12 @@ jobs:
           echo "$maven_home/bin" >> "$GITHUB_PATH"
           echo "MAVEN_HOME=$maven_home" >> "$GITHUB_ENV"
           python3 -B .github/scripts/nightly-maven-releases.py configure "$maven_home/conf/settings.xml" "$maven_home/conf/settings.xml"
+          bash .github/scripts/maven-central/install.sh "$maven_home" --verify
           "$maven_home/bin/mvn" --version
       - uses: ./.github/actions/restore-maven-dependencies
         if: inputs.mode != 'clean'
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
           seed: connector-m2
       - id: branch
@@ -219,18 +240,186 @@ jobs:
           python3 -B .github/scripts/nightly-maven-releases.py inventory "$repo" "$RUNNER_TEMP/connector-releases.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-releases
+          name: ${{ needs.source.outputs.independent-prewarm == 'true' && format('connector-releases-{0}', github.run_attempt) || 'connector-releases' }}
           overwrite: true
           path: ${{ runner.temp }}/connector-releases.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Open the bounded prewarm cache check
+        if: env.SAVE_PREWARM_CONNECTOR_JARS == 'true'
+        id: cache-window
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          # Leave time for lookup, save, readback and verification within this job.
+          if [[ -z "${PREWARM_CACHE_START_BY_NS:-}" ]] ||
+             ! python3 -c 'import sys, time; sys.exit(time.clock_gettime_ns(time.CLOCK_MONOTONIC) >= int(sys.argv[1]))' "$PREWARM_CACHE_START_BY_NS"; then
+            echo "::warning::Insufficient time for the verified connector cache readback."
+            exit 1
+          fi
+          key=$(.github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json")
+          if ! digest=$(python3 -B .github/scripts/connector-cache-receipt.py 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json"); then
+            echo "::error::Could not fingerprint the verified connector producer record."
+            exit 1
+          fi
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "receipt=$GITHUB_RUN_ATTEMPT:$digest" >> "$GITHUB_OUTPUT"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+      - name: Find the original producer of the prewarm connector cache
+        if: steps.cache-window.outputs.available == 'true'
+        id: prior-producer
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_KEY: ${{ steps.cache-window.outputs.key }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 -B .github/scripts/connector-cache-attestation.py select "$INPUT_KEY" "$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+      - name: Keep fresh producer output separate from the earlier cache
+        if: steps.prior-producer.outputs.key != ''
+        id: stage-fresh
+        continue-on-error: true
+        run: mv "$RUNNER_TEMP/connectors" "$RUNNER_TEMP/fresh-connectors"
+      - name: Restore the independently recorded prewarm cache
+        if: steps.stage-fresh.outcome == 'success'
+        id: prior-cache
+        continue-on-error: true
+        timeout-minutes: 4
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/connectors
+          key: ${{ steps.prior-producer.outputs.key }}
+      - name: Select a verified prior cache or a fresh immutable generation
+        if: steps.cache-window.outputs.available == 'true'
+        id: cache-selection
+        continue-on-error: true
+        env:
+          INPUT_KEY: ${{ steps.cache-window.outputs.key }}
+          FRESH_RECEIPT: ${{ steps.cache-window.outputs.receipt }}
+          PRIOR_KEY: ${{ steps.prior-producer.outputs.key }}
+          STAGED: ${{ steps.stage-fresh.outcome }}
+          PRIOR_DIGEST: ${{ steps.prior-producer.outputs.digest }}
+          PRIOR_HIT: ${{ steps.prior-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          jars="$RUNNER_TEMP/connectors"
+          if [[ "$PRIOR_HIT" == true ]] &&
+             .github/scripts/connector-cache.sh verify --expected-key "$INPUT_KEY" --jars "$jars" &&
+             actual=$(python3 -B .github/scripts/connector-cache-receipt.py < "$jars/connector-cache-manifest.json") &&
+             [[ "$actual" == "$PRIOR_DIGEST" ]]; then
+            echo "key=$PRIOR_KEY" >> "$GITHUB_OUTPUT"
+            echo "receipt=$GITHUB_RUN_ATTEMPT:$PRIOR_DIGEST" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "$STAGED" == success ]]; then
+              echo "::warning::The earlier connector cache cannot be verified. Use fresh producer output."
+              rm -rf -- "$jars"
+              mv "$RUNNER_TEMP/fresh-connectors" "$jars"
+            fi
+            echo "key=$INPUT_KEY-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-prewarm" >> "$GITHUB_OUTPUT"
+            echo "receipt=$FRESH_RECEIPT" >> "$GITHUB_OUTPUT"
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save the fresh verified prewarm connector generation
+        if: steps.cache-selection.outputs.fresh == 'true'
+        continue-on-error: true
+        timeout-minutes: 4
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/connectors
+          key: ${{ steps.cache-selection.outputs.key }}
+
+  prewarm-cache-status:
+    needs: [source, connector-releases]
+    if: always() && !cancelled() && needs.source.result == 'success' && needs.source.outputs.independent-prewarm == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      actions: read
+    env:
+      INPUT_KEY: ${{ needs.connector-releases.outputs.prewarm-input-key }}
+      KEY: ${{ needs.connector-releases.outputs.prewarm-cache-key }}
+      PRODUCER_RECEIPT: ${{ needs.connector-releases.outputs.prewarm-cache-receipt }}
+    steps:
+      - name: Require an exact verified producer key
+        run: |
+          if [[ ! "$INPUT_KEY" =~ ^real-connectors-v2-[0-9a-f]{64}$ ||
+                ! "$KEY" =~ ^"$INPUT_KEY"-[0-9]+-[0-9]+-(prewarm|basic|feature|legacy)$ ]]; then
+            echo "::error::Prewarm finished without a verified connector producer key."
+            exit 1
+          fi
+          if [[ ! "$PRODUCER_RECEIPT" =~ ^[0-9]+:[0-9a-f]{64}$ ||
+                "${PRODUCER_RECEIPT%%:*}" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Prewarm is missing a verified connector producer receipt for this run attempt."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/connector-cache.sh
+            /.github/scripts/connector-cache-receipt.py
+            /.github/scripts/connector-cache-attestation.py
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Read back the exact prewarm connector key
+        id: prewarm-readback
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/connectors
+          key: ${{ env.KEY }}
+          fail-on-cache-miss: true
+      - name: Verify the exact prewarm cache contents
+        env:
+          HIT: ${{ steps.prewarm-readback.outputs.cache-hit }}
+        run: |
+          if [[ "$HIT" != true ]]; then
+            echo "::error::Prewarm connector cache did not restore an exact hit."
+            exit 1
+          fi
+          .github/scripts/connector-cache.sh verify --expected-key "$INPUT_KEY" --jars "$RUNNER_TEMP/connectors"
+          if ! digest=$(python3 -B .github/scripts/connector-cache-receipt.py 2>/dev/null < "$RUNNER_TEMP/connectors/connector-cache-manifest.json"); then
+            echo "::error::Could not fingerprint the restored prewarm connector record."
+            exit 1
+          fi
+          if [[ "$digest" != "${PRODUCER_RECEIPT#*:}" ]]; then
+            echo "::error::Restored prewarm connector contents do not match the verified producer receipt."
+            exit 1
+          fi
+          echo "Verified prewarm connector JARs match the current producer receipt."
+
+      - name: Record the original producer of the fresh cache
+        if: needs.connector-releases.outputs.prewarm-cache-new == 'true'
+        id: producer-attestation
+        run: |
+          python3 -B .github/scripts/connector-cache-attestation.py produce "$INPUT_KEY" prewarm \
+            "$RUNNER_TEMP/connector-cache-producer.json" >> "$GITHUB_OUTPUT"
+      - name: Upload connector producer receipt (prewarm)
+        uses: actions/upload-artifact@v4
+        if: steps.producer-attestation.outputs.artifact != ''
+        with:
+          name: ${{ steps.producer-attestation.outputs.artifact }}
+          path: ${{ runner.temp }}/connector-cache-producer.json
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
   assemble:
     needs: [source, prepare, connector-releases]
+    # A published receipt remains independently verifiable after a prewarm cache failure.
+    if: >-
+      always() && !cancelled() && needs.source.result == 'success' && needs.prepare.result == 'success' &&
+      (needs.connector-releases.result == 'success' ||
+        (needs.source.outputs.independent-prewarm == 'true' && inputs.mode != 'rollback' &&
+          (needs.connector-releases.result == 'failure' || needs.connector-releases.result == 'cancelled')))
     runs-on: ubuntu-22.04
     outputs:
       key: ${{ steps.candidate.outputs.key }}
       digest: ${{ steps.candidate.outputs.digest }}
+      verified-attempt: ${{ steps.verify-candidate.outputs.attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -243,10 +432,11 @@ jobs:
       - uses: ./.github/actions/restore-maven-dependencies
         id: serving
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
-          name: connector-releases
+          name: ${{ needs.source.outputs.independent-prewarm == 'true' && format('connector-releases-{0}', github.run_attempt) || 'connector-releases' }}
           path: ${{ runner.temp }}/release-receipt
       - name: Verify connector release digests independently against the public repository
         env:
@@ -260,7 +450,7 @@ jobs:
           candidate="$RUNNER_TEMP/candidates/maven-candidate-connectors"
           python3 -B .github/scripts/nightly-maven-releases.py publish "$RUNNER_TEMP/release-receipt/connector-releases.json" "$candidate/repository" "${previous[@]}"
           echo "$SOURCE_SHA" > "$candidate/source"
-          python3 -B .github/scripts/shared-maven-repository.py seal "$candidate"
+          python3 -B .github/scripts/shared-maven-repository.py seal "$candidate" "${previous[@]}"
       - name: Merge verified platform inputs and reject conflicts
         id: candidate
         env:
@@ -279,8 +469,8 @@ jobs:
             candidates+=("$candidate")
           done
           rm -rf "$store"
-          python3 .github/scripts/shared-maven-repository.py merge "${candidates[@]}" "$store"
-          digest=$(python3 .github/scripts/shared-maven-repository.py seal "$store")
+          digest=$(python3 .github/scripts/shared-maven-repository.py merge "${candidates[@]}" "$store" --seal \
+            --source-sha "$SOURCE_SHA" --connector-receipt "$RUNNER_TEMP/release-receipt/connector-releases.json")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           if [[ "$MODE" != clean && "$OLD_HIT" == true && "$OLD_DIGEST" == "$digest" ]]; then
             echo "key=$OLD_KEY" >> "$GITHUB_OUTPUT"
@@ -302,16 +492,21 @@ jobs:
           key: ${{ steps.candidate.outputs.key }}
           fail-on-cache-miss: true
       - name: Require exact readback and complete integrity
+        id: verify-candidate
         env:
           HIT: ${{ steps.readback.outputs.cache-hit }}
           DIGEST: ${{ steps.candidate.outputs.digest }}
         run: |
           test "$HIT" = true
           test "$(python3 .github/scripts/shared-maven-repository.py verify "$RUNNER_TEMP/shared-maven-cache")" = "$DIGEST"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   publish:
     needs: [source, assemble]
-    if: always() && needs.source.result == 'success' && (needs.assemble.result == 'success' || inputs.mode == 'rollback')
+    if: >-
+      always() && needs.source.result == 'success' &&
+      (needs.source.outputs.independent-prewarm != 'true' || !cancelled()) &&
+      (needs.assemble.result == 'success' || inputs.mode == 'rollback')
     permissions:
       contents: write
       actions: read
@@ -332,6 +527,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_HEAD: ${{ needs.source.outputs.head }}
+          INDEPENDENT_PREWARM: ${{ needs.source.outputs.independent-prewarm }}
+          VERIFIED_ATTEMPT: ${{ needs.assemble.outputs.verified-attempt }}
           KEY: ${{ needs.assemble.outputs.key }}
           DIGEST: ${{ needs.assemble.outputs.digest }}
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
@@ -340,6 +537,10 @@ jobs:
           PREVIOUS_DIGEST: ${{ steps.previous.outputs.digest }}
           PREVIOUS_HIT: ${{ steps.previous.outputs.cache-hit }}
         run: |
+          if [[ "$INDEPENDENT_PREWARM" == true && "$VERIFIED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo '::error::Prewarm publication requires an assembled Maven cache verified in this run attempt.'
+            exit 1
+          fi
           if [[ "$MODE" == rollback ]]; then
             test "$PREVIOUS_HIT" = true
             python3 .github/scripts/maven-cache-state.py rollback --head "$EXPECTED_HEAD" --verified-key "$PREVIOUS_KEY" --verified-digest "$PREVIOUS_DIGEST"

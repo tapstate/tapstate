@@ -52,8 +52,7 @@ public final class SrsLogJob {
             if (!key.equals(submitted.getConfig().getArgument(REGISTRATION))) throw fenced();
             submitted.getFuture().whenComplete((ignored, failure) -> {
                 member.getUserContext().remove(key, opening);
-                if (failure != null) opening.started.completeExceptionally(failure);
-                else opening.started.completeExceptionally(fenced());
+                opening.jobCompleted(failure);
             });
             return new SrsLogJob(submitted, opening);
         } catch (RuntimeException | Error failure) {
@@ -77,6 +76,9 @@ public final class SrsLogJob {
 
     public Job job() { return job; }
 
+    /** Jet tried to run this registration again without an explicit stop by the owner. */
+    public boolean restarted() { return opening.restarted && !opening.stopping.get(); }
+
     public NativeSrsCaptureRunUnit.Tail opened() {
         try {
             return opening.started.join();
@@ -94,37 +96,79 @@ public final class SrsLogJob {
         job.getFuture().handle((ignored, failure) -> null).join();
     }
 
-    private static final class Opening {
-        final Supplier<NativeSrsCaptureRunUnit.Tail> source;
-        final AtomicBoolean stopping = new AtomicBoolean();
+    static final class Opening {
+        private Supplier<NativeSrsCaptureRunUnit.Tail> source;
+        private long currentExecution;
+        private long openerExecution;
+        private boolean claimed;
+        private final AtomicBoolean stopping = new AtomicBoolean();
         final CompletableFuture<NativeSrsCaptureRunUnit.Tail> started = new CompletableFuture<>();
+        private volatile boolean restarted;
 
         Opening(Supplier<NativeSrsCaptureRunUnit.Tail> source) { this.source = source; }
+
+        synchronized void initialized(long execution) {
+            currentExecution = execution;
+        }
+
+        synchronized Supplier<NativeSrsCaptureRunUnit.Tail> takeSource(long execution) {
+            if (execution != currentExecution) return null;
+            if (claimed) {
+                if (execution != openerExecution) restarted = true;
+                return null;
+            }
+            // Each factory holds one epoch and start position. Only one execution may use it.
+            claimed = true;
+            openerExecution = execution;
+            var first = source;
+            source = null;
+            return first;
+        }
+
+        synchronized void executionClosed(long execution) {
+            // Jet closes the old processor before running a replacement. Complete any
+            // abandoned result at that boundary while preserving a still-running opener.
+            if (claimed && execution == openerExecution && !started.isDone())
+                started.completeExceptionally(fenced());
+        }
+
+        void jobCompleted(Throwable failure) {
+            if (failure != null) started.completeExceptionally(failure);
+            // A restart only releases the job name. The first opener still owns its result or failure.
+            else if (!restarted || stopping.get()) started.completeExceptionally(fenced());
+        }
     }
 
     private static final class LocalSupplier implements ProcessorSupplier {
         private final String registration;
         private transient Opening opening;
+        private transient long execution;
 
         LocalSupplier(String registration) { this.registration = registration; }
 
         @Override public void init(Context context) {
             if (!(context.hazelcastInstance().getUserContext().get(registration) instanceof Opening local)) throw fenced();
             opening = local;
+            execution = context.executionId();
+            opening.initialized(execution);
         }
 
         @Override public Collection<? extends Processor> get(int count) {
             if (count != 1 || opening == null) throw fenced();
-            return List.of(new LogProcessor(opening));
+            return List.of(new LogProcessor(opening, execution));
         }
     }
 
     private static final class LogProcessor extends AbstractProcessor implements Staged {
         private final Opening opening;
+        private final long execution;
         private NativeSrsCaptureRunUnit.Tail tail;
         private StageTimer timer;
 
-        LogProcessor(Opening opening) { this.opening = opening; }
+        LogProcessor(Opening opening, long execution) {
+            this.opening = opening;
+            this.execution = execution;
+        }
 
         @Override public Stage stage() { return Stage.SOURCE; }
 
@@ -137,10 +181,12 @@ public final class SrsLogJob {
         @Override public boolean complete() {
             if (opening.stopping.get()) return true;
             if (tail == null) {
+                var source = opening.takeSource(execution);
+                if (source == null) return true; // Release the job name for recovery from the current checkpoint.
                 try {
                     // Time opening the physical reader once. The tail runs outside this processor.
                     long started = timer.begin();
-                    tail = opening.source.get();
+                    tail = source.get();
                     timer.end(started);
                     opening.started.complete(tail);
                 } catch (RuntimeException | Error failure) {
@@ -152,7 +198,11 @@ public final class SrsLogJob {
         }
 
         @Override public void close() {
-            if (tail != null) tail.close();
+            try {
+                if (tail != null) tail.close();
+            } finally {
+                opening.executionClosed(execution);
+            }
         }
     }
 

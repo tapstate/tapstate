@@ -688,11 +688,7 @@ public final class PipelineDraftCompiler {
     }
 
     private static void validateRelationShape(PipelineDraft.Relation relation, String relationPath) {
-        if (relation.shape().holdsRows() && relation.arrayKey().isEmpty() && relation.key().isEmpty()) {
-            throw new WizardFailure(shapeName(relation) + " relation requires an array key",
-                    relationPath + ".primaryKey", "missing-array-key",
-                    "sub_array and sub_rollup relations require a non-empty primaryKey");
-        }
+        // Missing row keys remain absent until the shared topology check can inspect the bound model.
         if (!relation.shape().hasPath() && relation.path() != null && !relation.path().isBlank()) {
             throw new WizardFailure(shapeName(relation) + " relation must not have a target path",
                     relationPath + ".targetField", "forbidden-target-field",
