@@ -344,6 +344,32 @@ class SrsCaptureWriterTest {
                 .satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
         assertThat(f.saved).isEmpty(); assertThat(f.log.rows).isEmpty();
     }
+    @Test void aClockRefusalBeforeSubscriptionInstallationSurvivesStartup() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var health = new CaptureHealth();
+        var callback = new AtomicReference<CaptureListener>();
+        var clock = new TapstateException(RowValueError.LOCAL_DATE_OUT_OF_RANGE,
+                Map.of("targetType", "BSON Date"), new ArithmeticException());
+        f.log.beforeBatch = () -> { throw clock; };
+        f.afterSourceStart = () -> {
+            var rejected = Envelope.insert(1, "orders", Map.of("time", java.time.LocalDateTime.MAX), null);
+            var failure = catchThrowable(() -> callback.get().onBatch(List.of(rejected),
+                    Optional.of(new SourcePosition("rejected"))));
+            assertThat(failure).isInstanceOfSatisfying(TapstateException.class, row ->
+                    assertThat(row.code()).isEqualTo(clock.code()));
+            callback.get().onError(failure);
+        };
+        assertThatThrownBy(() -> writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), health))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(clock.code());
+                    assertThat(failure.args()).containsExactly(Map.entry("targetType", "BSON Date"));
+                    assertThat(health.failure()).contains(failure);
+                });
+        assertThat(f.log.rows).isEmpty();
+        assertThat(f.saved).singleElement().satisfies(point -> assertThat(point.position().token()).isEqualTo("seam"));
+    }
+
     @Test void oneUnprovedDdlRefusesTheWholeBatchBeforeAnyEarlierRowOrCheckpoint() {
         var f = new Fixture(); var writer = f.writer(); var callback = new AtomicReference<CaptureListener>();
         try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
@@ -1310,6 +1336,7 @@ class SrsCaptureWriterTest {
                 (config, start) -> Map.of();
         java.util.function.Consumer<String> ack = ignored -> {};
         Runnable beforeSourceStart = () -> {};
+        Runnable afterSourceStart = () -> {};
         SrsChainState state(long revision, SrsCaptureCheckpoint checkpoint) { return new SrsChainState(chain, "capture", null, 2, actual.keySet(), actual.keySet(), revision, checkpoint, checkpoint == null ? null : Instant.EPOCH, 0, 0); }
         CaptureConfig config() { return new CaptureConfig("connector", Map.of(), List.copyOf(actual.keySet())); }
         String ring(String table) { return SrsRingbuffer.ringName(chain, table); }
@@ -1352,6 +1379,7 @@ class SrsCaptureWriterTest {
                     if (prepare) writer.prepare(actual); callback.set(listener);
                     beforeSourceStart.run();
                     ((CaptureStartedListener)listener).onStart(start instanceof CaptureStart.Resume resume ? resume.position() : new SourcePosition("seam"));
+                    afterSourceStart.run();
                     return new Subscription() {
                         @Override public void acknowledge(SourcePosition position) { ack.accept(position.token()); }
                         @Override public void close() {}
@@ -1418,6 +1446,7 @@ class SrsCaptureWriterTest {
 
     private static final class Log implements SrsLogStore {
         final Map<String, Long> high = new ConcurrentHashMap<>(); final Map<String, Map<Long, SrsLogRecord>> rows = new ConcurrentHashMap<>();
+        Runnable beforeBatch = () -> {};
         Runnable afterBatch = () -> {};
         Runnable beforeDeclaration = () -> {};
         final List<CapabilityDeclaration> declarations = new ArrayList<>();
@@ -1427,7 +1456,7 @@ class SrsCaptureWriterTest {
             declarations.add(new CapabilityDeclaration(ring, epoch, fence, evidence));
         }
         @Override public void store(String ring, long seq, SrsLogRecord record) { rows.computeIfAbsent(ring, ignored -> new ConcurrentHashMap<>()).put(seq, record); high.merge(ring, seq, Math::max); }
-        @Override public void storeAll(String ring, long first, List<SrsLogRecord> values) { for (int i = 0; i < values.size(); i++) store(ring, first + i, values.get(i)); afterBatch.run(); }
+        @Override public void storeAll(String ring, long first, List<SrsLogRecord> values) { beforeBatch.run(); for (int i = 0; i < values.size(); i++) store(ring, first + i, values.get(i)); afterBatch.run(); }
         @Override public Optional<SrsLogRecord> load(String ring, long seq) { return Optional.ofNullable(rows.getOrDefault(ring, Map.of()).get(seq)); }
         @Override public long largestSequence(String ring) { return high.getOrDefault(ring, -1L); }
         @Override public void trim(String ring, long seq) { throw new AssertionError(); }

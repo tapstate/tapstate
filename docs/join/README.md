@@ -108,8 +108,9 @@ Limits:
 - Read the joined table through qualified columns, such as `l.name`. `SELECT *`, `SELECT l.*`
   and a later join whose `ON` names the `OR`-joined table are refused, and an unqualified column
   that only the joined table has is refused as ambiguous.
-- An output column read from the `OR`-joined table is computed, so it carries the SQL type
-  rather than the source column's own type metadata.
+- A direct selection such as `l.amount AS total` preserves the source type metadata
+  when the value and type are unchanged. Supported expressions such as
+  `l.amount + 1` carry the SQL result type. Join does not support `CAST`.
 
 ## Publish the output key
 
@@ -145,9 +146,32 @@ For MySQL targets, choose a `timezone` listed by the connector. The current
 catalog offers whole-hour offsets. Applying a target with `+05:30` or `-03:30`
 returns `TS0010016` on `config.timezone` before the Join can start.
 
+Type preservation applies to newly captured values and newly initialized Join
+state. Earlier versions can identify counted rows, selected keys and nested
+lookup values differently, even when no digits were lost. Do not reuse their
+Join state for this guarantee. The writer does not detect or repair earlier
+precision loss. Missing digits and type information cannot be recovered.
+
+A computed decimal outside Decimal128 precision (`TS0430003`), a projected
+candidate above the 1 MiB limit (`TS0480037`), or a conflicting native key
+(`TS0060003`) can stop the first attempt before any target operation.
+The same rule applies when another fact owns a selected numeric key
+(`TS0480073`) and the two values are a Float and its exact Double expansion
+or a wide integer and its equal decimal. Null keys, duplicates within one
+batch and other ownership conflicts do not qualify.
+
+The original writer discards only that attempt's temporary work when it can prove
+that every destination is still at the same boundary with no issued operation,
+settled fragment or earlier fact in this event. Existing target rows and
+confirmed contributions stay intact. The input remains unacknowledged.
+Interrupted work and incomplete evidence keep the normal recovery protections.
+Retiring an allocation still requires a signed retirement receipt.
+
 ## Prepare and upgrade a current-result target
 
-1. Stop the old writers, revoke their access, close their sessions and check that
+1. Before upgrading, finish interrupted work with the previous version while it
+   still has the access it needs. Confirm all pending target effects have settled.
+   Stop the old writers, revoke their access, close their sessions and check that
    all transactions finished. Keep a consistent backup of configuration, private
    state and the targets. A permission change alone does not drain transactions.
 2. Prepare a dedicated empty table with compatible constraints for each current
@@ -156,13 +180,14 @@ returns `TS0010016` on `config.timezone` before the Join can start.
    A replacement after reset requires the previous generation's retirement,
    a first allocation for every current-result destination and an empty-table
    check on each one.
-3. For incompatible old state (`TS0480070`), explicitly clear private state once
-   while stopped. For an existing signed allocation first obtain the retirement
-   receipt below. Clearing state leaves target rows intact. Keep shared replicas.
+3. To initialize a new Join from fresh captures, retire each previous signed
+   allocation using the receipt below and explicitly clear private state while
+   stopped. Do this even when the previous state is readable and no `TS0480070`
+   is reported. Clearing state leaves target rows intact. Keep shared replicas.
 4. Configure the installation with the trusted Ed25519 public key in
    `tapstate.join.target-public-key` (Base64 X.509). For each current-result node
    request and submit a fresh allocation receipt, then start normally. Check one
-   full load, a CDC update and a later restart. On an ordinary restart retain
+   full load, a CDC update and a later restart. On an ordinary restart of that new allocation retain
    state and obtain a fresh receipt after draining the former writer.
 5. Compare all projected values and occurrence counts against SQL at the same
    input positions. Try a dimension edit, a deletion and a new match. Verify

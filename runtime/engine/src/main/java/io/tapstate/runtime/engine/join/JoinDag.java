@@ -184,6 +184,19 @@ public final class JoinDag {
         return merge;
     }
 
+    /** Columns used for row identity and association lookups. */
+    public static Map<String, List<String>> retainedKeyColumns(JoinPlan plan, List<String> factKey,
+            Map<String, List<String>> dimensionKeys) {
+        var result = new LinkedHashMap<String, List<String>>();
+        for (var source : plan.from().sources()) {
+            var columns = new ArrayList<>(source.equals(plan.factSource())
+                    ? factKey : dimensionKeys.getOrDefault(source.name(), List.of()));
+            collectKeyColumns(plan.from(), source.name(), columns);
+            result.put(source.name(), columns.stream().distinct().toList());
+        }
+        return Map.copyOf(result);
+    }
+
     /** The columns one dimension source is matched on, in the order the plan's key pairs name them. */
     private static List<String> dimensionKeyColumns(JoinTree tree, String source) {
         List<String> columns = new ArrayList<>();
