@@ -75,7 +75,6 @@ import io.tapstate.runtime.engine.nest.DurableNestDeadLetter;
 import io.tapstate.runtime.engine.nest.NestBinding;
 import io.tapstate.runtime.engine.nest.NestClock;
 import io.tapstate.runtime.engine.nest.NestDeadLetter;
-import io.tapstate.runtime.engine.nest.NestStateLedger;
 import io.tapstate.runtime.engine.nest.NestSettings;
 import io.tapstate.runtime.engine.nest.NestTable;
 import io.tapstate.runtime.engine.nest.NestTopology;
@@ -385,15 +384,16 @@ final class StoreBackedDagSource implements DagSource {
         return List.copyOf(nodes);
     }
 
-    private static PipelineConnectorExecutions.Node captureConnectorNode(PipelineResource pipeline,
+    static PipelineConnectorExecutions.Node captureConnectorNode(PipelineResource pipeline,
             io.tapstate.core.model.SourceRef reference, SourceResource source, SourceCaptureResolution selection, boolean bounded) {
         boolean shared = !bounded && reference instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs();
         return new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
                 source.connector(), PipelineSourceConfig.settings(reference, source),
-                shared ? selection.forNativeScope(pipeline).chainId().value() : null, reference.nodeConfig(),
+                shared ? PipelineSourceConfig.authoredChain(reference, source) : null, reference.nodeConfig(),
                 shared ? selection.config().directCoordinate() : null,
                 shared ? PipelineSourceConfig.chain(io.tapstate.core.model.SourceRef.bare(source.id()), source) : null,
-                source.id(), Set.copyOf(selection.tables()));
+                source.id(), Set.copyOf(selection.tables()), shared ? PipelineSourceConfig.chain(reference, source) : null,
+                shared || bounded ? null : source);
     }
 
     StoreBackedDagSource withRuntimeBindings(PipelineConnectorExecutions executions, String defaultSourceId) {
@@ -2520,7 +2520,7 @@ final class StoreBackedDagSource implements DagSource {
         }
         if (selected.isEmpty()) return;
         SourceCaptureResolution resolution = selected.orElseThrow();
-        if (editTerminal == null && storePort instanceof ThreeLayerStorePort) resolution = resolution.forNativeScope(pipeline);
+        if (editTerminal == null && storePort instanceof ThreeLayerStorePort) resolution = resolution.forNativeScope(pipeline, source);
         String binding = ref.binding();
         for (String table : resolution.tables()) {
             String key = resolution.tables().size() == 1 ? binding : binding + "." + table;
@@ -3385,7 +3385,6 @@ final class StoreBackedDagSource implements DagSource {
         return false;
     }
 
-
     /** Carries source metadata through a column alias; computed output keeps its unresolved type. */
     private static TargetField joinField(CompiledJoin compiled, String output, boolean primaryKey,
             Map<String, TargetTable> bySourceTable) {
@@ -3393,7 +3392,8 @@ final class StoreBackedDagSource implements DagSource {
             if (!field.name().equals(output)) {
                 continue;
             }
-            if (!(field.from() instanceof io.tapstate.core.sql.Expr.Column reference)) {
+            var reference = io.tapstate.runtime.engine.join.JoinProjection.directColumn(compiled.plan(), field.from());
+            if (reference == null) {
                 return field.type() == io.tapstate.core.common.TapstateType.DECIMAL
                         ? new TargetField(output, null, primaryKey, field.type())
                         : new TargetField(output, null, primaryKey);

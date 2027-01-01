@@ -384,6 +384,38 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
     }
 
     @Test
+    void aChangedNestedDocumentIdFailsTheJobBeforeDispatch() {
+        var frontier = new FrontierBinding(Map.of("orders_src", "orders"));
+        var pipeline = new PipelineResource("nested_move", null,
+                List.of(SourceRef.bare("orders_src")), null, null,
+                new ServeBlock.Inline(null, new FromClause.Flow(List.of(FromRef.literal("orders_src"))),
+                        List.of(new SyncElement("copy", "dest", null, null, null)), null, null),
+                null, null);
+        var shape = new ExecutionShape(1,
+                Map.of("serve.copy", new NodeParallelism("serve.copy", WRITERS, NodeParallelism.Origin.EXPLICIT,
+                        NodeParallelism.Scope.NATIVE, 1, WRITERS, WRITERS, List.of())),
+                Map.of(), Map.of("serve.copy", Map.of("orders", new SinkTarget("orders", List.of("order_no"),
+                        SinkTarget.MatchMode.COORDINATED_UNIQUE))));
+        byte axis = frontier.axes().axisOf("orders");
+        var bindings = new DagBindings(
+                source -> preflightingSource("orders", axis, () -> List.of(Envelope.update(11, "orders",
+                        Map.of("order_no", "A", "_id", Map.of("sub", List.of(
+                                new io.tapstate.core.event.ConvertedValue(25L, null, "Int32", null, null)))),
+                        Map.of("order_no", "B", "_id", Map.of("sub", List.of(26L))), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 1), "m1")))),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> new MixedUncoordinatedInferredWriterFactory(), ref -> List.of("orders_src"));
+        var job = member.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, new RecordingAcks(), frontier, shape));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> job.getFuture().get(20, java.util.concurrent.TimeUnit.SECONDS))
+                .rootCause().isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN);
+                    assertThat(error.args()).isEqualTo(Map.of("node", "serve.copy", "stream", "orders"));
+                });
+        assertThat(WRITTEN.values()).allSatisfy(rows -> assertThat(rows).isEmpty());
+        assertThat(REPORTED).isEmpty();
+    }
+
+    @Test
     void uncoordinatedUniqueMatchFieldsRejectMissingPhysicalUniqueIndexAndAllowDeferredCreation()
             throws InterruptedException {
         FrontierBinding frontier = new FrontierBinding(Map.of("orders_src", "orders"));

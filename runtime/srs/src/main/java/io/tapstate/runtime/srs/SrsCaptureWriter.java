@@ -7,6 +7,7 @@ import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.CdcEventCapability;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowValueError;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.spi.capture.CaptureConfig;
 import io.tapstate.spi.capture.CapturePort;
@@ -361,13 +362,32 @@ public final class SrsCaptureWriter implements AutoCloseable {
                     try { began(position); } catch (RuntimeException | Error failure) { close(); throw failure; }
                 }
                 @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
-                    try { append(events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
+                    try {
+                        append(events, position);
+                    } catch (RuntimeException | Error failure) {
+                        // A scheduled flush can observe close before the source reports this refusal.
+                        if (!closed.get() && failure instanceof TapstateException row
+                                && row.code() == RowValueError.LOCAL_DATE_OUT_OF_RANGE) {
+                            health.fail(row);
+                        }
+                        close();
+                        throw failure;
+                    }
                 }
             }), listener -> port.cdc(config, start, listener, probe -> beforeRead(probe, beforeReader)));
             sourceHandles.add(source);
             try { requireActive(); }
             catch (RuntimeException | Error failure) {
                 try { stopSource(source); } catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+                // A first batch can close the writer before the source returns its subscription.
+                // No live tail will be available to report that row failure after startup exits.
+                if (closed.get() && failure instanceof TapstateException fenced
+                        && fenced.code() == IoError.CACHE_BUSINESS_FENCED
+                        && health.failure().orElse(null) instanceof TapstateException row
+                        && row.code() == RowValueError.LOCAL_DATE_OUT_OF_RANGE) {
+                    row.addSuppressed(fenced);
+                    throw row;
+                }
                 throw failure;
             }
             return new Subscription() {
