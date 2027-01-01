@@ -1781,7 +1781,7 @@ public final class PipelineDraftCompiler {
             return legacyTargetRename(target, graph, steps);
         }
         boolean direct = directCopy(graph);
-        var rename = PipelineRepresentation.graphRename(rules == null ? Map.of() : rules, tableMappings, direct);
+        var rename = PipelineRepresentation.graphRename(rules == null ? Map.of() : rules, tableMappings);
         if (!direct) RenameRules.checkTransformedRename(rename, 0);
         if (rename == null || rename.map() == null) return rename;
         var literals = new java.util.TreeSet<String>();

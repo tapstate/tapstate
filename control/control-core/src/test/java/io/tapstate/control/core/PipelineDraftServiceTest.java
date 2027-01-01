@@ -322,7 +322,21 @@ class PipelineDraftServiceTest {
         assertThat(service.modelCandidate("orders", 3, filtered).graph()).isEqualTo(filtered.graph());
     }
 
-    private static PipelineDraft graphWithRule(Map<String, String> rules, boolean filtered) {
+    @Test
+    void emptyPublishedRulesDoNotBlockAFilterOrDropExplicitExceptions() {
+        var empty = new java.util.LinkedHashMap<String, Object>();
+        for (String key : List.of("map", "case", "prefix", "suffix")) empty.put(key, null);
+        for (var rules : List.of(empty, Map.of("prefix", "", "suffix", ""), Map.of("map", Map.of()))) {
+            store.seed(graphWithRule(Map.of(), false));
+            var edit = graphWithRule(rules, true);
+            assertThat(service.modelCandidate("orders", 3, edit).graph()).isEqualTo(edit.graph());
+            var serve = (io.tapstate.core.model.ServeBlock.Inline) service.previewCandidate("orders", edit).serve();
+            assertThat(serve.sync().getFirst().rename().map()).containsEntry("orders", "archive");
+            assertThat(service.save("orders", 3, edit)).isEqualTo(PipelineDraftMutation.REPLACED);
+        }
+    }
+
+    private static PipelineDraft graphWithRule(Map<String, ?> rules, boolean filtered) {
         var source = new PipelineDraft.Node("input", "source", "crm", "orders", Map.of(), Map.of());
         var step = new PipelineDraft.Node("f", "filter", null, null, Map.of("expr", "true"), Map.of());
         var target = new PipelineDraft.Node("output", "target", "warehouse", "archive", Map.of("rename", rules,

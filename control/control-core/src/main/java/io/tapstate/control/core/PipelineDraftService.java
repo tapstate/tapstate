@@ -237,13 +237,24 @@ public final class PipelineDraftService {
         if (next.graph() == null || !hasProcessing(next.graph())) return;
         boolean existing = saved != null && saved.graph() != null && hasProcessing(saved.graph());
         for (var node : next.graph().nodes()) {
-            if (!"target".equals(node.type()) || !(node.config().get("rename") instanceof Map<?, ?> rules) || rules.isEmpty()) continue;
+            if (!"target".equals(node.type()) || !(node.config().get("rename") instanceof Map<?, ?> rules)
+                    || rules.entrySet().stream().allMatch(entry -> emptyRule(entry.getKey(), entry.getValue()))) continue;
             // Keep legacy transformed drafts editable without allowing new rules on them.
             if (existing && saved.graph().nodes().stream().anyMatch(old -> old.id().equals(node.id())
                     && "target".equals(old.type()) && rules.equals(old.config().get("rename")))) continue;
             throw new TapstateException(ControlError.MALFORMED_REQUEST, Map.of(REASON,
                     "Clear table naming rules before adding a transform or view"), null);
         }
+    }
+
+    private static boolean emptyRule(Object key, Object value) {
+        return key instanceof String name && switch (name) {
+            case "map" -> value == null || value instanceof Map<?, ?> map && map.isEmpty();
+            case "prefix", "suffix" -> value == null || "".equals(value);
+            case "case", "replace" -> value == null;
+            case "literalTables" -> value == null || value instanceof List<?> list && list.isEmpty();
+            default -> false;
+        };
     }
 
     private static boolean hasProcessing(PipelineDraft.Graph graph) {

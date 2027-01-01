@@ -1003,10 +1003,10 @@ public final class PipelineRepresentation {
 
     // The graph already stores explicit exceptions in tableMappings. Never fold the display
     // name of its first table back into the rule, even when the last rule has been cleared.
-    static RenameSpec graphRename(Object raw, Map<String, String> mappings, boolean direct) {
+    static RenameSpec graphRename(Object raw, Map<String, String> mappings) {
         var rules = object(raw, RENAME_KEY);
-        // Published copy rules include map even when no exceptions were configured.
-        Object rawMap = direct ? rules.remove("map") : null;
+        // Published rules include map even when no exceptions were configured.
+        Object rawMap = rules.remove("map");
         if (rawMap != null) {
             var published = new LinkedHashMap<String, String>();
             object(rawMap, "rename.map").forEach((key, value) -> {
@@ -1018,15 +1018,14 @@ public final class PipelineRepresentation {
                 throw malformed("rename.map conflicts with tableMappings");
             if (mappings.isEmpty()) mappings = published;
         }
-        if (direct && rules.get("literalTables") instanceof List<?> names && !mappings.isEmpty()) {
+        if (rules.get("literalTables") instanceof List<?> names && !mappings.isEmpty()) {
             for (Object name : names) {
                 if (!(name instanceof String table) || !table.contains(".") || !mappings.containsKey(table))
                     throw malformed("rename.literalTables requires dotted rename.map keys");
             }
         }
         for (String key : rules.keySet()) {
-            if (direct && "literalTables".equals(key)) continue;
-            if (!java.util.Set.of(REPLACE_KEY, "case", PREFIX_KEY, SUFFIX_KEY).contains(key)) {
+            if (!java.util.Set.of(REPLACE_KEY, "case", PREFIX_KEY, SUFFIX_KEY, "literalTables").contains(key)) {
                 throw malformed("rename contains an unsupported rule");
             }
         }

@@ -1389,18 +1389,27 @@ class PipelineDraftCompilerTest {
             var sync = ((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst();
             assertThat(sync.rename()).isEqualTo(compiler.compileGraphModelBranch(draft, "t").rename());
             assertThat(sync.rename().literalTables()).containsExactly("mysql.items");
+            assertPublishedNamesReopen(draft, "t");
         }
+    }
+
+    private void assertPublishedNamesReopen(PipelineDraft draft, String target) {
+        var published = compiler.compile(draft);
+        var expected = ((ServeBlock.Inline) published.serve()).sync().getFirst().rename();
+        var graph = draft.graph();
+        var nodes = graph.nodes().stream().map(node -> !"target".equals(node.type()) ? node :
+                new PipelineDraft.Node(node.id(), node.type(), node.sourceId(), node.table(),
+                        Map.of("rename", publishedRename(published)), Map.of())).toList();
+        var reopened = dagDraft(new PipelineDraft.Graph(nodes, graph.edges(), graph.viewport()));
+        assertThat(compiler.compileGraphModelBranch(reopened, target).rename()).isEqualTo(expected);
+        assertThat(((ServeBlock.Inline) compiler.compile(reopened).serve()).sync().getFirst().rename()).isEqualTo(expected);
     }
 
     @Test
     void publishedDirectNamesSurvivePreviewAndRepublication() {
         for (var config : List.<Map<String, Object>>of(Map.of("rename", Map.of("prefix", "live_")),
                 Map.of("tableMappings", List.of(Map.of("sourceTable", "old_orders", "targetTable", "archive"))))) {
-            var published = compiler.compile(renameDraft(config));
-            var expected = ((ServeBlock.Inline) published.serve()).sync().getFirst().rename();
-            var reopened = renameDraft(Map.of("rename", publishedRename(published)));
-            assertThat(compiler.compileGraphModelBranch(reopened, "target").rename()).isEqualTo(expected);
-            assertThat(((ServeBlock.Inline) compiler.compile(reopened).serve()).sync().getFirst().rename()).isEqualTo(expected);
+            assertPublishedNamesReopen(renameDraft(config), "target");
         }
     }
 
@@ -1485,6 +1494,7 @@ class PipelineDraftCompilerTest {
         var sync = ((ServeBlock.Inline) compiler.compile(filtered).serve()).sync().getFirst();
         assertThat(sync.rename()).isEqualTo(compiler.compileGraphModelBranch(filtered, "t").rename());
         assertThat(sync.rename().literalTables()).containsExactly("mysql.orders");
+        assertPublishedNamesReopen(filtered, "t");
         var copy = dagDraft(new PipelineDraft.Graph(List.of(source, target),
                 List.of(new PipelineDraft.Edge("a", "s", "t")), viewport));
         var resolved = compiler.compile(copy);
