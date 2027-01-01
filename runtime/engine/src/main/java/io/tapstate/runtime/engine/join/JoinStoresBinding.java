@@ -17,6 +17,14 @@ import java.util.Objects;
 @FunctionalInterface
 public interface JoinStoresBinding extends Serializable {
 
+    /** Only the ordinary snapshot-only DAG can opt into single-writer filing. */
+    record Snapshot(io.tapstate.runtime.engine.OperatorRunManifest manifest) implements JoinStoresBinding {
+        @Override
+        public ImapJoinStores bind(HazelcastInstance member, String pipelineId, String stepId) {
+            return new ImapJoinStores(member, pipelineId, stepId, manifest);
+        }
+    }
+
     /** The state one join step keeps, on the member this vertex is running on. */
     JoinStores bind(HazelcastInstance member, String pipelineId, String stepId);
 

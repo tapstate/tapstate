@@ -87,6 +87,14 @@ public final class ProtectedMap<K, V> {
         return waitingOut(() -> map.containsKey(key));
     }
 
+    public boolean evict(K key) {
+        return waitingOut(() -> map.evict(key));
+    }
+
+    public boolean isLocked(K key) {
+        return waitingOut(() -> map.isLocked(key));
+    }
+
     public void set(K key, V value) {
         waitingOut(() -> {
             map.set(key, value);
