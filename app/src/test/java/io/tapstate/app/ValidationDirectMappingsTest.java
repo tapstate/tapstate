@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
@@ -50,6 +51,27 @@ class ValidationDirectMappingsTest {
                     + rule + ", replace: {from: orders, to: invoices}}}]}", List.of("orders"), List.of(destination), false);
             assertThat(ValidationDirectMappings.declare(saved)).hasSize(1);
         });
+    }
+
+    @Test
+    void unqualifiedRoutesCannotGuessBetweenAliases() {
+        var rule = new RenameSpec(Map.of("right.orders", "archive"), null, null, null);
+        var sink = new SyncElement("out", "target", null, rule, null);
+        var aliases = List.<SourceRef>of(new SourceRef.Spec("input", null, null, "left", null),
+                new SourceRef.Spec("input", null, null, "right", null));
+        for (var order : List.of(aliases, aliases.reversed())) {
+            var flow = new PipelineResource("flow", null, order, null, null, null, null, null);
+            var right = new ValidationDeclarations.Route("input", "orders", FromRef.literal("right.orders"), List.of());
+            assertThat(ValidationSelectedDeclarations.directTable(flow, right, "orders", sink)).isEqualTo("archive");
+            for (var ref : List.of(FromRef.regex(".*orders"), FromRef.literal("orders"))) {
+                var route = new ValidationDeclarations.Route("input", "orders", ref, List.of());
+                assertThatThrownBy(() -> ValidationSelectedDeclarations.directTable(flow, route, "orders", sink))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                            assertThat(failure.args()).containsEntry("field", "selection.sourceScope");
+                        });
+            }
+        }
     }
 
     @Test

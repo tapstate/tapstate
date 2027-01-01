@@ -1780,26 +1780,28 @@ public final class PipelineDraftCompiler {
             return legacyTargetRename(target, graph, steps);
         }
         boolean direct = directCopy(graph, target.id());
-        Object literals = target.metadata().get("retainedLiteralTables");
-        Set<String> active = direct && literals instanceof List<?>
-                ? selectedOutputs(graph, target.id(), tableMappings.keySet()) : Set.of();
+        var rename = PipelineRepresentation.graphRename(rules == null ? Map.of() : rules, tableMappings, direct);
+        if (!direct) RenameRules.checkTransformedRename(rename, 0);
+        if (rename == null || rename.map() == null) return rename;
+        var literals = new java.util.TreeSet<String>();
+        if (rename.literalTables() != null) literals.addAll(rename.literalTables());
+        if (target.metadata().get("retainedLiteralTables") instanceof List<?> hidden) {
+            for (Object name : hidden) if (name instanceof String table && table.contains(".")
+                    && rename.map().containsKey(table)) literals.add(table);
+        }
+        if (literals.isEmpty()) return rename;
         // Keep provenance through publication. An absent sibling is not a map entry and can
         // only trigger validation if it is actually selected or discovered.
-        List<String> physical = new ArrayList<>();
-        if (literals instanceof List<?> hidden) {
-            for (Object name : hidden) {
-                if (!(name instanceof String table) || !table.contains(".") || !tableMappings.containsKey(table)) continue;
-                if (direct && !active.contains(table)) tableMappings.remove(table);
-                else physical.add(table);
-            }
+        var selected = new LinkedHashMap<>(rename.map());
+        if (direct) {
+            var active = selectedOutputs(graph, target.id(), selected.keySet());
+            for (String table : literals) if (!active.contains(table)) selected.remove(table);
+            literals.retainAll(selected.keySet());
         }
-        var rename = PipelineRepresentation.graphRename(rules == null ? Map.of() : rules, tableMappings);
-        if (!direct) RenameRules.checkTransformedRename(rename, 0);
-        if (rename != null && !physical.isEmpty()) {
-            rename = new RenameSpec(rename.map(), rename.caseMode(), rename.prefix(), rename.suffix(), rename.replace(),
-                    physical.stream().distinct().sorted().toList());
-        }
-        return rename;
+        if (selected.isEmpty() && rename.caseMode() == null && rename.prefix() == null && rename.suffix() == null
+                && rename.replace() == null) return null;
+        return new RenameSpec(selected.isEmpty() ? null : selected, rename.caseMode(), rename.prefix(), rename.suffix(),
+                rename.replace(), List.copyOf(literals));
     }
 
     private static Set<String> selectedOutputs(GraphInputs graph, String target, Set<String> mapped) {

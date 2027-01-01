@@ -1358,6 +1358,8 @@ class PipelineDraftCompilerTest {
         for (var rules : List.of(Map.of("case", "private-case-value"), Map.of("private-key", "x"),
                 java.util.Collections.singletonMap("replace", null),
                 Map.of("map", Map.of("old_orders", "x")),
+                Map.of("map", Map.of("old_orders", "x"), "literalTables", List.of("missing.table")),
+                Map.of("map", Map.of("old_orders", "x"), "literalTables", List.of("old_orders")),
                 Map.of("replace", Map.of("from", "", "to", "x")), Map.of("replace", Map.of("from", "x")),
                 Map.of("replace", Map.of("from", "x", "to", 5)), Map.of("prefix", 1))) {
             var invalid = renameDraft(Map.of("rename", rules));
@@ -1405,6 +1407,28 @@ class PipelineDraftCompilerTest {
         assertThat(rename).isEqualTo(compiler.compileGraphModelBranch(draft, "t").rename());
         assertThat(TableRename.apply(TableRename.mappingKey("orders", "mysql", rename), rename)).isEqualTo("orders");
         assertThat(TableRename.apply("mysql.orders", rename)).isEqualTo("archive");
+        var view = new PipelineRepresentation().toView(published, CanonicalHash.of(published),
+                List.of(new PipelineSourceSummary("mysql", null, "mysql")));
+        var sync = (Map<?, ?>) ((List<?>) view.serve().get("sync")).getFirst();
+        var imported = new PipelineDraft.Node("t", "target", "mongo", "orders",
+                Map.of("rename", sync.get("rename")), Map.of());
+        var reopened = dagDraft(new PipelineDraft.Graph(List.of(source, imported),
+                draft.graph().edges(), draft.graph().viewport()));
+        assertThat(compiler.compileGraphModelBranch(reopened, "t").rename()).isEqualTo(rename);
+        assertThat(((ServeBlock.Inline) compiler.compile(reopened).serve()).sync().getFirst().rename()).isEqualTo(rename);
+        var marked = new PipelineDraft.Node("t", "target", "mongo", "orders",
+                Map.of("tableMappings", target.config().get("tableMappings"),
+                        "rename", Map.of("literalTables", List.of("mysql.orders"))), Map.of());
+        var split = dagDraft(new PipelineDraft.Graph(List.of(source, marked),
+                draft.graph().edges(), draft.graph().viewport()));
+        assertThat(compiler.compileGraphModelBranch(split, "t").rename()).isEqualTo(rename);
+        var conflicting = renameDraft(Map.of("rename", sync.get("rename"), "tableMappings", List.of(
+                Map.of("sourceTable", "mysql.orders", "targetTable", "different"))));
+        assertThatThrownBy(() -> compiler.compileGraphModelBranch(conflicting, "target"))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                    assertThat(error.args()).containsEntry("reason", "rename.map conflicts with tableMappings");
+                });
     }
 
     @Test

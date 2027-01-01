@@ -126,12 +126,19 @@ final class ValidationSelectedDeclarations {
     }
 
     static String directTable(PipelineResource pipeline, ValidationDeclarations.Route route, String table, SyncElement sync) {
-        String binding = pipeline.sources().stream().filter(ref -> ref.id().equals(route.source()))
-                .map(SourceRef::binding).findFirst().orElse(route.source());
+        String binding = null;
         if (route.selector() instanceof FromRef.Literal literal) {
             String ref = literal.ref();
             if (route.table() == null) binding = ref;
             else if (ref.endsWith("." + table)) binding = ref.substring(0, ref.length() - table.length() - 1);
+        }
+        if (binding == null) {
+            for (var source : pipeline.sources()) {
+                if (!source.id().equals(route.source())) continue;
+                if (binding != null && !binding.equals(source.binding())) throw invalid("sourceScope");
+                binding = source.binding();
+            }
+            if (binding == null) throw invalid("sourceScope");
         }
         return TableRename.apply(TableRename.mappingKey(table, binding, sync.rename()), sync.rename());
     }

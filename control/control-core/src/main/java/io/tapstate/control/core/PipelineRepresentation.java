@@ -1003,9 +1003,26 @@ public final class PipelineRepresentation {
 
     // The graph already stores explicit exceptions in tableMappings. Never fold the display
     // name of its first table back into the rule, even when the last rule has been cleared.
-    static RenameSpec graphRename(Object raw, Map<String, String> mappings) {
+    static RenameSpec graphRename(Object raw, Map<String, String> mappings, boolean direct) {
         var rules = object(raw, RENAME_KEY);
+        // A published dotted-name exception carries its map alongside the literal markers.
+        if (direct && rules.get("literalTables") instanceof List<?> names && !names.isEmpty() && rules.containsKey("map")) {
+            var published = new LinkedHashMap<String, String>();
+            object(rules.remove("map"), "rename.map").forEach((key, value) -> {
+                if (fromRef(key, "rename.map key") instanceof FromRef.Regex)
+                    throw malformed("rename.map requires literal table names");
+                published.put(key, requiredString(value, "rename.map entry"));
+            });
+            for (Object name : names) {
+                if (!(name instanceof String table) || !table.contains(".") || !published.containsKey(table))
+                    throw malformed("rename.literalTables requires dotted rename.map keys");
+            }
+            if (!mappings.isEmpty() && !mappings.equals(published))
+                throw malformed("rename.map conflicts with tableMappings");
+            mappings = published;
+        }
         for (String key : rules.keySet()) {
+            if (direct && "literalTables".equals(key)) continue;
             if (!java.util.Set.of(REPLACE_KEY, "case", PREFIX_KEY, SUFFIX_KEY).contains(key)) {
                 throw malformed("rename contains an unsupported rule");
             }
