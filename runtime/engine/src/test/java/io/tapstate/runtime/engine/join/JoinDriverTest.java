@@ -1712,7 +1712,7 @@ class JoinDriverTest {
         }
     }
 
-    private static JoinPlan planOf(JoinKind kind) {
+    static JoinPlan planOf(JoinKind kind) {
         JoinTree from = new JoinTree.Join(
                 new JoinTree.Source("o", "orders"),
                 new JoinTree.Source("c", "customers"),
