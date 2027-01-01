@@ -268,8 +268,10 @@ public final class JoinDriver {
         batch++;
         mirroredThisBatch = false;
         prime(changes);
-        for (SourceChange change : changes) {
-            absorb(change);
+        if (stores instanceof ImapJoinStores maps && maps.snapshotBatches() && changes.size() > 1) {
+            absorbSnapshot(changes, maps);
+        } else {
+            for (SourceChange change : changes) absorb(change);
         }
         primed.clear();
         named.clear();
@@ -280,6 +282,45 @@ public final class JoinDriver {
             stores.putBatchesTakenIn(writer, batch);
         }
         tookIn = batch;
+    }
+
+    private void absorbSnapshot(List<SourceChange> changes, ImapJoinStores maps) {
+        int next = 0;
+        while (next < changes.size()) {
+            int start = next;
+            var facts = new LinkedHashMap<String, Map<String, Object>>();
+            while (next < changes.size() && facts.size() < SnapshotJoinWrites.MAX_KEYS) {
+                SourceChange change = changes.get(next);
+                Envelope event = change.event();
+                if (!factSource.equals(change.source()) || change.ownerKey() != null || event.op() != Op.READ
+                        || event.before() != null || event.after() == null) break;
+                String key = keyOf(event.after(), factKeyColumns);
+                if (key == null || !primed.containsKey(key) || primed.get(key) != null) break;
+                // Removing the negative lookup also keeps repeated keys on the ordinary path.
+                dropPrimed(key);
+                facts.put(key, stamped(event.after()));
+                next++;
+            }
+            if (facts.isEmpty()) {
+                absorb(changes.get(next++));
+                continue;
+            }
+            maps.putNewFacts(facts);
+            mirroredThisBatch = true;
+            for (Dimension dimension : dimensions) {
+                var additions = new LinkedHashMap<String, List<String>>();
+                facts.forEach((key, row) -> {
+                    String bucket = dimensionKeyIn(row, dimension);
+                    if (bucket != null) additions.computeIfAbsent(bucket, ignored -> new ArrayList<>()).add(key);
+                });
+                maps.appendNewFacts(dimension.source(), additions);
+            }
+            // A dimension arriving before the index was visible may have found no referrers.
+            for (int i = start; i < next; i++) {
+                Envelope event = changes.get(i).event();
+                queueRow(event.after(), event.ts(), false, event.positions());
+            }
+        }
     }
 
     /**

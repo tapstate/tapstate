@@ -4195,7 +4195,9 @@ final class StoreBackedDagSource implements DagSource {
         var pdk = boundCopy instanceof PdkSinkWriterFactory factory ? factory : null;
         String copyDeltaKey = pdk == null ? null : pdk.verifiedCopyDeltaKey();
         var copyWriter = copyDeltaKey == null ? boundCopy : pdk.proveCopyRouting(copyDeltaKey);
-        JoinStoresBinding joinState = manifest == null ? JoinStoresBinding.onTheCluster() : JoinStoresBinding.onTheCluster(manifest);
+        JoinStoresBinding joinState = manifest == null ? JoinStoresBinding.onTheCluster()
+                : snapshotOnly && !replicaSnapshot ? new JoinStoresBinding.Snapshot(manifest)
+                : JoinStoresBinding.onTheCluster(manifest);
         Map<String, JoinReplicaPreparation.Input> joinInputs = replicaSnapshot
                 ? replicaInputs(compiledJoins.values().iterator().next(), sourceVertices, captureBindings) : Map.of();
         var epochs = new LinkedHashMap<String, Long>();
