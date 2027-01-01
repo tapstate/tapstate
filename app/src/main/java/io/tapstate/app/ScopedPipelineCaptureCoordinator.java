@@ -1246,8 +1246,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
         var opportunity = binding == null || binding.captureId() == null ? null
                 : MongoCaptureCancellation.readForStartup(stores.configuration(), stores.preparations(), stores.scope(), binding.captureId()).orElse(null);
-        if (shared && previous != null && previous.chainId() != null && binding == null) throw refused();
-        boolean switching = previous != null && previous.chainId() != null && shared && !binding.chainId().equals(previous.chainId());
+        boolean switching = false;
+        if (shared && previous != null && previous.chainId() != null) {
+            if (binding == null) throw refused();
+            switching = !binding.chainId().equals(previous.chainId());
+        }
         var resolutionBeforePreparation = selected.orElseThrow();
         if (shared && binding != null && !reference.nodeConfig().isEmpty()
                 && PipelineConnectorExecutions.usesAuthoredChain(binding, PipelineSourceConfig.authoredChain(reference, definition))) {

@@ -91,6 +91,10 @@ class PipelineSourceNodeSettingsIT {
                     () -> control.srsDetails(SOURCE, "").toString());
             control.lifecycle(original, LifecycleVerb.START);
             awaitRow(files, oldOutput, 3);
+            String consumer = SrsConsumerId.of(original, SOURCE).value();
+            Await.until("the restarted reader to acknowledge the change captured while stopped", TIMEOUT,
+                    () -> documents.consumerReadSeq(oldChain, consumer, "orders") > stoppedSequence,
+                    () -> "orders sequence " + documents.consumerReadSeq(oldChain, consumer, "orders") + ", stopped at " + stoppedSequence);
             assertThat(chainFor(documents, original)).isEqualTo(oldChain);
             assertThat(documents.miningChainIds()).containsExactly(oldChain);
 
