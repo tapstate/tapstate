@@ -1042,6 +1042,7 @@ final class StoreBackedDagSource implements DagSource {
         var ctx = new StreamPlanContext(pipeline, branch, inputs, editor, graph, edit, stepSignatures);
         var result = new ArrayList<StreamModelPlan>();
         var destinations = new LinkedHashMap<String, TargetTable>();
+        TapstateException invalidName = null;
         for (String arriving : streams) {
             try {
                 var target = TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners);
@@ -1049,8 +1050,10 @@ final class StoreBackedDagSource implements DagSource {
             } catch (TapstateException invalid) {
                 if (!editor || invalid.code() != io.tapstate.core.dsl.DslError.ILLEGAL_VALUE) throw invalid;
                 if (requestedTable == null) graph.record(invalid);
+                else if (direct && invalidName == null) invalidName = invalid;
             }
         }
+        if (destinations.isEmpty() && invalidName != null) graph.record(invalidName);
         if (direct && branch.rename() != null && destinations.size() > 1) {
             // A draft branch has no writer. Scope its claims to this node and restore the terminal for Union detection.
             var sink = new SyncElement(node, node, null, branch.rename(), null);

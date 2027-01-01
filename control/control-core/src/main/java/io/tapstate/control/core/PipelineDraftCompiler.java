@@ -1603,7 +1603,7 @@ public final class PipelineDraftCompiler {
         var outputs = new LinkedHashMap<String, List<String>>();
         var refs = graphOutputs(nodeId, graph, outputs, new HashSet<>(), steps);
         if (refs.isEmpty()) throw new IllegalArgumentException("node requires an input: " + nodeId);
-        boolean dynamicCopy = NODE_TYPE_TARGET.equals(selected.type()) && directCopy(graph, nodeId)
+        boolean dynamicCopy = NODE_TYPE_TARGET.equals(selected.type()) && directCopy(graph)
                 && refs.stream().anyMatch(PipelineDraftCompiler::isRegexReference);
         var active = dynamicCopy ? graph.bindings() : modelBindings(graph, outputs.keySet(), steps);
         var rename = NODE_TYPE_TARGET.equals(selected.type())
@@ -1768,8 +1768,9 @@ public final class PipelineDraftCompiler {
         return List.copyOf(result);
     }
 
-    private static boolean directCopy(GraphInputs graph, String target) {
-        return graph.nodes().values().stream().allMatch(node -> node.id().equals(target) || FIELD_SOURCE.equals(node.type()));
+    private static boolean directCopy(GraphInputs graph) {
+        return graph.nodes().values().stream()
+                .allMatch(node -> FIELD_SOURCE.equals(node.type()) || NODE_TYPE_TARGET.equals(node.type()));
     }
 
     private static RenameSpec graphTargetNames(PipelineDraft.Node target, GraphInputs graph,
@@ -1779,7 +1780,7 @@ public final class PipelineDraftCompiler {
         if (tableMappings.isEmpty() && rules == null) {
             return legacyTargetRename(target, graph, steps);
         }
-        boolean direct = directCopy(graph, target.id());
+        boolean direct = directCopy(graph);
         var rename = PipelineRepresentation.graphRename(rules == null ? Map.of() : rules, tableMappings, direct);
         if (!direct) RenameRules.checkTransformedRename(rename, 0);
         if (rename == null || rename.map() == null) return rename;

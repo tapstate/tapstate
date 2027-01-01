@@ -1357,7 +1357,7 @@ class PipelineDraftCompilerTest {
     void rejectsMalformedGraphRenameRulesInsteadOfSilentlyDroppingThem() {
         for (var rules : List.of(Map.of("case", "private-case-value"), Map.of("private-key", "x"),
                 java.util.Collections.singletonMap("replace", null),
-                Map.of("map", Map.of("old_orders", "x")),
+                Map.of("map", Map.of("/old_.*/", "x")),
                 Map.of("map", Map.of("old_orders", "x"), "literalTables", List.of("missing.table")),
                 Map.of("map", Map.of("old_orders", "x"), "literalTables", List.of("old_orders")),
                 Map.of("replace", Map.of("from", "", "to", "x")), Map.of("replace", Map.of("from", "x")),
@@ -1393,6 +1393,35 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void publishedDirectNamesSurvivePreviewAndRepublication() {
+        for (var config : List.<Map<String, Object>>of(Map.of("rename", Map.of("prefix", "live_")),
+                Map.of("tableMappings", List.of(Map.of("sourceTable", "old_orders", "targetTable", "archive"))))) {
+            var published = compiler.compile(renameDraft(config));
+            var expected = ((ServeBlock.Inline) published.serve()).sync().getFirst().rename();
+            var reopened = renameDraft(Map.of("rename", publishedRename(published)));
+            assertThat(compiler.compileGraphModelBranch(reopened, "target").rename()).isEqualTo(expected);
+            assertThat(((ServeBlock.Inline) compiler.compile(reopened).serve()).sync().getFirst().rename()).isEqualTo(expected);
+        }
+    }
+
+    @Test
+    void anotherCopyTargetDoesNotTurnAReplacementIntoATransform() {
+        var graph = renameDraft(Map.of("rename", Map.of("replace", Map.of("from", "old_", "to", "")))).graph();
+        var other = new PipelineDraft.Node("other", "target", "second", null, Map.of(), Map.of());
+        var edit = dagDraft(new PipelineDraft.Graph(List.of(graph.nodes().getFirst(), graph.nodes().getLast(), other),
+                List.of(graph.edges().getFirst(), new PipelineDraft.Edge("b", "source", "other")), graph.viewport()));
+        var rename = compiler.compileGraphModelBranch(edit, "target").rename();
+        assertThat(TableRename.apply("old_orders", rename)).isEqualTo("orders");
+        assertThatThrownBy(() -> compiler.compile(edit)).hasMessageContaining("more than one target");
+    }
+
+    private static Object publishedRename(PipelineResource published) {
+        var view = new PipelineRepresentation().toView(published, CanonicalHash.of(published),
+                List.of(new PipelineSourceSummary("mysql", null, "mysql")));
+        return ((Map<?, ?>) ((List<?>) view.serve().get("sync")).getFirst()).get("rename");
+    }
+
+    @Test
     void aDottedExceptionNeedsNoBulkRule() {
         var source = new PipelineDraft.Node("s", "source", "mysql", "orders",
                 Map.of("tables", List.of(Map.of("table", "orders"), Map.of("table", "mysql.orders"))), Map.of());
@@ -1407,22 +1436,23 @@ class PipelineDraftCompilerTest {
         assertThat(rename).isEqualTo(compiler.compileGraphModelBranch(draft, "t").rename());
         assertThat(TableRename.apply(TableRename.mappingKey("orders", "mysql", rename), rename)).isEqualTo("orders");
         assertThat(TableRename.apply("mysql.orders", rename)).isEqualTo("archive");
-        var view = new PipelineRepresentation().toView(published, CanonicalHash.of(published),
-                List.of(new PipelineSourceSummary("mysql", null, "mysql")));
-        var sync = (Map<?, ?>) ((List<?>) view.serve().get("sync")).getFirst();
+        var saved = publishedRename(published);
         var imported = new PipelineDraft.Node("t", "target", "mongo", "orders",
-                Map.of("rename", sync.get("rename")), Map.of());
+                Map.of("rename", saved), Map.of());
         var reopened = dagDraft(new PipelineDraft.Graph(List.of(source, imported),
                 draft.graph().edges(), draft.graph().viewport()));
         assertThat(compiler.compileGraphModelBranch(reopened, "t").rename()).isEqualTo(rename);
         assertThat(((ServeBlock.Inline) compiler.compile(reopened).serve()).sync().getFirst().rename()).isEqualTo(rename);
+        var markers = new LinkedHashMap<String, Object>();
+        markers.put("map", null);
+        markers.put("literalTables", List.of("mysql.orders"));
         var marked = new PipelineDraft.Node("t", "target", "mongo", "orders",
                 Map.of("tableMappings", target.config().get("tableMappings"),
-                        "rename", Map.of("literalTables", List.of("mysql.orders"))), Map.of());
+                        "rename", markers), Map.of());
         var split = dagDraft(new PipelineDraft.Graph(List.of(source, marked),
                 draft.graph().edges(), draft.graph().viewport()));
         assertThat(compiler.compileGraphModelBranch(split, "t").rename()).isEqualTo(rename);
-        var conflicting = renameDraft(Map.of("rename", sync.get("rename"), "tableMappings", List.of(
+        var conflicting = renameDraft(Map.of("rename", saved, "tableMappings", List.of(
                 Map.of("sourceTable", "mysql.orders", "targetTable", "different"))));
         assertThatThrownBy(() -> compiler.compileGraphModelBranch(conflicting, "target"))
                 .isInstanceOfSatisfying(TapstateException.class, error -> {

@@ -2180,6 +2180,8 @@ class StoreBackedDagSourceTargetModelTest {
             var dag = new StoreBackedDagSource(store).forDraftModels(inputs);
             assertThat(dag.draftModelOutputs("sink", branch, inputs, null))
                     .extracting(plan -> plan.diagnostic()).containsExactlyInAnyOrder(null, DslError.ILLEGAL_VALUE.code());
+            assertThat(dag.draftModelOutputs("sink", branch, inputs, "old_"))
+                    .extracting(plan -> plan.diagnostic()).containsExactly(DslError.ILLEGAL_VALUE.code());
             assertThat(dag.draftModelOutputs("sink", branch, inputs, "orders")).singleElement().satisfies(plan -> {
                 assertThat(plan.output().table()).isEqualTo("orders");
                 assertThat(plan.deriveJson().get()).contains("\"id\"");
