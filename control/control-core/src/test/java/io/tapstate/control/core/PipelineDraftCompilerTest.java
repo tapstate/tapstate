@@ -1338,6 +1338,21 @@ class PipelineDraftCompilerTest {
         assertThat(((ServeBlock.Inline) cleared.serve()).sync().getFirst().rename()).isNull();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void nullGraphRenameKeepsLegacyNamesAndExplicitMappings(boolean mapped) {
+        var config = new java.util.LinkedHashMap<String, Object>();
+        config.put("rename", null);
+        if (mapped) config.put("tableMappings", List.of(Map.of("sourceTable", "orders", "targetTable", "archive")));
+        var source = new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of(), Map.of());
+        var target = new PipelineDraft.Node("t", "target", "mongo", "legacy", config, Map.of());
+        var draft = dagDraft(new PipelineDraft.Graph(List.of(source, target),
+                List.of(new PipelineDraft.Edge("a", "s", "t")), new PipelineDraft.Viewport(0, 0, 1)));
+        var rename = ((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst().rename();
+        assertThat(rename).isEqualTo(compiler.compileGraphModelBranch(draft, "t").rename());
+        assertThat(TableRename.apply("orders", rename)).isEqualTo(mapped ? "archive" : "legacy");
+    }
+
     @Test
     void rejectsMalformedGraphRenameRulesInsteadOfSilentlyDroppingThem() {
         for (var rules : List.of(Map.of("case", "private-case-value"), Map.of("private-key", "x"),

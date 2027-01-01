@@ -223,9 +223,10 @@ class RenameRulesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"absent", "empty", "mapped", "prefix", "suffix", "case"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"absent", "empty", "mapped", "prefix", "suffix", "case", "replace"})
     void identicalExplicitKeysKeepTheirOriginalGrouping(String mode) {
         RenameSpec rule = switch (mode) {
+            case "replace" -> new RenameSpec(null, null, null, null, new RenameSpec.Replacement("orders", "live_orders"));
             case "absent" -> null;
             case "prefix" -> new RenameSpec(null, null, "live_", null);
             case "suffix" -> new RenameSpec(null, null, null, "_v1");

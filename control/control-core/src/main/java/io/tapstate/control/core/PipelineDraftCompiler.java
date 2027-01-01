@@ -1775,7 +1775,8 @@ public final class PipelineDraftCompiler {
     private static RenameSpec graphTargetNames(PipelineDraft.Node target, GraphInputs graph,
             Map<String, Step.Inline> steps) {
         Map<String, String> tableMappings = graphTargetMappings(target);
-        if (tableMappings.isEmpty() && !target.config().containsKey("rename")) {
+        Object rules = target.config().get("rename");
+        if (tableMappings.isEmpty() && rules == null) {
             return legacyTargetRename(target, graph, steps);
         }
         boolean direct = directCopy(graph, target.id());
@@ -1792,7 +1793,7 @@ public final class PipelineDraftCompiler {
                 else physical.add(table);
             }
         }
-        var rename = PipelineRepresentation.graphRename(target.config().getOrDefault("rename", Map.of()), tableMappings);
+        var rename = PipelineRepresentation.graphRename(rules == null ? Map.of() : rules, tableMappings);
         if (!direct) RenameRules.checkTransformedRename(rename, 0);
         if (rename != null && !physical.isEmpty()) {
             rename = new RenameSpec(rename.map(), rename.caseMode(), rename.prefix(), rename.suffix(), rename.replace(),

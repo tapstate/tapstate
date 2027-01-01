@@ -2016,9 +2016,10 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "empty", "absent", "replacement", "prefix", "suffix", "case"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "empty", "absent", "replacement", "prefix", "suffix", "case", "replaceBoth"})
     void editAndWriterSelectTheSamePhysicalInputs(String mode) {
         var rename = switch (mode) {
+            case "replaceBoth" -> new RenameSpec(null, null, null, null, new RenameSpec.Replacement("orders", "live_orders"));
             case "replacement" -> new RenameSpec(Map.of("other.orders", "sibling"), null, null, null,
                     new RenameSpec.Replacement("orders", "live_orders"));
             case "active" -> new RenameSpec(Map.of("other.orders", "sibling"), null, "live_", null);
@@ -2030,7 +2031,7 @@ class StoreBackedDagSourceTargetModelTest {
         };
         var expected = switch (mode) {
             case "active", "replacement" -> List.of("live_orders", "sibling");
-            case "prefix" -> List.of("live_orders");
+            case "prefix", "replaceBoth" -> List.of("live_orders");
             case "suffix" -> List.of("orders_v1");
             case "case" -> List.of("ORDERS");
             default -> List.of("orders");
@@ -2055,7 +2056,7 @@ class StoreBackedDagSourceTargetModelTest {
                     .extracting(row -> row.table()).containsOnlyElementsOf(expected);
             dag.validateStart("p");
             dag.dagFor("p");
-            assertThat(targets.values()).extracting(TargetTable::name).containsOnlyElementsOf(expected);
+            assertThat(targets.values()).hasSize(2).extracting(TargetTable::name).containsOnlyElementsOf(expected);
         }
     }
 

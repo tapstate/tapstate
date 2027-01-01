@@ -129,7 +129,7 @@ public final class RenameRules {
         return selected;
     }
 
-    /** Legacy bulk rules operate on physical names. One identity entry cannot bridge distinct groups. */
+    /** A rule groups equal physical names within one writer. Distinct inputs still need explicit sharing. */
     public static final class DestinationClaims {
         private String original;
         private boolean sameName = true;
@@ -139,7 +139,7 @@ public final class RenameRules {
         public boolean add(SyncElement sync, String target, String table, String key, boolean closedPhysicalKey) {
             var rule = sync.rename();
             if (original == null) original = table;
-            sameName &= original.equals(table) && (target.equals(table) || rule != null && rule.replace() == null);
+            sameName &= original.equals(table);
             explicit &= rule != null && rule.replace() == null && rule.map() != null && target.equals(rule.map().get(key));
             if (closedPhysicalKey) {
                 if (physicalKey == null) physicalKey = key;
