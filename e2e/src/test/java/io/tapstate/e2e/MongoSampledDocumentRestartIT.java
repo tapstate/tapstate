@@ -20,6 +20,69 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MongoSampledDocumentRestartIT {
     private static final String PIPELINE = "sampled_document_restart";
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void mixedIntegerWidthsSurviveSnapshotCdcAndRestart(boolean shared) {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var mongo = mongo(); var storage = PreparedNativeStore.createOn(mongo).retainingConnectorDirectory();
+                var client = MongoClients.create(mongo.getReplicaSetUrl("input"))) {
+            String input = mongo.getReplicaSetUrl("input");
+            var source = client.getDatabase("input").getCollection("orders");
+            var target = client.getDatabase("output").getCollection("orders");
+            var narrow = integerRow("a", 25, "snapshot");
+            var wide = integerRow("b", 25L, "snapshot");
+            source.insertMany(List.of(narrow, wide));
+            var resources = new java.util.HashMap<>(workspace(input, mongo.getReplicaSetUrl("output")));
+            resources.compute("pipeline.tap.yml", (file, yaml) -> yaml.replace("source: sampled_input",
+                    "source: [{ id: sampled_input, srs: " + shared + " }]"));
+            try (var first = InProcessServer.startPrepared(storage)) {
+                var control = new ControlPlane(first.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                control.apply(resources);
+                control.discoverSchema("sampled_input", "mongodb", Map.of("uri", input, "database", "input"));
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                assertIntegerRow(control, target, narrow);
+                assertIntegerRow(control, target, wide);
+                Await.until("snapshot to land before inserting a change", () -> !control.snapshotTables(PIPELINE).isEmpty()
+                                && control.snapshotTables(PIPELINE).values().stream().allMatch(t -> t.landed()),
+                        () -> "snapshot=" + control.snapshotTables(PIPELINE));
+                var live = integerRow("c", Integer.MIN_VALUE, "insert");
+                source.insertOne(live);
+                assertIntegerRow(control, target, live);
+                var update = integerRow("b", 25, "update");
+                source.replaceOne(new Document("_id", "b"), update);
+                assertIntegerRow(control, target, update);
+            }
+            var offline = integerRow("a", Integer.MAX_VALUE, "offline");
+            source.replaceOne(new Document("_id", "a"), offline);
+            try (var second = InProcessServer.startPrepared(storage)) {
+                var control = new ControlPlane(second.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                assertIntegerRow(control, target, offline);
+                var resumed = integerRow("c", 25L, "resumed");
+                source.replaceOne(new Document("_id", "c"), resumed);
+                assertIntegerRow(control, target, resumed);
+            }
+        }
+    }
+
+    private static Document integerRow(String id, Number qty, String phase) {
+        return new Document("_id", id).append("phase", phase).append("qty", qty)
+                .append("detail", new Document("qty", qty)).append("values", List.of(25, 25L, qty));
+    }
+
+    private static void assertIntegerRow(ControlPlane control, MongoCollection<Document> target, Document expected) {
+        var id = new Document("_id", expected.get("_id"));
+        Await.until("the expected change to arrive", () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            var actual = target.find(id).first();
+            return actual != null && expected.get("phase").equals(actual.get("phase"));
+        }, () -> "actual=" + target.find(id).first() + ", failure=" + control.failure(PIPELINE));
+        assertThat(target.find(id).first().toBsonDocument()).isEqualTo(expected.toBsonDocument());
+    }
+
     @Test void offlineSampleChangesAndLaterMixedValuesSurviveRepeatedRetainedRestarts() {
         DockerGate.require(); RealConnectorGate.require("mongodb");
         try (var mongo = mongo(); var storage = PreparedNativeStore.createOn(mongo).retainingConnectorDirectory();

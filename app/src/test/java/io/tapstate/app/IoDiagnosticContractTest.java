@@ -72,6 +72,10 @@ class IoDiagnosticContractTest {
         var codes = List.of(IoError.values());
         assertThat(codes).hasSize(74).extracting(IoError::code).doesNotHaveDuplicates();
         var catalog = MessageCatalog.bundled();
+        var conflict = catalog.render(captureConflict.code(), Map.of(
+                "source", "orders", "capture", "retained", "pipelines", "copy"), Locale.ENGLISH);
+        assertThat(conflict.message()).contains("orders", "retained", "copy", "connector version");
+        assertThat(conflict.solution()).contains("srs: false", "full reload", "srs.key", "checkpoints");
         for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
             var upgrade = catalog.render(IoError.NEST_STATE_REBUILD_REQUIRED.code(), Map.of("pipeline", "orders"), locale);
             assertThat(upgrade.message()).contains("orders", "Nest");

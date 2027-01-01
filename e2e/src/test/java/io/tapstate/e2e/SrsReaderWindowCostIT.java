@@ -167,7 +167,7 @@ class SrsReaderWindowCostIT {
                 var event = cursor.tryNext();
                 if (event == null) continue;
                 var row = logged ? event.getFullDocument().get("after", Document.class) : event.getFullDocument();
-                int id = ((Number) row.get("oid")).intValue();
+                int id = logged ? SrsLogJobRecoveryIT.readInt32(row, "oid") : ((Number) row.get("oid")).intValue();
                 assertThat(result.put(id, event.getWallTime().getValue())).as("sample event %d", id).isNull();
             }
             assertThat(result).hasSize(COUNT);

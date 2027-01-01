@@ -17,6 +17,11 @@ import io.tapstate.spi.store.StorePort;
 import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
+import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.schema.value.TapNumberValue;
+import io.tapdata.entity.schema.value.TapRawValue;
+import io.tapstate.adapters.pdk.TapEventCodec;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
@@ -57,6 +62,46 @@ class PreviewMaterializerSinkWriterFactoryTest {
     @AfterAll
     static void stopMember() {
         member.shutdown();
+    }
+
+    @Test
+    void materializedNumericWrappersAreRestoredForTheTargetPreview() throws Exception {
+        var name = mapName();
+        var codecs = new TapCodecsRegistry();
+        var big = java.math.BigInteger.TEN.pow(38);
+        var source = TapInsertRecordEvent.create().table("orders").after(Map.of(
+                "id", new TapRawValue((short) 25), "items", List.of(TapNumberValue.ofNumber(big))));
+        var event = TapEventCodec.decodeSnapshotRow(source, codecs, Map.of());
+        try (var writer = factory(name, Map.of("orders", List.of("id")), WriteMode.UPSERT).getEx()) {
+            writer.write(List.of(event, event)).toCompletableFuture().join();
+        }
+        Map<String, String> stored = member.getMap(name);
+        assertThat(stored).containsOnlyKeys("orders:[25]");
+        var image = PreviewDocumentStorage.decode(stored.get("orders:[25]"));
+        assertThat(image).isEqualTo(event.after());
+        var result = (TapInsertRecordEvent) TapEventCodec.encode(Envelope.read(1, "orders", image, null), codecs);
+        assertThat(result.getAfter()).containsEntry("id", (short) 25)
+                .containsEntry("items", List.of(new java.math.BigDecimal(big)));
+    }
+
+    @Test
+    void previewReadbackPreservesSourceClocksAndLeavesSimilarTextUntouched() throws Exception {
+        String name = mapName();
+        var codecs = new TapCodecsRegistry();
+        var local = java.time.LocalDateTime.parse("2026-11-01T01:30:12.123456789");
+        var clocks = List.of(local, local.toLocalTime(), local.toLocalDate(),
+                java.time.OffsetTime.parse("01:30:12.123456789+05:45"), local.toString());
+        var source = TapInsertRecordEvent.create().table("orders").after(Map.of(
+                "values", clocks, "raw", new TapRawValue(clocks)));
+        var event = TapEventCodec.decodeChange(source, codecs, Map.of());
+        try (var writer = factory(name, Map.of(), WriteMode.APPEND).getEx()) {
+            writer.write(List.of(event)).toCompletableFuture().join();
+        }
+        var document = member.<String, String>getMap(name).values().iterator().next();
+        var image = PreviewDocumentStorage.decode(document);
+        assertThat(image).isEqualTo(event.after());
+        var output = (TapInsertRecordEvent) TapEventCodec.encode(Envelope.read(1L, "orders", image, null), codecs);
+        assertThat(output.getAfter()).containsEntry("values", clocks).containsEntry("raw", clocks);
     }
 
     @Test

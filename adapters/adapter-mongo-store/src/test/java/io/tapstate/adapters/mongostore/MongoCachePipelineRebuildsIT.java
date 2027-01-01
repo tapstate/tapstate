@@ -562,6 +562,7 @@ class MongoCachePipelineRebuildsIT {
                     new WriterProgress(new io.tapstate.core.event.SourceOrder(2,2),null),shared.run.originalClaim())).isTrue();
             assertThat(shared.consumers.progress(shared.run.context()).orElseThrow().ringDoneThrough()).containsEntry("orders",2L);
             assertThat(shared.chains.load(shared.chain).orElseThrow().checkpoint()).isEqualTo(shared.checkpoint);
+            shared.chains.setRetentionPolicy(shared.chain, 0, Map.of("orders", 7, "quiet", 7), false, shared.capture).orElseThrow();
             log.trim(shared.ring("orders"),2,shared.capture);
             assertThat(log.bounds(shared.ring("orders")).trimmedThrough()).isEqualTo(0);
             assertThat(log.load(shared.ring("orders"),1)).isPresent();assertThat(log.load(shared.ring("orders"),2)).isPresent();
@@ -645,6 +646,7 @@ class MongoCachePipelineRebuildsIT {
                     new SrsModelKey(shared.chain,name,f.business.cacheIncarnation(),3,0),shared.ring(name),actual.get(name),shared.capture);
             var log=new MongoSrsLogStore(f.cacheClient,SystemCollections.SRS_EVENTS.on(f.cache),SystemCollections.SRS_LOG_BOUNDS.on(f.cache),
                     SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.cache),shared.models);
+            shared.chains.setRetentionPolicy(shared.chain, 0, Map.of("orders", 7, "quiet", 7), false, shared.capture).orElseThrow();
             for(String name:List.of("orders","quiet"))log.trim(shared.ring(name),0,shared.capture);
             assertThat(shared.models.reclaim(shared.chain,shared.capture)).isZero();
             pin.models().values().forEach(key -> assertThat(shared.models.load(key)).isPresent());
