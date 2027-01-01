@@ -135,6 +135,29 @@ class DraftModelPlannerTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void duplicateStreamValidationUsesTheWholeDraft(boolean withView) {
+        var store = new InMemoryStorePort();
+        seed(store, "crm", "orders", "crm.orders");
+        seed(store, "other", "orders");
+        var source = new PipelineDraft.Node("s", "source", "crm", null,
+                Map.of("tables", List.of(Map.of("table", ".*", "tableKind", "regex"))), Map.of());
+        var other = new PipelineDraft.Node("o", "source", "other", "orders", Map.of(), Map.of());
+        var target = new PipelineDraft.Node("tgt", "target", "warehouse", null, Map.of(), Map.of());
+        var view = new PipelineDraft.Node("v", "view", null, null, Map.of("primaryKey", "id"), Map.of());
+        var edges = new java.util.ArrayList<>(List.of(new PipelineDraft.Edge("a", "s", "tgt"),
+                new PipelineDraft.Edge("b", "o", "tgt")));
+        if (withView) edges.add(new PipelineDraft.Edge("c", "o", "v"));
+        var graph = new PipelineDraft.Graph(withView ? List.of(source, other, target, view) : List.of(source, other, target),
+                edges, new PipelineDraft.Viewport(0, 0, 1));
+        for (var answer : savedAndCandidate(store, graph)) {
+            if (withView) assertThat(answer.outputs()).anyMatch(item -> "crm.orders".equals(item.table()) && item.model() != null);
+            else assertThat(answer.outputs()).anyMatch(item -> io.tapstate.core.dsl.DslError.COMPOSITION.code().equals(item.diagnostic())
+                    && item.model() == null);
+        }
+    }
+
     @Test
     void aParallelViewKeepsLegacyCaseGroupingInBothDraftReads() {
         var store = new InMemoryStorePort();

@@ -1029,7 +1029,7 @@ final class StoreBackedDagSource implements DagSource {
         var graph = new PartialOutputStreams(pipeline, unresolved, terminal);
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
-        if (pipeline.view() == null && graph.steps.isEmpty())
+        if ((!editor || direct) && pipeline.view() == null && graph.steps.isEmpty())
             rejectDuplicateStreams(graph.vertices, streams, graph::record);
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
         var landedBy = new LinkedHashMap<String, List<String>>();
