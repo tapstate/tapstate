@@ -156,6 +156,23 @@ class DraftModelPlannerTest {
             else assertThat(answer.outputs()).anyMatch(item -> io.tapstate.core.dsl.DslError.COMPOSITION.code().equals(item.diagnostic())
                     && item.model() == null);
         }
+        if (withView) return;
+        var draft = new PipelineDraft("copy", 1, 1, PipelineDraft.Mode.DAG, "copy", null, graph,
+                null, null, null, null, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+        var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(draft);
+        var drafts = Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class);
+        var preview = Mockito.mock(StorePort.class);
+        Mockito.when(preview.drafts()).thenReturn(drafts);
+        Mockito.when(drafts.get("copy")).thenReturn(java.util.Optional.of(draft));
+        Mockito.when(preview.draftModels()).thenReturn(new MemoryDraftModelStore());
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var dag = new StoreBackedDagSource(store).forDraftModels(inputs);
+        var request = new io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection("tgt", 1);
+        assertThatThrownBy(() -> DraftPreviewModels.capture(preview, dag, inputs, compiled, "tgt", request, () -> {}))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ActuationError.PREVIEW_REFUSED);
+                    assertThat(failure.args().get("reason").toString()).contains(io.tapstate.core.dsl.DslError.COMPOSITION.code());
+                });
     }
 
     @Test

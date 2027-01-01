@@ -772,6 +772,18 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void qualifiedMappingsNameTheSameTargetInTheGraphAndWriter() {
+        var store = mixedSourceStore("[orders]");
+        pipeline(store, "serve: {from: src.orders, sync: [{id: sink, source: target, rename: {map: {src.orders: archive}}}]}");
+        var view = views(store).get("p");
+        assertThat(view.outputTargets().outputs()).extracting(t -> t.table()).containsExactly("archive");
+        assertThat(view.dag().nodes()).filteredOn(n -> n.type().equals("target")).singleElement().satisfies(node -> {
+            assertThat(node.label()).isEqualTo("archive");
+            assertThat(node.id()).isEqualTo("target:target:archive");
+        });
+    }
+
+    @Test
     void pendingRegexDoesNotConsumeADottedPhysicalName() {
         var store = mixedSourceStore("[src.orders, '/^orders$/']");
         pipeline(store, "serve: {from: [src.src.orders, '/^orders$/'], sync: [{id: sink, source: target}]}");

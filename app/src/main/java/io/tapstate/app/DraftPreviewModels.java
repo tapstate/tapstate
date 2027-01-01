@@ -68,8 +68,10 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
         }
         var upstream = new PipelineResource(id, null, selected.sources(), selected.transforms() == null ? List.of() : selected.transforms(),
                 null, null, null, null);
+        boolean direct = sync != null && original.view() == null
+                && (original.transforms() == null || original.transforms().isEmpty());
         var plans = source.draftModelOutputs(selection.nodeId(), new ModelBranch(upstream, refs, rename), inputs,
-                null, sync != null && TargetModelResolver.checksDestinations(original, sync));
+                null, direct);
         var models = store.draftModels();
         var rows = DraftNodeModels.materialize(models, id, selection.revision(), plans);
         long delayMillis = 100;

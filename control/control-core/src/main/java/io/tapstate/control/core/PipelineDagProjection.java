@@ -66,13 +66,13 @@ final class PipelineDagProjection {
                     : ((ServeBlock.Use) pipeline.serve()).from();
             var syncs = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.sync()
                     : shared == null ? null : shared.sync();
-            List<String> declared = syncs == null || syncs.isEmpty() ? List.of() : tablesForTerminal(from, stepsById);
+            List<FromRef> declared = syncs == null || syncs.isEmpty() ? List.of() : references(from);
             // Use declaration order and names for identity even when discovery finishes out of order.
             var identities = new LinkedHashMap<Sink, String>();
             if (syncs != null) for (var sync : syncs) {
                 var sink = new Sink(io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync), sync.source());
                 destinations.putIfAbsent(sink, new LinkedHashSet<>());
-                identities.put(sink, TableRename.apply(declared.getFirst(), sync.rename()));
+                identities.put(sink, directName(declared.getFirst(), sourceSummaries, sync));
             }
             if (resolved != null) for (var output : resolved.outputs()) {
                 destinations.computeIfAbsent(new Sink(output.element(), output.connection()), ignored -> new LinkedHashSet<>())
@@ -86,8 +86,8 @@ final class PipelineDagProjection {
                     var names = destinations.get(new Sink(key, sync.source()));
                     names.addAll(pending);
                     if (names.isEmpty() && (resolved == null || resolved.unresolved().isEmpty()))
-                        declared.forEach(table -> names.add(TableRename.apply(table, sync.rename())));
-                    if (names.isEmpty()) names.addAll(declared);
+                        declared.forEach(ref -> names.add(directName(ref, sourceSummaries, sync)));
+                    if (names.isEmpty()) declared.forEach(ref -> names.add(tableForTerminal(ref)));
                 }
             }
             destinations.forEach((sink, names) -> {
@@ -338,13 +338,23 @@ final class PipelineDagProjection {
         return List.copyOf(tables);
     }
 
-    private static void collectTablesForClause(FromClause from, Map<String, Step> stepsById,
-            Set<String> visiting, Set<String> tables) {
-        List<FromRef> refs = switch (from) {
+    private static String directName(FromRef ref, List<PipelineSourceSummary> sources, SyncElement sync) {
+        String table = tableForTerminal(ref);
+        var source = ref instanceof FromRef.Literal ? resolveSourceTable(ref, sources) : null;
+        String binding = source == null ? null : source.source().binding();
+        return TableRename.apply(TableRename.mappingKey(table, binding, sync.rename()), sync.rename());
+    }
+
+    private static List<FromRef> references(FromClause from) {
+        return switch (from) {
             case FromClause.Flow flow -> flow.refs();
             case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
         };
-        for (FromRef reference : refs) {
+    }
+
+    private static void collectTablesForClause(FromClause from, Map<String, Step> stepsById,
+            Set<String> visiting, Set<String> tables) {
+        for (FromRef reference : references(from)) {
             collectTablesForRef(reference, stepsById, visiting, tables);
         }
     }

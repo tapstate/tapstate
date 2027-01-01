@@ -1014,9 +1014,9 @@ public final class PipelineRepresentation {
                     throw malformed("rename.map requires literal table names");
                 published.put(key, requiredString(value, "rename.map entry"));
             });
-            if (!mappings.isEmpty() && !mappings.equals(published))
+            if (!published.isEmpty() && !mappings.isEmpty() && !mappings.equals(published))
                 throw malformed("rename.map conflicts with tableMappings");
-            mappings = published;
+            if (mappings.isEmpty()) mappings = published;
         }
         if (direct && rules.get("literalTables") instanceof List<?> names && !mappings.isEmpty()) {
             for (Object name : names) {

@@ -1405,6 +1405,15 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void anEmptyPublishedMapDoesNotOverrideGraphExceptions() {
+        var draft = renameDraft(Map.of("rename", Map.of("map", Map.of()), "tableMappings", List.of(
+                Map.of("sourceTable", "old_orders", "targetTable", "archive"))));
+        var preview = compiler.compileGraphModelBranch(draft, "target").rename();
+        assertThat(preview.map()).containsExactlyEntriesOf(Map.of("old_orders", "archive"));
+        assertThat(((ServeBlock.Inline) compiler.compile(draft).serve()).sync().getFirst().rename()).isEqualTo(preview);
+    }
+
+    @Test
     void anotherCopyTargetDoesNotTurnAReplacementIntoATransform() {
         var graph = renameDraft(Map.of("rename", Map.of("replace", Map.of("from", "old_", "to", "")))).graph();
         var other = new PipelineDraft.Node("other", "target", "second", null, Map.of(), Map.of());
