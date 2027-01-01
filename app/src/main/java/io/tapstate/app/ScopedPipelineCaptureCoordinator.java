@@ -1220,6 +1220,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
+    private static boolean switchingSharedChain(boolean shared, ConnectorRunBindings.Binding previous,
+            ConnectorRunBindings.Binding binding) {
+        if (!shared || previous == null || previous.chainId() == null) return false;
+        if (binding == null) throw refused();
+        return !binding.chainId().equals(previous.chainId());
+    }
+
     private void prepareSource(
             Session session,
             CaptureInputs inputs,
@@ -1246,11 +1253,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
         var opportunity = binding == null || binding.captureId() == null ? null
                 : MongoCaptureCancellation.readForStartup(stores.configuration(), stores.preparations(), stores.scope(), binding.captureId()).orElse(null);
-        boolean switching = false;
-        if (shared && previous != null && previous.chainId() != null) {
-            if (binding == null) throw refused();
-            switching = !binding.chainId().equals(previous.chainId());
-        }
+        boolean switching = switchingSharedChain(shared, previous, binding);
         var resolutionBeforePreparation = selected.orElseThrow();
         if (shared && binding != null && !reference.nodeConfig().isEmpty()
                 && PipelineConnectorExecutions.usesAuthoredChain(binding, PipelineSourceConfig.authoredChain(reference, definition))) {
