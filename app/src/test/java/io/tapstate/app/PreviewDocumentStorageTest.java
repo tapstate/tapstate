@@ -21,6 +21,97 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PreviewDocumentStorageTest {
 
     @Test
+    void materializesBothNumericCarriersAtOnePointer() {
+        var small = new ConvertedValue(new ConvertedValue(25L, null, "Int16", null, null),
+                "smallint", "RawNumber", null, null);
+        var wide = new ConvertedValue(new ConvertedValue(BigInteger.TEN.pow(38), null, "WideInteger", null, null),
+                null, "ExactNumber", null, null);
+        var rate = new ConvertedValue(-0.0d, null, "Float32", null, null);
+        Map<String, Object> row = Map.of("qty", small, "list", List.of(Map.of("i/d~", wide)), "rate", rate);
+        assertThat(PreviewDocumentStorage.decode(PreviewDocumentStorage.encode(row))).isEqualTo(row);
+    }
+
+    @Test
+    void nestedRawBoxesKeepTheirOrderAndChildPaths() {
+        var child = new ConvertedValue(7L, null, "Int16", null, null);
+        var inner = new ConvertedValue(child, "driver", "RawNumber", null, null);
+        var raw = new ConvertedValue(inner, "parent", "TapRawValue", "{}", null);
+        var items = new ConvertedValue(List.of(Map.of("i/d~", raw)), "items", "TapArrayValue", null, null);
+        Map<String, Object> row = Map.of("box", new ConvertedValue(items, "outer", "TapRawValue", null, null));
+        assertThat(PreviewDocumentStorage.decode(PreviewDocumentStorage.encode(row))).isEqualTo(row);
+    }
+
+    @Test
+    void stillRejectsAmbiguousDuplicateMetadata() {
+        var duplicate = """
+                {"document":{"n":25},"carriers":[
+                  {"path":"/n","kind":"long","value":25,"valueKind":"Int16"},
+                  {"path":"/n","kind":"long","value":25,"valueKind":"Int32"}]}
+                """;
+        assertThatThrownBy(() -> PreviewDocumentStorage.decode(duplicate))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("duplicate type metadata");
+    }
+
+    @Test
+    void rawAndNumericBoxesCannotDisagreeOnTheLogicalValue() {
+        var duplicate = """
+                {"document":{"n":25},"carriers":[
+                  {"path":"/n","kind":"json","value":25,"valueKind":"TapRawValue"},
+                  {"path":"/n","kind":"json","value":26,"valueKind":"RawNumber"},
+                  {"path":"/n","kind":"long","value":26,"valueKind":"Int16"}]}
+                """;
+        assertThatThrownBy(() -> PreviewDocumentStorage.decode(duplicate))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("duplicate type metadata");
+    }
+
+    @Test
+    void rawBoxesRetainTheTypedNumberEvenWhenTheJsonViewIsApproximate() {
+        for (Object value : List.of(25L, 9007199254740993L, 0.1d, -0.0d,
+                new BigDecimal("0.1234567890123456789012345678901234"), new BigDecimal("7.00"))) {
+            var inner = new ConvertedValue(value, null, "ExactNumber", null, null);
+            Map<String, Object> row = Map.of("n", new ConvertedValue(inner, null, "TapRawValue", null, null));
+            assertThat(PreviewDocumentStorage.decode(PreviewDocumentStorage.encode(row))).isEqualTo(row);
+        }
+    }
+
+    @Test
+    void wrappedExactDecimalsKeepTheSourceExponentAtThePreviewCallback() {
+        var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+        for (var decimal : List.of(new BigDecimal("1234567890123456789012345678901234E+1"),
+                new BigDecimal("-1234567890123456789012345678901234E+1"), new BigDecimal("1E+38"),
+                new BigDecimal("7.00"))) {
+            var raw = new io.tapdata.entity.schema.value.TapRawValue(
+                    io.tapdata.entity.schema.value.TapNumberValue.ofNumber(decimal));
+            var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                    .after(Map.of("rows", List.of(raw)));
+            var row = io.tapstate.adapters.pdk.TapEventCodec.decodeSnapshotRow(event, codecs, Map.of()).after();
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            var target = new io.tapdata.entity.codec.TapCodecsRegistry()
+                    .registerFromTapValue(io.tapdata.entity.schema.value.TapRawValue.class, value -> {
+                        calls.incrementAndGet();
+                        return value.getValue();
+                    });
+            var restored = PreviewDocumentStorage.decode(PreviewDocumentStorage.encode(row));
+            assertThat(restored).isEqualTo(row);
+            var result = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
+                    io.tapstate.core.event.Envelope.insert(1L, "t1", restored, null), target);
+            assertThat(result.getAfter()).containsEntry("rows", List.of(decimal));
+            assertThat(calls.get()).isOne();
+        }
+    }
+
+    @Test
+    void typedPayloadMustAgreeWithTheOuterRawBox() {
+        var duplicate = """
+                {"document":{"n":25},"carriers":[
+                  {"path":"/n","kind":"json","value":25,"valueKind":"TapRawValue"},
+                  {"path":"/n","kind":"long","value":26,"valueKind":"ExactNumber"}]}
+                """;
+        assertThatThrownBy(() -> PreviewDocumentStorage.decode(duplicate))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("duplicate type metadata");
+    }
+
+    @Test
     void preservesCompleteConversionMetadataAndNanoseconds() {
         ConvertedValue stamp = new ConvertedValue(Instant.parse("2021-11-22T00:08:03.849711123Z"),
                 "timestamp(9)", "TapDateTimeValue", "{\"fraction\":9}", "{\"nano\":849711123}");

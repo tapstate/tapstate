@@ -39,8 +39,8 @@ class TapEventCodecGoldenTest {
 
     /**
      * The other lane, so the golden holds a row that met a connector conversion as well as rows that
-     * met none. Without a sample decoded through a registry that has something in it, every value here
-     * takes the bare lane and no change to the carried form could ever show up as a diff.
+     * met none. This keeps a connector-specific origin distinct from the physical width
+     * carried for an ordinary integer.
      */
     private static final TapCodecsRegistry CONNECTOR_CODECS = new TapCodecsRegistry()
             .registerToTapValue(DriverKey.class, (value, tapType) ->
@@ -155,6 +155,10 @@ class TapEventCodecGoldenTest {
             return "null";
         }
         if (v instanceof ConvertedValue carrier) {
+            if ("Int32".equals(carrier.valueKind())) {
+                return "{\"value\": " + value(carrier.value()) + ", \"valueKind\": \"Int32\", \"originType\": "
+                        + value(carrier.originType()) + "}";
+            }
             // Both halves are contract: the portable value every reader downstream binds to, and the
             // name the source's schema gave the column, which is what the write side rebuilds the
             // driver's own type from. A column the schema did not describe carries no name, and that

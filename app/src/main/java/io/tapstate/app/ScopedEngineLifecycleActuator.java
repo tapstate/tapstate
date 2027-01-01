@@ -350,9 +350,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             waitForCapture();
             return;
         } catch (TapstateException refused) {
-            if (ports.connectorExecutions() != null) ports.connectorExecutions().clearOriginWait(pass.intent());
-            ownership.startRefusedBeforeItsRun(pass.scope(),command);
-            throw refused;
+            throw refusedBeforeRun(refused);
         }
         var prepared = startup.prepared();
         var originalBeforeStart = original;
@@ -379,8 +377,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             if (refusal.isPresent()) {
                 if (Set.of("native-view-unproven", "resume-authorization-pending")
                         .contains(refusal.orElseThrow().dimension())) return;
-                ownership.startRefusedBeforeItsRun(pass.scope(), command);
-                throw capacityRefused(refusal.orElseThrow().dimension());
+                throw refusedBeforeRun(capacityRefused(refusal.orElseThrow().dimension()));
             }
         }
         PipelineActuationOwnership.Execution execution;
@@ -534,6 +531,18 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         return true;
     }
 
+    private TapstateException refusedBeforeRun(TapstateException refusal) {
+        ownership.startRefusedBeforeItsRun(pass.scope(), command);
+        if (ports.connectorExecutions() != null) {
+            try {
+                ports.connectorExecutions().refusedBeforeRun(pass.intent(), command, this::require);
+            } catch (RuntimeException cleanup) {
+                if (cleanup != refusal) refusal.addSuppressed(cleanup);
+            }
+        }
+        return refusal;
+    }
+
     private TapstateException capacityRefused(String dimension) {
         return new TapstateException(io.tapstate.core.lifecycle.LifecycleError.START_BLOCKED,
                 Map.of("pipeline", id(), "count", 1, "check", "cluster-capacity", "subject", dimension), null);
@@ -660,10 +669,12 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         }
     }
 
+    private Map<String, io.tapstate.spi.store.ConnectorRunBindings.Binding> retryBindings = Map.of();
+
     private boolean prepareConnectorBindings(DagSource.StartPreparation prepared) {
         if (ports.connectorExecutions() == null) return true;
         try {
-            ports.connectorExecutions().prepare(pass.intent(), prepared.connectorNodes(), command, this::require);
+            retryBindings = ports.connectorExecutions().prepare(pass.intent(), prepared.connectorNodes(), command, this::require);
             return true;
         } catch (RingNotOpenYet waiting) {
             manifest = null;
@@ -703,6 +714,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     }
 
     private boolean openCapture(DagSource.StartPreparation prepared, List<String> members, boolean deferMaps) {
+        capture.retryBindings(retryBindings);
         Runnable openCapture;
         try (var captureInputs = new PipelineStartWork<Runnable>()) {
             var captureClaim = command;

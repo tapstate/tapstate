@@ -6,6 +6,7 @@ import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
@@ -96,7 +97,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                     bound.cache().prepareReplicaLookupIndex(control, index, floor, current);
                 }
                 return new ScopedNestReplicaLookups.SnapshotInput(input, child.ordinal(), child.stream(),
-                        control.generation(), logged.snapshotEpoch(), child.maxRows(), ScopedNestReplicaLookups.TREE_BYTES);
+                        control.generation(), logged.snapshotEpoch(), child.maxRows(), ScopedNestReplicaLookups.TREE_BYTES,
+                        int32Associations(model, child.association()));
             }
             if (configuration.srsReplicaSettings().get(identity).filter(SrsReplicaSettingsStore.Settings::enabled)
                     .map(SrsReplicaSettingsStore.Settings::keyVersion).orElse(-1L) != input.keyVersion()
@@ -347,6 +349,17 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         }
         return new SrsReplicaRows.Evidence(generation, sequence, SrsReplicaRows.Image.UNKNOWN, after,
                 SrsReplicaRows.KeyChange.UNKNOWN, null);
+    }
+
+    static Set<String> int32Associations(SourceTable model, List<String> association) {
+        var fields = new HashSet<String>();
+        for (var field : model.fields()) {
+            if (field.type() == TapstateType.INT64 && field.numericType() != null
+                    && Integer.valueOf(32).equals(field.numericType().bit()) && association.contains(field.name())) {
+                fields.add(field.name());
+            }
+        }
+        return fields;
     }
 
     static String replicaSourceIdField(SourceTable table) {

@@ -144,6 +144,40 @@ class NativeRetainedSelectionGuardTest {
         verifyNoInteractions(f.captures);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void completedRecoveryRestartsWithItsAuthoredOrigin(boolean explicit) {
+        var f = new Fixture(true, explicit);
+        var summary = new PipelineCacheRecovery(java.util.UUID.randomUUID().toString(), null, f.scope);
+        when(f.summaries.readForCaptureStartup("flow")).thenReturn(Optional.of(summary));
+        var notes = mock(RequiredNoteStore.class);
+        when(f.configuration.requiredNotes()).thenReturn(notes);
+        when(notes.guardedBy(any())).thenReturn(notes);
+        when(notes.open(any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0), 1));
+        String hash = "a".repeat(64);
+        var artifact = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null, null, hash, false);
+        when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
+                f.source.connector(), artifact, f.source.config(), explicit ? Map.of("preImage", true) : Map.of()));
+        when(f.configuration.recoveryCommands()).thenReturn(mock(StorageRecoveryCommands.class));
+        doReturn(new PipelineCachePreparations.RetainedSinks(false, List.of())).when(f.preparer)
+                .verifyRetainedSourcesAndInspectSinks(eq(f.scope), eq(f.inputs), eq(ReadMode.SNAPSHOT_AND_CDC), eq(f.fence), any());
+        assertThat(f.inspect().connectorHashes()).containsExactlyEntriesOf(Map.of(f.source.connector(), hash));
+        var inherited = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null,
+                "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", hash, false);
+        when(f.connectors.resolveRetained(eq(notes), any(), any())).thenReturn(inherited);
+        when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
+                f.source.connector(), inherited, f.source.config(), explicit ? Map.of() : Map.of("preImage", true)));
+        assertThat(f.inspect().connectorHashes()).containsExactlyEntriesOf(Map.of(f.source.connector(), hash));
+        when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
+                f.source.connector(), artifact, f.source.config(), explicit ? Map.of() : Map.of("preImage", true)));
+        assertThatThrownBy(f::inspect).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
+                f.source.connector(), inherited, f.source.config(), Map.of("preImage", false)));
+        assertThatThrownBy(f::inspect).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+    }
+
     @Test
     void recoveryStillValidatesSourcesAndUsesThePinnedArtifact() {
         var f = new Fixture();
@@ -267,6 +301,58 @@ class NativeRetainedSelectionGuardTest {
                         assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void completedRecoveryCanSwitchToDirectWithAProvenEquivalentSharedReader(boolean explicit) {
+        var cache = mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class);
+        var f = new Fixture(true, explicit, cache);
+        var notes = mock(RequiredNoteStore.class);
+        when(f.configuration.requiredNotes()).thenReturn(notes);
+        when(f.configuration.recoveryCommands()).thenReturn(mock(StorageRecoveryCommands.class));
+        when(f.summaries.readForCaptureStartup("flow")).thenReturn(Optional.of(new PipelineCacheRecovery(
+                java.util.UUID.randomUUID().toString(), null, f.scope)));
+        when(notes.guardedBy(any())).thenReturn(notes);
+        when(notes.open(any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0), 1));
+        var artifact = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null,
+                "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", "a".repeat(64), false);
+        when(f.connectors.resolveRetained(eq(notes), any(), any())).thenReturn(artifact);
+        when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
+                f.source.connector(), artifact, f.source.config(), explicit ? Map.of() : Map.of("preImage", true)));
+        when(cache.retainedSourceRoutes(eq(f.scope), any())).thenReturn(f.inputs);
+        doReturn(new PipelineCachePreparations.RetainedSinks(false, List.of())).when(f.preparer)
+                .verifyRetainedSourcesAndInspectSinks(eq(f.scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(f.fence), any());
+        assertThat(f.inspect().connectorHashes()).containsEntry(f.source.connector(), artifact.contentHash());
+        var shared = StoredArtifacts.requirePipeline(f.snapshot, "flow");
+        var direct = new PipelineResource("flow", null, List.of(new io.tapstate.core.model.SourceRef.Spec(
+                "input", false, shared.sourceReference("input").nodeConfig())), null, null, null, shared.settings(), null);
+        var artifacts = mock(ArtifactStore.class);
+        when(artifacts.list()).thenReturn(List.of(f.source, direct));
+        var snapshot = ReadOnlyArtifactSnapshot.capture(artifacts);
+        var consumers = mock(SrsConsumerStore.class);
+        when(cache.srs(eq(PipelineConnectorExecutions.business(f.scope)), any())).thenReturn(
+                new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class), mock(SrsLogStore.class), consumers));
+        assertThatThrownBy(() -> f.recovery.inspectCaptured(f.pass, snapshot, f.models))
+                .isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        String chain = io.tapstate.core.model.PipelineSourceConfig.chain(shared, f.source);
+        var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), 1);
+        when(consumers.forPipeline(f.scope)).thenReturn(List.of(new SrsConsumerMembership(context, 1, false,
+                f.inputs.selectedTables().get("input"), f.fence)));
+        var sharedOrigin = io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
+                f.source.connector(), artifact, f.source.config(), Map.of());
+        when(notes.originIfPresent(any())).thenReturn(Optional.of(sharedOrigin));
+        assertThat(f.recovery.inspectCaptured(f.pass, snapshot, f.models).connectorHashes())
+                .containsEntry(f.source.connector(), artifact.contentHash());
+        var previous = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null, null, artifact.contentHash(), false);
+        when(notes.originIfPresent(any())).thenReturn(Optional.of(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
+                f.source.connector(), previous, f.source.config(), Map.of())));
+        assertThatThrownBy(() -> f.recovery.inspectCaptured(f.pass, snapshot, f.models))
+                .isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        when(notes.originIfPresent(any())).thenReturn(Optional.of(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capture(
+                f.source.connector(), "b".repeat(64), f.source.config())));
+        assertThatThrownBy(() -> f.recovery.inspectCaptured(f.pass, snapshot, f.models))
+                .isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+    }
+
     private static final class Fixture {
         final PipelineIntentScope scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
         final WorkloadClaimFence fence = new WorkloadClaimFence(
@@ -284,26 +370,33 @@ class NativeRetainedSelectionGuardTest {
         final SourceModelSnapshot models;
         final ReadOnlyArtifactSnapshot snapshot;
         final PipelinePreparationInputs inputs;
+        final ConnectorProvisioner connectors = mock(ConnectorProvisioner.class);
         final NativePipelineRecovery recovery;
 
-        Fixture() {
+        Fixture() { this(false); }
+
+        Fixture(boolean repeat) { this(repeat, repeat); }
+
+        Fixture(boolean repeat, boolean explicit) { this(repeat, explicit, mock(PipelineStoreViews.class)); }
+
+        Fixture(boolean repeat, boolean explicit, PipelineStoreViews views) {
             var parser = new DslParser();
             source = (SourceResource) parser.parse("""
                     version: tapstate/v1
                     kind: source
                     id: input
                     connector: e2e_file
-                    config: {uri: /fixture}
+                    config: {uri: /fixture%s}
                     mode: cdc
                     tables: [orders, customers]
-                    """);
+                    """.formatted(repeat ? ", preImage: true" : ""));
             var pipeline = (PipelineResource) parser.parse("""
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
-                    source: [{id: input, srs: true}]
+                    source: [{id: input, srs: true%s}]
                     settings: {read_mode: snapshot_and_cdc}
-                    """);
+                    """.formatted(explicit ? ", nodeConfig: {preImage: true}" : ""));
             var artifacts = mock(ArtifactStore.class);
             when(artifacts.list()).thenReturn(List.of(source, pipeline));
             snapshot = ReadOnlyArtifactSnapshot.capture(artifacts);
@@ -314,8 +407,8 @@ class NativeRetainedSelectionGuardTest {
             when(pass.scope()).thenReturn(scope);
             when(pass.claim()).thenReturn(fence);
             recovery = new NativePipelineRecovery(configuration, new CachePreparation("operation", auth), mock(StorePort.class), preparer,
-                    mock(ConnectorProvisioner.class), mock(Engine.class), captures, mock(ExecutionAuthorization.class),
-                    () -> {}, () -> true, mock(PipelineStoreViews.class));
+                    connectors, mock(Engine.class), captures, mock(ExecutionAuthorization.class),
+                    () -> {}, () -> true, views);
         }
 
         StoreBackedDagSource.CapturedStartGuard.Inspection inspect() {

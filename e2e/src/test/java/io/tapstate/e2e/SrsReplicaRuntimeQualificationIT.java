@@ -4,15 +4,38 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
 import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.PipelineSourceConfig;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.spi.store.CaptureCreationResult;
+import io.tapstate.spi.store.CapturePreparationRequest;
+import io.tapstate.spi.store.FirstPipelineCreationResult;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelinePreparationInputs;
+import io.tapstate.spi.store.RequiredNoteOwner;
+import io.tapstate.spi.store.SrsConsumerContext;
+import io.tapstate.spi.store.SrsConsumerKey;
+import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.WorkloadClaimFence;
+import io.tapstate.spi.store.WorkloadClaimKey;
+import io.tapstate.spi.store.WorkloadClaimType;
+import io.tapstate.spi.store.WorkloadOwner;
 import io.tapstate.testsupport.DockerGate;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -136,7 +159,7 @@ class SrsReplicaRuntimeQualificationIT {
                 assertThat(second.getUpdateDescription().getUpdatedFields().keySet()).containsExactly("stage");
             }
             var persisted = SystemCollections.SRS_EVENTS.on(cacheDatabase);
-            var updates = new Document("op", "u").append("after._id", 2);
+            var updates = new Document("op", "u").append("after._id", SrsLogJobRecoveryIT.storedInt32(2));
             Await.until("both rapid updates durably logged", WAIT,
                     () -> persisted.countDocuments(updates) == 2, () -> "updates " + persisted.countDocuments(updates));
             var events = persisted.find(updates).sort(new Document("_id", 1)).into(new java.util.ArrayList<>());
@@ -217,7 +240,7 @@ class SrsReplicaRuntimeQualificationIT {
             var expectedBurst = burst.stream().map(row -> new Document("oid", row.getInteger("oid"))
                     .append("name", row.getString("name"))).toList();
             assertThat(logged).extracting(entry -> entry.get("after", Document.class)).extracting(row ->
-                    new Document("oid", row.get("oid", Number.class).intValue()).append("name", row.getString("name")))
+                    new Document("oid", SrsLogJobRecoveryIT.readInt32(row, "oid")).append("name", row.getString("name")))
                     .containsExactlyElementsOf(expectedBurst);
             var targetBurst = new Document("oid", new Document("$gte", firstId).append("$lte", markerId));
             assertThat(targetOrders.find(targetBurst).sort(new Document("oid", 1))
@@ -590,7 +613,7 @@ class SrsReplicaRuntimeQualificationIT {
             }
 
             var events = SystemCollections.SRS_EVENTS.on(cache.getDatabase(storage.cacheDatabase()));
-            var updates = new Document("op", "u").append("after._id", 1);
+            var updates = new Document("op", "u").append("after._id", SrsLogJobRecoveryIT.storedInt32(1));
             Await.until("both pinned PDK updates to land in the durable log", WAIT,
                     () -> events.countDocuments(updates) == 2, () -> String.valueOf(events.countDocuments(updates)));
             var stored = events.find(updates).sort(new Document("_id.seq", 1)).into(new java.util.ArrayList<>());
@@ -616,15 +639,18 @@ class SrsReplicaRuntimeQualificationIT {
 
 
     @Test
-    void pinnedDeltaModePersistsReportedRemovalsAndExplicitNull() {
+    void pinnedDeltaModePersistsReportedRemovalsAndExplicitNull() throws Exception {
         String databaseName = "srs_delta_" + java.util.UUID.randomUUID().toString().substring(0, 8);
         String input = SharedMongo.replicaSetUrl(databaseName);
         String output = SharedMongo.replicaSetUrl(databaseName + "_out");
+        var definitions = workspace(input, databaseName, output, databaseName + "_out");
+        definitions.computeIfPresent(PIPELINE + ".tap.yml", (file, yaml) -> yaml.replace("srs: true }",
+                "srs: true, nodeConfig: {preImage: false, enableFillingModifiedData: false} }"));
         try (var storage = PreparedNativeStore.create();
                 var source = MongoClients.create(input);
                 var target = MongoClients.create(output);
                 var cache = MongoClients.create(storage.cacheUri());
-                var server = Tiers.REAL_PROCESS.launch(storage)) {
+                var server = launchWithDeltaReader(storage, definitions)) {
             var database = source.getDatabase(databaseName);
             var orders = database.getCollection(ORDERS);
             var labels = java.util.stream.IntStream.rangeClosed(1, 24).boxed().toList();
@@ -637,17 +663,24 @@ class SrsReplicaRuntimeQualificationIT {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
-            var definitions = workspace(input, databaseName, output, databaseName + "_out");
-            definitions.computeIfPresent(PIPELINE + ".tap.yml", (file, yaml) -> yaml.replace("srs: true }",
-                    "srs: true, nodeConfig: {preImage: false, enableFillingModifiedData: false} }"));
+            String peer = "fresh_delta";
+            definitions.put(peer + ".tap.yml", definitions.get(PIPELINE + ".tap.yml").replace(PIPELINE, peer));
             control.apply(definitions);
             control.discoverSchema(SOURCE, "mongodb", Map.of("uri", input, "database", databaseName, "preImage", false));
-            control.lifecycle(PIPELINE, LifecycleVerb.START);
+
             String defaultCapture = (String) control.srsDetails(SOURCE, "").get("capture");
             var cacheDatabase = cache.getDatabase(storage.cacheDatabase());
             var chains = SystemCollections.SRS_CHAINS.on(cacheDatabase);
-            var chain = Await.answered("the capture with explicit delta-only settings", WAIT,
-                    () -> java.util.Optional.ofNullable(chains.find(new Document("captureId", new Document("$ne", defaultCapture))).first()));
+            var otherCaptures = new Document("captureId", new Document("$ne", defaultCapture));
+            var chain = chains.find(otherCaptures).first();
+            assertThat(chain).isNotNull();
+            control.lifecycle(peer, LifecycleVerb.START);
+            Await.until("a fresh delta-only subscription to be rejected", WAIT,
+                    () -> control.state(peer).orElse(null) == PipelineState.FAILED, () -> control.failure(peer).toString());
+            assertThat(control.failure(peer).orElseThrow().code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT.code());
+            assertThat(chains.countDocuments(otherCaptures)).isOne();
+            assertThat(SystemCollections.SRS_CONSUMERS.on(cacheDatabase).countDocuments()).isOne();
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
             var targets = target.getDatabase(databaseName + "_out").getCollection(ORDERS);
             Await.until("the Copy on the explicit binding to finish its snapshot", WAIT,
                     () -> targets.countDocuments() == 4, () -> control.failure(PIPELINE).toString());
@@ -690,12 +723,20 @@ class SrsReplicaRuntimeQualificationIT {
                     () -> String.valueOf(events.countDocuments(updates)));
             List<Document> stored = events.find(updates).sort(new Document("_id.seq", 1)).into(new java.util.ArrayList<>());
             assertThat(stored).hasSize(4);
-            assertThat(stored.get(0).get("after", Document.class)).containsOnly(
-                    Map.entry("_id", 1L), Map.entry("name", "same"));
-            assertThat(stored.get(1).get("after", Document.class)).containsOnly(
-                    Map.entry("_id", 2L), Map.entry("name", "same"));
-            assertThat(stored.get(3).get("after", Document.class)).containsOnly(
-                    Map.entry("_id", 4L), Map.entry("name", "same"));
+            var log = new io.tapstate.adapters.mongostore.MongoSrsLogStore(events);
+            var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+            for (int id : List.of(1, 2, 4)) {
+                var event = stored.get(id - 1);
+                var carried = SrsLogJobRecoveryIT.storedInt32(id);
+                assertThat(event.get("after", Document.class)).containsOnly(
+                        Map.entry("_id", carried), Map.entry("name", "same"));
+                long sequence = event.get("_id", Document.class).getLong("seq");
+                var saved = log.load(ring, sequence).orElseThrow();
+                var image = io.tapstate.core.event.Envelope.update(saved.ts(), ORDERS, saved.before(), saved.after(), null);
+                var replay = (io.tapdata.entity.event.dml.TapUpdateRecordEvent)
+                        io.tapstate.adapters.pdk.TapEventCodec.encode(image, codecs);
+                assertThat(replay.getAfter()).containsOnly(Map.entry("_id", id), Map.entry("name", "same"));
+            }
             assertThat(stored.get(0).get("before")).isEqualTo(stored.get(1).get("before"));
             assertThat(stored.get(0).get("before")).isEqualTo(stored.get(3).get("before"));
             assertThat(stored.get(2).get("after", Document.class)).containsEntry("optional", null);
@@ -823,6 +864,62 @@ class SrsReplicaRuntimeQualificationIT {
 
     private static String suffix(String table, String capture) {
         return "/replicas/" + table + "?capture=" + capture;
+    }
+
+    // Seed a stopped pre-upgrade reader through the storage contracts. Only that member can
+    // reopen its node-specific log. A fresh reader must use the Source capabilities.
+    private static ServerHandle launchWithDeltaReader(PreparedNativeStore storage, Map<String, String> definitions)
+            throws Exception {
+        var parser = new io.tapstate.core.dsl.DslParser();
+        var source = (SourceResource) parser.parse(definitions.get(SOURCE + ".tap.yml"));
+        var pipeline = (PipelineResource) parser.parse(definitions.get(PIPELINE + ".tap.yml"));
+        var connection = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                storage.cacheUri(), storage.cacheDatabase(), null);
+        var ttl = Duration.ofMinutes(2);
+        try (var config = MongoConfigurationDomain.openExisting(new MongoConnectionSettings(
+                storage.configurationUri(), null, Duration.ofSeconds(5)));
+                var cache = MongoCacheDomain.connect(connection, Duration.ofSeconds(5), "delta-reader")) {
+            config.artifacts().create(source);
+            config.artifacts().create(parser.parse(definitions.get(TARGET + ".tap.yml")));
+            config.artifacts().create(pipeline);
+            var preparation = config.bindings().cachePreparation().orElseThrow();
+            var business = preparation.businessScope();
+            config.prepareClusterRecoveryStorage(preparation, cache, () -> {});
+            var claims = cache.workloadClaims(business);
+            var owner = new WorkloadOwner("prior-node", "prior-boot");
+            var node = claims.acquire(new WorkloadClaimKey(storage.clusterId(), WorkloadClaimType.NODE_SESSION,
+                    owner.nodeId()), owner, 1, ttl).claim();
+            var scope = new PipelineIntentScope(storage.clusterId(), business.bindingVersion(),
+                    business.cacheIncarnation(), PIPELINE, 1);
+            var inputs = PipelinePreparationInputs.of(scope, pipeline, Map.of(SOURCE, source), Map.of(SOURCE, Set.of(ORDERS)));
+            assertThat(config.intents().compareAndSet(scope, 0, new DesiredState(PIPELINE, PipelineState.RUNNING,
+                    inputs.pipelineHash(), false))).isTrue();
+            var fence = WorkloadClaimFence.from(node);
+            var grant = (FirstPipelineCreationResult.Issued) config.preparations().issueFirstCreate(scope, fence, inputs);
+            var preparations = cache.pipelinePreparations(business, () -> {});
+            config.preparations().complete(preparations.seed(preparations.reserveFirst(grant.creation(), ttl),
+                    config.preparations(), java.time.Instant.now()));
+            var held = claims.acquirePipeline(scope, owner, 1, ttl).claim();
+            var running = claims.advanceExecution(held, 1, Set.of(owner.nodeId())).orElseThrow();
+            var reader = WorkloadClaimFence.from(running);
+            var issued = (CaptureCreationResult.Issued) config.capturePreparations().issueFirstCreate(
+                    new CapturePreparationRequest(scope, reader, fence, SOURCE, inputs));
+            var birth = cache.capturePreparations(business, () -> {}).createFirst(issued.creation());
+            String chain = birth.preparation().chainId();
+            var notes = config.requiredNotes();
+            var token = notes.open(new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain,
+                    RequiredNoteOwner.Kind.CHAIN, chain, 0));
+            var hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(ConnectorJars.bytesFor("mongodb")));
+            notes.prepareOrigin(token, ConnectorNoteOrigin.capture("mongodb", hash, PipelineSourceConfig.settings(pipeline, source)));
+            var context = new SrsConsumerContext(new SrsConsumerKey(chain, PIPELINE, SOURCE), 1);
+            cache.srs(business, () -> {}).consumers().attach(context, 0, Set.of(ORDERS), reader).orElseThrow();
+            assertThat(config.intents().compareAndSet(scope, 1, new DesiredState(PIPELINE, PipelineState.STOPPED,
+                    inputs.pipelineHash(), false))).isTrue();
+            assertThat(claims.release(running)).isTrue();
+            assertThat(claims.release(node)).isTrue();
+        }
+        return Tiers.REAL_PROCESS.launch(storage);
     }
 
     private static Document row(int id, String name) {

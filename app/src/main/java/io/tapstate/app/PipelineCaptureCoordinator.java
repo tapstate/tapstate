@@ -34,6 +34,9 @@ interface PipelineCaptureCoordinator {
         boolean hasPreparedModels(Runnable requireActive);
     }
 
+    /** Carries the same start's validated shared artifacts when there is no pending roster. */
+    default void retryBindings(java.util.Map<String, io.tapstate.spi.store.ConnectorRunBindings.Binding> admitted) {}
+
     /** Prepares read-only inputs; the returned action opens the original capture only after readiness. */
     default Runnable prepareCaptureStart(String pipeline, ArtifactStore artifacts, SourceModelSnapshot models) {
         return () -> startCapture(pipeline, artifacts, models);

@@ -62,6 +62,43 @@ class JoinViewTargetTest {
     }
 
     @Test
+    void alternativeJoinSelectionKeepsItsDeclaredDecimalWhileAnExpressionIsComputed() {
+        var number = new io.tapstate.core.common.NumericType(null, true, false, null,
+                new java.math.BigDecimal("-99999999.99"), new java.math.BigDecimal("99999999.99"), 10, 2);
+        var sql = VIEW_PIPELINE.replace("o.region AS region",
+                "c.price AS region, CASE WHEN o.id = 1 THEN c.price ELSE c.price + 1 END AS adjusted")
+                .replace("FROM o JOIN c ON o.customer_ref = c.cust_ref",
+                        "FROM o LEFT JOIN c ON o.customer_ref = c.cust_ref OR o.id = c.id");
+        var store = validated(ORDERS_SRC, CUSTOMERS_SRC, STATE_STORE, sql);
+        discovered(store, "orders_src", "orders", List.of("id"),
+                new SourceField("id", "bigint"), new SourceField("customer_ref", "bigint"));
+        discovered(store, "customers_src", "customers", List.of("id"),
+                new SourceField("id", "bigint"), new SourceField("cust_ref", "bigint"),
+                new SourceField("price", "decimal(10,2)", io.tapstate.core.common.TapstateType.DECIMAL, null, number),
+                new SourceField("name", "varchar"));
+        var captured = new ArrayList<TargetTable>();
+        new StoreBackedDagSource(store, (connector, settings, mode, ddl, target, node) -> {
+            captured.add(target);
+            return (SupplierEx<SinkWriter>) () -> null;
+        }).dagFor("cust_stats");
+        assertThat(captured).singleElement().satisfies(target -> {
+            var direct = target.fields().stream().filter(f -> f.name().equals("region")).findFirst().orElseThrow();
+            var computed = target.fields().stream().filter(f -> f.name().equals("adjusted")).findFirst().orElseThrow();
+            assertThat(computed.numericType()).isNull();
+            assertThat(direct.numericType()).isEqualTo(number);
+            assertThat(direct.type()).isEqualTo("decimal(10,2)");
+            var write = io.tapstate.adapters.pdk.SyntheticSinkJars.writeTable(new TargetTable(target.name(), List.of(direct)));
+            assertThat(write.getNameFieldMap().get("region").getTapType())
+                    .isInstanceOfSatisfying(io.tapdata.entity.schema.type.TapNumber.class, decimal -> {
+                        assertThat(decimal.getPrecision()).isEqualTo(10);
+                        assertThat(decimal.getScale()).isEqualTo(2);
+                        assertThat(decimal.getMinValue()).isEqualByComparingTo(number.minValue());
+                        assertThat(decimal.getMaxValue()).isEqualByComparingTo(number.maxValue());
+                    });
+        });
+    }
+
+    @Test
     void aJoinFeedingAViewIsOneFeedAndBuilds() {
         assertThat(build(VIEW_PIPELINE, List.of("id"))).isTrue();
     }

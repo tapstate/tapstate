@@ -1,5 +1,6 @@
 package io.tapstate.runtime.engine.join;
 
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.spi.store.KeyedStateStore;
 import org.junit.jupiter.api.Test;
 
@@ -48,6 +49,104 @@ class JoinStateMapStoreTest {
                         assertThat(failure.args().toString()).doesNotContain("private-invalid-date", "private-value");
                     });
         }
+    }
+
+    @Test void physicalValuesCannotAlsoDeclareAPdkTime() {
+        var time = java.time.Instant.EPOCH;
+        var date = java.time.LocalDate.EPOCH;
+        var local = java.time.LocalTime.NOON;
+        var carriers = List.of(
+                new ConvertedValue(25L, null, "Int8", null, null),
+                new ConvertedValue(25L, null, "Int16", null, null),
+                new ConvertedValue(25L, null, "Int32", null, null),
+                new ConvertedValue(25L, null, "BigInteger", null, null),
+                new ConvertedValue(java.math.BigInteger.TWO.pow(64), null, "WideInteger", null, null),
+                new ConvertedValue(0.5d, null, "Float32", null, null),
+                new ConvertedValue(time, null, "ZonedDateTime", "UTC", null),
+                new ConvertedValue(time, null, "RawZonedDateTime", "UTC", null),
+                new ConvertedValue(time, null, "OffsetDateTime", "Z", null),
+                new ConvertedValue(time, null, "RawOffsetDateTime", "Z", null),
+                new ConvertedValue(date.atTime(local), null, "LocalDateTime", null, null),
+                new ConvertedValue(date, null, "LocalDate", null, null),
+                new ConvertedValue(local, null, "LocalTime", null, null),
+                new ConvertedValue(local.atOffset(java.time.ZoneOffset.UTC), null, "OffsetTime", null, null));
+        var row = Map.<String, Object>of("items", carriers,
+                "other", new ConvertedValue(time, null, "FutureKind", "opaque", "opaque"));
+        assertThat(JoinStateEncoding.decodeRow(JoinStateEncoding.encodeRow(row))).isEqualTo(row);
+        for (var carrier : carriers) {
+            var conflict = new ConvertedValue(carrier.value(), null, carrier.valueKind(),
+                    carrier.typeDescription(), "private-time");
+            var bytes = JoinStateEncoding.encodeRow(Map.of("items", List.of(conflict)));
+            assertThatThrownBy(() -> JoinStateEncoding.decodeRow(bytes)).as(carrier.valueKind())
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", "join-result"), Map.entry("field", "join-state"));
+                        assertThat(failure.getCause()).isNull();
+                    });
+        }
+    }
+
+    @Test void retainedClocksRequireTheirDeclaredTypeAndDescriptor() {
+        var time = java.time.Instant.EPOCH;
+        var local = java.time.LocalTime.NOON;
+        var broken = List.of(
+                new ConvertedValue("private-value", null, "LocalDateTime", null, null),
+                new ConvertedValue(time, null, "LocalDate", null, null),
+                new ConvertedValue(time, null, "LocalTime", null, null),
+                new ConvertedValue(local, null, "OffsetTime", null, null),
+                new ConvertedValue(time, null, "OffsetDateTime", "Asia/Kathmandu", null),
+                new ConvertedValue(time, null, "RawOffsetDateTime", null, null),
+                new ConvertedValue(time, null, "RawZonedDateTime", "private-zone", null),
+                new ConvertedValue(time, null, "ZonedDateTime", "[]", null),
+                new ConvertedValue(local, null, "LocalTime", "[12345678901234567890e+]", null),
+                new ConvertedValue(local, null, "LocalTime", "[\"12:00\",\"private-value\"]", null),
+                new ConvertedValue(local, null, "LocalTime", "[\"01:00\",\"{}\"]", null));
+        for (var clock : broken) {
+            var bytes = JoinStateEncoding.encodeRow(Map.of("items", List.of(clock)));
+            assertThatThrownBy(() -> JoinStateEncoding.decodeRow(bytes))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", "join-result"), Map.entry("field", "join-state"));
+                        assertThat(failure.getCause()).isNull();
+                    });
+        }
+        var row = Map.<String, Object>of("items", List.of(
+                new ConvertedValue(time, null, "ZonedDateTime", "[\"Asia/Kathmandu\",\"{}\"]", null),
+                new ConvertedValue(time, null, "RawOffsetDateTime", "+05:45", null),
+                new ConvertedValue(local, null, "LocalTime", "[\"12:00\",\"{}\"]", null),
+                new ConvertedValue(local, null, "FutureClock", "opaque", null)));
+        assertThat(JoinStateEncoding.decodeRow(JoinStateEncoding.encodeRow(row))).isEqualTo(row);
+    }
+
+    @Test void knownWidthsMustMatchTheirPayloadsButUnknownKindsRemainReadable() {
+        var min = java.math.BigInteger.valueOf(Long.MIN_VALUE);
+        var max = java.math.BigInteger.valueOf(Long.MAX_VALUE);
+        for (var broken : List.of(new ConvertedValue(128L, null, "Int8", null, null),
+                new ConvertedValue(-32769L, null, "Int16", null, null),
+                new ConvertedValue(2147483648L, null, "Int32", null, null),
+                new ConvertedValue(1.0d, null, "BigInteger", null, null),
+                new ConvertedValue("private-value", null, "WideInteger", null, null),
+                new ConvertedValue(min, null, "WideInteger", null, null),
+                new ConvertedValue(max, null, "WideInteger", null, null),
+                new ConvertedValue(0.1d, null, "Float32", null, null))) {
+            var outer = new ConvertedValue(broken, null, "RawNumber", null, null);
+            var bytes = JoinStateEncoding.encodeRow(Map.of("items", List.of(Map.of("value", outer))));
+            assertThatThrownBy(() -> JoinStateEncoding.decodeRow(bytes))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", "join-result"), Map.entry("field", "join-state"));
+                        assertThat(failure.getCause()).isNull();
+                    });
+        }
+        var values = List.of(new ConvertedValue(2147483648L, null, "FutureNumber", "opaque", null),
+                new ConvertedValue(min.subtract(java.math.BigInteger.ONE), null, "WideInteger", null, null),
+                new ConvertedValue(max.add(java.math.BigInteger.ONE), null, "WideInteger", null, null),
+                new ConvertedValue(7L, null, "ExactNumber", "{\"precision\":17}", null),
+                new ConvertedValue(7L, null, "RawNumber", "{}", null),
+                new ConvertedValue(2147483647L, null, "Int32", null, null),
+                new ConvertedValue((double) 0.1f, null, "Float32", null, null));
+        var row = Map.<String, Object>of("items", values);
+        assertThat(JoinStateEncoding.decodeRow(JoinStateEncoding.encodeRow(row))).isEqualTo(row);
     }
 
     @Test void coldRowsPreserveSupportedScalarTypesAndExactTemporalValues() {
