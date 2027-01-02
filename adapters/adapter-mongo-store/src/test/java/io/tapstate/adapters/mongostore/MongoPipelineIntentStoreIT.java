@@ -999,7 +999,7 @@ class MongoPipelineIntentStoreIT {
             var schema = schemas.find(config).first();
             var enablement = MongoFirstClearingStopSchema.enablement(scope.clusterId(),
                     MongoFirstClearingStopSchema.componentVersion(schema));
-            schemas.updateOne(config, new Document("$set", enablement));
+            schemas.updateOne(config, new Document("$set", MongoStartAdmissionSchema.updateBase(schema, enablement)));
 
             var store = domain.intents();
             var start = intent(PipelineState.RUNNING, false, false, null);
@@ -1071,12 +1071,14 @@ class MongoPipelineIntentStoreIT {
             var permit = new io.tapstate.spi.store.StopReservation.StopPermit(2, 2, UUID.randomUUID());
             var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
             var current = schemas.find(new Document("_id", "config")).first();
-            assertThat(current.getInteger("installedVersion")).isEqualTo(MongoStopReservation.CONFIG_VERSION);
-            schemas.updateOne(current, new Document("$set", new Document("installedVersion", MongoFirstClearingStopSchema.VERSION)));
+            assertThat(MongoStartAdmissionSchema.baseVersion(current)).isEqualTo(MongoStopReservation.CONFIG_VERSION);
+            schemas.updateOne(current, new Document("$set", MongoStartAdmissionSchema.updateBase(current,
+                    new Document("installedVersion", MongoFirstClearingStopSchema.VERSION))));
             assertThatThrownBy(() -> store.acquireStopCompletion(original, permit)).satisfies(MongoPipelineIntentStoreIT::fenced);
 
             SystemCollections.SCHEMA_MIGRATIONS.on(database).updateOne(new Document("_id", "config"),
-                    new Document("$set", new Document("installedVersion", MongoStopReservation.CONFIG_VERSION)));
+                    new Document("$set", MongoStartAdmissionSchema.updateBase(current,
+                            new Document("installedVersion", MongoStopReservation.CONFIG_VERSION))));
             assertThat(store.acquireStopCompletion(original, permit)).isTrue();
             assertThat(store.acquireStopCompletion(original, permit)).isTrue();
             assertThat(store.stopCompletionPermit(original)).contains(permit);

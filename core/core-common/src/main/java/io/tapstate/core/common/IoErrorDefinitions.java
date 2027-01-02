@@ -172,6 +172,12 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition NEST_STATE_REBUILD_REQUIRED =
             DEFINITIONS.define(74, Severity.ERROR, Set.of(PIPELINE));
 
+    public static final ProductErrorDefinition CONVERSATION_HISTORY_LIMIT =
+            DEFINITIONS.define(75, Severity.ERROR, Set.of());
+
+    public static final ProductErrorDefinition CONVERSATION_REPLY_LIMIT =
+            DEFINITIONS.define(76, Severity.ERROR, Set.of());
+
     private IoErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

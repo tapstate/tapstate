@@ -52,9 +52,11 @@ class PipelineDraftController {
     private final ObjectMapper json;
     private final ObjectProvider<DraftNodeModels> models;
     private final MessageCatalog catalog;
+    private final ConversationRequests conversations;
 
     PipelineDraftController(ObjectProvider<PipelineDraftService> service, ObjectMapper json,
-            ObjectProvider<DraftNodeModels> models, MessageCatalog catalog) {
+            ObjectProvider<DraftNodeModels> models, MessageCatalog catalog, ConversationRequests conversations) {
+        this.conversations = Objects.requireNonNull(conversations, "conversations");
         this.models = models;
         this.service = Objects.requireNonNull(service, "service");
         this.json = Objects.requireNonNull(json, "json");
@@ -118,7 +120,22 @@ class PipelineDraftController {
     @PutMapping("/pipelines/{id}/draft")
     ResponseEntity<Map<String, Object>> replace(@PathVariable("id") String id,
             @RequestHeader(name = HttpHeaders.IF_MATCH, required = false) String ifMatch,
-            @RequestBody Map<String, Object> body) {
+            @RequestHeader(name = "X-AI-Review", required = false) String review,
+            @RequestHeader(name = "X-AI-Action-Key", required = false) String action,
+            @RequestBody Map<String, Object> body, HttpServletRequest request) {
+        if (review == null && action == null) return replace(id, ifMatch, body);
+        if (review == null || action == null)
+            throw io.tapstate.control.core.ConversationState.invalid();
+        var a = conversations.access(id, request);
+        long revision = DraftEntityTag.parsePrecondition(id, ifMatch).revision();
+        PipelineDraft replacement = parse(body, id, revision + 1, a.actor());
+        var result = a.audit(io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_REPLACE,
+                () -> new io.tapstate.control.core.ConversationReview(a).apply(ifMatch, review, action, body, replacement));
+        return result.saved() != null ? response(result.saved())
+                : ConditionalHttpHeaders.ok((String)result.receipt().get("draftETag"), result.receipt());
+    }
+
+    ResponseEntity<Map<String, Object>> replace(String id, String ifMatch, Map<String, Object> body) {
         long expected = expectedRevision(id, ifMatch);
         String actor = AuthenticatedCaller.subject();
         PipelineDraft replacement = parse(body, id, expected + 1, actor);

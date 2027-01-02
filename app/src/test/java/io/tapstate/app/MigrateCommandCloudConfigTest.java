@@ -103,6 +103,20 @@ class MigrateCommandCloudConfigTest {
     }
 
     @Test
+    void conversationPreparationRendersTheCodedStorageFailureWithoutClaimingSuccess() {
+        try (var configuration = mockStatic(MongoConfigurationDomain.class)) {
+            var denied = new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE,
+                    Map.of("detail", "MongoCommandException code=13"), null);
+            configuration.when(() -> MongoConfigurationDomain.enableBuilderConversations(
+                    any(MongoConnectionSettings.class), org.mockito.ArgumentMatchers.isNull())).thenThrow(denied);
+            var result = run("migrate", "--enable-builder-conversations");
+            assertThat(result.exitCode()).isEqualTo(1);
+            assertThat(result.err()).contains("MongoCommandException code=13").doesNotContain("mongodb://");
+            assertThat(result.out()).doesNotContain("Builder conversations enabled");
+        }
+    }
+
+    @Test
     void stopCompletionActivationUsesSeparateOfflineMode() {
         try (var configuration = mockStatic(MongoConfigurationDomain.class)) {
             configuration.when(() -> MongoConfigurationDomain.enableStopCompletion(

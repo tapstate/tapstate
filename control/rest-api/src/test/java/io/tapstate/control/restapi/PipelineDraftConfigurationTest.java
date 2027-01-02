@@ -71,7 +71,7 @@ class PipelineDraftConfigurationTest {
         var beans = new StaticListableBeanFactory();
         beans.addBean("drafts", service);
         controller = new PipelineDraftController(beans.getBeanProvider(PipelineDraftService.class), new ObjectMapper(),
-                beans.getBeanProvider(io.tapstate.control.core.DraftNodeModels.class), MessageCatalog.bundled());
+                beans.getBeanProvider(io.tapstate.control.core.DraftNodeModels.class), MessageCatalog.bundled(), org.mockito.Mockito.mock(ConversationRequests.class));
         SecurityContextHolder.getContext().setAuthentication(new TapstateAuthentication(
                 TapstatePrincipal.machineToken(new VerifiedToken("author", Scope.WRITE))));
     }

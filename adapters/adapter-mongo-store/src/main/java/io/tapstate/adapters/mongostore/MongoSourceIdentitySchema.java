@@ -51,6 +51,10 @@ final class MongoSourceIdentitySchema {
                 || !text(clusterId, 256) || !MongoConfigurationDomain.LAYOUT.equals(identity.get("layoutId"))
                 || schema == null || !(schema.get("installedVersion") instanceof Integer installed)
                 || installed < 1 || installed > MongoConfigurationDomain.SCHEMA_VERSION) { throw unreadable("identity"); }
+        return marker(schema, clusterId, expectedKeyId);
+    }
+
+    static State marker(Document schema, String clusterId, String expectedKeyId) {
         if (!schema.containsKey(FIELD)) { return null; }
         if (!(schema.get(FIELD) instanceof Document row)) { throw unreadable("marker"); }
         return decode(row, clusterId, expectedKeyId);

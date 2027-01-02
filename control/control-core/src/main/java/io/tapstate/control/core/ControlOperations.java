@@ -38,6 +38,24 @@ public final class ControlOperations {
     public static final Operation AI_PROVIDER_DELETE = new Operation("ai-provider.delete", Scope.WRITE, true, null, "Delete the current caller provider credential.", CLI_AND_REST);
     public static final Operation AI_PROVIDER_MODELS = new Operation("ai-provider.models", Scope.WRITE, false, null, "Discover provider model identifiers without persisting credentials.", CLI_AND_REST);
     public static final Operation AI_PROVIDER_CHECK = new Operation("ai-provider.check", Scope.WRITE, false, null, "Test an ephemeral provider credential without persisting it.", CLI_AND_REST);
+    public static final Operation AI_CONVERSATION_READ = new Operation("ai-conversation.read", Scope.READ, false, null,
+            "Read authorized Pipeline conversations and committed reply events.", REST_ONLY);
+    public static final Operation AI_CONVERSATION_CREATE = new Operation("ai-conversation.create", Scope.WRITE, true, null,
+            "Create a private conversation for this Wizard.", REST_ONLY);
+    public static final Operation AI_CONVERSATION_RENAME = new Operation("ai-conversation.rename", Scope.WRITE, true, null,
+            "Rename an existing private conversation.", REST_ONLY);
+    public static final Operation AI_CONVERSATION_DELETE = new Operation("ai-conversation.delete", Scope.WRITE, true, null,
+            "Delete an existing private conversation.", REST_ONLY);
+    public static final Operation AI_CONVERSATION_SUBMIT = new Operation("ai-conversation.submit", Scope.WRITE, true, null,
+            "Submit a question or record a confirmed requirement.", REST_ONLY);
+    public static final Operation AI_CONVERSATION_RETRY = new Operation("ai-conversation.retry", Scope.WRITE, true, null,
+            "Explicitly retry an interrupted or failed reply.", REST_ONLY);
+    public static final Operation AI_CONVERSATION_STOP = new Operation("ai-conversation.stop", Scope.WRITE, true, null,
+            "Stop the current reply.", REST_ONLY);
+    public static final Operation AI_CONVERSATION_REVIEW = new Operation("ai-conversation.review", Scope.WRITE, false, null,
+            "Check a proposal against the current Wizard before saving.", REST_ONLY);
+    public static final Operation AI_CONVERSATION_REJECT = new Operation("ai-conversation.reject", Scope.WRITE, true, null,
+            "Reject an outstanding proposal.", REST_ONLY);
     public static final Operation PIPELINE_DRAFT_ASSISTANT = new Operation("pipeline-draft.assistant", Scope.WRITE, false, null, "Stream a validated Pipeline Builder proposal without saving it.", CLI_AND_REST);
     public static final Operation PIPELINE_DRAFT_ASSISTANT_VALIDATE = new Operation("pipeline-draft.assistant-validate", Scope.READ, false, null, "Validate a Pipeline Builder proposal against the current draft revision.", CLI_AND_REST);
 
@@ -544,6 +562,9 @@ public final class ControlOperations {
             AI_PROVIDER_DELETE,
             AI_PROVIDER_CHECK,
             AI_PROVIDER_MODELS,
+            AI_CONVERSATION_READ, AI_CONVERSATION_CREATE, AI_CONVERSATION_RENAME, AI_CONVERSATION_DELETE,
+            AI_CONVERSATION_SUBMIT, AI_CONVERSATION_RETRY, AI_CONVERSATION_STOP, AI_CONVERSATION_REVIEW,
+            AI_CONVERSATION_REJECT,
             PIPELINE_DRAFT_ASSISTANT,
             PIPELINE_DRAFT_ASSISTANT_VALIDATE,
             SYSTEM_VERSION, SYSTEM_PDK_VERSION,

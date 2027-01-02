@@ -298,5 +298,13 @@
   "TS0480074": {
     "message": "Pipeline {pipeline} cannot start because its Nest cache uses an older, incompatible format.",
     "solution": "Run `stop {pipeline}` without `--keep-state` and confirm clearing the pipeline state. Wait for the reset to finish, then run `start {pipeline}` to rebuild the Nest cache."
+  },
+  "TS0480075": {
+    "message": "The conversation history limit has been reached.",
+    "solution": "Delete unneeded conversations and wait for cleanup, or ask your workspace administrator for help."
+  },
+  "TS0480076": {
+    "message": "The active reply limit has been reached.",
+    "solution": "Wait for a reply to finish or stop one of your active replies before trying again."
   }
 }

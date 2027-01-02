@@ -22,6 +22,7 @@ final class GuardedAssistantText implements AiProviderClient.Output, AutoCloseab
     private final ArrayDeque<Segment> pending = new ArrayDeque<>();
     private int pendingChars;
     private final Runnable guard;
+    private final boolean checkWhileIdle;
     private final Consumer<String> output;
     private final Consumer<AiProviderClient.Reasoning> reasoning;
     private final Thread producer = Thread.currentThread();
@@ -38,7 +39,18 @@ final class GuardedAssistantText implements AiProviderClient.Output, AutoCloseab
     }
 
     GuardedAssistantText(Runnable guard, Consumer<String> output, Consumer<AiProviderClient.Reasoning> reasoning) {
+        this(guard, output, reasoning, false);
+    }
+
+    // A durable conversation can be stopped on a different server before the provider emits a token.
+    static GuardedAssistantText conversation(Runnable guard, Consumer<String> output) {
+        return new GuardedAssistantText(guard, output, ignored -> { }, true);
+    }
+
+    private GuardedAssistantText(Runnable guard, Consumer<String> output,
+                                 Consumer<AiProviderClient.Reasoning> reasoning, boolean checkWhileIdle) {
         this.guard = guard;
+        this.checkWhileIdle = checkWhileIdle;
         this.output = output;
         this.reasoning = reasoning;
         worker = Thread.ofVirtual().name("pipeline-assistant-text")
@@ -124,7 +136,10 @@ final class GuardedAssistantText implements AiProviderClient.Output, AutoCloseab
     private boolean awaitText() throws InterruptedException {
         lock.lockInterruptibly();
         try {
-            while (pending.isEmpty() && !finished && !closed) changed.await();
+            while (pending.isEmpty() && !finished && !closed) {
+                if (!checkWhileIdle) changed.await();
+                else if (!changed.await(2, java.util.concurrent.TimeUnit.SECONDS)) break;
+            }
             return !closed && (!pending.isEmpty() || !finished);
         } finally { lock.unlock(); }
     }

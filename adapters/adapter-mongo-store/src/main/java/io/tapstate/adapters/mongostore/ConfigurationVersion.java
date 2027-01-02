@@ -80,6 +80,8 @@ final class ConfigurationVersion {
                         .append("pipeline", java.util.List.of(new Document("$match", new Document("_id", "config")),
                                 new Document("$project", new Document("installedVersion", 1).append("componentVersion", 1)
                                         .append("firstClearingStop", 1).append("validation", 1)
+                                        .append(MongoAiConversationSchema.BASE, 1)
+                                        .append(MongoAiConversationSchema.FIELD, 1)
                                         .append(MongoStartAdmissionSchema.BASE, 1))))
                         .append("as", "schema")),
                 new Document("$lookup", new Document("from", SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName())

@@ -32,6 +32,10 @@ final class SourceTableScope {
                 .toList();
     }
 
+    static boolean permits(SourceResource source, String table) {
+        return source.tables() == null || source.tables().stream().anyMatch(selector -> selects(selector, table));
+    }
+
     private static boolean selects(TableRef selector, String table) {
         return switch (selector) {
             case TableRef.Literal literal -> literal.name().equals(table);

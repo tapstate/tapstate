@@ -27,6 +27,19 @@ public interface AiProviderClient {
         return true;
     }
 
+    /** Local budget check before selecting authorized history. Never signs or dispatches a request. */
+    default Optional<Map<String, Object>> reducedContext(AiProviderSettings settings, String latestInput,
+            Map<String, Object> context) {
+        return Optional.empty();
+    }
+
+    /** Uses the selected context unchanged and fits only complete history groups. */
+    default Optional<Map<String, Object>> proposeBudgeted(AiProviderSettings settings,
+            List<List<Map<String, String>>> history, String latestInput,
+            Map<String, Object> context, Output output) {
+        throw AiProviderService.error(ControlError.AI_MODEL_UNSUPPORTED);
+    }
+
     interface Output extends Consumer<String> {
         default void reasoning(Reasoning part) { }
     }

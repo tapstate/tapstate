@@ -145,7 +145,8 @@ class MigrateCommandIT {
             assertThat(config.clusterId()).isEqualTo(scope.clusterId());
         }
         var markers = client().getDatabase(database).getCollection("schema_migrations");
-        markers.updateOne(new Document("_id", "config"), new Document("$set", new Document("installedVersion", 4)));
+        markers.updateOne(new Document("_id", "config"), new Document("$set", new Document("installedVersion", 4))
+                .append("$unset", new Document("builderConversations", "").append("conversationBaseVersion", "")));
         try (var config = MongoConfigurationDomain.open(settings, scope.clusterId())) {
             assertThat(config.schemaVersion()).isEqualTo(4);
         }
@@ -155,7 +156,7 @@ class MigrateCommandIT {
         for (String mode : List.of("--status", "--dry-run", "")) {
             var result = mode.isEmpty() ? run("migrate", directory) : run("migrate", mode, directory);
             assertThat(result.exitCode()).as(result.err()).isZero();
-            assertThat(result.out().lines().toList()).containsExactly("installed: 4", "supported: 6",
+            assertThat(result.out().lines().toList()).containsExactly("installed: 4", "supported: 7",
                     (mode.equals("--dry-run") ? "would run: none" : "pending:   none")
                             + " (manual CONFIG activations excluded)");
             assertThat(snapshot(database)).isEqualTo(before);

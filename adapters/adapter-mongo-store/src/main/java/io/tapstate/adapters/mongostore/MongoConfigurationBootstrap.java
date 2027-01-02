@@ -119,15 +119,17 @@ public final class MongoConfigurationBootstrap {
                                     new Document("_id", "cluster").append("clusterId", clusterId)
                                             .append("formatVersion", 1).append("keyId", SourceConfigCipher.fingerprint(key))
                                             .append("material", Base64.getUrlEncoder().withoutPadding().encodeToString(key)));
-                            SystemCollections.SCHEMA_MIGRATIONS.on(database).insertOne(session,
-                                    MongoFirstClearingStopSchema.enablement(clusterId, 2, MongoStopReservation.CONFIG_VERSION)
+                            var schema = MongoFirstClearingStopSchema.enablement(clusterId, 2, MongoStopReservation.CONFIG_VERSION)
                                             .append("_id", "config").append(MongoValidationSchema.AI_ONLY, true)
                                             .append(MongoKeyMoveWindowStore.INSTALL_VERSION, 1)
                                             .append(MongoSrsReplicaSettingsStore.SCHEMA_FIELD, 1)
                                             .append(MongoAlertStorageSchema.FIELD, MongoAlertStorageSchema.initialMarker(
                                                     clusterId, SourceConfigCipher.fingerprint(key), operationId))
                                             .append(MongoSourceIdentitySchema.FIELD, MongoSourceIdentitySchema.initial(
-                                                    clusterId, SourceConfigCipher.fingerprint(key), operationId)));
+                                                    clusterId, SourceConfigCipher.fingerprint(key), operationId));
+                            schema.putAll(MongoAiConversationSchema.begin(schema, clusterId,
+                                    SourceConfigCipher.fingerprint(key), operationId));
+                            SystemCollections.SCHEMA_MIGRATIONS.on(database).insertOne(session, schema);
                             SystemCollections.CONFIGURATION_VERSION.on(database).insertOne(session,
                                     ConfigurationVersion.initial());
                             MongoAlertConfigurationStore.initializeRules(session, database, initialRules);
@@ -149,6 +151,7 @@ public final class MongoConfigurationBootstrap {
             MongoRequiredDeadLetterStore.prepareIndexes(database);
             MongoConfigurationDomain.prepareConfigComponentIdentity(connection, clusterId,
                     new MongoReadBudget(settings.serverSelectionTimeout()));
+            MongoAiConversationSchema.prepare(connection, clusterId, operationId);
             var prepared=new MongoConfigurationDomain(connection,clusterId);
             prepared.prepareAlertStorage(operationId);
             return prepared;

@@ -109,6 +109,11 @@ public final class CloudAuthenticationService {
         });
     }
 
+    /** Validates retained session authority without refreshing its idle deadline. */
+    public void requireActiveSession(String cookie) {
+        sessions.requireActiveSession(cookie);
+    }
+
     public boolean logout(String cookie) {
         return sessions.logout(cookie);
     }

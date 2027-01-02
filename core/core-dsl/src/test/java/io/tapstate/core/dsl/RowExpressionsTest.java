@@ -9,6 +9,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The public CEL compilation surface shared by the validate layer (diagnostic strings) and the
@@ -17,6 +18,152 @@ import java.util.Map;
  * time is the same one that evaluates at runtime — the two can never drift.
  */
 class RowExpressionsTest {
+    @Test
+    void memberProjectionDistinguishesArrayFieldsFromElementBindings() {
+        var arrays = Set.of("items");
+        assertThat(RowExpressions.unsafeValueMemberRead("[{'name': after.items.name}]", arrays, Set.of())).isTrue();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items.map(item, item.name)", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items.map(after, after.items.name)", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("string(after.items.name)", arrays, Set.of())).isTrue();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.customer.name", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("before.items.name", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items[0].product", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items.map(after, after.items['name'])", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items['product']", arrays, Set.of())).isTrue();
+    }
+
+    @Test
+    void indexedPredicatesDistinguishArrayElementsFromNamedFields() {
+        var arrays = Set.of("items");
+        assertThat(RowExpressions.filterMemberReads("after.items[0].product == 'book'", arrays, Set.of()).unsafe()).isFalse();
+        assertThat(RowExpressions.filterMemberReads(
+                "after.items.exists(item, item['product'] == 'book')", arrays, Set.of()).unsafe()).isFalse();
+        assertThat(RowExpressions.filterMemberReads("after.items['product'] == 'book'", arrays, Set.of()).unsafe()).isTrue();
+    }
+
+    @Test
+    void optionalMemberReadsRespectConditionalEvaluation() {
+        var optional = Set.of("customer");
+        assertThat(RowExpressions.unsafeValueMemberRead(
+                "has(after.customer) ? string(after.customer.name) : ''", Set.of(), optional)).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("string(after.customer.name)", Set.of(), optional)).isTrue();
+        assertThat(RowExpressions.filterMemberReads(
+                "has(after.customer) && after.customer.name == 'Ada'", Set.of(), optional).unsafe()).isFalse();
+        assertThat(RowExpressions.filterMemberReads(
+                "after.customer.name == 'Ada'", Set.of(), optional).unsafe()).isTrue();
+    }
+
+    @Test
+    void optionalMembersRequireEvidenceOnTheEvaluatedPath() {
+        var optional = Set.of("customer");
+        for (String expression : java.util.List.of(
+                "after.id > 0 ? after.customer.name : ''",
+                "has(after.other) ? after.customer.name : ''",
+                "has(after.customer) ? '' : after.customer.name",
+                "after.id > 0 && after.customer.name == 'Ada'",
+                "has(after.customer) || after.customer.name == 'Ada'",
+                "[1].map(item, after.customer.name)")) {
+            assertThat(RowExpressions.unsafeValueMemberRead(expression, Set.of(), optional)).as(expression).isTrue();
+        }
+        for (String expression : java.util.List.of(
+                "has(after.customer) && (after.id > 0 || after.customer.name == 'Ada') ? after.customer.name : ''",
+                "!has(after.customer) ? '' : after.customer.name",
+                "!has(after.customer) || after.customer.name == 'Ada'",
+                "has(after.customer) && after.id > 0 ? after.customer.name : ''",
+                "has(after.customer) ? [1].map(item, after.customer.name) : []")) {
+            assertThat(RowExpressions.unsafeValueMemberRead(expression, Set.of(), optional)).as(expression).isFalse();
+        }
+    }
+
+    @Test
+    void materializedNullRequiresANonNullFactForTheSameObject() {
+        var nullable = Set.of("customer");
+        for (String expression : java.util.List.of("after.customer.name",
+                "has(after.customer) ? after.customer.name : ''",
+                "after.other != null ? after.customer.name : ''",
+                "after.customer != null || after.customer.name == 'Ada'")) {
+            assertThat(RowExpressions.unsafeValueMemberRead(expression, Set.of(), Set.of(), nullable))
+                    .as(expression).isTrue();
+        }
+        for (String expression : java.util.List.of("after.customer != null ? after.customer.name : ''",
+                "after.customer == null ? '' : after.customer.name",
+                "null == after.customer || after.customer.name == 'Ada'")) {
+            assertThat(RowExpressions.unsafeValueMemberRead(expression, Set.of(), Set.of(), nullable))
+                    .as(expression).isFalse();
+        }
+        assertThat(RowExpressions.directObjectProjection(
+                "after.customer != null ? {'name': after.customer.name} : dyn(null)", "customer", true))
+                .hasValue(java.util.List.of("name"));
+    }
+
+    @Test
+    void nullableOutputDoesNotDependOnExactFieldEvidence() {
+        for (String expression : java.util.List.of(
+                "has(after.customer) ? {'label': after.customer.name} : dyn(null)",
+                "has(after.customer) ? {'label': string(after.customer.name)} : dyn(null)",
+                "!has(after.customer) ? dyn(null) : {'label': after.customer.name}",
+                "dyn(has(after.customer) ? {'label': after.customer.name} : dyn(null))",
+                "has(after.customer) ? dyn(null) : {'label': 'unknown'}")) {
+            var reads = RowExpressions.valueMemberReads(expression, Set.of(), Set.of("customer"), Set.of());
+            assertThat(reads.unsafe()).as(expression).isFalse();
+            assertThat(reads.nullableProjection()).as(expression).isTrue();
+            assertThat(RowExpressions.directObjectProjection(expression, "customer", false)).as(expression).isEmpty();
+        }
+        assertThat(RowExpressions.valueMemberReads("dyn(null)", Set.of(), Set.of(), Set.of())
+                .nullableProjection()).isTrue();
+        assertThat(RowExpressions.valueMemberReads("dyn(after.client)", Set.of(), Set.of(), Set.of("client"))
+                .nullableProjection()).isTrue();
+        assertThat(RowExpressions.valueMemberReads("{'label': dyn(null)}", Set.of(), Set.of(), Set.of())
+                .nullableProjection()).isFalse();
+    }
+
+    @Test
+    void onlyNecessarySnapshotConditionsEstablishObjectPresenceForLaterSteps() {
+        var children = Set.of("customer", "address");
+        var read = RowExpressions.filterMemberReads(
+                "has(after.customer) && ('r' == op && after.id > 0)", Set.of(), children);
+        assertThat(read.afterOnly()).isTrue();
+        assertThat(read.presentAfter()).containsExactly("customer");
+        var anyOp = RowExpressions.filterMemberReads("has(after.customer)", Set.of(), children);
+        assertThat(anyOp.afterOnly()).isFalse();
+        assertThat(anyOp.presentAfter()).containsExactly("customer");
+        for (String predicate : java.util.List.of(
+                "op == 'r' || has(after.customer)",
+                "op == 'r' && (has(after.customer) || has(after.address))",
+                "op == 'r' && !has(after.customer)",
+                "op == 'r' && has(before.customer)")) {
+            assertThat(RowExpressions.filterMemberReads(predicate, Set.of(), children).presentAfter())
+                    .as(predicate).isEmpty();
+        }
+    }
+
+    @Test
+    void directObjectProjectionRecognizesOnlyTheMatchingPresenceGuardAndNullFallback() {
+        String projection = "{'name': after.customer.name, 'phone': after.customer.phone}";
+        String guarded = "has(after.customer) ? " + projection + " : dyn(null)";
+        String nullable = "has(after.customer) && after.customer != null ? " + projection + " : dyn(null)";
+        assertThat(RowExpressions.directObjectProjection(guarded, "customer", false))
+                .hasValue(java.util.List.of("name", "phone"));
+        assertThat(RowExpressions.directObjectProjection(nullable, "customer", true))
+                .hasValue(java.util.List.of("name", "phone"));
+        for (String unsafe : java.util.List.of(guarded, projection, nullable.replace("!= null", "!= 0"),
+                nullable.replace("after.customer !=", "after.other !="), nullable.replace("&&", "||"))) {
+            assertThat(RowExpressions.directObjectProjection(unsafe, "customer", true)).as(unsafe).isEmpty();
+        }
+        for (String uncertain : java.util.List.of(projection,
+                "has(after.other) ? " + projection + " : dyn(null)",
+                "has(before.customer) ? " + projection + " : dyn(null)",
+                "has(after.customer.name) ? " + projection + " : dyn(null)",
+                "has(after.customer) ? " + projection + " : dyn({})",
+                "has(after.customer) ? dyn(null) : " + projection,
+                "true ? " + projection + " : dyn(null)",
+                "has(after.customer) ? {'name': after.other.name} : dyn(null)")) {
+            assertThat(RowExpressions.directObjectProjection(uncertain, "customer", false))
+                    .as("unproven projection: %s", uncertain).isEmpty();
+        }
+    }
+
 
     @Test
     void imageReplayRequiresNamedFieldsAndAnEventDefinedClock() {

@@ -71,6 +71,168 @@ class MapTransformTest {
         assertThat(evidence.fields().get("maybe").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
     }
 
+    @Test
+    void rebuildingNestedCustomerAfterAssemblyExcludesFutureFieldsAndPreservesOrderItems() {
+        var items = List.of(Map.of("product", "keyboard", "quantity", 2, "price", 299),
+                Map.of("product", "mouse", "quantity", 1, "price", 129));
+        var customer = Map.of("id", 2048, "name", "Ada", "phone", "555-0100",
+                "city", "London", "level", "gold", "future_field", "must-not-escape");
+        var order = Map.<String, Object>of("id", 10086, "customer_id", 2048, "total", 727,
+                "customer", customer, "items", items);
+        var transform = map(fields("customer", FieldRule.computed(
+                "{'name': after.customer.name, 'phone': after.customer.phone}")));
+        var output = transform.transform(Envelope.insert(1L, "orders", order, null));
+        assertThat(output).hasSize(1);
+        assertThat(output.getFirst().after()).containsEntry("id", 10086).containsEntry("total", 727)
+                .containsEntry("customer_id", 2048).containsEntry("items", items)
+                .containsEntry("customer", Map.of("name", "Ada", "phone", "555-0100"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "{'name': after.customer.name, 'phone': after.customer.phone}",
+            "after.customer.name", "after.customer['name']", "string(after.customer.name)"
+    })
+    void unguardedNestedProjectionDiagnosesAnUnmatchedCustomer(String expression) {
+        var transform = map(fields("customer", FieldRule.computed(expression)));
+        var unmatched = Envelope.insert(1L, "orders", Map.of("id", 10086, "customer_id", 2048), null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> transform.transform(unmatched))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED);
+                    assertThat(failure.getCause()).isNotNull();
+                });
+    }
+
+    @Test
+    void snapshotFilterExcludesUnmatchedCustomersBeforeProjection() {
+        var filter = StatelessTransforms.filter("op == 'r' && has(after.customer)");
+        var project = map(fields("customerName", FieldRule.computed("after.customer.name")));
+        var unmatched = Envelope.read(1L, "orders", Map.of("id", 10086), null);
+        var matched = Envelope.read(2L, "orders", Map.of("id", 10086, "customer", Map.of("name", "Ada")), null);
+
+        assertThat(filter.transform(unmatched)).isEmpty();
+        assertThat(project.transform(filter.transform(matched).getFirst()).getFirst().after())
+                .containsEntry("customerName", "Ada");
+
+        var afterOnly = StatelessTransforms.filter("has(after.customer)");
+        var document = Envelope.insert(2L, "orders", matched.after(), null);
+        assertThat(afterOnly.transform(unmatched)).isEmpty();
+        assertThat(project.transform(afterOnly.transform(document).getFirst()).getFirst().after())
+                .containsEntry("customerName", "Ada");
+
+        var update = Envelope.update(3L, "orders", unmatched.after(), matched.after(), null);
+        assertThat(filter.transform(update)).isEmpty();
+        assertThat(afterOnly.transform(update)).containsExactly(update);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> project.transform(update))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED));
+    }
+
+    @Test
+    void guardedNestedProjectionHandlesUnmatchedRowsAndCustomerArrivalAndDeletion() {
+        var transform = map(fields("customer", FieldRule.computed(
+                "has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)")));
+        var items = List.of(Map.of("product", "keyboard", "quantity", 2));
+        var unmatched = Map.<String, Object>of("id", 10086, "customer_id", 2048, "items", items);
+        var matched = new LinkedHashMap<>(unmatched);
+        matched.put("customer", Map.of("id", 2048, "name", "Ada", "phone", "555-0100",
+                "future_field", "must-not-escape"));
+        var absentOutput = new LinkedHashMap<>(unmatched);
+        absentOutput.put("customer", null);
+        var presentOutput = new LinkedHashMap<>(unmatched);
+        presentOutput.put("customer", Map.of("name", "Ada", "phone", "555-0100"));
+
+        assertThat(transform.transform(Envelope.insert(1L, "orders", unmatched, null)).getFirst().after())
+                .isEqualTo(absentOutput);
+        var arrival = transform.transform(new Envelope(Op.UPDATE, 2L, "orders", unmatched, matched, null)).getFirst();
+        assertThat(arrival.before()).isEqualTo(absentOutput);
+        assertThat(arrival.after()).isEqualTo(presentOutput);
+        var deletion = transform.transform(new Envelope(Op.UPDATE, 3L, "orders", matched, unmatched, null)
+                .withRemoved(Set.of("customer"))).getFirst();
+        assertThat(deletion.before()).isEqualTo(presentOutput);
+        assertThat(deletion.after()).isEqualTo(absentOutput);
+        assertThat(deletion.removed()).isEmpty();
+
+        var refine = map(fields("customer", FieldRule.computed(
+                "has(after.customer) && after.customer != null ? {'name': after.customer.name} : dyn(null)")));
+        var refined = refine.transform(arrival).getFirst();
+        assertThat(refined.before()).isEqualTo(absentOutput);
+        assertThat(refined.after()).containsEntry("customer", Map.of("name", "Ada")).containsEntry("items", items);
+        assertThat(refine.transform(deletion).getFirst().after()).isEqualTo(absentOutput);
+    }
+
+    @Test
+    void unrelatedConditionsAndPresenceAloneCannotProtectMaterializedNulls() {
+        var unmatched = Envelope.insert(1L, "orders", Map.of("id", 10086), null);
+        var first = map(fields("customer", FieldRule.computed(
+                "has(after.customer) ? {'name': after.customer.name} : dyn(null)")));
+        var projected = first.transform(unmatched).getFirst();
+        assertThat(projected.after()).containsEntry("customer", null);
+        for (String expression : List.of("after.id > 0 ? after.customer.name : ''",
+                "has(after.customer) ? after.customer.name : ''", "after.customer.name")) {
+            var next = map(fields("customerName", FieldRule.computed(expression)));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> next.transform(projected))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED);
+                        assertThat(failure.getCause()).isNotNull();
+                    });
+        }
+        var guarded = map(fields("customerName", FieldRule.computed(
+                "has(after.customer) && after.customer != null ? after.customer.name : ''")));
+        var matched = Map.<String,Object>of("id", 10086, "customer", Map.of("name", "Ada"));
+        var arrival = first.transform(Envelope.update(2L, "orders", unmatched.after(), matched, null)).getFirst();
+        var result = guarded.transform(arrival).getFirst();
+        assertThat(result.before()).containsEntry("customerName", "");
+        assertThat(result.after()).containsEntry("customerName", "Ada");
+        var deletion = first.transform(Envelope.update(3L, "orders", matched, unmatched.after(), null)).getFirst();
+        assertThat(guarded.transform(deletion).getFirst().after()).containsEntry("customerName", "");
+    }
+
+    @Test
+    void aliasedObjectProjectionMaterializesNullForAnUnmatchedCustomer() {
+        var project = map(fields("client", FieldRule.computed(
+                "has(after.customer) ? {'name': after.customer.name} : dyn(null)")));
+        var unmatched = project.transform(Envelope.insert(1L, "orders", Map.of("id", 10086), null)).getFirst();
+        assertThat(unmatched.after()).containsEntry("client", null);
+        var read = map(fields("clientName", FieldRule.computed("after.client.name")));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> read.transform(unmatched))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED);
+                    assertThat(failure.getCause()).isNotNull();
+                });
+        var guarded = map(fields("clientName", FieldRule.computed(
+                "after.client != null ? after.client.name : ''")));
+        assertThat(guarded.transform(unmatched).getFirst().after()).containsEntry("clientName", "");
+        var matched = project.transform(Envelope.insert(2L, "orders",
+                Map.of("id", 10086, "customer", Map.of("name", "Ada")), null)).getFirst();
+        assertThat(guarded.transform(matched).getFirst().after()).containsEntry("clientName", "Ada");
+    }
+
+    @Test
+    void renamedProjectionKeysRetainTheRuntimeNullability() {
+        var project = map(fields("client", FieldRule.computed(
+                "has(after.customer) ? {'label': after.customer.name} : dyn(null)")));
+        var unmatched = project.transform(Envelope.insert(1L, "orders", Map.of("id", 10086), null)).getFirst();
+        assertThat(unmatched.after()).containsEntry("client", null);
+        var read = map(fields("clientName", FieldRule.computed("after.client.label")));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> read.transform(unmatched))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED);
+                    assertThat(failure.getCause()).isNotNull();
+                });
+        var guarded = map(fields("clientName", FieldRule.computed(
+                "after.client != null ? after.client.label : ''")));
+        assertThat(guarded.transform(unmatched).getFirst().after()).containsEntry("clientName", "");
+        var matched = project.transform(Envelope.insert(2L, "orders",
+                Map.of("id", 10086, "customer", Map.of("name", "Ada")), null)).getFirst();
+        assertThat(guarded.transform(matched).getFirst().after()).containsEntry("clientName", "Ada");
+        var evidence = io.tapstate.core.dsl.RowExpressions.valueMemberReads(
+                "has(after.customer) ? {'label': after.customer.name} : dyn(null)",
+                Set.of(), Set.of("customer"), Set.of());
+        assertThat(evidence.unsafe()).isFalse();
+        assertThat(evidence.nullableProjection()).isTrue();
+    }
+
     private static TransformPort map(LinkedHashMap<String, FieldRule> fields) {
         return StatelessTransforms.map(MapSpec.from(new TransformBody.MapProjection(fields)));
     }

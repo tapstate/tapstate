@@ -32,6 +32,33 @@ class PipelineDraftCompilerTest {
     private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
 
     @Test
+    void customerProjectionRunsAfterBothRelationsAndPreservesAssociationKeys() {
+        var template = wizardDraft();
+        var customer = new PipelineDraft.Related("customer", "orders", "crm", "customers",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("id", "customer_id")),
+                        PipelineDraft.Shape.OBJECT, "customer", List.of("id"), List.of()), List.of());
+        var items = new PipelineDraft.Related("items", "orders", "crm", "order_items",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.ARRAY, "items", List.of("id"), List.of()), List.of());
+        var projection = new PipelineDraft.Transform("customer-fields", "map", Map.of("customer",
+                "={'name': after.customer.name, 'phone': after.customer.phone}"));
+        var draft = withWizard(template, template.wizard().root(), List.of(customer, items),
+                List.of(projection), template.wizard().output());
+        var compiled = compiler.compile(draft);
+        assertThat(compiled.transforms()).hasSize(2);
+        var nest = (TransformBody.Nest) ((Step.Inline) compiled.transforms().getFirst()).body();
+        assertThat(nest.root().key()).containsExactly("id");
+        assertThat(nest.root().embed()).extracting(Embed::path).containsExactly("customer", "items");
+        assertThat(nest.root().embed().getFirst().on()).containsExactlyEntriesOf(Map.of("id", "customer_id"));
+        assertThat(nest.root().embed().getLast().on()).containsExactlyEntriesOf(Map.of("order_id", "id"));
+        var map = (TransformBody.MapProjection) ((Step.Inline) compiled.transforms().getLast()).body();
+        assertThat(map.fields()).containsEntry("customer", FieldRule.computed(
+                "{'name': after.customer.name, 'phone': after.customer.phone}"));
+        var canonical = new CanonicalWriter().write(compiled);
+        assertThat(new CanonicalWriter().write((PipelineResource) new DslParser().parse(canonical))).isEqualTo(canonical);
+    }
+
+    @Test
     void twoRelationsCanReadTheSameTableWithDifferentPreprocessingAndAnUnfinishedDestination() {
         var template = wizardDraft();
         var first = template.wizard().related().getFirst();
