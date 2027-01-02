@@ -173,7 +173,7 @@ class NestMissingObjectKeepsItsRootAndCompletesAfterRestartIT {
         assertThat(mongo.count(target, TARGET)).isEqualTo(200);
         for (int key = 1; key <= 200; key++) {
             Map<String, Object> order = mongo.fetch(target, TARGET, Map.of("ORDER_ID", key)).orElseThrow();
-            assertThat(order).containsEntry("ORDER_ID", (long) key).containsEntry("CUSTOMER_ID", (long) key);
+            assertThat(order).containsEntry("ORDER_ID", key).containsEntry("CUSTOMER_ID", key);
             if (!completed && key % 25 == 0) {
                 assertThat(order).doesNotContainKey("customer");
             } else {
@@ -181,7 +181,7 @@ class NestMissingObjectKeepsItsRootAndCompletesAfterRestartIT {
                         .append("NAME", "customer-" + key));
             }
             assertThat(order.get("lines")).isEqualTo(key % 10 == 0 ? List.of()
-                    : List.of(new Document("ORDER_ID", (long) key).append("LINE_NO", 1L).append("SKU", "line-" + key)));
+                    : List.of(new Document("ORDER_ID", key).append("LINE_NO", 1).append("SKU", "line-" + key)));
         }
     }
 

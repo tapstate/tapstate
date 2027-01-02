@@ -65,7 +65,7 @@ class NestSiblingRelationsIT {
         }
     }
 
-    private static Document policyDocument(String customer, String policy, long amount) {
+    private static Document policyDocument(String customer, String policy, int amount) {
         return new Document("customer_id", customer).append("policies", List.of(new Document("policy_id", policy)
                 .append("customer_id", customer).append("amount", amount)));
     }
