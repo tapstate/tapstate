@@ -5,15 +5,28 @@ import com.mongodb.MongoClientSettings;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.CollationStrength;
+import com.mongodb.client.model.CreateCollectionOptions;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.SourceTable;
+import io.tapstate.spi.store.SrsCaptureCheckpoint;
 import io.tapstate.spi.store.SrsLogBatch;
 import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsLogRecord;
+import io.tapstate.spi.store.SrsModel;
+import io.tapstate.spi.store.SrsModelKey;
+import io.tapstate.spi.store.SrsTableCheckpoint;
 import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
@@ -22,14 +35,20 @@ import io.tapstate.spi.store.WorkloadOwner;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -62,6 +81,12 @@ class MongoSrsLogStoreIT {
 
     /** The application name a case gives the client whose writes it holds on the server. */
     private static final String HELD_CLIENT = "held-old-owner";
+
+    private static final CacheBusinessScope SCOPE = new CacheBusinessScope("cluster-a", 1, "incarnation-a");
+    private static final String CHAIN = "mc-1";
+    /** The application name of the model-backed reader whose commit a case fails once. */
+    private static final String MODEL_READER = "model-reader";
+    private static final String COMMIT = "commitTransaction:";
 
     /** Test commands on, so a case can hold one client's write on the server and pin an interleaving. */
     @Container
@@ -545,6 +570,157 @@ class MongoSrsLogStoreIT {
         }
     }
 
+    @Test
+    void oneLoadAndOneBatchReadProveTheirRingAndModelOnceEach() {
+        withModels(f -> {
+            f.models().publish(model(0, 0), f.fence());
+            f.log().storeAll(RING, 0, List.of(event(7, 0, f), event(7, 0, f), event(7, 0, f)));
+
+            var load = commands("load", () -> assertThat(f.log().load(RING, 1)).isPresent());
+            var batch = commands("readBatch", () -> assertThat(f.log().readBatch(RING, 0, 3).records()).hasSize(3));
+
+            var committed = readAttempt(1);
+            committed.add(COMMIT);
+            assertThat(load).hasSize(8).containsExactlyElementsOf(committed);
+            assertThat(batch).containsExactlyElementsOf(committed);
+        });
+    }
+
+    @Test
+    void aRetriedReadProvesItsRingAndModelAgainInTheNewSnapshot() {
+        withModels(f -> {
+            f.models().publish(model(0, 0), f.fence());
+            f.log().store(RING, 0, event(7, 0, f));
+            f.client().getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
+                    .append("mode", new Document("times", 1))
+                    .append("data", new Document("failCommands", List.of("commitTransaction")).append("appName", MODEL_READER)
+                            .append("errorCode", 251).append("errorLabels", List.of("TransientTransactionError"))));
+            List<String> load;
+            try {
+                load = commands("retried load", () -> assertThat(f.log().load(RING, 0)).isPresent());
+            } finally {
+                f.client().getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+            }
+
+            var twice = readAttempt(1);
+            twice.addAll(readAttempt(1));
+            assertThat(load).filteredOn(command -> command.startsWith("find:") || command.startsWith("aggregate:"))
+                    .containsExactlyElementsOf(twice);
+            assertThat(load).filteredOn(COMMIT::equals).hasSize(2);
+        });
+    }
+
+    @Test
+    void aBatchProvesEachDistinctModelIdentityOnce() {
+        withModels(f -> {
+            twoModelVersions(f);
+
+            var batch = commands("two-model readBatch", () -> assertThat(f.log().readBatch(RING, 0, 6).records()).hasSize(6));
+
+            var committed = readAttempt(2);
+            committed.add(COMMIT);
+            assertThat(batch).containsExactlyElementsOf(committed);
+        });
+    }
+
+    @Test
+    void aBatchChecksEverySequenceAgainstTheRangeOfItsAlreadyProvenModel() {
+        withModels(f -> {
+            twoModelVersions(f);
+            // Version 1 starts at sequence 3, so a version-0 event at 4 lies outside the range version 0 was proved for.
+            SystemCollections.SRS_EVENTS.on(f.database()).updateOne(new Document("_id", MongoSrsLogStore.key(RING, 4)),
+                    new Document("$set", new Document("schemaVer", 0L)));
+
+            assertThat(f.log().readBatch(RING, 0, 3).records()).hasSize(3);
+            assertThatThrownBy(() -> f.log().readBatch(RING, 0, 6)).satisfies(MongoSrsLogStoreIT::eventUnavailable);
+            assertThatThrownBy(() -> f.log().load(RING, 4)).satisfies(MongoSrsLogStoreIT::eventUnavailable);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"head", "tail", "both", "alias"})
+    void boundsTheReadFactsCannotTakeInOneQueryAreDecidedByTheStrictPairRead(String damage) {
+        withModels(damage.equals("alias"), f -> {
+            f.models().publish(model(0, 0), f.fence());
+            f.log().storeAll(RING, 0, List.of(event(7, 0, f), event(7, 0, f), event(7, 0, f)));
+            var bounds = SystemCollections.SRS_LOG_BOUNDS.on(f.database());
+            var pair = new Document("_id", new Document("$in", MongoSrsLogBounds.ids(List.of(RING))));
+            switch (damage) {
+                case "head" -> assertThat(bounds.deleteOne(MongoSrsLogBounds.headKey(RING)).getDeletedCount()).isOne();
+                case "tail" -> assertThat(bounds.deleteOne(MongoSrsLogBounds.tailKey(RING)).getDeletedCount()).isOne();
+                case "both" -> assertThat(bounds.deleteMany(pair).getDeletedCount()).isEqualTo(2);
+                default -> {
+                    // Under the collection's case-insensitive collation, the ring's exact ids find the alias's documents.
+                    String alias = RING.toUpperCase(Locale.ROOT);
+                    var head = bounds.find(MongoSrsLogBounds.headKey(RING)).first();
+                    var tail = bounds.find(MongoSrsLogBounds.tailKey(RING)).first();
+                    assertThat(bounds.deleteMany(pair).getDeletedCount()).isEqualTo(2);
+                    head.put("_id", MongoSrsLogBounds.headId(alias));
+                    tail.put("_id", MongoSrsLogBounds.tailId(alias));
+                    bounds.insertMany(List.of(head, tail));
+                    assertThat(bounds.countDocuments(pair)).isEqualTo(2);
+                }
+            }
+            var expected = damage.equals("both") ? IoError.SRS_EVENT_MODEL_UNAVAILABLE : IoError.DOCUMENT_UNREADABLE;
+            assertThatThrownBy(() -> f.log().load(RING, 1)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(expected));
+            assertThatThrownBy(() -> f.log().readBatch(RING, 0, 3)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(expected));
+        });
+    }
+
+    @Test
+    void anEventOfAProvenModelUnderAnotherCaptureFenceIsFenced() {
+        withModels(f -> {
+            f.models().publish(model(0, 0), f.fence());
+            f.log().storeAll(RING, 0, List.of(event(7, 0, f), event(7, 0, f), event(7, 0, f)));
+            // Same epoch and model version as its neighbours, but written under another owner of the capture claim.
+            SystemCollections.SRS_EVENTS.on(f.database()).updateOne(new Document("_id", MongoSrsLogStore.key(RING, 1)),
+                    new Document("$set", new Document("captureFence.ownerBootId", "boot-b")));
+
+            assertThat(f.log().load(RING, 0)).isPresent();
+            assertThatThrownBy(() -> f.log().readBatch(RING, 0, 3)).satisfies(MongoSrsLogStoreIT::claimFenced);
+            assertThatThrownBy(() -> f.log().load(RING, 1)).satisfies(MongoSrsLogStoreIT::claimFenced);
+        });
+    }
+
+    @Test
+    void aBatchAcrossTwoEpochsReadsTheSecondContextOnce() {
+        withModels(f -> {
+            var chains = new MongoSrsChainStore(f.client(), f.database(), SCOPE);
+            chains.requestTables(CHAIN, Set.of("orders"), f.fence());
+            for (long epoch : List.of(7L, 8L)) {
+                var key = new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), epoch, 0);
+                f.models().publishInitial(key, RING, model(0, 0).table(), f.fence());
+                assertThat(chains.publishServingTables(CHAIN, epoch, Set.of("orders"), f.fence())).isTrue();
+                long first = 3 * (epoch - 7);
+                f.log().storeAll(RING, first, List.of(event(epoch, 0, f), event(epoch, 0, f), event(epoch, 0, f)));
+                if (epoch == 8) continue;
+                var at = new ChainPosition(new SourceOrder(epoch, first + 2), "offset");
+                chains.checkpoint(CHAIN, 0, new SrsCaptureCheckpoint(at, Map.of("orders", new SrsTableCheckpoint(key, first + 2))),
+                        f.fence()).orElseThrow();
+                chains.openEpoch(CHAIN, epoch, f.fence()).orElseThrow();
+            }
+            assertThat(SystemCollections.SRS_MODEL_CONTEXTS.on(f.database()).countDocuments(
+                    new Document("nextContext", new Document("$ne", null)))).as("the epoch 7 context is closed").isOne();
+
+            var records = new TreeMap<Long, SrsLogRecord>();
+            var batch = commands("cross-epoch readBatch", () -> records.putAll(f.log().readBatch(RING, 0, 6).records()));
+
+            assertThat(records.keySet()).containsExactly(0L, 1L, 2L, 3L, 4L, 5L);
+            assertThat(records.values()).extracting(SrsLogRecord::epoch).containsExactly(7L, 7L, 7L, 8L, 8L, 8L);
+            // The ring's context read returns either context first; the other one is read once, before or after the events.
+            String context = find(SystemCollections.SRS_MODEL_CONTEXTS);
+            var expected = readAttempt(2);
+            expected.add(context);
+            expected.add(COMMIT);
+            assertThat(batch).containsExactlyInAnyOrderElementsOf(expected);
+            assertThat(batch).filteredOn(command -> !command.equals(context)).containsExactlyElementsOf(
+                    expected.stream().filter(command -> !command.equals(context)).toList());
+            assertThat(batch.subList(0, 2)).containsExactly("aggregate:" + SystemCollections.CACHE_IDENTITY.collectionName(), context);
+        });
+    }
+
     /** Holds the held client's next write on the server for {@code hold} before it runs. */
     private static void holdNextWrite(MongoClient admin, Duration hold) {
         admin.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
@@ -563,6 +739,113 @@ class MongoSrsLogStoreIT {
     private static void withStore(Consumer<MongoSrsLogStore> body) {
         withStoreCollection((store, collection) -> body.accept(store));
     }
+
+    /** Versions 0 and 1 of one model, with three events each: version 0 covers sequences 0 to 2. */
+    private static void twoModelVersions(ModelFixture f) {
+        f.models().publish(model(0, 0), f.fence());
+        f.models().publish(model(1, 3), f.fence());
+        f.log().storeAll(RING, 0, List.of(event(7, 0, f), event(7, 0, f), event(7, 0, f)));
+        f.log().storeAll(RING, 3, List.of(event(7, 1, f), event(7, 1, f), event(7, 1, f)));
+    }
+
+    /**
+     * The reads of one attempt with one current context: business identity, ring context, chain, retained model,
+     * bounds and events, then one model lookup per distinct version of that context's model.
+     */
+    private static List<String> readAttempt(int identities) {
+        var commands = new ArrayList<>(List.of("aggregate:" + SystemCollections.CACHE_IDENTITY.collectionName(),
+                find(SystemCollections.SRS_MODEL_CONTEXTS), find(SystemCollections.SRS_CHAINS), find(SystemCollections.SRS_MODELS),
+                find(SystemCollections.SRS_LOG_BOUNDS), find(SystemCollections.SRS_EVENTS)));
+        for (int i = 0; i < identities; i++) commands.add(find(SystemCollections.SRS_MODELS));
+        return commands;
+    }
+
+    private static String find(SystemCollections table) { return "find:" + table.collectionName(); }
+
+    /** The {@code command:collection} pairs {@code read} sends on this thread, printed so that a run can be quoted. */
+    private static List<String> commands(String label, Runnable read) {
+        var commands = new ArrayList<String>();
+        MongoCommandObservation.COLLECTIONS.set((command, collection) -> commands.add(command + ":" + collection));
+        try {
+            read.run();
+        } finally {
+            MongoCommandObservation.COLLECTIONS.remove();
+            System.out.println(label + " sent " + commands.size() + " commands: " + commands);
+        }
+        return commands;
+    }
+
+    private static SrsModel model(long version, long ddlSequence) {
+        return new SrsModel(new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 7, version), RING,
+                new SourceTable("orders", List.of(new SourceField("id", "integer")), List.of("id"), List.of()), ddlSequence);
+    }
+
+    private static SrsLogRecord event(long epoch, long version, ModelFixture f) {
+        return new SrsLogRecord("offset", Op.INSERT, 1L, null, Map.of("id", 1), version, f.fence(), epoch);
+    }
+
+    private static void claimFenced(Throwable failure) {
+        assertThat(failure).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+    }
+
+    private static void eventUnavailable(Throwable failure) {
+        assertThat(failure).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(IoError.SRS_EVENT_MODEL_UNAVAILABLE));
+    }
+
+    /** A ready business cache with one capture chain at epoch 7, read through its models. */
+    private static void withModels(Consumer<ModelFixture> body) {
+        withModels(false, body);
+    }
+
+    /** As above; {@code collatedBounds} creates srs_log_bounds with a case-insensitive default collation. */
+    private static void withModels(boolean collatedBounds, Consumer<ModelFixture> body) {
+        try (MongoClient client = MongoClients.create(MongoClientSettings.builder()
+                .applyConnectionString(new ConnectionString(REPLICA_SET.getReplicaSetUrl())).applicationName(MODEL_READER)
+                .addCommandListener(MongoCommandObservation.LISTENER).build())) {
+            MongoDatabase database = client.getDatabase("tapstate_log_models_" + System.nanoTime());
+            try {
+                try (var session = client.startSession()) {
+                    for (var table : List.of(SystemCollections.CACHE_IDENTITY, SystemCollections.CACHE_SCHEMA_MIGRATIONS,
+                            SystemCollections.SRS_CHAINS, SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS,
+                            SystemCollections.SRS_EVENTS, SystemCollections.SRS_LOG_BOUNDS, SystemCollections.CACHE_WORKLOAD_CLAIMS,
+                            SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS)) {
+                        if (collatedBounds && table == SystemCollections.SRS_LOG_BOUNDS) {
+                            database.createCollection(session, table.collectionName(), new CreateCollectionOptions().collation(
+                                    Collation.builder().locale("en").collationStrength(CollationStrength.SECONDARY).build()));
+                        } else table.prepareCollectionOn(database, session);
+                        for (var index : table.indexes()) IndexEnsure.createInTransaction(session, table.on(database), index);
+                    }
+                }
+                SystemCollections.CACHE_IDENTITY.on(database).insertOne(new Document("_id", "cluster").append("clusterId", SCOPE.clusterId())
+                        .append("layoutId", MongoConfigurationDomain.LAYOUT).append("bindingVersion", 1L)
+                        .append("cacheIncarnation", SCOPE.cacheIncarnation()).append("businessPhase", "READY")
+                        .append("businessPreparationId", "business-a").append("authGeneration", 1L).append("claimAdmissionFence", 0L));
+                SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).insertOne(new Document("_id", "business")
+                        .append("installedVersion", 1).append("phase", "READY").append("epoch", 1L).append("operationId", "business-a"));
+                WorkloadClaim claim = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)).acquire(
+                        new WorkloadClaimKey(SCOPE.clusterId(), WorkloadClaimType.CAPTURE, "capture-a"),
+                        new WorkloadOwner("node-a", "boot-a"), 1, Duration.ofSeconds(30)).claim();
+                SystemCollections.SRS_CHAINS.on(database).insertOne(new Document("_id", CHAIN).append("formatVersion", 1).append("epoch", 7L)
+                        .append("cacheIncarnation", SCOPE.cacheIncarnation()).append("captureId", "capture-a")
+                        .append("captureFence", WorkloadClaimDocuments.stored(WorkloadClaimFence.from(claim))).append("retention", null)
+                        .append("requestedTables", List.of()).append("servingTables", List.of()).append("modelContextHeads", List.of())
+                        .append("modelWriteFence", 0L).append("checkpointRevision", 0L).append("checkpoint", null)
+                        .append("checkpointAt", null).append("consumerCount", 0L).append("consumerRevision", 0L)
+                        .append("resumeOverride", null));
+                var models = new MongoSrsModelStore(client, database, SCOPE);
+                var log = new MongoSrsLogStore(client, SystemCollections.SRS_EVENTS.on(database),
+                        SystemCollections.SRS_LOG_BOUNDS.on(database), SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), models);
+                body.accept(new ModelFixture(client, database, models, log, WorkloadClaimFence.from(claim)));
+            } finally {
+                database.drop();
+            }
+        }
+    }
+
+    private record ModelFixture(MongoClient client, MongoDatabase database, MongoSrsModelStore models, MongoSrsLogStore log,
+                                WorkloadClaimFence fence) {}
 
     private static void withStoreCollection(BiConsumer<MongoSrsLogStore, MongoCollection<Document>> body) {
         try (MongoClient client = MongoClients.create(REPLICA_SET.getConnectionString())) {

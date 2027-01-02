@@ -25,6 +25,7 @@ import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.StageReading;
 import io.tapstate.core.lifecycle.NestOrigin;
 import io.tapstate.core.lifecycle.NestStateReading;
+import io.tapstate.core.lifecycle.SrsStoreReading;
 import io.tapstate.runtime.engine.join.JoinRecomputeMetricNames;
 import io.tapstate.runtime.engine.aggregate.AggregateMetricNames;
 import io.tapstate.runtime.engine.nest.NestDeadLetterMetricNames;
@@ -933,6 +934,16 @@ public final class Engine {
     public Map<String, Map<String, Long>> recordsDelivered(String pipelineId) {
         Job job = liveJob(pipelineId);
         return job == null ? Map.of() : deliveredRowsIn(job.getMetrics());
+    }
+
+    /**
+     * What the durable store behind each change ring the pipeline's live job reads has cost, keyed by ring;
+     * empty when it has no live job. Each ring's source leaves its own member's counts, so a ring whose store
+     * ran on a member hosting none of its sources is absent rather than zero.
+     */
+    public Map<String, SrsStoreReading> srsStoreReadings(String pipelineId) {
+        Job job = liveJob(pipelineId);
+        return job == null ? Map.of() : SrsStoreReadings.readings(checkedForRead(job).getMetrics());
     }
 
     /** This job's own source-input counters, never a shared physical capture's account. */

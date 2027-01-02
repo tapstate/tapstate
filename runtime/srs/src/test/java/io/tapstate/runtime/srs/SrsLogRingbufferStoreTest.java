@@ -38,6 +38,7 @@ import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -346,6 +347,39 @@ class SrsLogRingbufferStoreTest {
             assertThat(log.trimmedThroughCalls).isEqualTo(2);
             assertThat(log.readBatchCalls).isZero();
             assertThat(delivered).containsExactly(0L, 1L, 2L, 3L);
+        });
+    }
+
+    @Test
+    void aRunOverwrittenAfterItsHeadCheckIsDeliveredWithoutLossOrReordering() {
+        RecordingLog log = new RecordingLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            List<SrsItem> written = new ArrayList<>();
+            for (int i = 0; i < 4 + CAPACITY; i++) written.add(change("change-" + i, "High", 4L));
+            ring.appendAll(written.subList(0, 4));
+            SrsRingReader reader = SrsRingReader.from(ring, StartFrom.earliest(), ignored -> { }, null, RING, log);
+            List<Long> headsAfterOverwrite = new ArrayList<>();
+            reader.beforeRunRead = start -> {
+                if (!headsAfterOverwrite.isEmpty()) return;
+                // A full ring of appends moves the head past the run the reader has just checked.
+                ring.appendAll(written.subList(4, written.size()));
+                headsAfterOverwrite.add(ring.headSequence() - start);
+            };
+            List<Long> sequences = new ArrayList<>();
+            List<String> tokens = new ArrayList<>();
+            int filled = 0;
+            while (sequences.size() < written.size() && filled++ < written.size()) {
+                reader.fill((item, sequence) -> {
+                    sequences.add(sequence);
+                    tokens.add(item.srcPos().token());
+                }, written.size());
+            }
+
+            assertThat(headsAfterOverwrite).as("how far the head moved past the checked run's start").containsExactly(4L);
+            assertThat(sequences).containsExactlyElementsOf(LongStream.range(0, written.size()).boxed().toList());
+            assertThat(tokens).containsExactlyElementsOf(written.stream().map(item -> item.srcPos().token()).toList());
+            System.out.printf("overwritten hot ring run: load calls=%d, readBatch calls=%d%n", log.loadCalls, log.readBatchCalls);
         });
     }
 
@@ -670,6 +704,7 @@ class SrsLogRingbufferStoreTest {
         private int storeCalls;
         private int storeAllCalls;
         private volatile int readBatchCalls;
+        private volatile int loadCalls;
         private int trimmedThroughCalls;
         private Long trimOnNextBatch;
         private SrsLogBounds reportedBounds;
@@ -695,6 +730,7 @@ class SrsLogRingbufferStoreTest {
 
         @Override
         public Optional<SrsLogRecord> load(String ring, long seq) {
+            loadCalls++;
             NavigableMap<Long, SrsLogRecord> entries = rings.get(ring);
             return entries == null ? Optional.empty() : Optional.ofNullable(entries.get(seq));
         }

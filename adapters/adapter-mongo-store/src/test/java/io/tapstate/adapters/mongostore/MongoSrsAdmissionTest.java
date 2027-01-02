@@ -1,13 +1,17 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoNamespace;
 import com.mongodb.ServerAddress;
+import com.mongodb.bulk.BulkWriteError;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.bulk.BulkWriteUpsert;
 import com.mongodb.client.*;
 import com.mongodb.client.model.BulkWriteOptions;
+import com.mongodb.client.model.InsertOneModel;
+import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.result.UpdateResult;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.CdcEventCapability;
@@ -23,6 +27,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -57,11 +62,10 @@ class MongoSrsAdmissionTest {
         when(models.belongsTo(client, "cache")).thenReturn(true);
         var stored = mock(FindIterable.class);
         when(bounds.find(eq(session), any(Bson.class))).thenReturn(stored);
-        when(stored.first()).thenReturn(new Document("_id", MongoSrsLogStore.boundsId(RING))
-                .append("largestSequence", 20L).append("trimmedThrough", 9L));
-        when(models.checkRing(eq(session), eq(RING), nullable(MongoSrsReadFacts.class)))
-                .thenReturn(new Document("_id", MongoSrsLogStore.boundsId(RING))
-                        .append("largestSequence", 20L).append("trimmedThrough", 9L));
+        when(stored.first()).thenReturn(MongoSrsLogBounds.tailKey(RING).append("trimmedThrough", 9L));
+        when(bounds.updateOne(eq(session), any(Bson.class), any(Bson.class), any(UpdateOptions.class)))
+                .thenReturn(UpdateResult.acknowledged(1, 0L, null));
+        when(models.checkRing(eq(session), eq(RING), nullable(MongoSrsReadFacts.class))).thenReturn(new SrsLogBounds(20, 9));
         when(claims.updateOne(eq(session), any(Bson.class), any(Bson.class))).thenReturn(UpdateResult.acknowledged(1, 1L, null));
         when(events.bulkWrite(eq(session), anyList(), any(BulkWriteOptions.class))).thenReturn(write);
         when(models.requireEvent(eq(session), eq(RING), any(), eq(true))).thenReturn(new MongoSrsModelStore.EventModelRange(0, null));
@@ -127,10 +131,9 @@ class MongoSrsAdmissionTest {
         doThrow(new MongoException("declaration rejected")).when(capabilities).declare(session, RING, 2, FENCE, 20, EVIDENCE);
         when(capabilities.disable(FENCE, 2)).thenReturn(true);
         store.declareCdcCapabilities(RING, 2, FENCE, EVIDENCE);
-        when(write.getUpserts()).thenReturn(List.of(mock(BulkWriteUpsert.class)));
         store.store(RING, 21, row(2));
         verify(capabilities, never()).append(any(), any(), anyLong(), any(), anyLong(), anyLong(), anyBoolean());
-        verify(bounds).bulkWrite(eq(session), anyList());
+        verify(bounds).updateOne(eq(session), eq(MongoSrsLogBounds.headKey(RING)), any(Bson.class), any(UpdateOptions.class));
     }
 
     private static SrsLogRecord row(long epoch) {
@@ -140,13 +143,37 @@ class MongoSrsAdmissionTest {
     @ParameterizedTest
     @CsvSource({"1,0,0,new", "0,1,0,unchanged", "0,1,1,replacement"})
     void appendClassifiesTheActualWriteResultBeforeChangingEvidence(int inserted, int matched, int modified, String kind) {
+        if (inserted == 0) failInserts(11000);
         when(write.getUpserts()).thenReturn(java.util.Collections.nCopies(inserted, mock(BulkWriteUpsert.class)));
         when(write.getMatchedCount()).thenReturn(matched);
         when(write.getModifiedCount()).thenReturn(modified);
         store.store(RING, 21, row(2));
         if (kind.equals("unchanged")) verifyNoInteractions(capabilities);
         else verify(capabilities).append(session, RING, 2, FENCE, 21, 21, kind.equals("new"));
-        verify(bounds).bulkWrite(eq(session), anyList());
+        // A stored event aborts the inserting transaction, and a new one redoes the append with upserts.
+        verify(events).bulkWrite(eq(session), argThat(writes -> writes.getFirst() instanceof InsertOneModel), any(BulkWriteOptions.class));
+        verify(events, times(kind.equals("new") ? 0 : 1)).bulkWrite(eq(session),
+                argThat(writes -> !(writes.getFirst() instanceof InsertOneModel)), any(BulkWriteOptions.class));
+        verify(session, times(kind.equals("new") ? 1 : 2)).withTransaction(any(), any());
+        // The redo checks the capture claim and the event's model again.
+        verify(claims, times(kind.equals("new") ? 1 : 2)).updateOne(eq(session), any(Bson.class), any(Bson.class));
+        verify(models, times(kind.equals("new") ? 1 : 2)).requireEvent(eq(session), eq(RING), any(), eq(true));
+        verify(bounds).updateOne(eq(session), eq(MongoSrsLogBounds.headKey(RING)), any(Bson.class), any(UpdateOptions.class));
+    }
+
+    @Test
+    void anInsertFailureOtherThanADuplicateFailsTheAppendWithoutUpserts() {
+        failInserts(121);
+        assertThatThrownBy(() -> store.store(RING, 21, row(2))).isInstanceOf(TapstateException.class);
+        verify(events, never()).bulkWrite(eq(session), argThat(writes -> !(writes.getFirst() instanceof InsertOneModel)),
+                any(BulkWriteOptions.class));
+        verify(session).withTransaction(any(), any());
+    }
+
+    private void failInserts(int code) {
+        doThrow(new MongoBulkWriteException(BulkWriteResult.acknowledged(0, 0, 0, 0, List.of(), List.of()),
+                List.of(new BulkWriteError(code, "write failed", new BsonDocument(), 0)), null, new ServerAddress(), Set.of()))
+                .when(events).bulkWrite(eq(session), argThat(writes -> writes.getFirst() instanceof InsertOneModel), any(BulkWriteOptions.class));
     }
 
     @Test
@@ -162,7 +189,6 @@ class MongoSrsAdmissionTest {
                 (kind.equals("unrecognized") ? 91 : 121) + ", errmsg: 'write failed'}"), new ServerAddress());
         if (kind.equals("uncertain-commit")) error.addLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL);
         if (kind.equals("transient")) error.addLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL);
-        when(write.getUpserts()).thenReturn(List.of(mock(BulkWriteUpsert.class)));
         doThrow(kind.equals("network") ? new MongoException("transport closed") : error)
                 .when(capabilities).append(session, RING, 2, FENCE, 21, 21, true);
         assertThatThrownBy(() -> store.store(RING, 21, row(2))).isInstanceOf(TapstateException.class);

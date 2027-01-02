@@ -127,6 +127,22 @@ what one change costs. A document holding about a megabyte or more is past what 
 come to the 16 MB a stored document may hold. `nest.rollup.fold.duration` separates the time spent folding
 rollup fields from the time spent writing state.
 
+## Change ring store metrics
+
+Read the `facts` array of `GET /api/pipelines/{id}/metrics`. Each point carries `tapstate.srs.ring`, the
+full name of one change ring the pipeline reads (`srs.<chain>.<table>`).
+
+| Metric | Type | What it measures |
+|---|---|---|
+| `tapstate.pipeline.srs.store.loads` | Counter | Changes the ring read back from the durable change log one at a time |
+| `tapstate.pipeline.srs.store.load.time` | Counter | Milliseconds those reads took together |
+| `tapstate.pipeline.srs.store.load.round_trips` | Histogram | Synchronous backend commands per read |
+| `tapstate.pipeline.srs.store.append.duration` | Histogram | Seconds to write one batch of changes to the durable change log |
+
+Both run on the partition thread that owns the ring, so `load.time` plus the sum of `append.duration` is how
+long that thread waited on the store; failed calls are not counted. Only the member running the ring's source
+reports, so a ring whose partition another member owns is absent rather than zero.
+
 ## Current-run initial-load display
 
 The snapshot response can additionally carry `initialLoad`. Its `runKey` binds the reading to the

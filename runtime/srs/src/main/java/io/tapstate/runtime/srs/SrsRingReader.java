@@ -1,6 +1,5 @@
 package io.tapstate.runtime.srs;
 
-import com.hazelcast.ringbuffer.StaleSequenceException;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
@@ -41,6 +40,8 @@ public final class SrsRingReader {
     private final String ringName;
     private final SrsLogStore log;
     private long cursor;
+    /** Runs between a run read's head check and its ring read, given the run's start; tests append there. */
+    LongConsumer beforeRunRead = start -> { };
 
     /**
      * A reader that begins at {@code startSeq} — the next sequence it will read. At L1 a fresh reader
@@ -377,23 +378,37 @@ public final class SrsRingReader {
                     sequence++;
                     emitted++;
                 }
-            } else {
-                SrsItem item;
-                try {
-                    item = ring.readOne(sequence);
-                } catch (StaleSequenceException missing) {
-                    if (log == null) {
-                        throw missing;
-                    }
-                    throw gap(sequence, "the hot ring lost the required record and the durable log could not serve it");
-                }
-                if (log != null && (item == null || item.epoch() < 1L)) {
-                    throw gap(sequence, item == null ? "the required ring record is missing"
-                            : "the retained record has no verified original capture generation");
-                }
+            } else if (log == null) {
+                SrsItem item = ring.readOne(sequence);
                 out.accept(item, sequence);
                 sequence++;
                 emitted++;
+            } else {
+                // The head moves with every append. A ring read below it would load each record from the log
+                // on the ring's partition thread, the thread the appends run on, so a moved head sends the
+                // reader to the durable batch read above instead. An append between this check and the read
+                // can still move the head past the run's start; the read then loads those records itself.
+                if (sequence < (head = ring.headSequence())) continue;
+                beforeRunRead.accept(sequence);
+                int size = (int) Math.min((long) max - emitted, tail - sequence + 1L);
+                // One partition operation for the run instead of one per record: each waits behind the append
+                // the partition thread is running.
+                var read = ring.readMany(sequence, size);
+                if (read.size() == 0) throw gap(sequence, "the hot ring returned no record for a retained sequence");
+                for (int i = 0; i < read.size(); i++) {
+                    SrsItem item = read.get(i);
+                    // The ring answers with the sequences it read; any other than the next one is a gap, never a skip.
+                    if (read.getSequence(i) != sequence) {
+                        throw gap(sequence, "the hot ring returned sequence " + read.getSequence(i) + " instead");
+                    }
+                    if (item == null || item.epoch() < 1L) {
+                        throw gap(sequence, item == null ? "the required ring record is missing"
+                                : "the retained record has no verified original capture generation");
+                    }
+                    out.accept(item, sequence);
+                    sequence++;
+                    emitted++;
+                }
             }
         }
         return emitted;

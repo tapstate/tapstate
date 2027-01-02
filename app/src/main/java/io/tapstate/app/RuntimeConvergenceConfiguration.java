@@ -135,6 +135,7 @@ class RuntimeConvergenceConfiguration {
                     return captureCoordinator.measurements(id, executionPlans.current(List.of(id)).get(id), at);
                 },
                 Clock.systemUTC()).withAggregateReadings(jetReading(engine::aggregateReadings))
+                .withSrsStoreReadings(jetReading(engine::srsStoreReadings))
                 .withCheckpointJobReadings(jetReading(engine::checkpointJobReadings))
                 .withOrdinaryResumeSample((scope, state, checkpoint, at) ->
                         ordinaryResumeSample(engine, scope, state, checkpoint, at))

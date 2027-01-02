@@ -18,8 +18,9 @@ class RuntimeDiagnosticContractTest {
                 srsDiagnostic(CaptureError.SRS_EVENT_TIME_UNAVAILABLE, "TS0350020", "chain", "table"),
                 srsDiagnostic(CaptureError.SRS_TIME_START_UNPROVEN, "TS0350015", "ring", "requested"),
                 srsDiagnostic(CaptureError.SRS_TIME_START_TRIMMED, "TS0350016", "ring", "requested", "retiredTime"),
-                srsDiagnostic(CaptureError.SRS_RESUME_WINDOW_EXPIRED, "TS0350017", "ring", "sequence", "trimmedThrough"));
-        assertThat(codes).hasSize(26).extracting(TapstateErrorCode::code).doesNotHaveDuplicates();
+                srsDiagnostic(CaptureError.SRS_RESUME_WINDOW_EXPIRED, "TS0350017", "ring", "sequence", "trimmedThrough"),
+                srsDiagnostic(CaptureError.SRS_RING_READ_TIMEOUT, "TS0350021", "ring", "seconds"));
+        assertThat(codes).hasSize(27).extracting(TapstateErrorCode::code).doesNotHaveDuplicates();
         assertThat(CaptureError.RETAINED_READER_TIMEOUT.code()).isEqualTo("TS0350014");
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {

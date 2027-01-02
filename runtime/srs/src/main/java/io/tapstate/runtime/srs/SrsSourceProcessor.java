@@ -1,6 +1,7 @@
 package io.tapstate.runtime.srs;
 
 import io.tapstate.runtime.engine.StageTimer;
+import com.hazelcast.config.RingbufferStoreConfig;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.internal.metrics.DynamicMetricsProvider;
 import com.hazelcast.internal.metrics.MetricDescriptor;
@@ -108,6 +109,8 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
         if (preflight instanceof DynamicMetricsProvider provider) provider.provideDynamicMetrics(descriptor, context);
         publishedTimer.get().collectSource(descriptor, context);
+        SrsStoreStats stats = storeStats;
+        if (stats != null) stats.collect(ringName, descriptor, context);
     }
 
     private int admittedRows;
@@ -186,6 +189,8 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private final java.util.concurrent.atomic.AtomicReference<StageTimer> publishedTimer =
             new java.util.concurrent.atomic.AtomicReference<>(timer);
     private SourceArrivals arrivals = SourceArrivals.of(null);
+    // This member's counts for the store behind the ring, read on the metrics thread; null without a store.
+    private volatile SrsStoreStats storeStats;
     private java.util.function.Consumer<Throwable> failures;
 
     @Override
@@ -262,6 +267,10 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             if (log == null && ringTail.publisherFactory().requiresDurableLog())
                 throw new TapstateException(CaptureError.SRS_NOT_RECOVERABLE,Map.of("chain",ringName),null);
             modelVerifier = Objects.requireNonNull(ringTail.publisherFactory().modelVerifier(context.hazelcastInstance(),ringName),"model verifier");
+            RingbufferStoreConfig store = context.hazelcastInstance().getConfig().findRingbufferConfig(ringName)
+                    .getRingbufferStoreConfig();
+            storeStats = store.isEnabled() && store.getFactoryImplementation()
+                    instanceof SrsLogRingbufferStoreFactory factory ? factory.stats() : null;
             Ringbuffer<SrsItem> rb = context.hazelcastInstance().getRingbuffer(ringName);
             ring = new SrsRingbuffer(rb);
             cursor = ringTail.publisherFactory().resolve(context.hazelcastInstance());

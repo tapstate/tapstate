@@ -2,6 +2,7 @@ package io.tapstate.runtime.scheduler;
 
 import io.tapstate.core.lifecycle.FlatMetricProjection;
 import io.tapstate.core.lifecycle.FrontierStallPressure;
+import io.tapstate.core.lifecycle.HistogramBounds;
 import io.tapstate.core.lifecycle.MetricAttributes;
 import io.tapstate.core.lifecycle.MetricFact;
 import io.tapstate.core.lifecycle.MetricPoint;
@@ -11,6 +12,7 @@ import io.tapstate.core.lifecycle.NestStateReading;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.SnapshotReading;
+import io.tapstate.core.lifecycle.SrsStoreReading;
 import io.tapstate.core.lifecycle.TableSnapshot;
 import io.tapstate.spi.store.ObservationStore;
 import org.junit.jupiter.api.DisplayName;
@@ -118,6 +120,32 @@ class EveryMetricMeasuredReachesTheStoredViewTest {
         // only the level that renders rollup fields has folds to report
         assertThat(named.get("tapstate.pipeline.nest.rollup.fold.duration").points()).singleElement()
                 .satisfies(point -> assertThat(point.histogram()).isEqualTo(folds));
+    }
+
+    @Test void ringStoreReadingsReachTheFactsOnePointPerRingAndOnlyThere() {
+        var trips = histogram(HistogramBounds.SRS_LOAD_ROUND_TRIPS, 8);
+        var appends = histogram(HistogramBounds.SRS_APPEND_DURATION, 0.004);
+        var facts = ObservationPublisher.srsStoreFacts("orders", AT, Map.of("srs.mc-1.orders",
+                new SrsStoreReading(12_500_000L, trips, appends, LOAD_BEGAN)));
+        var named = new HashMap<String, MetricFact>();
+        facts.forEach(fact -> named.put(fact.name(), fact));
+        assertThat(named.get("tapstate.pipeline.srs.store.loads").points()).singleElement().satisfies(point -> {
+            assertThat(point.attributes()).containsEntry(MetricAttributes.SRS_RING, "srs.mc-1.orders");
+            assertThat(point.startTime()).isEqualTo(LOAD_BEGAN);
+            assertThat(point.value()).isEqualTo(1L);
+        });
+        assertThat(named.get("tapstate.pipeline.srs.store.load.time").unit()).isEqualTo("ms");
+        assertThat(named.get("tapstate.pipeline.srs.store.load.time").points()).singleElement()
+                .satisfies(point -> assertThat(point.value()).isEqualTo(12L));
+        assertThat(named.get("tapstate.pipeline.srs.store.load.round_trips").points()).singleElement()
+                .satisfies(point -> assertThat(point.histogram()).isEqualTo(trips));
+        assertThat(named.get("tapstate.pipeline.srs.store.append.duration").unit()).isEqualTo("s");
+        assertThat(named.get("tapstate.pipeline.srs.store.append.duration").points()).singleElement()
+                .satisfies(point -> assertThat(point.histogram()).isEqualTo(appends));
+        // Per ring, the flat face has no key to put them under, and says so rather than squeezing them.
+        assertThat(FlatMetricProjection.of(facts, ObservationPublisher.FLAT_REDUCTIONS).dropped())
+                .containsExactlyInAnyOrderElementsOf(named.keySet());
+        assertThat(ObservationPublisher.srsStoreFacts("orders", AT, Map.of())).isEmpty();
     }
 
     private static io.tapstate.core.lifecycle.HistogramValue histogram(io.tapstate.core.lifecycle.HistogramBounds bounds, double value) {

@@ -4,6 +4,7 @@ import com.hazelcast.ringbuffer.RingbufferStore;
 import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
+import io.tapstate.spi.store.StoreRoundTrips;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -36,15 +37,21 @@ import java.util.Objects;
  * the call dies inside the ring rather than here. Declaring the element type as {@code Object} and
  * casting each item is what makes the batch path usable at all, and the batch path is the whole point:
  * the cost of writing a change down is per call, not per byte.
+ *
+ * <p>A batch write and a read back are each timed into the ring's {@link SrsStoreStats.Ring}, and a read back
+ * also counts the store round trips it cost. Both run on the partition thread, so these are what the ring
+ * waits on its store; a call that throws is not counted.
  */
 final class SrsLogRingbufferStore implements RingbufferStore<Object> {
 
     private final SrsLogStore log;
     private final String ring;
+    private final SrsStoreStats.Ring stats;
 
-    SrsLogRingbufferStore(SrsLogStore log, String ring) {
+    SrsLogRingbufferStore(SrsLogStore log, String ring, SrsStoreStats.Ring stats) {
         this.log = Objects.requireNonNull(log, "log");
         this.ring = Objects.requireNonNull(ring, "ring");
+        this.stats = Objects.requireNonNull(stats, "stats");
     }
 
     @Override
@@ -54,16 +61,26 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
 
     @Override
     public void storeAll(long firstItemSequence, Object[] items) {
+        long began = System.nanoTime();
         List<SrsLogRecord> records = new ArrayList<>(items.length);
         for (Object item : items) {
             records.add(toRecord((SrsItem) item));
         }
         log.storeAll(ring, firstItemSequence, records);
+        stats.appended(System.nanoTime() - began);
     }
 
     @Override
     public Object load(long sequence) {
-        return log.load(ring, sequence).map(SrsLogRingbufferStore::toItem).orElse(null);
+        long began = System.nanoTime();
+        Object item;
+        long roundTrips;
+        try (StoreRoundTrips.Count count = StoreRoundTrips.count()) {
+            item = log.load(ring, sequence).map(SrsLogRingbufferStore::toItem).orElse(null);
+            roundTrips = count.roundTrips();
+        }
+        stats.loaded(roundTrips, System.nanoTime() - began);
+        return item;
     }
 
     @Override

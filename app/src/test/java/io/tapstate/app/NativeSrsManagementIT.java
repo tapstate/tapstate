@@ -150,7 +150,8 @@ class NativeSrsManagementIT {
             }
             var member = SystemCollections.SRS_CONSUMERS.on(fixture.cache)
                     .find(new Document("pipelineId", PIPELINE).append("detached", false)).first();
-            assertThat(bounds.countDocuments()).isOne();
+            assertThat(bounds.find().map(row -> row.getString("_id")))
+                    .containsExactlyInAnyOrder("srs-log-bounds:" + ring, "srs-log-tail:" + ring);
             assertThat(member.get("_id", Document.class)).containsEntry("chain", chain);
         });
     }

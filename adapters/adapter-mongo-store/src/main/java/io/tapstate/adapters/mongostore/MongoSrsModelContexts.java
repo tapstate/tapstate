@@ -71,10 +71,14 @@ final class MongoSrsModelContexts {
     Context firstOnRing(ClientSession session, String ring) {
         return firstOnRing(session, ring, null);
     }
+    /** A decoded context also answers later lookups of its exact {@code _id} through {@code facts}. */
     Context firstOnRing(ClientSession session, String ring, MongoSrsReadFacts facts) {
         Document row = MongoSrsReadFacts.find(facts, session, database, SystemCollections.SRS_MODEL_CONTEXTS,
                 new Document("cacheIncarnation", scope.cacheIncarnation()).append("ringName", ring));
-        return row == null ? null : decode(row);
+        if (row == null) return null;
+        Context context = decode(row);
+        if (facts != null) facts.seed(SystemCollections.SRS_MODEL_CONTEXTS, row);
+        return context;
     }
 
     Document head(Document chain, String table) {
