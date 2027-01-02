@@ -116,7 +116,7 @@ class RealMysqlToMongoDroppedColumnIT {
                 awaitCount(mongo, target, TARGET_COLLECTION, SEEDED_ROWS);
                 for (int id = 1; id <= SEEDED_ROWS; id++) {
                     assertThat(mongo.fetch(target, TARGET_COLLECTION, Map.of("id", id)).orElseThrow())
-                            .containsEntry("id", (long) id).containsEntry("name", "order-" + id)
+                            .containsEntry("id", id).containsEntry("name", "order-" + id)
                             .containsEntry(TIMESTAMP_COLUMN, Date.from(CREATED_AT))
                             .doesNotContainKey("secret");
                 }

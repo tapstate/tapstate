@@ -251,7 +251,7 @@ class MongoSampledStringWidthRestartIT {
                 () -> "rows=" + target.countDocuments());
         var delivered = target.find(query).first();
         assertThat(delivered).isNotNull();
-        for (int i = 0; i < fields; i++) assertThat(delivered.get("field" + i + suffix)).isEqualTo((long) i);
+        for (int i = 0; i < fields; i++) assertThat(delivered.get("field" + i + suffix)).isEqualTo(i);
     }
 
     private static MongoDBContainer mongo() {
