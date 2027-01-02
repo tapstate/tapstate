@@ -413,6 +413,10 @@ final class MongoCacheHistoryReset {
             var bucket = SystemCollections.CACHE_CONNECTOR_ARTIFACTS.physicalNames();
             if (names.containsKey(bucket.getFirst()) != names.containsKey(bucket.getLast())) throw refused();
         }
+        if (allowed.contains(SystemCollections.CACHE_PIPELINE_NODE_MINUTES)
+                && names.containsKey(SystemCollections.CACHE_PIPELINE_NODE_MINUTES.collectionName())
+                        != names.containsKey(SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS.collectionName()))
+            throw refused();
         return List.copyOf(names.values());
     }
 
@@ -465,6 +469,7 @@ final class MongoCacheHistoryReset {
     private static List<SystemCollections> tables(CacheAuthScope scope, boolean validation) {
         var tables = EnumSet.copyOf(required(scope, validation));
         tables.addAll(MongoCacheClusterHistory.TABLES);
+        tables.addAll(MongoCacheMetadataStructure.NODE_METRICS_TABLES);
         tables.add(SystemCollections.SRS_CDC_CAPABILITIES);
         tables.add(SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS);
         tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);

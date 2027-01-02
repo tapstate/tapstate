@@ -34,7 +34,7 @@ final class MongoCacheMetadataStructure {
             SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,SystemCollections.CACHE_SINK_PREPARATIONS,
             SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS,
             SystemCollections.CACHE_NEST_WRITE_FENCES)).toList();
-    private static final List<SystemCollections> NODE_METRICS_TABLES = List.of(
+    static final List<SystemCollections> NODE_METRICS_TABLES = List.of(
             SystemCollections.CACHE_PIPELINE_NODE_MINUTES, SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS);
     private static final List<SystemCollections> RETAINED_OPERATOR_TABLES = List.of(
             SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_WRITE_FENCES);
