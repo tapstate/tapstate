@@ -137,7 +137,16 @@ final class E2eConnectorJar {
         return buildInto(directory, CONNECTOR_ID, PDK_API_VERSION, version);
     }
 
+    static Path buildTailUpdateInto(Path directory) {
+        return buildInto(directory, BROWSABLE_CONNECTOR_ID, PDK_API_VERSION, "1.0", TailUpdateCsvConnector.class);
+    }
+
     private static Path buildInto(Path directory, String connectorId, String pdkApiVersion, String version) {
+        return buildInto(directory, connectorId, pdkApiVersion, version, null);
+    }
+
+    private static Path buildInto(Path directory, String connectorId, String pdkApiVersion, String version,
+            Class<?> extraEntry) {
         Path jar = directory.resolve(connectorId + ".jar");
         Path classes = packageDirectory();
         try (OutputStream out = Files.newOutputStream(jar);
@@ -146,6 +155,17 @@ final class E2eConnectorJar {
                 jos.putNextEntry(new JarEntry(PACKAGE_PATH + file.getFileName()));
                 Files.copy(file, jos);
                 jos.closeEntry();
+            }
+            if (extraEntry != null) {
+                String entry = extraEntry.getName().replace('.', '/') + ".class";
+                try (var compiled = extraEntry.getClassLoader().getResourceAsStream(entry)) {
+                    if (compiled == null) {
+                        throw new IOException("Missing compiled connector " + entry);
+                    }
+                    jos.putNextEntry(new JarEntry(entry));
+                    compiled.transferTo(jos);
+                    jos.closeEntry();
+                }
             }
             jos.putNextEntry(new JarEntry(SPEC_ENTRY));
             jos.write(SPEC_TEMPLATE.formatted(connectorId).getBytes(StandardCharsets.UTF_8));
