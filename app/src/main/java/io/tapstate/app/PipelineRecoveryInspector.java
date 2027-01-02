@@ -14,6 +14,7 @@ import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.spi.store.*;
 import java.util.*;
 import java.util.function.BiFunction;
@@ -87,6 +88,7 @@ final class PipelineRecoveryInspector {
         var artifacts=new TreeMap<String,String>();var modelHashes=new TreeMap<String,String>();
         var originalContexts=new LinkedHashMap<String,SourceResource>();
         var nodeConfigs=new LinkedHashMap<String,Map<String,Object>>();
+        var destinations = new HashMap<String, String>();
         var predecessor = configuration.intents().connectorBindings().previousForRecovery(scope).orElse(null);
         var resolver=new TargetModelResolver(store,snapshot,models::model);
         for(var ref:pipeline.sources()) {
@@ -114,23 +116,47 @@ final class PipelineRecoveryInspector {
             }
             String namespace = RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE);
             originalContexts.put(namespace,PipelineSourceConfig.effective(ref, source));
+            // Keep private notes usable if this reader later switches to direct capture.
             nodeConfigs.put(namespace,ref.nodeConfig());
             boolean shared=ref instanceof SourceRef.Spec spec && spec.srs()
-                    && (pipeline.settings()==null || pipeline.settings().readMode()!=ReadMode.SNAPSHOT_ONLY);
-            if(shared) {
+                    && !SourceCaptureResolution.privateSnapshot(pipeline);
+            if(shared && !selected.isEmpty()) {
                 var bound = predecessor == null ? null : predecessor.find(ref.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
-                if (bound != null && bound.chainId() != null) {
-                    var notes = configuration.requiredNotes().guardedBy(active);
-                    var origin = notes.origin(bound.notes());
-                    if (!ConnectorNoteOrigin.matches(origin, source.connector(), bound.sha256(),
-                            PipelineSourceConfig.settings(ref, source), ref.nodeConfig()))
+                String hash = artifacts.get(source.connector());
+                var effective = PipelineSourceConfig.settings(ref, source);
+                var normalized = PipelineSourceConfig.sharedReference(ref, source);
+                var connector = connectors.resolve(source.connector(), hash);
+                boolean equivalent = normalized != ref && ConnectorNoteOrigin.inheritsNodeSettings(
+                        source.connector(), connector, effective, ref.nodeConfig());
+                var origin = configuration.capturePreparations().inspectSharedOrigin(
+                        new CacheBusinessScope(auth.clusterId(), auth.bindingVersion(), auth.cacheIncarnation()),
+                        ref.binding(), CanonicalHash.of(source), pipeline.id(), CanonicalHash.of(authored)).orElse(null);
+                boolean attached = bound != null && bound.chainId() != null;
+                var notes = attached ? configuration.requiredNotes().guardedBy(active) : null;
+                var prior = attached ? notes.origin(bound.notes()) : null;
+                if (attached && !hash.equals(bound.sha256()))
+                    throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
+                // A previous binding proves ownership, but only the requested origin can reopen an override.
+                boolean compatible = ref.nodeConfig().isEmpty() || equivalent
+                        || attached && origin != null && normalized == ref
+                                && LegacySharedCapture.provesBase(bound, PipelineSourceConfig.authoredChain(ref, source));
+                for (var proof : new RequiredNoteOrigin[]{prior, origin}) {
+                    if (proof == null) continue;
+                    if (!ConnectorNoteOrigin.matches(proof, source.connector(), hash, effective, ref.nodeConfig())
+                            && !(normalized != ref && ConnectorNoteOrigin.matches(proof, source.connector(), hash, effective, Map.of())))
                         throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
-                    connectors.resolveRetained(notes, bound.notes(), origin);
-                } else {
-                    var retained=configuration.capturePreparations().inspectSharedOrigin(new CacheBusinessScope(auth.clusterId(),auth.bindingVersion(),auth.cacheIncarnation()),ref.binding(),CanonicalHash.of(source),pipeline.id(),CanonicalHash.of(authored));
-                    if(retained.isPresent() && !ConnectorNoteOrigin.matches(retained.orElseThrow(), source.connector(),
-                            artifacts.get(source.connector()), PipelineSourceConfig.settings(ref, source), ref.nodeConfig()))
-                        throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH,Map.of(),null);
+                    compatible &= ConnectorNoteOrigin.sourcePreImageMatches(proof, connector, effective, ref.nodeConfig());
+                }
+                if (attached) connectors.resolveRetained(notes, bound.notes(), prior);
+                // A first reservation may still be absent for every input during this read-only inspection.
+                String destination = PipelineSourceConfig.chain(ref, source);
+                String identity = SourceCaptureIdentity.physical(source.connector(), effective);
+                String reserved = destinations.putIfAbsent(destination, identity);
+                if (!compatible || reserved != null && !reserved.equals(identity)) {
+                    String chain = compatible ? destination : PipelineSourceConfig.chain(SourceRef.bare(source.id()), source);
+                    throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
+                            "capture", SourceCaptureIdentity.sharedCapture(chain),
+                            "pipelines", id), null);
                 }
             }
         }

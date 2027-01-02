@@ -2543,9 +2543,10 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         void add(NestBinding.SharedLookup reader, Object key, Map<String, Object> selection,
                 Map<Object, Map<String, Object>> result) {
             var id = reader.identity(selection);
-            missing.putIfAbsent(id, selection);
+            missing.computeIfAbsent(id, ignored -> NestReplicaKeys.sharedRequest(selection));
             consumers.add(found -> {
-                var row = found.get(id);
+                var physical = found.get(id);
+                var row = physical == null ? null : NestReplicaKeys.logicalKeys(physical, selection, false);
                 result.put(key, row != null && reader.matches(key, row) ? row : Map.of());
             });
         }

@@ -8,10 +8,12 @@ import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.event.PayloadBytes;
 import io.tapstate.runtime.engine.nest.NestBinding;
 import io.tapstate.runtime.engine.nest.NestLookup;
+import io.tapstate.runtime.engine.nest.NestReplicaKeys;
 import io.tapstate.runtime.engine.nest.NestVertex;
 import io.tapstate.runtime.engine.nest.NestTopology;
 import io.tapstate.runtime.srs.SrsReplicaLookup;
 import io.tapstate.runtime.srs.SrsReplicaRows;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsConsumerRun;
@@ -62,8 +64,14 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
     /** Bound by the full-load preparation to one child in the same captured source as the root. */
     record SnapshotInput(Input replica, int inboundOrdinal, String stream, long generation, long epoch,
-            int maxRows, long maxBsonBytes) implements Serializable {
+            int maxRows, long maxBsonBytes, Set<String> int32Keys) implements Serializable {
+        SnapshotInput(Input replica, int inboundOrdinal, String stream, long generation, long epoch,
+                int maxRows, long maxBsonBytes) {
+            this(replica, inboundOrdinal, stream, generation, epoch, maxRows, maxBsonBytes, Set.of());
+        }
+
         SnapshotInput {
+            int32Keys = Set.copyOf(int32Keys);
             if (generation < 1 || epoch < 1 || maxRows < 1 || maxBsonBytes < 1) {
                 throw new IllegalArgumentException("invalid replica snapshot binding");
             }
@@ -152,7 +160,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             selections.forEach((key, selection) -> keys.put(key, selection.isEmpty() ? Map.of() : physical(selection)));
             var result = readPhysical(keys);
             result.replaceAll((key, row) -> {
-                var image = row.isEmpty() ? row : project(row);
+                var image = row.isEmpty() ? row : NestReplicaKeys.logicalKeys(project(row), selections.get(key), false);
                 return !image.isEmpty() && reader.matches(key, image) ? image : Map.of();
             });
             return result;
@@ -162,6 +170,12 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             var result = new LinkedHashMap<String, Object>();
             for (int i = 0; i < key().size(); i++)
                 result.put(projection.input().rowKey().get(i), selection.get(key().get(i)));
+            // A compact direct image also proves its relation keys. The query still uses only the row identity.
+            if (stages.isEmpty() && selection.size() > result.size()) {
+                selection.forEach((field, value) -> {
+                    if (NestReplicaKeys.carriedInt(value)) result.putIfAbsent(field, value);
+                });
+            }
             return result;
         }
         @Override public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys) {
@@ -303,13 +317,32 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                     throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", child.stream()), null);
                 }
                 budget -= retained;
-                for (var row : batch.rows()) {
-                    if (!branch.matches(keys, row)) continue;
+                for (var physical : batch.rows()) {
+                    var row = match(keys, physical);
+                    if (row.isEmpty()) continue;
                     matches.add(Envelope.read(first.ts(), child.stream(), row, null)
                             .withPositions(Map.of(child.stream(), position)));
                 }
             }
             return budget;
+        }
+
+        private Map<String, Object> match(List<Map<String, Object>> keys, Map<String, Object> row) {
+            if (branch.matches(keys, row)) return row;
+            for (var key : keys) {
+                var logical = NestReplicaKeys.logicalKeys(row, key, true);
+                // A BIGINT parent has no width marker. Only a declared INT association
+                // can recover the child's logical Long from its physical replica value.
+                for (var field : child.int32Keys()) {
+                    if (key.get(field) instanceof Long requested && row.get(field) instanceof Integer stored
+                            && requested.longValue() == stored.longValue()) {
+                        if (logical == row) logical = new LinkedHashMap<>(row);
+                        logical.put(field, SourceNumbers.carry(stored));
+                    }
+                }
+                if (logical != row && branch.matches(List.of(key), logical)) return logical;
+            }
+            return Map.of();
         }
 
         private Map<String, Object> predicate(Envelope parent) {
@@ -454,7 +487,9 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             try {
                 var selected = readReplica(() -> lookup.selectedWithin(id, generation, input.keyVersion(), input.floor(),
                         keys, TREE_BYTES), true);
-                return selected.budgetExceeded() ? Optional.empty() : Optional.of(selected.rows());
+                if (selected.budgetExceeded()) return Optional.empty();
+                selected.rows().replaceAll((key, row) -> NestReplicaKeys.logicalKeys(row, keys.get(key), true));
+                return Optional.of(selected.rows());
             } catch (SrsReplicaRows.Failure invalid) {
                 throw new TapstateException(IoError.SRS_REPLICA_IMAGE_UNPROVEN,
                         Map.of("source", id.sourceId(), "table", id.table()), invalid);
@@ -464,8 +499,9 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         private void readBatch(Map<Object, Map<String, Object>> batch,
                 Map<Object, Map<String, Object>> resolved, int page) {
             try {
-                resolved.putAll(readReplica(() -> lookup.selected(id, generation, input.keyVersion(), input.floor(), batch),
-                        page % QUERIES_PER_HEALTH_CHECK == 0));
+                var selected = readReplica(() -> lookup.selected(id, generation, input.keyVersion(), input.floor(), batch),
+                        page % QUERIES_PER_HEALTH_CHECK == 0);
+                selected.forEach((key, row) -> resolved.put(key, NestReplicaKeys.logicalKeys(row, batch.get(key), relation == null)));
             } catch (SrsReplicaRows.Failure invalid) {
                 throw new TapstateException(IoError.SRS_REPLICA_IMAGE_UNPROVEN,
                         Map.of("source", id.sourceId(), "table", id.table()), invalid);

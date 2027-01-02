@@ -244,7 +244,9 @@ class MongoSrsChainStoreIT {
             var saved = checkpoint(1, 1, "both-landed", Map.of(ORDERS, 0L, QUIET, 0L));
             f.chains().checkpoint(CHAIN, 0, saved, f.fence()).orElseThrow();
             // One legitimately trimmed table must not excuse the other table's untrimmed frontier.
+            f.chains().setRetentionPolicy(CHAIN, 0, Map.of(ORDERS, 7), false, f.fence()).orElseThrow();
             f.log().trim(ring(ORDERS), 0, f.fence());
+            assertThat(f.log().bounds(ring(ORDERS)).trimmedThrough()).isZero();
             switch (loss) {
                 case "model" -> SystemCollections.SRS_MODELS.on(f.database()).deleteOne(new Document("_id", MongoSrsModelStore.key(key(QUIET, 1, 0))));
                 case "control" -> SystemCollections.SRS_MODEL_CONTEXTS.on(f.database()).deleteOne(new Document("_id", MongoSrsModelContexts.contextId(key(QUIET, 1, 0))));
@@ -563,7 +565,9 @@ class MongoSrsChainStoreIT {
         withBusiness(f -> {
             prepare(f, Set.of(ORDERS)); f.log().store(ring(ORDERS), 0, event(0, 1, f.fence()));
             var saved = f.chains().checkpoint(CHAIN, 0, checkpoint(1, 1, "saved", Map.of(ORDERS, 0L)), f.fence()).orElseThrow();
+            f.chains().setRetentionPolicy(CHAIN, 0, Map.of(ORDERS, 7), false, f.fence()).orElseThrow();
             f.log().trim(ring(ORDERS), 0, f.fence());
+            assertThat(f.log().bounds(ring(ORDERS)).trimmedThrough()).isZero();
             assertThat(f.chains().load(CHAIN)).contains(saved);
             assertThat(f.chains().openEpoch(CHAIN, 1, f.fence())).hasValue(2);
         });

@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.capture.CaptureConfig;
@@ -250,8 +251,8 @@ class MysqlTransactionResumeIT {
             var replayed = tail.through("north");
             var inserts = new ArrayList<>(prefix.events());
             inserts.addAll(replayed.events().stream().filter(row -> "prefix".equals(row.after().get("region"))).toList());
-            assertThat(inserts.stream().map(row -> ((Number) row.after().get("id")).intValue()).toList())
-                    .containsExactlyElementsOf(IntStream.range(100, 1300).boxed().toList());
+            assertThat(inserts).extracting(row -> ConvertedValue.unwrap(row.after().get("id")))
+                    .containsExactlyElementsOf(IntStream.range(100, 1300).asLongStream().boxed().toList());
             assertThat(replayed.regions().stream().filter(region -> !"prefix".equals(region)).toList())
                     .containsExactly("remainder", "first-new", "north");
         }

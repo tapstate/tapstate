@@ -173,7 +173,7 @@ class SrsExpandedBatchRecoveryIT {
 
     private static List<Document> deletes(SrsLogJobRecoveryIT.Fixture fixture, String chain, int id) {
         return fixture.events.find(new Document("_id.ring", SrsRingbuffer.ringName(chain, D))
-                .append("before._id", id).append("op", Op.DELETE.symbol())).into(new ArrayList<>());
+                .append("before._id", SrsLogJobRecoveryIT.storedInt32(id)).append("op", Op.DELETE.symbol())).into(new ArrayList<>());
     }
 
     private static Document replica(SrsLogJobRecoveryIT.Fixture fixture) {

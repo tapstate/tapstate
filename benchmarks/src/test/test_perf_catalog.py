@@ -59,10 +59,12 @@ manifest["manifest_sha256"] = catalog.digest(manifest)
 result = report.reconcile(manifest, [])
 snapshots, cdc = result["snapshot_coverage"], result["cdc_coverage"]
 primary_counts = len(snapshots), len(cdc), len(snapshots.keys() & cdc.keys())
-assert primary_counts == (38, 29, 0), primary_counts
+assert primary_counts == (40, 29, 0), primary_counts
 assert "join.snapshot.basic.wide" in snapshots
+for profile in ("small", "standard"):
+    case_id = f"join.snapshot.basic.{profile}"
+    assert f"{case_id}@2" in flags[1::2] and case_id in snapshots, case_id
 assert {(case["id"], case["version"]) for case in paused} == {
-    ("join.snapshot.basic.small", 2), ("join.snapshot.basic.standard", 2),
     ("nest.live.player360.step", 1),
 }
 assert "join.lifecycle.release.standard" in cdc

@@ -31,7 +31,7 @@ import org.junit.jupiter.api.Test;
 
 class NestMembershipTest {
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"same", "different", "fenced", "changed-owner"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"same", "different", "fenced", "changed-owner", "carried"})
     void redrawChecksEachReferenceInItsOwnReplicaScope(String mode) throws Exception {
         var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
                 embed("people", "id", "person", EmbedAs.OBJECT, "by_id", null),
@@ -50,12 +50,15 @@ class NestMembershipTest {
         var calls = new ArrayList<String>();
         var refs = new LinkedHashMap<String, Map<Object, Map<String, Object>>>();
         var lookupReaders = new LinkedHashMap<String, NestBinding.ReplicaLookup>();
+        boolean carried = mode.equals("carried");
+        Object codeKey = carried ? 202L : "X";
         for (var path : tree.lookups()) {
             boolean code = path.partitionKey().equals(List.of("code"));
             if (path.alternative() && !code) continue;
-            String scope = code && !mode.equals("same") ? "second" : "first";
-            Object key = code ? "X" : 41;
-            refs.put(path.mapName(), Map.of(List.of(key), row("id", 41, "code", "X")));
+            String scope = code && !mode.equals("same") && !carried ? "second" : "first";
+            Object key = code ? codeKey : 41;
+            var selection = row("id", 41, "code", carried ? io.tapstate.spi.sink.internal.SourceNumbers.carry(202) : "X");
+            refs.put(path.mapName(), Map.of(List.of(key), code || !carried ? selection : row("id", 41)));
             lookupReaders.put(path.mapName(), new NestBinding.SharedLookup() {
                 public void await(Envelope event) {}
                 public Object readScope() { return scope; }
@@ -68,7 +71,7 @@ class NestMembershipTest {
                     assertThat(keys).containsOnlyKeys(41);
                     calls.add(scope);
                     if (scope.equals("second") && mode.equals("fenced")) throw new IllegalStateException("fenced");
-                    return Map.of(41, row("id", 41, "code", scope.equals("first") ? "Y" : "X", "name", scope));
+                    return Map.of(41, row("id", 41, "code", carried ? 202 : scope.equals("first") ? "Y" : "X", "name", scope));
                 }
             });
         }
@@ -89,7 +92,7 @@ class NestMembershipTest {
             });
         }
         processor.init(output, new TestProcessorContext());
-        var event = read("orders", row("physical", 7, "id", 10, "person", 41, "code", "X", "fallback", 99));
+        var event = read("orders", row("physical", 7, "id", 10, "person", 41, "code", codeKey, "fallback", 99));
         var update = new NestMembership.Update(List.of(10), true, List.of(), refs, true);
         var inbox = new TestInbox(List.of(Tuple2.tuple2(event, update)));
         if (mode.equals("fenced") || mode.equals("changed-owner")) {
@@ -103,7 +106,12 @@ class NestMembershipTest {
         assertThat(output.queue(0)).hasSize(1);
         var doc = ((Envelope) output.queue(0).peek()).after();
         assertThat(((Map<?, ?>) doc.get("by_id")).get("name")).isEqualTo("first");
-        if (mode.equals("same")) {
+        if (carried) {
+            assertThat(calls).containsExactly("first");
+            assertThat(((Map<?, ?>) doc.get("by_id")).get("code")).isEqualTo(202);
+            assertThat(doc).containsKey("by_code");
+            assertThat(((Map<?, ?>) doc.get("by_code")).get("code")).isEqualTo(202L);
+        } else if (mode.equals("same")) {
             assertThat(calls).containsExactly("first");
             assertThat(doc).doesNotContainKey("by_code");
         } else {

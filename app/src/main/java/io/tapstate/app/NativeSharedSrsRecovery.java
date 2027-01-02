@@ -37,13 +37,14 @@ final class NativeSharedSrsRecovery implements AutoCloseable {
     NativeSharedSrsRecovery(MongoConfigurationDomain configuration,MongoCacheDomain cache,CacheAuthScope auth,
             PipelineActuationOwnership ownership,Supplier<WorkloadClaimFence> node,Runnable active,Engine engine,
             EngineLifecycleActuator actuator,HazelcastOperatorReadiness operators,HazelcastExecutionPlans plans,
-            ScopedPipelineCaptureCoordinator captures,HazelcastInstance member) {
+            ScopedPipelineCaptureCoordinator captures,HazelcastInstance member,
+            io.tapstate.adapters.pdk.ConnectorProvisioner connectors) {
         this.configuration=Objects.requireNonNull(configuration);this.cache=Objects.requireNonNull(cache);this.auth=Objects.requireNonNull(auth);
         this.business=new CacheBusinessScope(auth.clusterId(),auth.bindingVersion(),auth.cacheIncarnation());
         this.node=Objects.requireNonNull(node);this.active=Objects.requireNonNull(active);this.engine=Objects.requireNonNull(engine);
         this.actuator=Objects.requireNonNull(actuator);this.operators=Objects.requireNonNull(operators);this.plans=Objects.requireNonNull(plans);
         this.captures=Objects.requireNonNull(captures);this.member=Objects.requireNonNull(member);
-        inspector=new SharedSrsRecoveryInspector(configuration,cache,business,active);
+        inspector=new SharedSrsRecoveryInspector(configuration,cache,business,active,connectors);
         participant=new SharedSrsPreviewMember(configuration.recoveryCommands(),auth,ownership,cache.workloadClaims(business),
                 () -> node.get().owner(),configuration::configurationRevision,active,this::requireLocallyIsolated);
         HazelcastOperatorReadiness.bindSharedPreview(member,participant,captures);
@@ -155,7 +156,10 @@ final class NativeSharedSrsRecovery implements AutoCloseable {
     }
 
     private HazelcastOperatorReadiness.SharedTicket quiesce(StorageRecoveryCommands.Plan original,Runnable fixed) {
-        fixed.run();inspector.requireRest(original.manifest().sharedSrs());var ticket=operators.freezeShared(original,fixed);
+        // A persisted plan may predate artifact admission. Verify outside the CONFIG-only guard before freezing.
+        fixed.run();
+        inspector.requireConfiguration(original.manifest(), true);
+        inspector.requireRest(original.manifest().sharedSrs());var ticket=operators.freezeShared(original,fixed);
         Runnable held=() -> {fixed.run();ticket.requireHeld(original,active);};
         for(var pipeline:original.manifest().sharedSrs().pipelines().values())drain(pipeline.scope(),pipeline.claim(),held);
         held.run();ticket.stopCapture(held);ticket.endOwnedTenures(held);return ticket;

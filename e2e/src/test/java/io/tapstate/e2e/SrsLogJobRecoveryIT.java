@@ -244,7 +244,21 @@ class SrsLogJobRecoveryIT {
             field = "_id";
         }
         var value = (ObjectReference) call(image, thread, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", List.of(vm.mirrorOf(field)));
-        return ((com.sun.jdi.IntegerValue) call(value, thread, "intValue", "()I", List.of())).value();
+        assertThat(value.referenceType().name()).isEqualTo("io.tapstate.core.event.ConvertedValue");
+        var kind = (StringReference) value.getValue(value.referenceType().fieldByName("valueKind"));
+        assertThat(kind.value()).isEqualTo("Int32");
+        var number = (ObjectReference) value.getValue(value.referenceType().fieldByName("value"));
+        return ((com.sun.jdi.IntegerValue) call(number, thread, "intValue", "()I", List.of())).value();
+    }
+
+    static Document storedInt32(int value) {
+        return new Document("__tapstate_carried", (long) value).append("__tapstate_valueKind", "Int32");
+    }
+
+    static int readInt32(Document image, String field) {
+        var marker = image.get(field, Document.class);
+        if (!"Int32".equals(marker.getString("__tapstate_valueKind"))) throw new AssertionError("expected Int32");
+        return Math.toIntExact(marker.getLong("__tapstate_carried"));
     }
 
     static long logSequence(Document event) { return event.get("_id", Document.class).getLong("seq"); }
@@ -392,7 +406,7 @@ class SrsLogJobRecoveryIT {
         private List<Document> marks(String chain, Marker marker) { return marks(chain, marker.table(), marker.id()); }
 
         List<Document> marks(String chain, String table, int id) {
-            return events.find(new Document("_id.ring", SrsRingbuffer.ringName(chain, table)).append("after.oid", id))
+            return events.find(new Document("_id.ring", SrsRingbuffer.ringName(chain, table)).append("after.oid", storedInt32(id)))
                     .sort(new Document("_id.seq", 1)).into(new ArrayList<>());
         }
 

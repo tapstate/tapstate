@@ -319,7 +319,7 @@ class ScopedEngineLifecycleActuatorTest {
         when(submitted.jobId()).thenReturn(120L);
         var waiting = new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"));
         if (waitingForBindings) {
-            doThrow(waiting).doThrow(waiting).doNothing().when(bindings).prepare(eq(intent), anyList(), any(), any());
+            doThrow(waiting).doThrow(waiting).doReturn(Map.of()).when(bindings).prepare(eq(intent), anyList(), any(), any());
         } else {
             doThrow(waiting).doThrow(waiting).doNothing().when(fixedCapture)
                     .startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
@@ -411,7 +411,7 @@ class ScopedEngineLifecycleActuatorTest {
         var capacity = mock(ClusterCapacityStore.class);
         var bindings = mock(PipelineConnectorExecutions.class);
         var intent = deferStampedStart(queue, capacity, bindings);
-        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"))).doNothing()
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"))).doReturn(Map.of())
                 .when(bindings).prepare(eq(intent), anyList(), any(), any());
         var current = new PipelineConvergencePass(intent, held.get(), views, () -> {});
         var actor = stampedStartActuator(current, queue, capacity, bindings);
@@ -713,7 +713,7 @@ class ScopedEngineLifecycleActuatorTest {
                 .thenAnswer(call -> withDemand(preparation, new ClusterCapacity(3, 2, 1, 1, 32, 64)));
         when(previous.isCarryingAJob()).thenReturn(false);
         when(submitted.jobId()).thenReturn(120L);
-        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"))).doNothing()
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"))).doReturn(Map.of())
                 .when(bindings).prepare(eq(intent), anyList(), any(), any());
         var first = new PipelineConvergencePass(intent, held.get(), views, () -> {});
         var actor = stampedStartActuator(first, queue, capacity, bindings);
@@ -2395,6 +2395,55 @@ class ScopedEngineLifecycleActuatorTest {
         assertThatThrownBy(() -> actuator().start("p")).isInstanceOf(TapstateException.class);
         verify(fixedCapture,never()).startCapture(anyString(),any(ArtifactStore.class),any(SourceModelSnapshot.class));
     }
+    @ParameterizedTest
+    @CsvSource({"false,false,false", "true,false,false", "false,true,false", "false,false,true"})
+    void terminalRefusalAfterAReplacementWaitOnlyRetiresANewUnpinnedJoin(boolean existing, boolean pinned, boolean capacity) {
+        var intents = mock(PipelineIntentStore.class);
+        var bindings = mock(ConnectorBindingStore.class);
+        when(intents.guardedBy(any())).thenReturn(intents);
+        when(intents.connectorBindings()).thenReturn(bindings);
+        var pending = new ConnectorRunBindings.Handoff(1, ConnectorRunBindings.Phase.PREPARED, List.of(), List.of());
+        when(bindings.load(SCOPE)).thenReturn(Optional.of(new ConnectorRunBindings(SCOPE, 0, List.of(), pending)));
+        var sources = mock(SrsStoreViews.class);
+        var stores = mock(SrsStores.class);
+        var consumers = mock(SrsConsumerStore.class);
+        when(sources.srs(any(), any())).thenReturn(stores);
+        when(stores.consumers()).thenReturn(consumers);
+        var executions = new PipelineConnectorExecutions(intents, mock(CaptureStatePreparations.class),
+                mock(RequiredNoteStore.class), sources, mock(io.tapstate.adapters.pdk.LocalConnectorArtifacts.class),
+                scope -> false, Duration.ofSeconds(30));
+        var context = new SrsConsumerContext(new SrsConsumerKey("srs-recovery-old", "p", "input"), SCOPE.stateGeneration());
+        var member = new SrsConsumerMembership(context, 1, false, Set.of("orders"), claim(2));
+        when(consumers.find(context.key())).thenReturn(Optional.of(member));
+        when(consumers.retainsUnpublishedSnapshot(member, "capture", claim(2))).thenReturn(pinned);
+        when(consumers.detach(context, 1, claim(2))).thenReturn(Optional.of(member));
+        doAnswer(call -> {
+            executions.joinedShared(SCOPE, 1, "capture", existing ? member : null, member);
+            throw new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"));
+        }).when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(executions), submissions);
+        actor.start("p");
+        verify(consumers, never()).detach(any(), anyLong(), any());
+        var original = ports(executions);
+        var next = new ScopedEngineLifecycleActuator.Ports(original.operators(), original.releaseHot(), original.rebuild(),
+                original.plans(), original.capturePreparationLease(), executions, capacity ? mock(ClusterCapacityStore.class) : null);
+        var retry = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), next, submissions);
+        if (capacity) {
+            assertThatThrownBy(() -> retry.start("p")).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.args()).containsEntry("subject", "unknown-demand"));
+        } else {
+            var refusal = new TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null);
+            when(dags.prepareStart(pass, "cache")).thenThrow(refusal);
+            assertThatThrownBy(() -> retry.start("p")).isSameAs(refusal);
+        }
+        retry.stop("p", false);
+        verify(ownership).startRefusedBeforeItsRun(SCOPE, claim(2));
+        verify(consumers, times(existing || pinned ? 0 : 1)).detach(context, 1, claim(2));
+    }
+
     @Test void aDeferredCaptureSubmitsNoJobAndDoesNotReadThePreviousJobsFailure() {
         doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"))).when(fixedCapture)
                 .startCapture(eq("p"),any(ArtifactStore.class),any(SourceModelSnapshot.class));
