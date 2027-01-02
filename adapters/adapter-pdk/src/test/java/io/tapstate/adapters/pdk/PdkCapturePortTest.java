@@ -4,6 +4,7 @@ import io.tapstate.adapters.pdk.fixture.CdcStartBoundarySource;
 import io.tapstate.adapters.pdk.fixture.StopAwaitingReadSource;
 import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.capture.CaptureBatch;
@@ -30,6 +31,8 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -372,8 +375,8 @@ class PdkCapturePortTest {
         });
         // The synthetic source emits an int; the decode boundary carries it into the value model, so
         // what the port yields is the one integer width every reader downstream binds to.
-        assertThat(got.get(0).after()).containsEntry("id", 1L);
-        assertThat(got.get(1).after()).containsEntry("id", 2L);
+        assertThat(ConvertedValue.unwrapRow(got.get(0).after())).containsEntry("id", 1L);
+        assertThat(ConvertedValue.unwrapRow(got.get(1).after())).containsEntry("id", 2L);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -394,14 +397,14 @@ class PdkCapturePortTest {
                     .withReplayableSnapshotTables("t1"::equals)) {
                 var ids = new ArrayList<>();
                 try (var batch = port.snapshotOnly(config("t1"))) {
-                    while (batch.hasNext()) ids.add(batch.next().after().get("id"));
+                    while (batch.hasNext()) ids.add(ConvertedValue.unwrap(batch.next().after().get("id")));
                 }
                 assertThat(ids).containsExactlyElementsOf(expected);
                 assertThat(calls).hasValue(2);
                 assertThat(preparations).hasValue(1);
                 ids.clear();
                 try (var session = port.snapshotSession(config("t1")); var batch = session.read("t1")) {
-                    while (batch.hasNext()) ids.add(batch.next().after().get("id"));
+                    while (batch.hasNext()) ids.add(ConvertedValue.unwrap(batch.next().after().get("id")));
                 }
                 assertThat(ids).containsExactlyElementsOf(expected);
                 assertThat(calls).hasValue(4);
@@ -409,7 +412,7 @@ class PdkCapturePortTest {
                 if (!withOffset) {
                     port.withReplayableSnapshotTables(table -> false);
                     try (var batch = port.snapshotOnly(config("t1"))) {
-                        assertThat(batch.next().after()).containsEntry("id", 1L);
+                        assertThat(ConvertedValue.unwrapRow(batch.next().after())).containsEntry("id", 1L);
                         assertThatThrownBy(batch::hasNext).hasRootCauseInstanceOf(java.io.IOException.class);
                     }
                     assertThat(calls).hasValue(5);
@@ -437,7 +440,7 @@ class PdkCapturePortTest {
                     .withReadRetries(ignored -> new io.tapstate.core.common.RetryPolicy(true,
                             Duration.ofMillis(1), Duration.ofSeconds(30)));
                     var batch = port.snapshotOnly(config("t1"))) {
-                while (batch.hasNext()) ids.add(batch.next().after().get("id"));
+                while (batch.hasNext()) ids.add(ConvertedValue.unwrap(batch.next().after().get("id")));
             }
             assertThat(ids).containsExactly(1L, 2L);
             assertThat(calls).hasValue(2);
@@ -471,7 +474,7 @@ class PdkCapturePortTest {
             PdkCapturePort port = new PdkCapturePort(provisioner(jar, "synthetic.LargeSource", null));
             try (CaptureBatch batch = port.snapshot(config("t1"))) {
                 assertThat(batch.hasNext()).isTrue();
-                assertThat(batch.next().after()).containsEntry("id", 1L);
+                assertThat(ConvertedValue.unwrapRow(batch.next().after())).containsEntry("id", 1L);
                 Thread.sleep(300);
 
                 assertThat(handed.get())
@@ -781,8 +784,8 @@ class PdkCapturePortTest {
                 })) {
             assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(batches).satisfiesExactly(
-                    batch -> assertThat(batch).extracting(row -> row.after().get("id")).containsExactly(3L, 4L),
-                    batch -> assertThat(batch).extracting(row -> row.after().get("id")).containsExactly(5L));
+                    batch -> assertThat(batch).extracting(row -> ConvertedValue.unwrap(row.after().get("id"))).containsExactly(3L, 4L),
+                    batch -> assertThat(batch).extracting(row -> ConvertedValue.unwrap(row.after().get("id"))).containsExactly(5L));
         }
     }
 
@@ -842,7 +845,7 @@ class PdkCapturePortTest {
                 resumed.countDown();
             })) {
                 assertThat(resumed.await(5, TimeUnit.SECONDS)).isTrue();
-                assertThat(delivered).extracting(row -> row.after().get("id"))
+                assertThat(delivered).extracting(row -> ConvertedValue.unwrap(row.after().get("id")))
                         .containsExactly(1L, 2L, 3L, 4L, 5L);
             }
         }
@@ -1226,7 +1229,7 @@ class PdkCapturePortTest {
         assertThat(got).hasSize(1);
         // The entry carries the discovered table rather than a bare name: its column count is the one
         // discovery reported, so a map walked before the schemas were filled in would read zero here.
-        assertThat(got.get(0).after()).containsEntry("name", "t1").containsEntry("columns", 1L);
+        assertThat(ConvertedValue.unwrapRow(got.get(0).after())).containsEntry("name", "t1").containsEntry("columns", 1L);
     }
 
     @Test
@@ -2003,6 +2006,75 @@ class PdkCapturePortTest {
                 .isTrue();
     }
 
+    @Test
+    void closingBeforeStreamReadInterruptsTheObserverWithoutReportingAFailure(@TempDir Path dir) throws Exception {
+        verifyBeforeReadCancellation(dir, false);
+    }
+
+    @Test
+    void cancellingTheObserverWhileDeliveryIsOpenReportsTheOriginalFailure(@TempDir Path dir) throws Exception {
+        verifyBeforeReadCancellation(dir, true);
+    }
+
+    private static void verifyBeforeReadCancellation(Path dir, boolean cancelWhileOpen) throws Exception {
+        String streamEntry = "tapstate.test.pdk-stream-entry." + java.util.UUID.randomUUID();
+        try {
+            verifyBeforeReadCancellation(dir, cancelWhileOpen, streamEntry);
+            assertThat(System.getProperty(streamEntry)).as("physical stream entry").isNull();
+        } finally {
+            System.clearProperty(streamEntry);
+        }
+    }
+
+    private static void verifyBeforeReadCancellation(Path dir, boolean cancelWhileOpen, String streamEntry) throws Exception {
+        Path jar = Synthetic.emittingSource(dir, streamEntry);
+        var parked = new CountDownLatch(1);
+        var wait = new CompletableFuture<Void>();
+        var closeInterrupted = new AtomicReference<InterruptedException>();
+        var originalCancellation = new AtomicReference<CancellationException>();
+        var reported = new CompletableFuture<Throwable>();
+        var read = new AtomicBoolean();
+        var listener = new CaptureListener() {
+            @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
+                read.set(true);
+            }
+            @Override public void onError(Throwable failure) { reported.complete(failure); }
+        };
+        try (var port = new PdkCapturePort(provisioner(jar, "synthetic.EmittingSource", null));
+                var subscription = port.cdc(config("t1"), CaptureStart.present(), listener, probe -> {
+                    parked.countDown();
+                    try {
+                        wait.get();
+                    } catch (CancellationException cancelled) {
+                        originalCancellation.set(cancelled);
+                        throw cancelled;
+                    } catch (InterruptedException interrupted) {
+                        closeInterrupted.set(interrupted);
+                        Thread.currentThread().interrupt();
+                        var stopping = new CancellationException("fixture reader interrupted");
+                        stopping.initCause(interrupted);
+                        throw stopping;
+                    } catch (ExecutionException failed) {
+                        throw new AssertionError(failed);
+                    }
+                })) {
+            assertThat(parked.await(5, TimeUnit.SECONDS)).isTrue();
+            if (cancelWhileOpen) {
+                wait.cancel(false);
+                assertThat(reported.get(5, TimeUnit.SECONDS)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    assertThat(originalCancellation.get()).isNotNull();
+                    assertThat(failure.getCause()).isSameAs(originalCancellation.get());
+                });
+            }
+        }
+        assertThat(read).isFalse();
+        if (!cancelWhileOpen) {
+            assertThat(closeInterrupted.get()).isNotNull();
+            assertThat(reported).isNotCompleted();
+        }
+    }
+
     /** Parks the first batch until a close interrupts it, then fails the way it was told to. */
     private static final class ParkedBatch implements CaptureListener {
         final CountDownLatch entered = new CountDownLatch(1);
@@ -2118,7 +2190,7 @@ class PdkCapturePortTest {
         assertThat(rows).singleElement().satisfies(row -> {
             assertThat(row.op()).isEqualTo(Op.READ);
             assertThat(row.src()).isEqualTo("t1");
-            assertThat(row.after()).containsEntry("id", 1L);
+            assertThat(ConvertedValue.unwrapRow(row.after())).containsEntry("id", 1L);
         });
     }
 

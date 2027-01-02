@@ -162,13 +162,16 @@ class MongoNestDeadLetterStoreIT {
     @Test
     void aDiscardedRowKeepsTheTypesItsColumnsWereDeclaredAs() {
         withStore(store -> {
+            var nested = new ConvertedValue("red", "varchar", "TapStringValue", "", null);
             store.record(new NestDeadLetterRecord(NAMESPACE, "[\"policies\"]#[7]~i", "mongo-a", "1:42",
                     180_000L, 9_000L,
-                    Map.of("_id", new ConvertedValue("650f1a2b3c4d5e6f70819200", "OBJECT_ID"))));
+                    Map.of("_id", new ConvertedValue("650f1a2b3c4d5e6f70819200", "OBJECT_ID"),
+                            "tags", java.util.List.of(nested))));
 
             assertThat(store.read(NAMESPACE, 10).get(0).row())
                     .as("this channel exists to be looked at later, and a row whose declared types were "
                             + "dropped on the way in is not the row that was discarded")
+                    .containsEntry("tags", java.util.List.of(nested))
                     .containsEntry("_id", new ConvertedValue("650f1a2b3c4d5e6f70819200", "OBJECT_ID"));
         });
     }

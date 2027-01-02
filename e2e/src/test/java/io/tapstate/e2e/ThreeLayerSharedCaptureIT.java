@@ -313,43 +313,65 @@ class ThreeLayerSharedCaptureIT {
             var snapshot=newOffset.get("snapshot",Document.class);assertThat(snapshot).isNotNull();
             var modelKey=snapshot.getList("models",Document.class).stream().filter(value -> "orders".equals(value.getString("table")))
                     .findFirst().orElseThrow().get("model",Document.class);
-            var model=cache.getCollection("srs_models").find(new Document("_id",modelKey)).first();assertThat(model).isNotNull();
-            assertThat(model.get("schema",Document.class).getList("fields",Document.class)).extracting(field -> field.getString("name")).contains("id","seq","note");
-            assertThat(modelKey.get("captureContext",Document.class).getLong("epoch")).isEqualTo(snapshot.getLong("snapshotEpoch"));
-            assertThat(newOffset.get("progress",Document.class).getLong("snapshotEpoch")).isEqualTo(snapshot.getLong("snapshotEpoch"));
+            assertThat(oldModels).as("the new full must publish its own sample after rediscovery")
+                    .extracting(old -> old.get("_id")).doesNotContain(modelKey);
+            var model = verifiedFullModel(cache, modelKey, snapshot, newOffset);
             String fullAck=Await.answered("the new full's durable acknowledgement",columnBound,() -> control.durablePosition(pipeline,"orders"));
             mongo.update(source,"orders",Map.of("id",3L),Map.of("seq",303L,"note","new-cdc"));
             Await.until("real CDC after the new Mongo full",columnBound,() -> columnRows(mongo,source).equals(columnRows(mongo,target)),
                     () -> "target="+columnRows(mongo,target));
             Await.answered("the new-model CDC acknowledgement",columnBound,() -> control.durablePosition(pipeline,"orders").filter(value -> !value.equals(fullAck)));
-            var root=Await.answered("the checkpoint to reference the explicit full's sampled model",columnBound,() -> {
-                var current=cache.getCollection("srs_chains").find(new Document("_id",chain)).first();
-                if(current==null || current.get("resumeOverride")!=null
-                        || !(current.get("checkpoint") instanceof Document sampledCheckpoint)
-                        || sampledCheckpoint.getLong("epoch")<snapshot.getLong("snapshotEpoch")) return Optional.empty();
-                return sampledCheckpoint.getList("tables",Document.class).stream()
-                        .filter(table -> "orders".equals(table.getString("table")) && modelKey.equals(table.get("model"))
-                                && table.getLong("sequence")>=model.getLong("ddlSequence"))
-                        .findFirst().map(table -> current);
-            });
-            assertThat(root.get("resumeOverride")).isNull();
-            var checkpoint=root.get("checkpoint",Document.class);
-            assertThat(checkpoint.getLong("epoch")).isGreaterThanOrEqualTo(snapshot.getLong("snapshotEpoch"));
-            var tableCheckpoint=checkpoint.getList("tables",Document.class).stream().filter(value -> "orders".equals(value.getString("table"))).findFirst().orElseThrow();
-            assertThat(tableCheckpoint.get("model")).isEqualTo(modelKey);
-            assertThat(tableCheckpoint.getLong("sequence")).isGreaterThanOrEqualTo(model.getLong("ddlSequence"));
-            assertThat(root).containsEntry("consumerCount",1L);
-            for(var old:oldModels) {
-                var retained=cache.getCollection("srs_models").find(new Document("_id",old.get("_id"))).first();
-                if(retained!=null) {assertThat(retained).isEqualTo(old);continue;}
-                var contextId=new Document(old.get("_id",Document.class));contextId.remove("modelVersion");
-                var context=cache.getCollection("srs_model_contexts").find(new Document("_id",contextId)).first();assertThat(context).isNotNull();
-                var nextId=new Document(modelKey);nextId.remove("modelVersion");
-                assertThat(context).containsEntry("nextContext",nextId).containsEntry("nextSequence",model.getLong("ddlSequence"));
-                var bounds=cache.getCollection("srs_log_bounds").find(new Document("_id","srs-log-bounds:"+old.getString("ringName"))).first();assertThat(bounds).isNotNull();
-                assertThat(bounds.getLong("trimmedThrough")).isGreaterThanOrEqualTo(context.getLong("nextSequence")-1);
-            }
+            assertFullCheckpoint(cache,chain,columnBound,snapshot,modelKey,model);
+            assertPreviousModelsRetainedOrTrimmed(cache,oldModels,modelKey,model);
             assertThat(membership(cache,pipeline,"input")).containsEntry("stateGeneration",2L);
+        }
+    }
+
+    private static Document verifiedFullModel(MongoDatabase cache, Document modelKey, Document snapshot,
+            Document newOffset) {
+        var model = cache.getCollection("srs_models").find(new Document("_id", modelKey)).first();
+        assertThat(model).isNotNull();
+        assertThat(model.get("schema", Document.class).getList("fields", Document.class))
+                .extracting(field -> field.getString("name")).contains("id", "seq", "note");
+        assertThat(modelKey.get("captureContext", Document.class).getLong("epoch"))
+                .isEqualTo(snapshot.getLong("snapshotEpoch"));
+        assertThat(newOffset.get("progress", Document.class).getLong("snapshotEpoch"))
+                .isEqualTo(snapshot.getLong("snapshotEpoch"));
+        return model;
+    }
+
+    private static void assertFullCheckpoint(MongoDatabase cache, String chain, Duration columnBound,
+            Document snapshot, Document modelKey, Document model) {
+        var root=Await.answered("the checkpoint to reference the explicit full's sampled model",columnBound,() -> {
+            var current=cache.getCollection("srs_chains").find(new Document("_id",chain)).first();
+            if(current==null || current.get("resumeOverride")!=null
+                    || !(current.get("checkpoint") instanceof Document sampledCheckpoint)
+                    || sampledCheckpoint.getLong("epoch")<snapshot.getLong("snapshotEpoch")) return Optional.empty();
+            return sampledCheckpoint.getList("tables",Document.class).stream()
+                    .filter(table -> "orders".equals(table.getString("table")) && modelKey.equals(table.get("model"))
+                            && table.getLong("sequence")>=model.getLong("ddlSequence"))
+                    .findFirst().map(table -> current);
+        });
+        assertThat(root.get("resumeOverride")).isNull();
+        var checkpoint=root.get("checkpoint",Document.class);
+        assertThat(checkpoint.getLong("epoch")).isGreaterThanOrEqualTo(snapshot.getLong("snapshotEpoch"));
+        var tableCheckpoint=checkpoint.getList("tables",Document.class).stream().filter(value -> "orders".equals(value.getString("table"))).findFirst().orElseThrow();
+        assertThat(tableCheckpoint.get("model")).isEqualTo(modelKey);
+        assertThat(tableCheckpoint.getLong("sequence")).isGreaterThanOrEqualTo(model.getLong("ddlSequence"));
+        assertThat(root).containsEntry("consumerCount",1L);
+    }
+
+    private static void assertPreviousModelsRetainedOrTrimmed(MongoDatabase cache, List<Document> oldModels,
+            Document modelKey, Document model) {
+        for(var old:oldModels) {
+            var retained=cache.getCollection("srs_models").find(new Document("_id",old.get("_id"))).first();
+            if(retained!=null) {assertThat(retained).isEqualTo(old);continue;}
+            var contextId=new Document(old.get("_id",Document.class));contextId.remove("modelVersion");
+            var context=cache.getCollection("srs_model_contexts").find(new Document("_id",contextId)).first();assertThat(context).isNotNull();
+            var nextId=new Document(modelKey);nextId.remove("modelVersion");
+            assertThat(context).containsEntry("nextContext",nextId).containsEntry("nextSequence",model.getLong("ddlSequence"));
+            var bounds=cache.getCollection("srs_log_bounds").find(new Document("_id","srs-log-bounds:"+old.getString("ringName"))).first();assertThat(bounds).isNotNull();
+            assertThat(bounds.getLong("trimmedThrough")).isGreaterThanOrEqualTo(context.getLong("nextSequence")-1);
         }
     }
 
@@ -374,12 +396,14 @@ class ThreeLayerSharedCaptureIT {
         String targetAUri=DATA.getReplicaSetUrl("loss_a_"+suffix),targetBUri=DATA.getReplicaSetUrl("loss_b_"+suffix),targetCUri=DATA.getReplicaSetUrl("loss_c_"+suffix);
         NativeMongoStorageFixture.prepare(configUri,new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
                 CACHE.getReplicaSetUrl(cacheDb),cacheDb,null),targetAUri,cluster);
+        var targetDUri = DATA.getReplicaSetUrl("loss_d_" + suffix);
+        var d = EndpointAddress.uri(targetDUri);
         var source=EndpointAddress.uri(sourceUri);var second=EndpointAddress.uri(secondUri);
         var a=EndpointAddress.uri(targetAUri);var b=EndpointAddress.uri(targetBUri);var c=EndpointAddress.uri(targetCUri);
         try(var mongo=new MongoEndpoints();var cacheClient=MongoClients.create(CACHE.getReplicaSetUrl());var configClient=MongoClients.create(CONFIG.getReplicaSetUrl())) {
             mongo.seed(source,"orders",SeedRows.generated(8));mongo.seed(second,"items",SeedRows.generated(5));
             var cache=cacheClient.getDatabase(cacheDb);var config=configClient.getDatabase(configDb);
-            var generations=config.getCollection("operator_generations");String canonical,replacement,operation;long firstPid;
+            var generations=config.getCollection("operator_generations");String canonical,replacement,operation,captureHash;long firstPid;
             // Both boots represent a process replacement on the same node, including its local artifact directory.
             Path staging = Files.createDirectory(work.resolve("shared-loss-staging"));
             try(var server=lossServer(configUri,cluster,staging)) {
@@ -454,8 +478,73 @@ class ThreeLayerSharedCaptureIT {
                     assertThat(membership(cache,id,"input")).containsEntry("stateGeneration",2L);
                     assertThat(membership(cache,id,"input").get("_id",Document.class)).containsEntry("chain",replacement);
                 }
+                resources.put("target_d.tap.yml", target("target_d", targetDUri));
+                mongo.update(source, "orders", Map.of("id", 7L), Map.of("seq", 777L));
+                awaitRows(mongo, source, b, BOUND);
+                awaitRows(mongo, source, a, BOUND);
+                // Model a retired first event on this replacement after both readers acknowledged it.
+                var ring = io.tapstate.runtime.srs.SrsRingbuffer.ringName(replacement, "orders");
+                var bounds = cache.getCollection("srs_log_bounds");
+                var key = new Document("_id", "srs-log-bounds:" + ring);
+                var beforeTrim = bounds.find(key).first();
+                assertThat(beforeTrim.getLong("largestSequence")).isNotNegative();
+                var trimmed = new Document("trimmedThrough", 0L).append("maxTrimmedEventTime", 1L)
+                        .append("trimmedTimeComplete", true);
+                assertThat(bounds.updateOne(key, new Document("$set", trimmed)).getMatchedCount()).isOne();
+                resources.put("expired.tap.yml", pipeline("expired", List.of("input"), "target_d", List.of("orders"), true)
+                        .replace("snapshot_and_cdc", "cdc_only, start_from: '1970-01-01T00:00:00Z'"));
+                control.apply(resources);
+                control.lifecycle("expired", LifecycleVerb.START);
+                Await.until("expired reader to fail", BOUND,
+                        () -> control.state("expired").filter(PipelineState.FAILED::equals).isPresent(),
+                        () -> control.state("expired").toString());
+                assertThat(control.failureCode("expired")).contains(io.tapstate.runtime.srs.CaptureError.SRS_TIME_START_TRIMMED.code());
+                assertThat(cache.getCollection("srs_consumers").countDocuments(
+                        new Document("pipelineId", "expired").append("detached", false))).isZero();
+                assertThat(bounds.replaceOne(new Document(key).append("largestSequence", beforeTrim.getLong("largestSequence"))
+                        .append("maxTrimmedEventTime", 1L), beforeTrim).getMatchedCount()).isOne();
+                resources.remove("expired.tap.yml");
+                resources.put("reader_d.tap.yml", pipeline("reader_d", List.of("input"), "target_d", List.of("orders"), true));
+                control.apply(resources);
+                control.lifecycle("reader_d", LifecycleVerb.START);
+                Await.until("new reader to join the recovered shared log", BOUND, () -> {
+                    if (control.state("reader_d").filter(PipelineState.FAILED::equals).isPresent())
+                        throw new AssertionError("new reader failed: " + control.failureCode("reader_d"));
+                    return rows(mongo, source).equals(rows(mongo, d));
+                }, () -> control.state("reader_d").toString());
+                assertThat(membership(cache, "reader_d", "input").get("_id", Document.class)).containsEntry("chain", replacement);
                 mongo.update(source,"orders",Map.of("id",4L),Map.of("seq",444L));awaitRows(mongo,source,a,BOUND);awaitRows(mongo,source,b,BOUND);
                 awaitRows(mongo,second,a,"items",BOUND);awaitRows(mongo,second,c,"items",BOUND);
+                awaitRows(mongo, source, d, BOUND);
+                // Delivery can also succeed on a retry after the handoff was abandoned.
+                var bindings = generations.find(new Document("_id", "reader_d")).first().get("connectorBindings", Document.class);
+                assertThat(bindings).isNotNull();
+                assertThat(bindings.getList("effective", Document.class)).extracting(row -> row.getString("purpose"))
+                        .containsExactly("SYNC");
+                captureHash = verifyReplacementUsage(control, replacement, null);
+                control.stop("reader_d", false);
+                Await.until("the new reader to stop on the recovered ring", BOUND,
+                        () -> control.state("reader_d").filter(PipelineState.STOPPED::equals).isPresent(),
+                        () -> control.failureCode("reader_d").toString());
+                var originalReader = resources.get("reader_d.tap.yml");
+                resources.put("reader_d.tap.yml", originalReader.replace("id: input, srs:", "id: input, as: renamed, srs:"));
+                control.apply(resources);
+                var refused = control.sourceRequest("POST", "/api/pipelines/reader_d:start", null, null, 500);
+                assertThat(((Map<?, ?>) io.tapstate.core.common.JsonReader.parse(refused.body())).get("code"))
+                        .isEqualTo(io.tapstate.spi.store.IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+                assertThat(verifyReplacementUsage(control, replacement, null)).isEqualTo(captureHash);
+                resources.put("reader_d.tap.yml", originalReader);
+                control.apply(resources);
+                control.registerConnector("mongodb", ObservedMongoConnectorJar.build(
+                        ConnectorJars.bytesFor("mongodb"), work.resolve("replacement-writes"), "9999.0"));
+                mongo.update(source, "orders", Map.of("id", 6L), Map.of("seq", 666L));
+                control.lifecycle("reader_d", LifecycleVerb.START);
+                Await.until("the new reader to replay from the recovered ring", BOUND, () -> {
+                    if (control.state("reader_d").filter(PipelineState.FAILED::equals).isPresent())
+                        throw new AssertionError("resuming reader failed: " + control.pipelineStatus("reader_d").get("failure"));
+                    return rows(mongo, source).equals(rows(mongo, d));
+                }, () -> control.state("reader_d").toString());
+                verifyReplacementUsage(control, replacement, captureHash);
                 verifyClearedReadersAndUnaffectedCapture(control, generations, cache, replacement, kept, cExecution);
             }
             try(var reopened=lossServer(configUri,cluster,staging)) {
@@ -465,6 +554,9 @@ class ThreeLayerSharedCaptureIT {
                         () -> control.state(id).filter(PipelineState.RUNNING::equals).isPresent(),() -> control.failureCode(id).toString());
                 mongo.update(source,"orders",Map.of("id",5L),Map.of("seq",555L));mongo.update(second,"items",Map.of("id",4L),Map.of("seq",444L));
                 awaitRows(mongo,source,a,BOUND);awaitRows(mongo,source,b,BOUND);awaitRows(mongo,second,a,"items",BOUND);awaitRows(mongo,second,c,"items",BOUND);
+                awaitRows(mongo, source, d, BOUND);
+                assertThat(membership(cache, "reader_d", "input").get("_id", Document.class)).containsEntry("chain", replacement);
+                verifyReplacementUsage(control, replacement, captureHash);
                 verifyDurableRecovery(generations, cache, config, replacement, operation);
             }
         }
@@ -688,6 +780,26 @@ class ThreeLayerSharedCaptureIT {
     private static Map<String, Object> sourceSettings(String uri, boolean preImage) {
         return preImage ? Map.of("isUri", true, "uri", uri, "preImage", true)
                 : Map.of("isUri", true, "uri", uri);
+    }
+
+    private static String verifyReplacementUsage(ControlPlane control, String replacement, String priorHash) {
+        var versions = (List<?>) control.pipelineStatus("reader_d").get("connectorVersions");
+        var source = (Map<?, ?>) versions.stream().filter(row -> "CAPTURE".equals(((Map<?, ?>) row).get("purpose")))
+                .findFirst().orElseThrow(() -> new AssertionError("Missing capture version: " + versions));
+        assertThat(source.get("nodeId")).isEqualTo("input");
+        String hash = (String) source.get("sha256");
+        assertThat(source.get("chainId")).isEqualTo(replacement);
+        if (priorHash != null) {
+            assertThat(hash).isEqualTo(priorHash);
+            assertThat(versions).anyMatch(row -> "SYNC".equals(((Map<?, ?>) row).get("purpose"))
+                    && !hash.equals(((Map<?, ?>) row).get("sha256")));
+        }
+        var result = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(control.sourceRequest("GET",
+                "/api/connector-center/mongodb/versions/" + hash + "/usages?search=reader_d", null, null, 200).body());
+        var reader = (Map<?, ?>) ((List<?>) result.get("pipelines")).getFirst();
+        assertThat(reader.get("pipelineId")).isEqualTo("reader_d");
+        assertThat(((List<?>) reader.get("connectors")).contains(source)).isTrue();
+        return hash;
     }
 
     private static String target(String id,String uri) {

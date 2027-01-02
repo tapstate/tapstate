@@ -1,9 +1,11 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.control.core.PipelineObservationQueryService.SnapshotObservation;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.core.lifecycle.*;
 import io.tapstate.spi.store.*;
 import java.time.Duration;
@@ -12,6 +14,7 @@ import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -125,6 +128,17 @@ final class ThreeLayerStorePort implements StorePort {
         active();
         return bound.cache().srsReplicaLookup(business(), this::active);
     }
+    Map<String, String> nestCaptureBindings(PipelineIntentScope scope) {
+        active();
+        var result = new java.util.LinkedHashMap<String, String>();
+        configuration.intents().connectorBindings().load(scope).ifPresent(bindings -> {
+            for (var binding : bindings.effective()) {
+                if (binding.purpose() == io.tapstate.core.model.PipelineNode.Purpose.CAPTURE && binding.captureId() != null) result.put(binding.nodeId(), binding.captureId());
+            }
+        });
+        return result;
+    }
+
     Map<SrsReplicaSettingsStore.Identity, SrsReplicaSettingsStore.Settings> replicaSettings(
             List<SrsReplicaSettingsStore.Identity> identities) {
         active();
@@ -316,7 +330,7 @@ final class ThreeLayerStorePort implements StorePort {
 
     Optional<SourceCaptureResolution> sharedReadingForStart(io.tapstate.core.model.PipelineResource pipeline,
             io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical, Supplier<SrsStores> stores) {
-        return sharedReading(pipeline, source, canonical.forNativeScope(pipeline), true, stores, false);
+        return sharedReading(pipeline, source, canonical.forNativeScope(pipeline, source), true, stores, false);
     }
 
     boolean sharedStartSource(io.tapstate.core.model.PipelineResource pipeline, io.tapstate.core.model.SourceResource source) {
@@ -340,7 +354,7 @@ final class ThreeLayerStorePort implements StorePort {
             SourceCaptureResolution canonical) {
         active();
         if (!sharedStartSource(pipeline, pipeline.sourceReference(canonical.sourceId()))) return Optional.of(canonical);
-        var isolated = canonical.forNativeScope(pipeline);
+        var isolated = canonical.forNativeScope(pipeline, source);
         return sharedDescriptor(original, source, isolated,
                 id -> configuration.startPlanningCapture(original, business(), id), this::startPlanningSrs)
                 .map(fixed -> isolated.onPhysicalChain(isolated.chainId().value(), fixed.chainId()));
@@ -352,6 +366,51 @@ final class ThreeLayerStorePort implements StorePort {
         return sharedDescriptor(scope(pipeline.id()), source, canonical,
                 id -> configuration.capturePreparations().read(business(), id), this::metadataStores)
                 .map(CapturePreparation::captureId);
+    }
+
+    private Optional<LegacySharedCapture.Retained> retainedShared(PipelineIntentScope scope, String sourceId,
+            SourceCaptureResolution canonical,
+            java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers) {
+        return LegacySharedCapture.retained(scope, canonical, read, consumers, this::startPlanningNotes,
+                () -> configuration.cacheRecoveries().readForCaptureStartup(scope.pipelineId())
+                        .filter(recovery -> recovery.targetScope().equals(scope)).isPresent(),
+                () -> configuration.retainedCaptureSourceBinding(sourceId).map(SourceBindingSnapshot::identity));
+    }
+
+    record StartArtifact(String hash, LegacySharedCapture.Retained retained) {}
+
+    Optional<DirectChannelPreparation> retainedDirectRoute(PipelineIntentScope scope, String binding) {
+        active();
+        return bound.cache().retainedSourceRoutes(scope, this::active).directChannels().stream()
+                .filter(channel -> binding.equals(channel.context().sourceId())).findFirst();
+    }
+
+    Optional<StartArtifact> startRetainedArtifact(PipelineIntentScope scope, SourceCaptureResolution selected,
+            SourceCaptureResolution canonical, io.tapstate.core.model.SourceRef reference,
+            io.tapstate.adapters.pdk.LocalConnectorArtifacts local) {
+        active();
+        var previous = retainedShared(scope, reference.id(), canonical,
+                capture -> configuration.startPlanningCapture(scope, business(), capture),
+                () -> startPlanningSrs().consumers());
+        String chain = previous.map(value -> value.preparation().canonicalChainId()).orElse(canonical.chainId().value());
+        var retained = previous.or(() -> configuration.startPlanningCapture(scope, business(),
+                        io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain))
+                .filter(prepared -> chain.equals(prepared.canonicalChainId()))
+                .flatMap(prepared -> LegacySharedCapture.attached(scope, canonical, prepared,
+                        () -> startPlanningSrs().consumers())));
+        if (retained.isEmpty() || !selected.chainId().value().equals(retained.orElseThrow().preparation().chainId()))
+            return Optional.empty();
+        var notes = startPlanningNotes();
+        var owner = PipelineConnectorExecutions.chainOwner(scope, chain);
+        var config = selected.config();
+        return notes.originIfPresent(notes.open(owner)).filter(origin -> {
+            var artifact = local.resolve(config.connectorId(), origin.artifactHash());
+            if (!origin.artifactHash().equals(artifact.contentHash())) return false;
+            var authored = LegacySharedCapture.authored(canonical, chain, origin, artifact, reference.nodeConfig());
+            return io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, config.connectorId(),
+                    artifact.contentHash(), config.settings(), authored ? reference.nodeConfig() : canonical.config().nodeConfig());
+        })
+                .map(origin -> new StartArtifact(origin.artifactHash(), retained.orElseThrow()));
     }
 
     boolean startReadsSameCapture(PipelineIntentScope scope, SourceCaptureResolution selected,
@@ -375,7 +434,7 @@ final class ThreeLayerStorePort implements StorePort {
                         artifactHash, selected.config().settings(), selected.config().nodeConfig())).isPresent();
     }
 
-    private ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
+    ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
         return configuration.intents().connectorBindings().load(scope)
                 .flatMap(value -> value.find(canonical.sourceId(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE)).orElse(null);
     }
@@ -397,7 +456,7 @@ final class ThreeLayerStorePort implements StorePort {
             ConnectorRunBindings.Binding binding,
             java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsStores> stores) {
         if (binding == null) {
-            var legacy = LegacySharedCapture.find(original, canonical, read, () -> stores.get().consumers());
+            var legacy = retainedShared(original, source.id(), canonical, read, () -> stores.get().consumers());
             if (legacy.isPresent()) return legacy.map(LegacySharedCapture.Retained::preparation);
         }
         String capture = captureId(binding, canonical);
@@ -1166,12 +1225,17 @@ final class ThreeLayerStorePort implements StorePort {
         });
     }
 
-    private <T> Optional<T> readPublishedObservation(
-            String pipeline, BiFunction<PipelineIntentScope, Observation, T> project) {
+    private Optional<PipelineStateMapping> displayMapping(String pipeline) {
         active();
         var retained = configuration.pipelineStates().read(pipeline);
         active();
         if (retained.isPresent() && !pipeline.equals(retained.orElseThrow().pipelineId())) throw refused();
+        return retained;
+    }
+
+    private <T> Optional<T> readPublishedObservation(
+            String pipeline, BiFunction<PipelineIntentScope, Observation, T> project) {
+        var retained = displayMapping(pipeline);
         if (retained.isEmpty() || retained.orElseThrow().phase() == PipelineStateMapping.Phase.RETIRED) {
             // A retained deletion fence is not an observable run. Only CONFIG absence can
             // classify this as unknown; a live definition with a missing mapping stays fenced.
@@ -1192,7 +1256,7 @@ final class ThreeLayerStorePort implements StorePort {
         } catch (TapstateException failure) {
             boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
                     || failure.code() == IoError.CACHE_BUSINESS_FENCED;
-            if (!retiredScope || mapping.equals(currentMapping(pipeline))) throw failure;
+            if (!retiredScope || mapping.equals(recheckAfterFence(failure, () -> currentMapping(pipeline)))) throw failure;
             return Optional.empty();
         }
     }
@@ -1242,16 +1306,62 @@ final class ThreeLayerStorePort implements StorePort {
             @Override public void delete(String pipeline) { throw refused(); }
         };
     }
-    io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore.Selection selectNodeHistory(
+    /**
+     * Display reads discard a workload refusal only after a confirmed generation change.
+     * CACHE business and authentication fences belong to the binding, not the generation.
+     * Propagate them unchanged to the history query without a second mapping read.
+     */
+    Optional<MongoCacheNodeMetricsStore.Selection> selectNodeHistory(
             String pipeline, Instant from, Instant to, io.tapstate.core.lifecycle.PipelineNodeMetrics.Execution execution,
             List<String> nodes, int limit, Duration allowance) {
-        var original = scope(pipeline);
-        if (unprepared(pipeline)) return new io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore.Selection(
-                List.of(), null, List.of(), false);
-        var result = bound.cache().pipelineNodeMetrics(original, null, this::active)
-                .select(from, to, execution, nodes, limit, allowance);
-        if (!original.equals(scope(pipeline))) throw refused();
-        return result;
+        Function<PipelineIntentScope, MongoCacheNodeMetricsStore.Selection> select = original ->
+                bound.cache().pipelineNodeMetrics(original, null, this::active)
+                        .select(from, to, execution, nodes, limit, allowance);
+        if (pass != null || control != null) {
+            var original = scope(pipeline);
+            if (unprepared(pipeline)) return emptyHistory();
+            var result = select.apply(original);
+            if (!original.equals(scope(pipeline))) throw refused();
+            return Optional.of(result);
+        }
+        var retained = displayMapping(pipeline);
+        if (retained.isEmpty() || retained.get().phase() != PipelineStateMapping.Phase.ACTIVE) return Optional.empty();
+        var original = activeScope(pipeline, retained.get());
+        Optional<MongoCacheNodeMetricsStore.Selection> result;
+        try {
+            result = selectPreparedHistory(original, select);
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.WORKLOAD_CLAIM_FENCED) throw failure;
+            if (retained.equals(recheckAfterFence(failure, () -> displayMapping(pipeline)))) throw failure;
+            return Optional.empty();
+        }
+        return retained.equals(displayMapping(pipeline)) ? result : Optional.empty();
+    }
+
+    private Optional<MongoCacheNodeMetricsStore.Selection> selectPreparedHistory(PipelineIntentScope original,
+            Function<PipelineIntentScope, MongoCacheNodeMetricsStore.Selection> select) {
+        active();
+        var prepared = configuration.preparations().read(original.pipelineId());
+        if (prepared.isEmpty()) return Optional.empty();
+        var preparation = prepared.orElseThrow();
+        if (preparation.phase() == PipelinePreparation.Phase.UNASSIGNED) return emptyHistory();
+        if (!original.equals(preparation.scope())) return Optional.empty();
+        if (preparation.phase() == PipelinePreparation.Phase.ISSUED) return emptyHistory();
+        return Optional.of(select.apply(original));
+    }
+
+    private static <T> T recheckAfterFence(TapstateException failure, Supplier<T> readMapping) {
+        try {
+            return readMapping.get();
+        } catch (RuntimeException recheck) {
+            // Report why the mapping could not be verified and retain the triggering fence.
+            if (failure != recheck) recheck.addSuppressed(failure);
+            throw recheck;
+        }
+    }
+
+    private static Optional<MongoCacheNodeMetricsStore.Selection> emptyHistory() {
+        return Optional.of(new MongoCacheNodeMetricsStore.Selection(List.of(), null, List.of(), false));
     }
 
     @Override public RateHistoryStore rateHistory() {
@@ -1305,16 +1415,26 @@ final class ThreeLayerStorePort implements StorePort {
 
     Optional<SinkObservationRoute> sinkObservationRoute(PipelineIntentScope original,
             io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical) {
-        var binding = captureBinding(original, canonical);
-        if (binding != null && binding.captureId() == null) {
-            // Authoring can request shared reading before the original direct route hands over.
-            var tables = Set.copyOf(canonical.tables());
-            // An old channel's global ACK cannot serve a different table selection.
-            var direct = bound.cache().retainedSourceRoutes(original, this::active).directChannels().stream()
-                    .filter(channel -> canonical.sourceId().equals(channel.context().sourceId()) && tables.equals(channel.tables()))
-                    .map(DirectChannelPreparation::context)
-                    .findFirst().orElseThrow(ThreeLayerStorePort::refused);
-            return Optional.of(new SinkObservationRoute(null, direct));
+        var roster = configuration.intents().connectorBindings().load(original);
+        var binding = roster.flatMap(state -> state.find(canonical.sourceId(),
+                io.tapstate.core.model.PipelineNode.Purpose.CAPTURE)).orElse(null);
+        // A committed direct channel can outlive its connector roster.
+        boolean hasRoster = roster.filter(state -> !state.effective().isEmpty()).isPresent();
+        if ((binding == null || binding.captureId() == null) && (hasRoster || configuration.preparations()
+                .read(original.pipelineId()).filter(prepared -> prepared.phase() == PipelinePreparation.Phase.COMPLETE
+                        && original.equals(prepared.scope())).isPresent())) {
+            var direct = retainedDirectRoute(original, canonical.sourceId());
+            if (direct.isPresent()) {
+                var channel = direct.orElseThrow();
+                if (binding == null && (!original.equals(channel.context().scope())
+                        || !channel.sourceIdentity().equals(SourceCaptureIdentity.physical(
+                                source.connector(), canonical.config().settings()))
+                        || !channel.context().channelId().equals(SourceCaptureIdentity.directChannel(
+                                canonical.config().directCoordinate(), original.pipelineId(), canonical.sourceId())))) throw refused();
+                if (!channel.tables().equals(Set.copyOf(canonical.tables()))) throw refused();
+                return Optional.of(new SinkObservationRoute(null, channel.context()));
+            }
+            if (binding != null) throw refused();
         }
         Supplier<SrsStores> stores = () -> bound.cache().srs(business(), this::active);
         var prepared = sharedDescriptor(original, source, canonical, binding,

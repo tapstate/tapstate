@@ -167,7 +167,7 @@ class PipelineLogLifetimeIT {
                   sync:
                     - source: probe_target
                 """.formatted(id, source.equals("probe_src_new")
-                        ? "{ id: probe_src_new, nodeConfig: { fail_cdc: true } }" : source);
+                        ? "{ id: probe_src_new, srs: false, nodeConfig: { fail_cdc: true } }" : source);
     }
 
     private static void require(boolean ok, String reason) {

@@ -37,11 +37,12 @@ class IoDiagnosticContractTest {
         assertThat(nestReplacementCapacity.code()).isEqualTo("TS0480051");
         assertThat(nestReplacementCapacity.placeholders())
                 .containsExactlyInAnyOrder("pipeline", "target", "roots", "maxRoots", "bytes", "maxBytes");
-        assertThat(IoError.CONVERSATION_REPLY_LIMIT.code()).isEqualTo("TS0480074");
+        assertThat(IoError.CONVERSATION_REPLY_LIMIT.code()).isEqualTo("TS0480076");
         assertThat(IoError.CONVERSATION_REPLY_LIMIT.placeholders()).isEmpty();
         assertThat(IoError.CONVERSATION_HISTORY_LIMIT.code()).isEqualTo("TS0480075");
         assertThat(IoError.CONVERSATION_HISTORY_LIMIT.placeholders()).isEmpty();
         var codesWithoutHistoricalAliases = Set.of(
+                IoError.NEST_STATE_REBUILD_REQUIRED,
                 IoError.CONVERSATION_REPLY_LIMIT, IoError.CONVERSATION_HISTORY_LIMIT,
                 IoError.JOIN_RESULT_KEY_CONFLICT, IoError.JOIN_STAGING_CAPACITY, IoError.JOIN_TARGET_UNPROVEN, IoError.JOIN_STATE_REBUILD_REQUIRED, commitOutcomeUnknown, keyMoveUncertain,
                 IoError.KEY_MOVE_NOT_INSTALLED, clearUnproven, captureConflict, clearedStartVersionConflict,
@@ -74,8 +75,17 @@ class IoDiagnosticContractTest {
                 srsDiagnostic(IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, "TS0480066",
                         "source", "table", "sequence", "fields"));
         var codes = List.of(IoError.values());
-        assertThat(codes).hasSize(75).extracting(IoError::code).doesNotHaveDuplicates();
+        assertThat(codes).hasSize(76).extracting(IoError::code).doesNotHaveDuplicates();
         var catalog = MessageCatalog.bundled();
+        var conflict = catalog.render(captureConflict.code(), Map.of(
+                "source", "orders", "capture", "retained", "pipelines", "copy"), Locale.ENGLISH);
+        assertThat(conflict.message()).contains("orders", "retained", "copy", "connector version");
+        assertThat(conflict.solution()).contains("srs: false", "full reload", "srs.key", "checkpoints");
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var upgrade = catalog.render(IoError.NEST_STATE_REBUILD_REQUIRED.code(), Map.of("pipeline", "orders"), locale);
+            assertThat(upgrade.message()).contains("orders", "Nest");
+            assertThat(upgrade.solution()).containsSubsequence("stop orders", "--keep-state", "start orders");
+        }
         var rootLimitRendered = catalog.render(nestReplacementCapacity.code(), Map.of(
                 "pipeline", "flow", "target", "ns_root",
                 "roots", 50001L, "maxRoots", 50000L,

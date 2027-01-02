@@ -151,10 +151,7 @@ public interface SrsLogStore {
     }
 
     /**
-     * Drops every change of {@code ring} at or below {@code throughSeq}. Without it the log grows without
-     * bound; a change that every consumer of the chain has durably landed has no replay value left, and
-     * that is the cut this performs. Which sequence is safe to cut at is the caller's to resolve -- this
-     * store applies the resolved one.
+     * Applies a caller-resolved sequence cut to a legacy log. Native CACHE logs require a claim.
      */
     void trim(String ring, long throughSeq);
 
@@ -162,7 +159,8 @@ public interface SrsLogStore {
      * Retires the caller's resolved confirmed prefix under the original CAPTURE claim. Implementations
      * without durable claim proof refuse; they must not silently use the unclaimed entry point.
      * Split model-aware storage also limits the cut to every current table consumer's confirmed floor
-     * in the same CACHE transaction. A newly attached or lagging consumer can reduce the cut to no work;
+     * and the expired prefix in the same CACHE transaction. An acknowledgement alone cannot expire
+     * a retained event. A newly attached or lagging consumer can reduce this cut to no work;
      * the durable bounds, rather than return from this method, state the prefix actually retired.
      */
     default void trim(String ring, long throughSeq, WorkloadClaimFence originalCaptureFence) {

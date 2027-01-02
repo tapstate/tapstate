@@ -500,7 +500,7 @@ class BuilderConversationIT {
         var input = submit(first, "Describe the order model.");
         fixture.withUsage(id, "active", 4, () -> {
             var refusal = device.sourceRequest("POST", path + "/turns", input, null, 429);
-            assertThat(refusal.body()).contains("TS0480074", "reply").doesNotContain("TS0210031");
+            assertThat(refusal.body()).contains("TS0480076", "reply").doesNotContain("TS0210031");
             assertThat(get(device, path)).isEqualTo(before);
         });
         fixture.withUsage(id, "bytes", 256L << 20, () -> {

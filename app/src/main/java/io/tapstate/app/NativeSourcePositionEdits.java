@@ -33,14 +33,15 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
     private final HazelcastOperatorReadiness operators;
     private final HazelcastExecutionPlans plans;
     private final Clock clock;
+    private final ScopedPipelineCaptureCoordinator coordinator;
 
     NativeSourcePositionEdits(MongoConfigurationDomain configuration, MongoCacheDomain cache, CacheBusinessScope business,
             ThreeLayerStorePort port, PipelinePositionService reader, PipelineActuationOwnership ownership, CaptureOwnership captureOwnership,
             Supplier<WorkloadClaimFence> node, Runnable active, Engine engine, EngineLifecycleActuator actuator,
-            HazelcastOperatorReadiness operators, HazelcastExecutionPlans plans, Clock clock) {
+            HazelcastOperatorReadiness operators, HazelcastExecutionPlans plans, Clock clock, ScopedPipelineCaptureCoordinator coordinator) {
         this.configuration=configuration; this.cache=cache; this.business=business; this.port=port; this.reader=reader;
         this.ownership=ownership; this.captureOwnership=captureOwnership; this.node=node; this.active=active;
-        this.engine=engine; this.actuator=actuator; this.operators=operators; this.plans=plans; this.clock=clock;
+        this.engine=engine; this.actuator=actuator; this.operators=operators; this.plans=plans; this.clock=clock; this.coordinator=coordinator;
     }
     private record Logged(SrsChainState state, Map<SrsConsumerContext,SrsConsumerProgress> consumers, String token) {}
     private record Direct(DirectChannelProgress state, String token) {}
@@ -79,7 +80,8 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                     for (var candidateRef:candidate.sources()) {
                         if (!(candidateRef instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs())) continue;
                         var declared=StoredArtifacts.requireSource(configuration.artifacts(),candidateRef.id());
-                        if (move.getKey().equals(PipelineSourceConfig.chain(candidateRef, declared)))
+                        if (!readers.contains(candidate.id()) && move.getKey().equals(PipelineSourceConfig.chain(candidateRef, declared))
+                                && !separateReader(candidate, candidateRef, declared, before, sourceReading.tables(), shared.consumers()))
                             readers.add(candidate.id());
                     }
                 }
@@ -101,6 +103,17 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
     }
 
     // Rewriting a capture replaces the cursor and writer records needed to verify its outstanding moves.
+    private boolean separateReader(PipelineResource pipeline, SourceRef reference, SourceResource source,
+            SrsChainState target, List<String> tables, SrsConsumerStore consumers) {
+        if (target.miningChainId().equals(PipelineSourceConfig.authoredChain(reference, source))) return false;
+        var member = LegacySharedCapture.published(port.scope(pipeline.id()), reference.binding(), consumers);
+        if (member.isEmpty() || target.miningChainId().equals(member.get().context().key().miningChainId())) return false;
+        var selected = SourceCaptureResolution.forSelectedTables(pipeline, reference, source, tables)
+                .orElseThrow(NativeSourcePositionEdits::fenced).forNativeScope(pipeline, source);
+        return port.sharedCaptureForTopology(pipeline, source, selected)
+                .filter(capture -> !target.captureId().equals(capture)).isPresent();
+    }
+
     private void requireRecoverablePositions(String pipeline, Set<String> captures) {
         var window = configuration.keyMoveWindows().read(pipeline);
         if (window.isEmpty()) return;
@@ -124,6 +137,7 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                 requireRun(original);
             }
         };
+        ScopedPipelineCaptureCoordinator.PositionEdit isolation = null;
         Throwable primary = null;
         try {
             fixed.run();
@@ -151,6 +165,12 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                 }
                 operators.requireRetired(original.scope(),claim,fixed);
             }
+            if (!logged.isEmpty()) {
+                fixed.run();
+                isolation = coordinator.isolatePositions(logged.stream().collect(java.util.stream.Collectors.toMap(
+                        item -> item.state().captureId(), Logged::state)), fixed);
+                fixed.run();
+            }
             for (String name:names) {
                 var permit=captureOwnership.acquire(new CaptureId(name));
                 if (!permit.acquired() || permit.claim()==null) throw fenced();
@@ -160,7 +180,7 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
             // Only after isolation and capture acquisition can no prior operator arm another interval.
             for (var original:readers) requireRecoverablePositions(original.scope().pipelineId(), names);
             var changes=new ArrayList<SourcePositionEdits.Move>();
-            logged.forEach(item -> changes.add(new SourcePositionEdits.Logged(item.state(),item.consumers(),item.token(),captures.get(item.state().captureId()).fence())));
+            for (var item : logged) changes.add(new SourcePositionEdits.Logged(isolation.flushed(item.state()),item.consumers(),item.token(),captures.get(item.state().captureId()).fence()));
             direct.forEach(item -> changes.add(new SourcePositionEdits.Direct(item.state(),item.token(),captures.get(item.state().context().captureId()).fence())));
             var claims=new LinkedHashMap<PipelineIntentScope,WorkloadClaimFence>();
             controls.forEach((original,control) -> { if (control.claim()!=null) claims.put(original.scope(),control.claim()); });
@@ -168,23 +188,36 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
             controls.values().stream().filter(control -> control.claim()!=null).forEach(PipelineActuationOwnership.Control::released);
             fixed.run();
         } catch (RuntimeException | Error failed) { primary = failed; throw failed; }
-        finally {
-            releaseOwned(captures, controls, primary);
+        finally { finishEdit(captures, controls, isolation, primary); }
+    }
+    private void finishEdit(Map<String,CaptureOwnership.Permit> captures,
+            Map<Reader,PipelineActuationOwnership.Control> controls,
+            ScopedPipelineCaptureCoordinator.PositionEdit isolation, Throwable primary) {
+        try {
+            var cleanup = releaseOwned(captures, controls);
+            if (cleanup == null) return;
+            if (primary != null) combine(primary, cleanup);
+            else {
+                primary = cleanup;
+                if (cleanup instanceof RuntimeException failed) throw failed;
+                throw (Error)cleanup;
+            }
+        } finally {
+            if (isolation != null) {
+                isolation.close();
+                if (primary != null) isolation.restoreAfterFailure(primary);
+            }
         }
     }
-    private void releaseOwned(Map<String,CaptureOwnership.Permit> captures,
-            Map<Reader,PipelineActuationOwnership.Control> controls, Throwable primary) {
+    private Throwable releaseOwned(Map<String,CaptureOwnership.Permit> captures,
+            Map<Reader,PipelineActuationOwnership.Control> controls) {
         Throwable cleanup = null;
         for (var permit : captures.values()) try { captureOwnership.release(permit.claim()); }
         catch (RuntimeException | Error failed) { cleanup = combine(cleanup, failed); }
         var reverse = new ArrayList<>(controls.values()); Collections.reverse(reverse);
         for (var control : reverse) try { control.close(); }
         catch (RuntimeException | Error failed) { cleanup = combine(cleanup, failed); }
-        if (cleanup != null) {
-            if (primary != null) combine(primary, cleanup);
-            else if (cleanup instanceof RuntimeException failed) throw failed;
-            else throw (Error)cleanup;
-        }
+        return cleanup;
     }
     private static Throwable combine(Throwable primary, Throwable next) {
         if (primary == null) return next;

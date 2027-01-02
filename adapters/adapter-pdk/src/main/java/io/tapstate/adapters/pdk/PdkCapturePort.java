@@ -7,6 +7,7 @@ import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.RetryPolicy;
 import io.tapstate.core.common.RetryWindow;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.RowValueError;
 import io.tapstate.spi.store.RetrySettingsStore;
 import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapstate.core.event.CdcEventCapability;
@@ -257,6 +258,22 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     public PdkCapturePort withBoundedDeliveries(boolean enabled) {
         boundedDeliveries = enabled;
         return this;
+    }
+
+    /** The provisioner here is pinned to the capture origin, including on retained-log replay. */
+    public boolean declaresFixedColumns(CaptureConfig config) {
+        return fixedColumns(provisioner.resolve(config.connectorId()).spec());
+    }
+
+    static boolean fixedColumns(String spec) {
+        if (spec == null || !(io.tapstate.core.common.JsonReader.parse(spec) instanceof Map<?, ?> root)
+                || !(root.get("properties") instanceof Map<?, ?> properties)
+                || !(properties.get("tags") instanceof List<?> tags)
+                || !tags.contains("Database") || tags.contains("schema-free")
+                || !(root.get("configOptions") instanceof Map<?, ?> options)
+                || !(options.get("capabilities") instanceof List<?> capabilities)) return false;
+        return capabilities.stream().noneMatch(value -> value instanceof Map<?, ?> capability
+                && "dynamic_schema".equals(capability.get("id")));
     }
 
     public static int deliveryBatchSize() { return BATCH_SIZE; }
@@ -2717,6 +2734,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                         event, connector.conversions(), declaredTypes(declared, event)));
             }
         } catch (RuntimeException e) {
+            if (e instanceof TapstateException coded && (coded.code() == RowValueError.INTEGER_NOT_EXACT
+                    || coded.code() == RowValueError.DECIMAL_NOT_EXACT)) throw coded;
             throw new TapstateException(ConnectorError.PROJECTION_FAILED,
                     Map.of(CONNECTOR, connector.connectorId(), DETAIL, detail(e)), e);
         }

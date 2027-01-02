@@ -1,8 +1,10 @@
 package io.tapstate.runtime.engine.join;
 
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
@@ -266,8 +268,10 @@ public final class JoinDriver {
         batch++;
         mirroredThisBatch = false;
         prime(changes);
-        for (SourceChange change : changes) {
-            absorb(change);
+        if (stores instanceof ImapJoinStores maps && maps.snapshotBatches() && changes.size() > 1) {
+            absorbSnapshot(changes, maps);
+        } else {
+            for (SourceChange change : changes) absorb(change);
         }
         primed.clear();
         named.clear();
@@ -278,6 +282,45 @@ public final class JoinDriver {
             stores.putBatchesTakenIn(writer, batch);
         }
         tookIn = batch;
+    }
+
+    private void absorbSnapshot(List<SourceChange> changes, ImapJoinStores maps) {
+        int next = 0;
+        while (next < changes.size()) {
+            int start = next;
+            var facts = new LinkedHashMap<String, Map<String, Object>>();
+            while (next < changes.size() && facts.size() < SnapshotJoinWrites.MAX_KEYS) {
+                SourceChange change = changes.get(next);
+                Envelope event = change.event();
+                if (!factSource.equals(change.source()) || change.ownerKey() != null || event.op() != Op.READ
+                        || event.before() != null || event.after() == null) break;
+                String key = keyOf(event.after(), factKeyColumns);
+                if (key == null || !primed.containsKey(key) || primed.get(key) != null) break;
+                // Removing the negative lookup also keeps repeated keys on the ordinary path.
+                dropPrimed(key);
+                facts.put(key, stamped(event.after()));
+                next++;
+            }
+            if (facts.isEmpty()) {
+                absorb(changes.get(next++));
+                continue;
+            }
+            maps.putNewFacts(facts);
+            mirroredThisBatch = true;
+            for (Dimension dimension : dimensions) {
+                var additions = new LinkedHashMap<String, List<String>>();
+                facts.forEach((key, row) -> {
+                    String bucket = dimensionKeyIn(row, dimension);
+                    if (bucket != null) additions.computeIfAbsent(bucket, ignored -> new ArrayList<>()).add(key);
+                });
+                maps.appendNewFacts(dimension.source(), additions);
+            }
+            // A dimension arriving before the index was visible may have found no referrers.
+            for (int i = start; i < next; i++) {
+                Envelope event = changes.get(i).event();
+                queueRow(event.after(), event.ts(), false, event.positions());
+            }
+        }
     }
 
     /**
@@ -1113,9 +1156,29 @@ public final class JoinDriver {
             sources.put(dimension.source(), dimensionRow);
         }
         Map<String, Object> row = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> logical = null;
         for (OutputField field : plan.outputFields()) {
-            row.put(field.name(),
-                    Expressions.coerce(Expressions.evaluate(field.from(), sources), field.type()));
+            // Share one logical view across computed expressions.
+            var column = JoinProjection.directColumn(plan, field.from());
+            boolean computed = column == null && field.from() instanceof Expr.Call;
+            if (computed && logical == null) {
+                logical = new HashMap<>();
+                for (var source : sources.entrySet()) {
+                    logical.put(source.getKey(), ConvertedValue.unwrapRow(source.getValue()));
+                }
+            }
+            var value = Expressions.evaluate(field.from(), computed ? logical : sources);
+            // A direct column keeps its source metadata only while coercion leaves its value intact.
+            if (column != null && !Expressions.preservesColumnCarrier(field.type(), field.type())) {
+                var raw = ConvertedValue.unwrap(value);
+                // An unsigned source column can exceed the signed range of its INT64 declaration.
+                var projected = field.type() == io.tapstate.core.common.TapstateType.INT64
+                        && io.tapstate.spi.sink.internal.SourceNumbers.preserveInteger(raw)
+                        ? raw : Expressions.coerce(raw, field.type());
+                row.put(field.name(), Objects.equals(raw, projected) ? value : projected);
+            } else {
+                row.put(field.name(), Expressions.coerce(value, field.type()));
+            }
         }
         return removed ? Envelope.delete(ts, outputStream, row, null)
                 : Envelope.insert(ts, outputStream, row, null);

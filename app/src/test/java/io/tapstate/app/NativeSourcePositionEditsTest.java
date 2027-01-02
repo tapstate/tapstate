@@ -16,6 +16,78 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class NativeSourcePositionEditsTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"claim", "rewrite", "configuration", "cleanup"})
+    void positionEditFailureRestoresOnlyAfterEditClaimCleanup(String stage) {
+        var f = new Fixture();
+        var command = f.edits.prepare("flow", f.current, f.moves);
+        var failure = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        if (stage.equals("claim")) when(f.captures.acquire(any())).thenThrow(failure);
+        if (stage.equals("rewrite")) doThrow(failure).when(f.writes).rewrite(any(), any(), any());
+        if (stage.equals("cleanup")) doThrow(failure).when(f.captures).release(f.first);
+        if (stage.equals("configuration")) when(f.coordinator.isolatePositions(anyMap(), any())).thenAnswer(call -> {
+            when(f.configuration.configurationRevision()).thenReturn(2L);
+            return f.isolation;
+        });
+        var actual = catchThrowable(command::run);
+        assertThat(actual).isInstanceOf(TapstateException.class);
+        var order = inOrder(f.captures, f.control, f.isolation);
+        if (stage.equals("rewrite") || stage.equals("cleanup")) {
+            order.verify(f.captures).release(f.first);
+            order.verify(f.captures).release(f.second);
+        }
+        order.verify(f.control).close();
+        order.verify(f.isolation).close();
+        order.verify(f.isolation).restoreAfterFailure(actual);
+    }
+
+    @Test void positionEditConfigurationChangedDuringIsolationNeverRetiresTheCapture() {
+        var f = new Fixture();
+        var command = f.edits.prepare("flow", f.current, f.moves);
+        doAnswer(call -> { when(f.configuration.configurationRevision()).thenReturn(2L); return null; })
+                .when(f.operators).requireRetired(any(), any(), any());
+        assertThatThrownBy(command::run).isInstanceOf(TapstateException.class);
+        verifyNoInteractions(f.coordinator, f.captures, f.writes);
+    }
+
+    @Test void captureIsolationOutlivesRewriteAndEveryEditClaimRelease() {
+        var f = new Fixture();
+        f.edits.prepare("flow", f.current, f.moves).run();
+        var order = inOrder(f.coordinator, f.captures, f.writes, f.isolation);
+        order.verify(f.coordinator).isolatePositions(anyMap(), any());
+        order.verify(f.captures, times(2)).acquire(any());
+        order.verify(f.writes).rewrite(any(), any(), any());
+        order.verify(f.captures).release(f.first);
+        order.verify(f.captures).release(f.second);
+        order.verify(f.isolation).close();
+    }
+
+    @Test void rewriteUsesTheCheckpointFlushedWhileRetiringTheSelectedCapture() {
+        var f = new Fixture();
+        var chain = f.current.chains().getFirst().chainId();
+        var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(SourceOrder.snapshotRow(1), "flushed"),
+                Map.of("orders", new SrsTableCheckpoint(new SrsModelKey(chain, "orders", "cache", 1, 0), -1)));
+        var flushed = new SrsChainState(chain, SourceCaptureIdentity.sharedCapture(chain), null, 1,
+                Set.of("orders"), Set.of("orders"), 2, checkpoint, Instant.EPOCH.plusSeconds(1), 0, 0);
+        doReturn(flushed).when(f.isolation).flushed(argThat(state -> chain.equals(state.miningChainId())));
+
+        f.edits.prepare("flow", f.current, f.moves).run();
+
+        org.mockito.ArgumentCaptor<List<SourcePositionEdits.Move>> changes = org.mockito.ArgumentCaptor.captor();
+        verify(f.writes).rewrite(changes.capture(), any(), any());
+        assertThat(changes.getValue()).filteredOn(move -> move.token().equals(f.moves.get(chain))).singleElement()
+                .isInstanceOfSatisfying(SourcePositionEdits.Logged.class, move -> assertThat(move.original()).isEqualTo(flushed));
+    }
+
+    @Test void failedRetirementCannotAcquireAnEditClaimOrMutateThePosition() {
+        var f = new Fixture();
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "retirement"), null);
+        when(f.coordinator.isolatePositions(anyMap(), any())).thenThrow(failure);
+        assertThatThrownBy(() -> f.edits.prepare("flow", f.current, f.moves).run()).isSameAs(failure);
+        verifyNoInteractions(f.captures, f.writes);
+        verify(f.control).close();
+    }
+
     @Test void failedMutationAttemptsEveryOriginalCaptureReleaseAndKeepsItsPrimaryFailure() {
         var f = new Fixture(); var original = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
         var cleanup = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
@@ -23,7 +95,8 @@ class NativeSourcePositionEditsTest {
         doThrow(original).when(f.writes).rewrite(any(), any(), any());
         doThrow(cleanup).when(f.captures).release(f.first);
         assertThatThrownBy(command::run).isSameAs(original).satisfies(error -> assertThat(error.getSuppressed()).contains(cleanup));
-        verify(f.captures).release(f.second); verify(f.control).close();
+        verify(f.captures).release(f.second); verify(f.control).close(); verify(f.isolation).close();
+        verify(f.isolation).restoreAfterFailure(original);
     }
     @Test void aCommandDelayedByAuditRefusesChangedConfigurationBeforeAcquiringAnyOwner() {
         var f = new Fixture(); var command = f.edits.prepare("flow", f.current, f.moves);
@@ -56,6 +129,45 @@ class NativeSourcePositionEditsTest {
 
         assertThatCode(() -> f.edits.prepare("flow", f.current, f.moves)).doesNotThrowAnyException();
         verify(f.port, never()).scope("unmaterialized");
+    }
+
+    @Test void aRunningReaderWithASeparateRetainedLogDoesNotOwnTheNormalizedPosition() {
+        var f = new Fixture();
+        var artifacts = f.configuration.artifacts();
+        var source = new SourceResource("peer", null, "fixture", Map.of("database", "a", "preImage", true),
+                null, null, new Srs("shared-key", null, null, null, null), null);
+        var ref = new SourceRef.Spec("peer", true, Map.of("preImage", true), "alias");
+        var reader = new PipelineResource("other", null, List.of(ref), null, null, null, null, null);
+        var inventory = new ArrayList<>(artifacts.list());
+        inventory.add(source);
+        inventory.add(reader);
+        when(artifacts.list()).thenReturn(inventory);
+        when(artifacts.get("peer")).thenReturn(Optional.of(source));
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "other", 1);
+        when(f.port.scope("other")).thenReturn(scope);
+        when(f.configuration.preparations().read("other")).thenReturn(Optional.of(
+                new PipelinePreparation("other", 1, PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
+        when(f.port.desired().read("other")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.DesiredState(
+                "other", io.tapstate.core.lifecycle.PipelineState.RUNNING, "hash")));
+        var key = new SrsConsumerKey(PipelineSourceConfig.authoredChain(ref, source), "other", ref.binding());
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "other"),
+                new WorkloadOwner("node", "boot"), 1, 1, 1);
+        var member = new SrsConsumerMembership(new SrsConsumerContext(key, 1), 1, false, Set.of("orders"), fence);
+        when(f.consumers.forPipeline(scope)).thenReturn(List.of(member));
+        when(f.port.sharedCaptureForTopology(eq(reader), eq(source), any()))
+                .thenReturn(Optional.of(SourceCaptureIdentity.sharedCapture(key.miningChainId())));
+        assertThatCode(() -> f.edits.prepare("flow", f.current, f.moves)).doesNotThrowAnyException();
+        var same = new SrsConsumerKey(PipelineSourceConfig.chain(ref, source), "other", ref.binding());
+        when(f.consumers.forPipeline(scope)).thenReturn(List.of(new SrsConsumerMembership(
+                new SrsConsumerContext(same, 1), 1, false, Set.of("orders"), fence)));
+        assertThatThrownBy(() -> f.edits.prepare("flow", f.current, f.moves))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PositionError.WRITE_BACK_WHILE_LIVE));
+        when(f.consumers.forPipeline(scope)).thenReturn(List.of());
+        assertThatThrownBy(() -> f.edits.prepare("flow", f.current, f.moves))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PositionError.WRITE_BACK_WHILE_LIVE));
+        verifyNoInteractions(f.owners, f.writes, f.captures);
     }
 
     @Test void aSharedPositionCannotDiscardAnotherReadersPendingMove() {
@@ -126,14 +238,18 @@ class NativeSourcePositionEditsTest {
             when(windows.read(pipeline)).thenReturn(Optional.of(window));
         }
         final MongoConfigurationDomain configuration = mock(MongoConfigurationDomain.class);
+        final SrsConsumerStore consumers = mock(SrsConsumerStore.class);
         final ThreeLayerStorePort port = mock(ThreeLayerStorePort.class);
         final PipelineActuationOwnership owners = mock(PipelineActuationOwnership.class);
+        final HazelcastOperatorReadiness operators = mock(HazelcastOperatorReadiness.class);
         final PipelineActuationOwnership.Control control = mock(PipelineActuationOwnership.Control.class);
         final CaptureOwnership captures = mock(CaptureOwnership.class);
         final SourcePositionEdits writes = mock(SourcePositionEdits.class);
         final WorkloadClaim first, second;
         final PipelinePosition current;
         final Map<String,String> moves;
+        final ScopedPipelineCaptureCoordinator coordinator = mock(ScopedPipelineCaptureCoordinator.class);
+        final ScopedPipelineCaptureCoordinator.PositionEdit isolation = mock(ScopedPipelineCaptureCoordinator.PositionEdit.class);
         final NativeSourcePositionEdits edits;
         Fixture() { this(false); }
         Fixture(boolean localOverride) {
@@ -160,7 +276,7 @@ class NativeSourcePositionEditsTest {
             when(preparations.read("flow")).thenReturn(Optional.of(new PipelinePreparation("flow", 1, PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
             when(port.scope("flow")).thenReturn(scope); when(port.state()).thenReturn(mock(StateStore.class)); when(port.desired()).thenReturn(mock(DesiredStore.class));
             when(reading.read("flow")).thenReturn(current); when(owners.controlAfterPass(eq(scope), eq(true), any())).thenReturn(control);
-            var chains = mock(SrsChainStore.class); var consumers = mock(SrsConsumerStore.class);
+            var chains = mock(SrsChainStore.class);
             when(cache.srs(any(), any())).thenReturn(new SrsStores(chains, mock(SrsModelStore.class), mock(SrsLogStore.class), consumers));
             for (String chain : List.of(a, b)) {
                 var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(SourceOrder.snapshotRow(1), "old"),
@@ -173,7 +289,9 @@ class NativeSourcePositionEditsTest {
             when(cache.sourcePositions(any(), any(), any())).thenReturn(writes);
             var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"), new WorkloadOwner("node", "boot"), 1, 0, 1);
             edits = new NativeSourcePositionEdits(configuration, cache, business, port, reading, owners, captures, () -> node, () -> {},
-                    mock(Engine.class), mock(EngineLifecycleActuator.class), mock(HazelcastOperatorReadiness.class), mock(HazelcastExecutionPlans.class), Clock.systemUTC());
+                    mock(Engine.class), mock(EngineLifecycleActuator.class), operators, mock(HazelcastExecutionPlans.class), Clock.systemUTC(), coordinator);
+            when(coordinator.isolatePositions(anyMap(), any())).thenReturn(isolation);
+            when(isolation.flushed(any())).thenAnswer(call -> call.getArgument(0));
         }
         private static WorkloadClaim capture(String id) { return new WorkloadClaim(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, id), new WorkloadOwner("node", "boot"), 1, 0, 1, Instant.now().plusSeconds(60)); }
     }

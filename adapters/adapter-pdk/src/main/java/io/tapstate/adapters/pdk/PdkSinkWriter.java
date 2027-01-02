@@ -3,6 +3,8 @@ package io.tapstate.adapters.pdk;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.spi.sink.internal.DocumentIdentity;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.sink.DdlPolicy;
@@ -34,7 +36,6 @@ import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapdata.pdk.apis.functions.connector.target.WriteRecordFunction;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -258,9 +259,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     }
 
     private boolean replicaWriteEvidence;
+    private PdkValueConversions replicaConversions;
+    private Map<String, String> replicaAlternatives;
 
     PdkSinkWriter withReplicaWriteEvidence() {
         replicaWriteEvidence = connector.verifiedMongoArtifact();
+        replicaConversions = new PdkValueConversions(connector.codecs(), true);
         return this;
     }
 
@@ -517,13 +521,27 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         }
         Map<String, Object> after = resolveNonUniqueAfter(target, matchFields, row);
         Envelope normalized = normalizeNonUniqueWriteRow(row, after);
-        TapRecordEvent encoded = encode(normalized, target);
+        var models = tableModel(row.src(), target);
+        TapRecordEvent encoded = encode(normalized, target, models);
+        if (selectedDocumentKey(target) && encoded instanceof TapUpdateRecordEvent update
+                && row.before() != null && row.before().containsKey(DOCUMENT_ID)
+                && update.getAfter().containsKey(DOCUMENT_ID)) {
+            // Non-unique upserts omit the before image. Convert only its identifier for validation.
+            Map<String, io.tapdata.entity.schema.TapField> fields = models.write().getNameFieldMap();
+            var id = java.util.Collections.singletonMap(DOCUMENT_ID, row.before().get(DOCUMENT_ID));
+            if (models.deferredDecimal()) fields = PdkDeferredDecimal.fields(target, fields, id);
+            requireNativeDocumentId(target, TapEventCodec.mutable(id, connector.conversions(), fields), update.getAfter());
+        }
         verifyDocumentKeys(identity, normalized, encoded);
         return new PreparedRow(row, identity, target, encoded, null);
     }
 
     private PreparedRow prepareUniqueMatchKeyUpdate(Envelope row, TargetIdentityPlan identity, TargetTable target) {
-        TapRecordEvent preview = encode(row, target);
+        // The preview and both halves of a move must use the same conversion fields.
+        var models = tableModel(row.src(), target);
+        TapRecordEvent preview = encode(row, target, models);
+        if (preview instanceof TapUpdateRecordEvent update)
+            requireNativeDocumentId(target, update.getBefore(), update.getAfter());
         verifyDocumentKeys(identity, row, preview);
         TargetTable requiredTarget = Objects.requireNonNull(target, "target");
         if (preview instanceof TapUpdateRecordEvent update && matchFieldsChanged(requiredTarget, update)) {
@@ -537,8 +555,9 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
             Set<String> removed = removedAbsentFromAfter(row, row.after());
             Envelope upsertEnv = Envelope.update(row.ts(), row.src(), null, row.after(), row.schema())
                     .withRemoved(removed);
-            TapDeleteRecordEvent delete = (TapDeleteRecordEvent) encode(deleteEnv, requiredTarget);
-            TapUpdateRecordEvent upsert = (TapUpdateRecordEvent) encode(upsertEnv, requiredTarget);
+            TapDeleteRecordEvent delete = (TapDeleteRecordEvent) encode(deleteEnv, requiredTarget, models);
+            TapUpdateRecordEvent upsert = (TapUpdateRecordEvent) encode(upsertEnv, requiredTarget, models);
+            requireNativeDocumentId(requiredTarget, delete.getBefore(), upsert.getAfter());
             verifyDocumentKeys(identity, deleteEnv, delete);
             verifyDocumentKeys(identity, upsertEnv, upsert);
             return new PreparedRow(row, identity, requiredTarget, null, new UniqueMove(delete, upsert, removed));
@@ -643,20 +662,13 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         }
         if (encoded instanceof java.math.BigDecimal amount && stored instanceof java.math.BigDecimal actual)
             return amount.compareTo(actual) == 0;
-        return Objects.deepEquals(deleteScalar(stored), deleteScalar(encoded));
+        return Objects.deepEquals(normalizeKeyComponent(stored), normalizeKeyComponent(encoded));
     }
 
     private static Bytes binaryValue(Object value) {
         if (value instanceof Bytes bytes) return bytes;
         var data = (ByteData) value;
         return new Bytes(data.getType(), data.getValue());
-    }
-
-    private static Object deleteScalar(Object value) {
-        if (value instanceof java.util.Date date
-                && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp))
-            return date.toInstant();
-        return normalizeKeyComponent(value);
     }
 
     private WriteResult executeBatchPlan(List<BatchOp> plan) throws Throwable {
@@ -1031,7 +1043,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         }
         // A connector may report the batch in several flushes, one callback each; accumulate.
         // The frozen PDK API stores alternatives by the current thread name.
-        writeAlternatives.forEach(connector.context().getConnectorCapabilities()::alternative);
+        var alternatives = writeAlternatives;
+        if (replicaConversions != null && rows.stream().anyMatch(TapUpdateRecordEvent.class::isInstance)) {
+            if (replicaAlternatives == null) replicaAlternatives = connector.replicaAlternatives();
+            alternatives = replicaAlternatives;
+        }
+        alternatives.forEach(connector.context().getConnectorCapabilities()::alternative);
         connector.requireActive();
         var outcome = new BatchOutcome();
         try {
@@ -1104,10 +1121,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     }
 
     private static Object normalizeKeyComponent(Object value) {
-        if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
-            return ((Number) value).longValue();
-        }
-        return value;
+        if (value instanceof java.time.ZonedDateTime zoned) return zoned.toInstant();
+        if (value instanceof java.time.OffsetDateTime offset) return offset.toInstant();
+        if (value instanceof java.util.Date date
+                && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp))
+            return date.toInstant();
+        return value instanceof Number number ? SourceNumbers.logical(number) : value;
     }
 
     private static Set<String> removedAbsentFromAfter(Envelope row, Map<String, Object> after) {
@@ -1120,59 +1139,43 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     }
 
     private TapRecordEvent encode(Envelope env, TargetTable target) {
+        return encode(env, target, target == null ? null : tableModel(env.src(), target));
+    }
+
+    private TapRecordEvent encode(Envelope env, TargetTable target, TableDescriptors models) {
         if (selectedDocumentKey(target)) {
             requireImmutableDocumentId(target, env);
         }
-        var models = target == null ? null : tableModel(env.src(), target);
         var fields = models == null ? Map.<String, io.tapdata.entity.schema.TapField>of()
                 : models.write().getNameFieldMap();
+        var conversions = replicaConversions == null ? connector.conversions() : replicaConversions;
         if (models != null && models.deferredDecimal()) {
-            return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(),
+            return (TapRecordEvent) TapEventCodec.encode(env, conversions,
                     PdkDeferredDecimal.fields(target, fields, env.before()),
                     PdkDeferredDecimal.fields(target, fields, env.after()));
         }
-        return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(), fields);
+        return (TapRecordEvent) TapEventCodec.encode(env, conversions, fields);
+    }
+
+    private void requireNativeDocumentId(TargetTable target, Map<String, Object> before, Map<String, Object> after) {
+        if (selectedDocumentKey(target) && before != null && after != null
+                && before.containsKey(DOCUMENT_ID) && after.containsKey(DOCUMENT_ID)
+                && !DocumentIdentity.same(before.get(DOCUMENT_ID), after.get(DOCUMENT_ID), PdkSinkWriter::nativeIdScalar))
+            throw identityCheckFailed(target, "cannot change or remove immutable _id");
+    }
+
+    private static Object nativeIdScalar(Object value) {
+        return value instanceof ByteData ? binaryValue(value) : normalizeKeyComponent(value);
     }
 
     /** Validate the whole batch before the connector can apply the preceding writes or modifier. */
     private void requireImmutableDocumentId(TargetTable target, Envelope row) {
         boolean changesId = row.op() == Op.UPDATE && row.before() != null && row.after() != null
                 && row.before().containsKey(DOCUMENT_ID) && row.after().containsKey(DOCUMENT_ID)
-                && !sameDocumentId(row.before().get(DOCUMENT_ID), row.after().get(DOCUMENT_ID));
+                && !DocumentIdentity.same(row.before().get(DOCUMENT_ID), row.after().get(DOCUMENT_ID));
         if (!changesId && (row.op() == Op.DELETE || row.removed().isEmpty()
                 || row.removed().stream().noneMatch(field -> field.equals(DOCUMENT_ID) || field.startsWith(DOCUMENT_ID + ".")))) return;
         throw identityCheckFailed(target, "cannot change or remove immutable _id");
-    }
-
-    /** A BSON document's field order is part of its identity, including documents nested inside it. */
-    private static boolean sameDocumentId(Object before, Object after) {
-        if (before == after) return true;
-        if (before instanceof Map<?, ?> left && after instanceof Map<?, ?> right) {
-            if (left.size() != right.size()) return false;
-            var next = right.entrySet().iterator();
-            for (var field : left.entrySet()) {
-                var other = next.next();
-                if (!Objects.equals(field.getKey(), other.getKey())
-                        || !sameDocumentId(field.getValue(), other.getValue())) return false;
-            }
-            return true;
-        }
-        if (before instanceof Collection<?> left && after instanceof Collection<?> right) {
-            if (left.size() != right.size()) return false;
-            var next = right.iterator();
-            for (Object item : left) {
-                if (!sameDocumentId(item, next.next())) return false;
-            }
-            return true;
-        }
-        if (before instanceof ConvertedValue left && after instanceof ConvertedValue right) {
-            return Objects.equals(left.originType(), right.originType())
-                    && Objects.equals(left.valueKind(), right.valueKind())
-                    && Objects.equals(left.typeDescription(), right.typeDescription())
-                    && Objects.equals(left.temporalDescription(), right.temporalDescription())
-                    && sameDocumentId(left.value(), right.value());
-        }
-        return Objects.deepEquals(before, after);
     }
 
     /** Reforge a row envelope into an insert (append mode): the row's payload becomes an inserted row. */

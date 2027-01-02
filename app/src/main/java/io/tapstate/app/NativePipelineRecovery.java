@@ -154,10 +154,18 @@ final class NativePipelineRecovery {
         requireOriginalMatchFields(pipeline, recovered.targets());
         var contexts=new LinkedHashMap<String,SourceResource>();
         var nodeConfigs=new LinkedHashMap<String,Map<String,Object>>();
+        var sharedDefaults = new HashSet<String>();
+        var direct = new HashMap<String, SourceRef>();
         for(var ref:pipeline.sources()) {
             var namespace = RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE);
-            contexts.put(namespace, io.tapstate.core.model.PipelineSourceConfig.effective(ref,sources.get(ref.id())));
+            contexts.put(namespace, PipelineSourceConfig.effective(ref,sources.get(ref.id())));
             nodeConfigs.put(namespace, ref.nodeConfig());
+            if (ref instanceof SourceRef.Spec spec && readMode(authored) != ReadMode.SNAPSHOT_ONLY
+                    && sources.get(ref.id()).config().get("preImage") instanceof Boolean) {
+                if (!spec.srs()) direct.put(namespace, ref);
+                else if (ref.nodeConfig().isEmpty() || PipelineSourceConfig.sharedReference(ref, sources.get(ref.id())) != ref)
+                    sharedDefaults.add(namespace);
+            }
         }
         if(pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync()!=null)for(var sync:serve.sync())
             contexts.put(RequiredNoteOwner.namespace(new PipelineNode(id,PipelineConnectorNodes.syncNodeId(sync)),PipelineNode.Purpose.SYNC),StoredArtifacts.requireSource(snapshot,sync.source()));
@@ -169,8 +177,26 @@ final class NativePipelineRecovery {
         for(var entry:contexts.entrySet()) {
             var token=notes.open(new RequiredNoteOwner(auth.bindingVersion(),entry.getKey(),RequiredNoteOwner.Kind.PIPELINE,id,pass.scope().stateGeneration()));
             var origin=notes.origin(token);var source=entry.getValue();
-            if(!ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),source.config(),nodeConfigs.get(entry.getKey())))throw fenced();
-            connectors.resolveRetained(notes, token, origin);
+            var requested = nodeConfigs.get(entry.getKey());
+            boolean exact = ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(), source.config(), requested);
+            RequiredNoteOrigin shared = null;
+            if (!exact && !sharedDefaults.contains(entry.getKey())) {
+                var ref = direct.get(entry.getKey());
+                if (ref == null || !(views instanceof io.tapstate.adapters.mongostore.MongoCacheDomain cache)) throw fenced();
+                var member = LegacySharedCapture.published(scope, ref.binding(), cache.srs(
+                        PipelineConnectorExecutions.business(scope), () -> pass.requirePipeline(id)).consumers()).orElseThrow(NativePipelineRecovery::fenced);
+                var chain = member.context().key().miningChainId();
+                var base = PipelineSourceConfig.chain(SourceRef.bare(ref.id()), sources.get(ref.id()));
+                if (!LegacySharedCapture.matchesBase(chain, base, origin.artifactHash())
+                        || !member.tables().containsAll(inputs.selectedTables().get(ref.binding()))) throw fenced();
+                shared = notes.originIfPresent(notes.open(PipelineConnectorExecutions.chainOwner(scope, chain)))
+                        .orElseThrow(NativePipelineRecovery::fenced);
+            }
+            var retained = connectors.resolveRetained(notes, token, origin);
+            if (shared != null && !shared.equals(ConnectorNoteOrigin.capturePipeline(
+                    source.connector(), retained, source.config(), Map.of()))) throw fenced();
+            if (!exact && PipelineConnectorExecutions.inheritedOptions(source.connector(), source.config(),
+                    requested, retained, origin) == null) throw fenced();
             String prior=hashes.putIfAbsent(source.connector(),origin.artifactHash());if(prior!=null && !prior.equals(origin.artifactHash()))throw fenced();
         }
         ConnectorProvisioner pinned=fixed(hashes);
@@ -183,6 +209,10 @@ final class NativePipelineRecovery {
             requireSame(plan,inspected);configuration.cacheRecoveries().authorizeFull(plan,id).requireActive();
         }
         pass.requirePipeline(id);
+        // Keep recovery authorization tied to the original inputs. Only planning may use the reader's snapshot.
+        if (!recovered.hasPreparedModels() && pipeline.sources().stream().anyMatch(ref ->
+                ref instanceof SourceRef.Spec spec && spec.srs() && "mongodb".equals(sources.get(ref.id()).connector())))
+            models = captures.retainedPlanningModels(pass, snapshot, models, guard -> false);
         return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.copyOf(hashes), models, recovered.targets());
     }
 
@@ -327,7 +357,7 @@ final class NativePipelineRecovery {
             if(!capture.isCapturing(id) || capture.captureFailure(id).isPresent())return;
             var bindings=capture.captureBindings();
             if(!bindings.freshFullLoad() || !bindings.original().equals(fence))return;
-            if(!bindings.snapshots().isEmpty() || !capture.loadDelivered(id))return;
+            if(capture.finiteLoad() || !capture.loadDelivered(id))return;
             permission.requireActive();
             // The real target evidence is already fixed. The CONFIG callback uses only the captured local proof.
             commands.guardedBy(() -> {requireAvailable();permission.requireActive();authorization.requireLocal(fence);}).complete(plan);

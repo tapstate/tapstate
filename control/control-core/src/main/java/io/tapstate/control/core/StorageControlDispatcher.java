@@ -91,7 +91,7 @@ public final class StorageControlDispatcher {
     }
     public Map<String,Object> dispatch(String operationId, StorageControlAccess caller, Map<String,Object> body) {
         try { return execute(operationId, caller, body); }
-        catch (TapstateException failure) { throw safe(failure); }
+        catch (TapstateException failure) { throw safe(operationId, body, failure); }
     }
     private Map<String,Object> execute(String operationId, StorageControlAccess caller, Map<String,Object> body) {
         if (!StorageOperationSchemas.STEMS.containsKey(operationId)) throw malformed();
@@ -355,13 +355,23 @@ public final class StorageControlDispatcher {
         }
         String optionalUuid(String key) { return values.containsKey(key) ? uuid(key) : null; }
     }
-    private static TapstateException safe(TapstateException failure) {
+    private static TapstateException safe(String operation, Map<String, Object> body, TapstateException failure) {
         if (StorageQuota.confirmed(failure)) return new TapstateException(ControlError.STORAGE_QUOTA_EXCEEDED, Map.of(), null);
         if (failure.code() == ControlError.MALFORMED_REQUEST) return malformed();
         if (failure.code() == io.tapstate.spi.store.IoError.CONFIGURATION_IMPORT_REFUSED)
             return new TapstateException(failure.code(), Map.of("reason", "original-import-conditions-not-satisfied"), null);
         if (failure.code() == io.tapstate.spi.store.IoError.CONFIGURATION_IMPORT_LIMIT)
             return new TapstateException(failure.code(), Map.of("limit", "configured-import-budget"), null);
+        // Only a full Pipeline plan can report one conflict for its requested reader.
+        if (failure.code() == io.tapstate.spi.store.IoError.SHARED_CAPTURE_SETTINGS_CONFLICT
+                && "storage.recovery.plan".equals(operation) && body != null && "PIPELINE".equals(body.get("scope"))) {
+            var args = failure.args();
+            if (args.size() == 3 && args.get("source") instanceof String source && publicIdentifier(source)
+                    && args.get("capture") instanceof String capture && capture.matches("capture-[a-f0-9]{64}")
+                    && args.get("pipelines") instanceof String pipeline && publicIdentifier(pipeline)
+                    && body.get("pipelineIds") instanceof List<?> selected && selected.contains(pipeline))
+                return new TapstateException(failure.code(), args, null);
+        }
         String code = failure.code().code();
         boolean store = code.startsWith("store.") || io.tapstate.core.common.StoreErrorDefinitions.registered()
                 .stream().anyMatch(definition -> definition.code().equals(code));
@@ -376,6 +386,10 @@ public final class StorageControlDispatcher {
             return new TapstateException(ControlError.STORAGE_UNAVAILABLE, Map.of(), null);
         // Do not retain a nested connector or driver cause in any storage-facing diagnostic.
         return new TapstateException(failure.code(), failure.args(), null);
+    }
+    private static boolean publicIdentifier(String value) {
+        return !value.isBlank() && io.tapstate.core.dsl.DslParser.idCharacterRequirement(value).isEmpty()
+                && !value.contains("://") && value.equals(ConnectionTestResultRedactor.redactDiagnosticText(value));
     }
     private static TapstateException malformed() { return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", "storage operation input does not match its schema"), null); }
     private static TapstateException conflict() { return new TapstateException(ControlError.STORAGE_SCOPE_CONFLICT, Map.of(), null); }

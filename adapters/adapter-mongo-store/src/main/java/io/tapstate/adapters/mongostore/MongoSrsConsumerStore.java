@@ -362,9 +362,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore, SrsPublish
                 || state.resumeOverride() != null || state.checkpoint() == null
                 || !state.servingTables().equals(state.requestedTables())
                 || !state.servingTables().equals(live.servingTables())
-                || SystemCollections.SRS_REPLICA_CONTROL.on(database).find(session,
-                        new Document(CACHE_INCARNATION_PATH, scope.cacheIncarnation())
-                                .append("_id.captureBinding", state.captureId())).limit(1).first() != null)
+                || MongoSrsReplicaControlStore.hasControlForCapture(session, database, scope, state.captureId()))
             throw fullUnproven(chain);
         var root = new Document(held.root()).append(EPOCH_FIELD, state.epoch() + 1);
         return new View(root, chains.state(session, root), held.members(), held.cursors(), held.membershipRows(), held.cursorRows());
@@ -630,6 +628,25 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore, SrsPublish
             });
         };
     }
+    /** Current routing evidence only. Rebuild and retirement require the full administrative closure in forPipeline. */
+    public List<SrsConsumerMembership> activeMemberships(PipelineIntentScope original) {
+        if (!scope.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation())))
+            throw MongoCacheBusinessIdentity.businessFenced();
+        return transaction(session -> {
+            var filter = new Document(CACHE_INCARNATION_PATH, scope.cacheIncarnation())
+                    .append("pipelineId", original.pipelineId()).append("stateGeneration", original.stateGeneration())
+                    .append("detached", false);
+            var result = new ArrayList<SrsConsumerMembership>();
+            for (var row : SystemCollections.SRS_CONSUMERS.on(database).find(session, filter)) {
+                var member = records.membership(row);
+                if (!member.equals(requireOwn(session, member.context()).member()))
+                    throw unavailable(member.context().key().miningChainId());
+                result.add(member);
+            }
+            return List.copyOf(result);
+        });
+    }
+
     @Override public List<SrsConsumerMembership> forPipeline(io.tapstate.spi.store.PipelineIntentScope original) {
         Objects.requireNonNull(original, "original");
         if (!scope.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation())))
