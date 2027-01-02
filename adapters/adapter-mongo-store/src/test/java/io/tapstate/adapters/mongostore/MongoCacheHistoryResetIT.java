@@ -49,6 +49,30 @@ class MongoCacheHistoryResetIT {
         });
     }
 
+    @Test void historyResetRejectsNodeMinutesWithoutGraphs() throws Exception {
+        assertIncompleteHistoryRejected(SystemCollections.CACHE_PIPELINE_NODE_MINUTES,
+                SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS);
+    }
+
+    @Test void historyResetRejectsGraphsWithoutNodeMinutes() throws Exception {
+        assertIncompleteHistoryRejected(SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS,
+                SystemCollections.CACHE_PIPELINE_NODE_MINUTES);
+    }
+
+    private static void assertIncompleteHistoryRejected(SystemCollections retained, SystemCollections missing)
+            throws Exception {
+        fixture((database, original, first, second) -> {
+            first.prepareNodeMetrics(original.businessScope(), ACTIVE);
+            var marker = new Document("_id", "retained");
+            retained.on(database).insertOne(marker);
+            missing.on(database).drop();
+            assertThatThrownBy(() -> first.inspectClusterHistoryReset(original, List.of(), ACTIVE))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThat(retained.on(database).find().first()).isEqualTo(marker);
+        });
+    }
+
     @Test void historyResetClearsOwnedNodeMetricsButRejectsUnknownCollections() throws Exception {
         fixture((database, original, first, second) -> {
             var minutes = SystemCollections.CACHE_PIPELINE_NODE_MINUTES;
