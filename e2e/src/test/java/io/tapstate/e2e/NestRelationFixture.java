@@ -230,10 +230,7 @@ final class NestRelationFixture implements AutoCloseable {
         var retained = cache.getCollection(record.getString("collection")).find()
                 .projection(new Document("_id", 0)).into(new ArrayList<>());
         var source = query("SELECT * FROM " + table);
-        // The SQL driver exposes signed INT as Integer. The replica stores the same values as BSON int64.
-        for (var row : source) {
-            row.replaceAll((field, value) -> value instanceof Integer number ? number.longValue() : value);
-        }
+        // Both JDBC and BSON expose retained signed INT values as Integer.
         assertThat(retained).as("replica %s at %s", table, head).containsExactlyInAnyOrderElementsOf(source);
         System.out.printf("%s %s generation=%d replica %s at %d rows=%d version=%s/%s%n",
                 tier, pipeline, scope.stateGeneration(), table, head, retained.size(), record.get("generation"), record.get("keyVersion"));

@@ -229,15 +229,16 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
     private record SnapshotReads(List<SnapshotRead> reads, NestBinding.SnapshotWrites writes) implements NestBinding.ReplicaSnapshotRows {
         @Override
         public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
-            return readAt(List.of(), roots);
+            return readAt(List.of(), roots, false);
         }
 
         @Override
         public List<NestBinding.SnapshotChild> descendants(List<String> path, Envelope parent) {
-            return readAt(path, List.of(parent)).orElseThrow();
+            return readAt(path, List.of(parent), true).orElseThrow();
         }
 
-        private Optional<List<NestBinding.SnapshotChild>> readAt(List<String> path, List<Envelope> roots) {
+        private Optional<List<NestBinding.SnapshotChild>> readAt(List<String> path, List<Envelope> roots,
+                boolean registersMembership) {
             var children = new ArrayList<NestBinding.SnapshotChild>();
             long budget = reads.stream().mapToLong(read -> read.child().maxBsonBytes()).min().orElseThrow();
             var levels = new LinkedHashMap<List<String>, List<Envelope>>();
@@ -247,7 +248,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 var parents = levels.getOrDefault(read.branch().parentPath(), List.of());
                 if (parents.isEmpty()) continue;
                 var matches = new ArrayList<Envelope>();
-                budget = read.read(parents, matches, budget, roots.size() == 1);
+                budget = read.read(parents, matches, budget, roots.size() == 1, registersMembership);
                 if (budget < 0) return Optional.empty();
                 for (var row : matches) children.add(new NestBinding.SnapshotChild(read.child().inboundOrdinal(), row));
                 if (read.branch().lookup() == null) levels.put(read.branch().edge().pathId(), matches);
@@ -300,7 +301,8 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
     }
 
     private record SnapshotRead(SnapshotInput child, NestTopology.Branch branch, Read reader) {
-        long read(List<Envelope> parents, List<Envelope> matches, long budget, boolean singleRoot) {
+        long read(List<Envelope> parents, List<Envelope> matches, long budget, boolean singleRoot,
+                boolean registersMembership) {
             var fields = branch.edge().keyFields();
             var predicates = parents.stream().map(this::predicate)
                     .filter(p -> !p.containsValue(null))
@@ -320,6 +322,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 for (var physical : batch.rows()) {
                     var row = match(keys, physical);
                     if (row.isEmpty()) continue;
+                    if (registersMembership) row = membershipImage(row);
                     matches.add(Envelope.read(first.ts(), child.stream(), row, null)
                             .withPositions(Map.of(child.stream(), position)));
                 }
@@ -333,8 +336,9 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 var logical = NestReplicaKeys.logicalKeys(row, key, true);
                 // A BIGINT parent has no width marker. Only a declared INT association
                 // can recover the child's logical Long from its physical replica value.
-                for (var field : child.int32Keys()) {
-                    if (key.get(field) instanceof Long requested && row.get(field) instanceof Integer stored
+                for (var field : branch.edge().keyFields()) {
+                    if (child.int32Keys().contains(field) && key.get(field) instanceof Long requested
+                            && row.get(field) instanceof Integer stored
                             && requested.longValue() == stored.longValue()) {
                         if (logical == row) logical = new LinkedHashMap<>(row);
                         logical.put(field, SourceNumbers.carry(stored));
@@ -343,6 +347,19 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 if (logical != row && branch.matches(List.of(key), logical)) return logical;
             }
             return Map.of();
+        }
+
+        private Map<String, Object> membershipImage(Map<String, Object> row) {
+            // Synthetic READs and captured changes must address the same member. A replica
+            // retains a marked Int32 as BSON Int32, while the capture uses its logical Long key.
+            var image = row;
+            for (var field : child.int32Keys()) {
+                if (row.get(field) instanceof Integer value) {
+                    if (image == row) image = new LinkedHashMap<>(row);
+                    image.put(field, SourceNumbers.carry(value));
+                }
+            }
+            return image;
         }
 
         private Map<String, Object> predicate(Envelope parent) {

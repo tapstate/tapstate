@@ -3793,10 +3793,10 @@ class PreparedSrsSnapshotIT {
                             new SourceField("_id", "int", TapstateType.INT64, null, int32),
                             new SourceField("order_id", "int", TapstateType.INT64, null, int32),
                             new SourceField("qty", "int")), List.of("_id"), List.of());
-                    var associations = NativeSrsReplicaCoordinator.int32Associations(declared, List.of("order_id", "qty"));
-                    assertThat(associations).containsExactly("order_id");
+                    var int32Fields = NativeSrsReplicaCoordinator.declaredInt32Fields(declared);
+                    assertThat(int32Fields).containsExactlyInAnyOrder("_id", "order_id");
                     var typed = new ScopedNestReplicaLookups.SnapshotInput(input, 1, table, ready.generation(),
-                            1, 16, 8192, associations);
+                            1, 16, 8192, int32Fields);
                     var typedReader = new ScopedNestReplicaLookups(Map.of(), Map.of(owner, List.of(typed)), null,
                             Map.of(owner, tree.snapshotBranches()), Map.of(owner, 1)).bindSnapshot(hz, tree.assembler());
                     snapshotQueries.set(0);
@@ -3805,6 +3805,11 @@ class PreparedSrsSnapshotIT {
                     assertThat(typedRows).singleElement().satisfies(found -> assertThat(found.row().after())
                             .containsEntry("order_id", io.tapstate.spi.sink.internal.SourceNumbers.carry(101))
                             .containsEntry("_id", 42).containsEntry("qty", 3));
+                    assertThat(typedReader.descendants(List.of(), plain)).singleElement().satisfies(found ->
+                            assertThat(found.row().after())
+                                    .containsEntry("_id", io.tapstate.spi.sink.internal.SourceNumbers.carry(42))
+                                    .containsEntry("order_id", io.tapstate.spi.sink.internal.SourceNumbers.carry(101))
+                                    .containsEntry("qty", 3));
                     var absent = Envelope.read(1, "t1", Map.of("_id", (1L << 32) + 101L), null).withOrder(SourceOrder.snapshotRow(1));
                     assertThat(typedReader.read(List.of(absent)).orElseThrow()).isEmpty();
                     assertThat(reader.selected(1, Map.of("item", Map.of("_id", 42L)))).containsEntry("item", latest);

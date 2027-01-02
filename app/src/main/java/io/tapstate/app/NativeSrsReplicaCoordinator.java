@@ -98,7 +98,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 }
                 return new ScopedNestReplicaLookups.SnapshotInput(input, child.ordinal(), child.stream(),
                         control.generation(), logged.snapshotEpoch(), child.maxRows(), ScopedNestReplicaLookups.TREE_BYTES,
-                        int32Associations(model, child.association()));
+                        declaredInt32Fields(model));
             }
             if (configuration.srsReplicaSettings().get(identity).filter(SrsReplicaSettingsStore.Settings::enabled)
                     .map(SrsReplicaSettingsStore.Settings::keyVersion).orElse(-1L) != input.keyVersion()
@@ -351,11 +351,11 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 SrsReplicaRows.KeyChange.UNKNOWN, null);
     }
 
-    static Set<String> int32Associations(SourceTable model, List<String> association) {
+    static Set<String> declaredInt32Fields(SourceTable model) {
         var fields = new HashSet<String>();
         for (var field : model.fields()) {
             if (field.type() == TapstateType.INT64 && field.numericType() != null
-                    && Integer.valueOf(32).equals(field.numericType().bit()) && association.contains(field.name())) {
+                    && Integer.valueOf(32).equals(field.numericType().bit())) {
                 fields.add(field.name());
             }
         }
