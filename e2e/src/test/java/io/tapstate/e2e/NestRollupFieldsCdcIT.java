@@ -4,9 +4,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.mongodb.ReadConcern;
 import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.event.RowValueError;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.TableSnapshot;
+import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.testsupport.DockerGate;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -340,6 +343,7 @@ class NestRollupFieldsCdcIT {
     @EnumSource(Tiers.class)
     void decimalRollupsAreExactAndWhatCannotBeExactStopsTheDocumentWithACode(Tiers tier) throws Exception {
         String suffix = tier.name().toLowerCase(Locale.ROOT);
+        String exactOperand = "5" + "0".repeat(37);
         Map<String, Object> mysql = SharedMySql.settings("rollup_num_src_" + suffix);
         sql(mysql,
                 "CREATE TABLE tx (id INT PRIMARY KEY)",
@@ -350,8 +354,8 @@ class NestRollupFieldsCdcIT {
                 // tx 1: a sum a double would round, tx 2: integral, tx 3: nothing at all
                 "INSERT INTO prices VALUES (1, 1, 9999999999999999.99), (2, 1, 0.01), (3, 1, 0.01),"
                         + " (4, 2, 2.00), (5, 2, 1.00)",
-                "INSERT INTO wide VALUES (1, 1, 99999999999999999999999999999999999999),"
-                        + " (2, 1, 99999999999999999999999999999999999999)",
+                // Each operand fits Decimal128 after removing trailing zeros. Their sum needs 39 digits at scale 0.
+                "INSERT INTO wide VALUES (1, 1, %s), (2, 1, %s)".formatted(exactOperand, exactOperand),
                 "INSERT INTO counts VALUES (1, 1, 9223372036854775807), (2, 1, 1)");
         String targetUri = SharedMongo.replicaSetUrl("rollup_num_target_" + suffix);
         EndpointAddress target = EndpointAddress.uri(targetUri);
@@ -399,6 +403,58 @@ class NestRollupFieldsCdcIT {
                 Await.until(id + " to stop with " + failing.getValue(),
                         () -> control.failureCode(id).filter(failing.getValue()::equals).isPresent(),
                         () -> String.valueOf(control.failure(id)));
+            }
+            assertThat(control.failure("rollup_decimal_" + suffix).orElseThrow().params())
+                    .containsEntry("type", "decimal(38,0)").containsEntry("field", "total")
+                    .containsEntry("root", "[1]");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void anInexactSourceDecimalIsRefusedBeforeItsRollupCanLand(Tiers tier) throws Exception {
+        String pipeline = "rollup_decimal_input_" + tier.name().toLowerCase(Locale.ROOT);
+        String inexactDecimal = "9".repeat(38);
+        var mysql = SharedMySql.settings(pipeline + "_src");
+        sql(mysql, "CREATE TABLE tx (id INT PRIMARY KEY)",
+                "CREATE TABLE wide (id INT PRIMARY KEY, tx_id INT NOT NULL, big DECIMAL(38,0) NOT NULL)",
+                "INSERT INTO tx VALUES (1), (2), (3)",
+                "INSERT INTO wide VALUES (1, 1, %s), (2, 1, %s)".formatted(inexactDecimal, inexactDecimal));
+        String targetUri = SharedMongo.replicaSetUrl(pipeline + "_target");
+        var target = EndpointAddress.uri(targetUri);
+        var definition = rollupOver(pipeline, "wide", Map.of("total", Map.of("sum", "$big")));
+
+        try (PreparedNativeStore storage = PreparedNativeStore.create(); MongoEndpoints mongo = new MongoEndpoints();
+                ServerHandle server = tier.launch(storage)) {
+            ControlPlane control = start(server, storage, mysql, List.of("tx", "wide"), targetUri, pipeline, definition);
+            var failure = Await.answered("the pipeline to refuse the inexact source decimal",
+                    () -> control.state(pipeline).filter(PipelineState.FAILED::equals)
+                            .flatMap(state -> control.failure(pipeline)));
+            assertThat(failure.code()).isEqualTo(RowValueError.DECIMAL_NOT_EXACT.code());
+            assertThat(failure.params()).containsExactlyEntriesOf(Map.of("targetType", "Decimal128"));
+            assertThat(String.valueOf(control.pipelineStatus(pipeline).get("failure")))
+                    .doesNotContain(inexactDecimal);
+            assertThat(mongo.fetch(target, pipeline + "_tx", Map.of("id", 1))).isEmpty();
+            try (var cache = MongoClients.create(storage.cacheUri())) {
+                var database = cache.getDatabase(storage.cacheDatabase()).withReadConcern(ReadConcern.MAJORITY);
+                var replicas = SystemCollections.SRS_REPLICA_CONTROL.on(database);
+                var source = new Document("_id.clusterId", storage.clusterId())
+                        .append("_id.sourceId", "wallet-mysql").append("_id.table", "wide");
+                assertThat(replicas.find(source).into(new ArrayList<>())).singleElement().satisfies(replica -> {
+                    assertThat(replica.getString("phase")).isEqualTo("BUILDING");
+                    assertThat(replica.getLong("acknowledgedThrough")).isEqualTo(-1L);
+                    assertThat(database.getCollection(replica.getString("collection")).countDocuments()).isZero();
+                    var identity = replica.get("_id", Document.class);
+                    var consumer = new Document("_id.cacheIncarnation", identity.getString("cacheIncarnation"))
+                            .append("_id.consumer", SrsConsumerId.of(pipeline, "wallet-mysql").value());
+                    var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(database);
+                    assertThat(offsets.find(consumer).into(new ArrayList<>())).allSatisfy(offset -> {
+                        var cursor = offset.get("progress", Document.class);
+                        assertThat(cursor.getList("snapshotCompletedTables", String.class)).doesNotContain("wide");
+                        assertThat(cursor.getList("sinkAckedByTable", Document.class))
+                                .noneMatch(ack -> "wide".equals(ack.getString("table")));
+                    });
+                });
             }
         }
     }
