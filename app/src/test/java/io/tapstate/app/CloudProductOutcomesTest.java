@@ -136,14 +136,19 @@ class CloudProductOutcomesTest {
                 assertThat(wire).isNotNull().doesNotContain("private-", "test-token", settings.getClusterId());
                 var body = json.readTree(wire);
                 assertThat(body.path("type").asText()).isEqualTo("cluster.product." + event);
+                if (event.startsWith("pipeline_")) {
+                    assertThat(body.at("/payload/amplitude_owner").isMissingNode()).isTrue();
+                }
                 if (event.equals("pipeline_created")) {
                     assertThat(body.at("/payload/pipeline_type").asText()).isEqualTo("view");
                 }
                 if (event.equals("data_source_connection_success")) {
+                    assertThat(body.at("/payload/amplitude_owner").asText()).isEqualTo("cluster_console");
                     assertThat(body.at("/payload/source_type").asText()).isEqualTo("mongodb");
                     assertThat(body.at("/payload/connector_type").asText()).isEqualTo("mongodb-atlas");
                     assertThat(body.at("/payload/error_code").isMissingNode()).isTrue();
                 } else if (event.equals("data_source_connection_failed")) {
+                    assertThat(body.at("/payload/amplitude_owner").asText()).isEqualTo("cluster_console");
                     assertThat(body.at("/payload/source_type").asText()).isEqualTo("other");
                     assertThat(body.at("/payload/connector_type").asText()).isEqualTo("other");
                     assertThat(body.at("/payload/error_code").asText()).isEqualTo(ConnectorErrorDefinitions.TEST_FAILED.code());
@@ -227,6 +232,8 @@ class CloudProductOutcomesTest {
             for (int index : List.of(0, 2)) {
                 var start = requests.get(index).path("payload");
                 var terminal = requests.get(index + 1).path("payload");
+                assertThat(start.path("amplitude_owner").asText()).isEqualTo("cluster_console");
+                assertThat(terminal.path("amplitude_owner").asText()).isEqualTo("cluster_console");
                 assertThat(start.get("operation_id")).isEqualTo(terminal.get("operation_id"));
                 assertThat(start.get("attempt_id")).isEqualTo(terminal.get("attempt_id"));
                 assertThat(start.get("attempt_id")).isNotEqualTo(start.get("operation_id"));
@@ -331,9 +338,10 @@ class CloudProductOutcomesTest {
             for (int index : List.of(0, 2, 4)) {
                 var start = requests.get(index).path("payload");
                 var outcome = requests.get(index + 1).path("payload");
-                for (String key : List.of("operation_id", "attempt_id", "retry_count", "source_type", "connector_type")) {
+                for (String key : List.of("operation_id", "attempt_id", "retry_count", "source_type", "connector_type", "amplitude_owner")) {
                     assertThat(start.get(key)).isNotNull().isEqualTo(outcome.get(key));
                 }
+                assertThat(start.path("amplitude_owner").asText()).isEqualTo("cluster_console");
                 assertThat(outcome.toString()).doesNotContain("private-", settings.clusterId());
             }
             assertThat(Instant.parse(requests.get(1).path("occurredAt").asText())).isEqualTo(testedAt);

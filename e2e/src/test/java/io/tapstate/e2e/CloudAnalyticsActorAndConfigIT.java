@@ -84,6 +84,8 @@ class CloudAnalyticsActorAndConfigIT {
 
                 Map<?, ?> prodConsentedStart = awaitEventByOperation(runtime, "data_source_connection_start", PROD_CONSENTED_OP);
                 Map<?, ?> prodConsentedFailed = awaitEventByOperation(runtime, "data_source_connection_failed", PROD_CONSENTED_OP);
+                assertThat(prodConsentedStart.get("amplitude_owner")).isEqualTo("cluster_console");
+                assertThat(prodConsentedFailed.get("amplitude_owner")).isEqualTo("cluster_console");
                 assertThat(prodConsentedStart.get("analytics_actor_id")).isEqualTo(ACTOR_ID);
                 assertThat(prodConsentedFailed.get("analytics_actor_id")).isEqualTo(ACTOR_ID);
 

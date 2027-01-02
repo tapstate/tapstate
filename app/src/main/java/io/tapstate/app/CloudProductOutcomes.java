@@ -145,7 +145,11 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     private static Map<String, Object> connectionDimensions(String connectorId) {
-        return sourceFields(PipelineRunAttempt.Dimensions.sources(java.util.stream.Stream.of(connectorId), null));
+        var dimensions = new LinkedHashMap<>(sourceFields(
+                PipelineRunAttempt.Dimensions.sources(java.util.stream.Stream.of(connectorId), null)));
+        // The matching Cluster Web bundle owns the Amplitude funnel; keep the runtime event for operations.
+        dimensions.put("amplitude_owner", "cluster_console");
+        return Map.copyOf(dimensions);
     }
 
     private static Map<String, Object> sourceFields(PipelineRunAttempt.Dimensions dimensions) {
@@ -192,7 +196,7 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     FirstPublicationAttempt beginPipelineCreation(AnalyticsRetry retry) {
-        return beginPipelineCreationWithContext(AnalyticsContext.of(retry, null), null);
+        return beginPipelineCreationWithContext(AnalyticsContext.of(retry, null));
     }
 
     FirstPublicationAttempt beginPipelineCreation(AnalyticsRetry retry, PipelineResource definition) {
@@ -200,22 +204,32 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     FirstPublicationAttempt beginPipelineCreationWithContext(AnalyticsContext context) {
-        return beginPipelineCreationWithContext(context, null);
+        // The Cluster Console reports draft publication. Direct apply operations have no browser equivalent.
+        return observeCreation(context, null, true);
     }
 
     FirstPublicationAttempt beginPipelineCreationWithContext(AnalyticsContext context, PipelineResource definition) {
+        return observeCreation(context, definition, false);
+    }
+
+    private FirstPublicationAttempt observeCreation(AnalyticsContext context, PipelineResource definition,
+            boolean browserOwned) {
         if (!transportAllowed) return null;
         var attempt = new ProductAttempt(context);
-        String type = definition == null ? "draft" : pipelineType(definition);
-        submit("pipeline_create_start", attempt.id, attempt.startedAt, attempt.parameters(Map.of("pipeline_type", type)), null);
+        java.util.function.Function<PipelineResource, Map<String, Object>> dimensions = pipeline -> {
+            var params = attempt.parameters(Map.of("pipeline_type", pipeline == null ? "draft" : pipelineType(pipeline)));
+            if (browserOwned) params.put("amplitude_owner", "cluster_console");
+            return params;
+        };
+        submit("pipeline_create_start", attempt.id, attempt.startedAt, dimensions.apply(definition), null);
         return new FirstPublicationAttempt() {
             @Override public void created(PipelineResource definition) {
                 submit("pipeline_created", attempt.id, clock.instant(),
-                        attempt.parameters(Map.of("pipeline_type", pipelineType(definition))), null);
+                        dimensions.apply(definition), null);
             }
 
             @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
-                var parameters = attempt.parameters(Map.of("pipeline_type", definition == null ? "draft" : pipelineType(definition)));
+                var parameters = dimensions.apply(definition);
                 if (ProductErrorModule.isRegistered(code.code())) parameters.put("error_code", code.code());
                 parameters.put("failure_stage", phase.name().toLowerCase(Locale.ROOT));
                 parameters.put("error_category", phase == Phase.REQUEST_VALIDATION ? "configuration" : "creation");
