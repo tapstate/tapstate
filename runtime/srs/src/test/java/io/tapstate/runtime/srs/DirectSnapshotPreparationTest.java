@@ -5,7 +5,11 @@ import io.tapstate.core.event.*;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.capture.*;
 import io.tapstate.spi.store.*;
+import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
@@ -63,23 +67,45 @@ class DirectSnapshotPreparationTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
     void aNativeRetainedSnapshotStartsAndAcknowledgesOnlyTheRequestedNewTail(boolean partial) throws Exception {
         var f = new Fixture(true,partial?Set.of("a"):Set.of("a","b"),true); f.allowTail = true;
+        var closing = new CountDownLatch(1);
+        var allowClose = new CompletableFuture<Void>();
+        f.beforeClose = () -> {
+            // Opening can fail and close the session synchronously before the tail starts.
+            if (f.tailOpened.getCount() != 0) return;
+            closing.countDown();
+            allowClose.join();
+        };
         var delivered = new java.util.concurrent.CopyOnWriteArrayList<Envelope>();
         var stores = new SrsStores(unused(SrsChainStore.class),unused(SrsModelStore.class),unused(SrsLogStore.class),unused(SrsConsumerStore.class));
         try (var runtime = new NativeSrsCaptureRunUnit(new CacheBusinessScope("cluster",1,"cache"),stores,unused(com.hazelcast.core.HazelcastInstance.class))) {
             var run = runtime.beginDirectSnapshot(CONFIG,f.original,f,preparation -> { f.activePreparation=preparation; return f.port; },
                     CaptureHandoff.of(delivered::add),2,() -> {});
-            long deadline = System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
-            while (f.tailOpened.getCount()!=0 && run.health().failure().isEmpty() && System.nanoTime()<deadline)
-                java.util.concurrent.locks.LockSupport.parkNanos(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(10));
-            assertThat(run.health().failure()).isEmpty(); assertThat(f.tailOpened.getCount()).isZero();
-            assertThat(f.actualStart).isEqualTo(CaptureStart.resume(new SourcePosition("requested")));
-            assertThat(f.acknowledged.await(2,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-            assertThat(f.acks).containsExactly("requested");
-            if(partial) {
-                assertThat(f.actions).containsExactly("pin:original-seam","anchor:requested");
-                assertThat(f.reads).containsExactly("b"); assertThat(delivered).singleElement().satisfies(row -> assertThat(row.position().order()).isEqualTo(SourceOrder.snapshotRow(1)));
-            } else { assertThat(f.actions).containsExactly("anchor:requested"); assertThat(f.reads).isEmpty(); assertThat(delivered).isEmpty(); }
-            assertThat(f.current.get().resumeOverride()).isNull();
+            boolean loaded;
+            try {
+                long deadline = System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
+                while (f.tailOpened.getCount()!=0 && run.health().failure().isEmpty() && System.nanoTime()<deadline)
+                    java.util.concurrent.locks.LockSupport.parkNanos(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(10));
+                assertThat(run.health().failure()).isEmpty(); assertThat(f.tailOpened.getCount()).isZero();
+                assertThat(f.actualStart).isEqualTo(CaptureStart.resume(new SourcePosition("requested")));
+                assertThat(f.acknowledged.await(2,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThat(f.acks).containsExactly("requested");
+                if(partial) {
+                    assertThat(f.actions).containsExactly("pin:original-seam","anchor:requested");
+                    assertThat(f.reads).containsExactly("b"); assertThat(delivered).singleElement().satisfies(row -> assertThat(row.position().order()).isEqualTo(SourceOrder.snapshotRow(1)));
+                } else { assertThat(f.actions).containsExactly("anchor:requested"); assertThat(f.reads).isEmpty(); assertThat(delivered).isEmpty(); }
+                assertThat(f.current.get().resumeOverride()).isNull();
+                // The tail can acknowledge while the load thread still owns the snapshot session.
+                if (partial) {
+                    assertThat(closing.await(3, TimeUnit.SECONDS)).isTrue();
+                    assertThat(run.loading()).as("close still in progress after tail acknowledgement").isTrue();
+                }
+            } finally {
+                allowClose.complete(null);
+                loaded = run.awaitLoaded(Duration.ofSeconds(3));
+            }
+            assertThat(loaded).as("snapshot cleanup completed").isTrue();
+            assertThat(run.failure()).isEmpty();
+            assertThat(f.closed).hasValue(partial ? 1 : 0);
         }
     }
     @SuppressWarnings("unchecked") private static <T> T unused(Class<T> type) {
@@ -102,6 +128,7 @@ class DirectSnapshotPreparationTest {
             current=new java.util.concurrent.atomic.AtomicReference<>(original);
             preparation=new DirectSnapshotPreparation(original,this,() -> {});activePreparation=preparation;port=new Port();
         }
+        Runnable beforeClose = () -> {};
         final class Port implements CapturePort,SnapshotSession.PreparedProvider {
             public SnapshotSession snapshotSession(CaptureConfig config){throw new AssertionError("unprepared snapshot");}
             public SnapshotSession snapshotSession(CaptureConfig config,SnapshotPreparation request) {
@@ -119,7 +146,7 @@ class DirectSnapshotPreparationTest {
                             public void close(){}
                         };
                     }
-                    public void close(){closed.incrementAndGet();}
+                    public void close(){beforeClose.run();closed.incrementAndGet();}
                 };
             }
             public CaptureBatch snapshot(CaptureConfig config){throw new AssertionError("unprepared read");}
