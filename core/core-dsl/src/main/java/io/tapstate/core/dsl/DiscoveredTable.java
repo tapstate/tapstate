@@ -21,7 +21,7 @@ import java.util.Objects;
  */
 public record DiscoveredTable(
         String name, Map<String, TapstateType> columns, List<String> primaryKey,
-        List<List<String>> uniqueIndexes, Long approximateRowCount) {
+        List<List<String>> uniqueIndexes, Long approximateRowCount, Map<String, String> renamedColumns) {
 
     public DiscoveredTable {
         Objects.requireNonNull(name, "name");
@@ -30,6 +30,19 @@ public record DiscoveredTable(
         primaryKey = primaryKey == null ? List.of() : List.copyOf(primaryKey);
         uniqueIndexes = uniqueIndexes == null ? List.of()
                 : uniqueIndexes.stream().map(List::copyOf).toList();
+        renamedColumns = renamedColumns == null ? Map.of()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(renamedColumns));
+    }
+
+    /**
+     * A table none of whose columns was renamed on the way in, which is nearly every table.
+     * {@code renamedColumns} maps a column's name here to the name its source gives it, for the
+     * columns where the two differ.
+     */
+    public DiscoveredTable(
+            String name, Map<String, TapstateType> columns, List<String> primaryKey,
+            List<List<String>> uniqueIndexes, Long approximateRowCount) {
+        this(name, columns, primaryKey, uniqueIndexes, approximateRowCount, Map.of());
     }
 
     /** A table discovered with its primary key and optional row count, without separate unique indexes. */

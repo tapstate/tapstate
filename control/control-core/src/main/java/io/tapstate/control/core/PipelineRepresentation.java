@@ -33,6 +33,7 @@ import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.Storage;
 import io.tapstate.core.model.SyncElement;
+import io.tapstate.core.model.InternalFields;
 import io.tapstate.core.model.OnFullLoad;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
@@ -665,6 +666,7 @@ public final class PipelineRepresentation {
             if (element.createsMatchIndex()) {
                 value.put("createMatchIndex", true);
             }
+            value.put("internalFields", element.internalFields() == null ? null : element.internalFields().name());
             return Collections.unmodifiableMap(value);
         }).toList();
     }
@@ -932,7 +934,9 @@ public final class PipelineRepresentation {
                     stringListsOrNull(targetOption(value, "matchFieldsByTable", "match_fields_by_table"),
                             path + ".matchFieldsByTable"),
                     booleanTargetOption(value, "createMatchIndex", "create_match_index",
-                            path + ".createMatchIndex") ? Boolean.TRUE : null));
+                            path + ".createMatchIndex") ? Boolean.TRUE : null,
+                    enumValue(value(value, "internal_fields", "internalFields"), InternalFields.values(),
+                            InternalFields::yaml, path + ".internalFields")));
         }
         return List.copyOf(result);
     }

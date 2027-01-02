@@ -1356,8 +1356,12 @@ public final class ApplyService {
 
     private static DiscoveredTable toDiscoveredTable(SourceTable table) {
         Map<String, TapstateType> columns = new LinkedHashMap<>();
+        Map<String, String> renamed = new LinkedHashMap<>();
         for (SourceField field : table.fields()) {
             columns.put(field.name(), field.type());
+            if (field.sourceName() != null) {
+                renamed.put(field.name(), field.sourceName());
+            }
         }
         List<List<String>> uniqueIndexes = new ArrayList<>();
         for (SourceIndex index : table.indexes()) {
@@ -1367,7 +1371,7 @@ public final class ApplyService {
         }
         return new DiscoveredTable(
                 table.name(), columns, table.primaryKey(), uniqueIndexes,
-                table.approximateRowCount());
+                table.approximateRowCount(), renamed);
     }
 
     private ArtifactOutcome outcome(PreparedArtifact prepared) {

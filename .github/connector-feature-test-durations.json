@@ -30,6 +30,7 @@
     "io.tapstate.e2e.ASecondPipelineOverATailedSourceLoadsWhereverItLandsIT": 80.122,
     "io.tapstate.e2e.ASecondRunDoesNotLeakAReplicationSlotIT": 23.321,
     "io.tapstate.e2e.ASlowWriterKeepsTheDurablePositionBehindItUntilItWritesIT": 63.686,
+    "io.tapstate.e2e.ASourceColumnWithTheReservedNameIsRenamedIT": null,
     "io.tapstate.e2e.ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT": 565,
     "io.tapstate.e2e.AStartAfterStopYAsksBeforeKeepingDeletedRowsIT": 119.99,
     "io.tapstate.e2e.AStopThatClearsTakesTheAssemblyStateWithItIT": 147.396,
