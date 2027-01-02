@@ -1915,6 +1915,43 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void recoveryIncludesTheDottedCaptureAlongsideBothQualifiedTables() {
+        try (var f = new Fixture(List.of("src", "other", "third"), 8, ReadMode.CDC_ONLY)) {
+            var third = new SourceResource("third", null, "fixture", Map.of("database", "x"), SourceMode.CDC,
+                    List.of(TableRef.literal("src.orders")), new Srs("key", null, null, null, true), null);
+            f.definitions.set(2, third);
+            f.memory.artifacts().save(third);
+            var original = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            var serve = ((PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [src, other, third]
+                    serve: {from: [src.orders, other.orders], sync: [{source: dest}]}
+                    """)).serve();
+            f.memory.artifacts().save(new PipelineResource("flow", null, original.sources(), null, null, serve,
+                    original.settings(), null));
+            var stores = f.sources.srs(BUSINESS, () -> {});
+            var all = Set.of("orders", "src.orders");
+            when(stores.chains().load(SHARED_CHAIN)).thenReturn(Optional.of(
+                    new SrsChainState(SHARED_CHAIN, SHARED_CHAIN, "1h", 1, all, all, 0, null, null, 1, 1)));
+            for (String id : original.sourceBindings()) {
+                var context = new SrsConsumerContext(new SrsConsumerKey(SHARED_CHAIN, "flow", id), 7);
+                var table = id.equals("third") ? "src.orders" : "orders";
+                when(stores.consumers().find(context.key())).thenReturn(Optional.of(
+                        new SrsConsumerMembership(context, 1, false, Set.of(table), PIPELINE)));
+                var cursor = new ConsumerOffset(context.key().consumerId(), Map.of(table, 0L), null,
+                        List.of(), "seam", 1, Map.of(), ConsumerProgressKind.SRS);
+                var key = new SrsModelKey(SHARED_CHAIN, table, "cache", 1, 0);
+                when(stores.consumers().progress(context)).thenReturn(Optional.of(new SrsConsumerProgress(
+                        context, 1, 1, cursor, new SrsSnapshotPin(1, "seam", Map.of(table, key)), null, Map.of(table, 0L))));
+            }
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            run.startCapture("flow", f.snapshot(), f.models());
+            assertThat(run.recoveryStreams("flow")).containsExactlyInAnyOrder("src.orders", "other.orders", "third.src.orders");
+        }
+    }
+
     @Test void aRemoteSharedSourceProvesReadinessThroughItsOriginalDurableCaptureFence() {
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);

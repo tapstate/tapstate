@@ -1,6 +1,7 @@
 package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.dsl.PipelineInputs;
@@ -36,7 +37,15 @@ public interface PipelineOutputNames {
 
     /** Request-local lineage is kept separate from the output-name wire projection. */
     record Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
-            Map<String, NestMeasurement> nestMeasurements) {
+            Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables, Set<FromRef> unmatchedSelectors) {
+        public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
+                Map<String, NestMeasurement> nestMeasurements, Set<String> physicalTables) {
+            this(names, inputs, qualifiedTables, nestMeasurements, physicalTables, Set.of());
+        }
+        public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables,
+                Map<String, NestMeasurement> nestMeasurements) {
+            this(names, inputs, qualifiedTables, nestMeasurements, Set.of());
+        }
         public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs) { this(names, inputs, Set.of()); }
         public Description(Result names, Map<String, Set<PipelineInputs.Input>> inputs, Set<String> qualifiedTables) {
             this(names, inputs, qualifiedTables, Map.of());
@@ -47,6 +56,8 @@ public interface PipelineOutputNames {
             inputs = Map.copyOf(copy);
             qualifiedTables = Set.copyOf(qualifiedTables);
             nestMeasurements = Map.copyOf(nestMeasurements);
+            physicalTables = Set.copyOf(physicalTables);
+            unmatchedSelectors = java.util.Collections.unmodifiableSet(new java.util.LinkedHashSet<>(unmatchedSelectors));
         }
     }
 
@@ -73,6 +84,13 @@ public interface PipelineOutputNames {
             Function<String, Optional<Resource>> lookup,
             Set<String> referencedSourceIds) {
         return forArtifactPage(lookup);
+    }
+
+    /** Keep selector evidence local to the graph projection, outside the output name response. */
+    default Function<PipelineResource, Description> forProjection(Function<String, Optional<Resource>> lookup,
+            Set<String> sources) {
+        var page = sources == null ? forArtifactPage(lookup) : forArtifactPage(lookup, sources);
+        return pipeline -> new Description(page.apply(pipeline), Map.of());
     }
 
     default Result resolve(PipelineResource pipeline) {

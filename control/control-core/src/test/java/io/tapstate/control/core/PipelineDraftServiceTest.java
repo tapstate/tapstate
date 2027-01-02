@@ -295,6 +295,91 @@ class PipelineDraftServiceTest {
         assertThat(store.get("orders")).contains(current);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"prefix, live_", "suffix, _v1", "case, lower"})
+    void addingAFilterRequiresClearingOnlyTheBulkRule(String rule, String value) {
+        var rules = Map.of(rule, value);
+        var direct = graphWithRule(rules, false);
+        var filtered = graphWithRule(rules, true);
+        var cleared = graphWithRule(Map.of(), true);
+        for (var previous : List.of(direct, cleared, graphWithRule(Map.of("prefix", "old_"), true))) {
+            store.seed(previous);
+            for (Runnable edit : List.<Runnable>of(() -> service.modelCandidate("orders", 3, filtered),
+                    () -> service.previewCandidate("orders", filtered), () -> service.save("orders", 3, filtered))) {
+                assertThatThrownBy(edit::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                    assertThat(failure.args()).containsOnlyKeys("reason");
+                });
+                assertThat(store.get("orders")).contains(previous);
+            }
+        }
+        store.seed(direct);
+        var serve = (io.tapstate.core.model.ServeBlock.Inline) service.previewCandidate("orders", cleared).serve();
+        assertThat(serve.sync().getFirst().rename().map()).containsExactlyEntriesOf(Map.of("orders", "archive"));
+        assertThat(service.save("orders", 3, cleared)).isEqualTo(PipelineDraftMutation.REPLACED);
+        assertThat(store.get("orders").orElseThrow().graph()).isEqualTo(cleared.graph());
+        store.seed(filtered);
+        assertThat(service.modelCandidate("orders", 3, filtered).graph()).isEqualTo(filtered.graph());
+    }
+
+    @Test
+    void emptyPublishedRulesDoNotBlockAFilterOrDropExplicitExceptions() {
+        var empty = new java.util.LinkedHashMap<String, Object>();
+        for (String key : List.of("map", "case", "prefix", "suffix")) empty.put(key, null);
+        for (var rules : List.of(empty, Map.of("prefix", "", "suffix", ""), Map.of("map", Map.of()))) {
+            store.seed(graphWithRule(Map.of(), false));
+            var edit = graphWithRule(rules, true);
+            assertThat(service.modelCandidate("orders", 3, edit).graph()).isEqualTo(edit.graph());
+            var serve = (io.tapstate.core.model.ServeBlock.Inline) service.previewCandidate("orders", edit).serve();
+            assertThat(serve.sync().getFirst().rename().map()).containsEntry("orders", "archive");
+            assertThat(service.save("orders", 3, edit)).isEqualTo(PipelineDraftMutation.REPLACED);
+        }
+    }
+
+    private static PipelineDraft graphWithRule(Map<String, ?> rules, boolean filtered) {
+        var source = new PipelineDraft.Node("input", "source", "crm", "orders", Map.of(), Map.of());
+        var step = new PipelineDraft.Node("f", "filter", null, null, Map.of("expr", "true"), Map.of());
+        var target = new PipelineDraft.Node("output", "target", "warehouse", "archive", Map.of("rename", rules,
+                "tableMappings", List.of(Map.of("sourceTable", "orders", "targetTable", "archive"))), Map.of());
+        var graph = new PipelineDraft.Graph(filtered ? List.of(source, step, target) : List.of(source, target),
+                filtered ? List.of(new PipelineDraft.Edge("a", "input", "f"), new PipelineDraft.Edge("b", "f", "output"))
+                        : List.of(new PipelineDraft.Edge("copy", "input", "output")), new PipelineDraft.Viewport(0, 0, 1));
+        return new PipelineDraft("orders", 1, 3, PipelineDraft.Mode.DAG, "Orders", "", graph, null,
+                null, null, null, NOW, NOW, "alice");
+    }
+
+    @Test
+    void malformedTargetRenameKeepsTheDraftAndTheCodedCauseWithoutPublishing() {
+        var rules = Map.of("replace", Map.of("from", "", "to", "live_"));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("input", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("output", "target", "warehouse", "orders",
+                        Map.of("rename", rules), Map.of())),
+                List.of(new PipelineDraft.Edge("copy", "input", "output")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("orders", 1, 3, PipelineDraft.Mode.DAG, "Orders", "", graph, null,
+                null, null, null, NOW, NOW, "alice");
+        store.seed(draft);
+
+        for (Runnable compile : List.<Runnable>of(
+                () -> service.preview("orders", 3),
+                () -> service.previewCandidate("orders", draft),
+                () -> service.publish("orders", 3, null, "alice"))) {
+            assertThatThrownBy(compile::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
+                assertThat(failure.args()).containsEntry("id", "orders")
+                        .containsEntry("reason", "invalid target rename: rename.replace.from must be non-empty");
+                assertThat(failure.getCause()).isInstanceOf(IllegalArgumentException.class)
+                        .cause().isInstanceOfSatisfying(TapstateException.class, cause -> {
+                            assertThat(cause.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                            assertThat(cause.args()).containsEntry("reason", "rename.replace.from must be non-empty");
+                        });
+            });
+            assertThat(store.lastPublication).isNull();
+            assertThat(store.get("orders")).contains(draft);
+        }
+    }
+
     @Test
     void previewWrapsCompilerFailuresAsInvalidDrafts() {
         PipelineDraft incomplete = new PipelineDraft("orders", 1, 2, PipelineDraft.Mode.WIZARD,

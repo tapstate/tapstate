@@ -43,6 +43,11 @@ final class StoreBackedPipelineOutputNames implements PipelineOutputNames {
         return pipeline -> page.apply(pipeline).names();
     }
 
+    @Override public Function<PipelineResource, Description> forProjection(Function<String, Optional<Resource>> lookup,
+            Set<String> sources) {
+        return source.catalogOutputNames(null, lookup, sources == null ? Set.of() : sources);
+    }
+
     @Override
     public Description describe(PipelineResource pipeline, Map<String, Resource> resources) {
         return source.outputNameDetails(pipeline, resources);

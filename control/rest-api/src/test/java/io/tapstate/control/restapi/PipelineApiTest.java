@@ -200,6 +200,43 @@ class PipelineApiTest {
     // ---- the four verbs round-trip through the service ----
 
     @Test
+    void structuredWritesRejectNullReplacementWithoutChangingAnArtifact() {
+        var store = context.getBean(FakeArtifactStore.class);
+        String bearer = "Bearer " + machineToken(Scope.WRITE);
+        var original = store.get("pl1").orElseThrow();
+        var rule = new LinkedHashMap<String, Object>();
+        rule.put("prefix", "live_");
+        rule.put("replace", null);
+        var body = new LinkedHashMap<String, Object>();
+        body.put("sources", List.of("src_x"));
+        body.put("transforms", List.of());
+        body.put("serve", Map.of("from", "src_x.orders", "sync", List.of(Map.of("source", "tgt_x", "rename", rule))));
+        for (String id : List.of("pl1", "fresh")) {
+            body.put("id", id);
+            var request = id.equals("fresh") ? client().post().uri("/api/pipelines")
+                    : client().put().uri("/api/pipelines/pl1").header(HttpHeaders.IF_MATCH, "\"" + revisionOf(PIPELINE_V1) + "\"");
+            request.header(HttpHeaders.AUTHORIZATION, bearer).contentType(MediaType.APPLICATION_JSON)
+                    .body(body).exchange((req, res) -> {
+                        assertThat(res.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                        var error = res.bodyTo(ApiError.class);
+                        assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST.code());
+                        assertThat(error.params()).containsEntry("reason", "rename.replace must be an object");
+                        assertThat(error.message()).isEqualTo("The request is malformed: rename.replace must be an object.");
+                        return null;
+                    });
+            assertThat(store.get("fresh")).isEmpty();
+            assertThat(store.get("pl1")).contains(original);
+        }
+        body.put("id", "pl1");
+        rule.remove("replace");
+        assertThat(client().put().uri("/api/pipelines/pl1").header(HttpHeaders.AUTHORIZATION, bearer)
+                .header(HttpHeaders.IF_MATCH, "\"" + revisionOf(PIPELINE_V1) + "\"")
+                .contentType(MediaType.APPLICATION_JSON).body(body).retrieve().toBodilessEntity().getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+        assertThat(store.get("pl1").orElseThrow()).isNotEqualTo(original);
+    }
+
+    @Test
     void creatingAPipelineWithSpacesReturnsAnEncodedUsableLocation() {
         String token = machineToken(Scope.WRITE);
         ResponseEntity<Map> created = client().post().uri("/api/pipelines")
@@ -991,6 +1028,42 @@ class PipelineApiTest {
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + machineToken(Scope.READ))
                 .retrieve().toEntity(Map.class);
         assertThat(artifacts.getBody()).containsKey("items");
+    }
+
+    @Test
+    void bulkRuleRefusalRendersOnEveryDraftEditRoute() {
+        String auth = "Bearer " + machineToken(Scope.WRITE);
+        String path = "/api/pipelines/rule-edit/draft";
+        String body = """
+                {"pipelineId":"rule-edit","mode":"dag","name":"copy","graph":{"nodes":[
+                {"id":"src","type":"source","sourceId":"crm","table":"orders","config":{},"metadata":{}},
+                %s{"id":"dest","type":"target","sourceId":"warehouse","config":{"rename":{"prefix":"live_"}},"metadata":{}}],
+                "edges":[],"viewport":{"x":0,"y":0,"zoom":1}}}
+                """;
+        String edit = body.formatted("{\"id\":\"f\",\"type\":\"filter\",\"config\":{\"expr\":\"true\"},\"metadata\":{}},");
+        String candidate = "{\"revision\":1,\"nodeIds\":[\"dest\"],\"candidate\":" + edit + "}";
+        assertNamingRefused(client().post().uri(path), auth, edit);
+        var status = client().get().uri(path).header(HttpHeaders.AUTHORIZATION, auth)
+                .exchange((req, res) -> res.getStatusCode());
+        assertThat(status).isEqualTo(HttpStatus.NOT_FOUND);
+        client().post().uri(path).header(HttpHeaders.AUTHORIZATION, auth).contentType(MediaType.APPLICATION_JSON)
+                .body(body.formatted("")).retrieve().toBodilessEntity();
+        assertNamingRefused(client().put().uri(path).header(HttpHeaders.IF_MATCH, "\"1\""), auth, edit);
+        for (String suffix : List.of(":preview", ":node-models")) {
+            assertNamingRefused(client().post().uri(path + suffix).header(HttpHeaders.IF_MATCH, "\"1\""), auth, candidate);
+        }
+        assertThat(client().get().uri(path).header(HttpHeaders.AUTHORIZATION, auth).retrieve()
+                .toBodilessEntity().getHeaders().getETag()).isEqualTo("\"1\"");
+    }
+
+    private static void assertNamingRefused(RestClient.RequestBodySpec request, String auth, String body) {
+        var error = request.header(HttpHeaders.AUTHORIZATION, auth).contentType(MediaType.APPLICATION_JSON).body(body)
+                .exchange((req, res) -> {
+                    assertThat(res.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    return res.bodyTo(ApiError.class);
+                });
+        assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST.code());
+        assertThat(error.message()).contains("Clear table naming rules");
     }
 
     @Test

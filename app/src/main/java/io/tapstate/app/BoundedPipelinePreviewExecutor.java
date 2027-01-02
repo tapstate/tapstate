@@ -378,17 +378,17 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 dagSource = dagSource.forDraftModels(inputs);
                 if (request.draftModel() != null) {
                     editModels = DraftPreviewModels.capture(storePort, dagSource, inputs, pruned, request.outputId(),
-                            request.draftModel(), this::checkActive);
+                            request.draftModel(), this::checkActive, inlined);
                 }
             }
             PipelineResource executionPipeline = isolatedPipeline(pruned);
-            DAG dag = buildPreviewDag(dagSource, executionPipeline, editModels);
+            DAG dag = buildPreviewDag(dagSource, executionPipeline, editModels, inlined);
             checkActive();
             return new PreparedCandidate(snapshot, identities, dagSource, editModels, executionPipeline, dag);
         }
 
         private DAG buildPreviewDag(
-                StoreBackedDagSource dagSource, PipelineResource executionPipeline, DraftPreviewModels editModels) {
+                StoreBackedDagSource dagSource, PipelineResource executionPipeline, DraftPreviewModels editModels, PipelineResource original) {
             DagTraceBinding traceBinding = new DagTraceBinding(
                     nodeId -> PreviewTraceProcessor.metaSupplier(
                             "preview.trace." + digest(nodeId), nodeId, traceMapName),
@@ -396,7 +396,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                             "preview.trace.input." + digest(nodeId + "\u0000" + alias),
                             nodeId, alias, traceMapName));
             return dagSource.previewDag(
-                    executionPipeline, inputMapName, resultMapName, traceBinding, executionId, editModels);
+                    executionPipeline, inputMapName, resultMapName, traceBinding, executionId, editModels, original);
         }
 
         private void emitSampleCompleted(String sampleId, PreviewSelectionPlanner.Sample sample) {

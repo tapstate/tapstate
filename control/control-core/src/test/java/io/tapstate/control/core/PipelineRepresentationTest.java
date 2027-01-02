@@ -224,6 +224,7 @@ class PipelineRepresentationTest {
                                 "write_mode", "append",
                                 "rename", Map.of(
                                         "map", Map.of("orders", "orders_v2"),
+                                        "replace", Map.of("from", "old_", "to", ""),
                                         "case", "upper",
                                         "prefix", "tap_",
                                         "suffix", "_archive"),
@@ -302,7 +303,8 @@ class PipelineRepresentationTest {
                         "mongodb_target",
                         WriteMode.APPEND,
                         new RenameSpec(
-                                Map.of("orders", "orders_v2"), RenameCase.UPPER, "tap_", "_archive"),
+                                Map.of("orders", "orders_v2"), RenameCase.UPPER, "tap_", "_archive",
+                                new RenameSpec.Replacement("old_", "")),
                         DdlPolicy.APPLY)),
                 List.of(new QueryElement(QueryType.REST, "warehouse"), new QueryElement(QueryType.MCP, null)),
                 List.of(

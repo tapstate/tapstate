@@ -53,6 +53,8 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
             resolve(pipeline, binding, source, nativeStore != null).ifPresent(value -> resolutions.put(binding, value));
         }
         Map<String, Optional<ThreeLayerStorePort.SinkObservationRoute>> routes = new LinkedHashMap<>();
+        var labels = StoreBackedDagSource.captureStreams(
+                pipeline, resolutions);
         Map<String, String> positions = new LinkedHashMap<>();
         resolutions.forEach((binding, resolution) -> {
             var ref = pipeline.sourceReference(binding);
@@ -62,7 +64,7 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
                 var route = nativeStore.sinkObservationRoute(scope, sources.get(binding), resolution);
                 routes.put(binding, route);
                 route.flatMap(value -> nativeStore.sinkObservationOffset(scope, value, binding))
-                        .ifPresent(offset -> addLabeledPositions(positions, binding, resolution, resolutions.values(), offset));
+                        .ifPresent(offset -> addLabeledPositions(positions, labels.get(binding), offset));
                 return;
             }
             boolean singleNode = resolutions.values().stream()
@@ -72,7 +74,7 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
                             .or(() -> singleNode ? meta.consumerOffset(pipelineId) : Optional.empty()))
                     .orElse(null);
             if (offset != null) {
-                addLabeledPositions(positions, binding, resolution, resolutions.values(), offset);
+                addLabeledPositions(positions, labels.get(binding), offset);
             }
         });
         if (nativeStore != null) nativeStore.verifySinkObservation(scope, revision, () -> {
@@ -103,13 +105,11 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
         }
     }
 
-    private static void addLabeledPositions(Map<String, String> positions, String binding,
-            SourceCaptureResolution resolution, java.util.Collection<SourceCaptureResolution> resolutions,
+    private static void addLabeledPositions(Map<String, String> positions, Map<String, String> labels,
             ConsumerOffset offset) {
         var confirmed = new LinkedHashMap<String, String>();
-        addConfirmedPositions(confirmed, resolution.tables(), offset);
-        confirmed.forEach((table, position) -> positions.put(PipelineTableSelection.label(binding, table,
-                resolutions.stream().map(SourceCaptureResolution::tables)), position));
+        addConfirmedPositions(confirmed, labels.keySet(), offset);
+        confirmed.forEach((table, position) -> positions.put(labels.get(table), position));
     }
 
     /** The same durable acknowledgement projection serves live samples and stored-position fallbacks. */

@@ -28,6 +28,7 @@ import io.tapstate.core.model.RenameCase;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
 import io.tapstate.core.model.Settings;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
@@ -51,6 +52,10 @@ import java.util.function.Function;
 public final class PipelineRepresentation {
 
     private static final String FIELDS_KEY = "fields";
+    private static final String RENAME_KEY = "rename";
+    private static final String PREFIX_KEY = "prefix";
+    private static final String SUFFIX_KEY = "suffix";
+    private static final String REPLACE_KEY = "replace";
     private static final String SOFT_DELETE_KEY = "soft_delete";
 
     private final PipelineDagProjection dagProjection = new PipelineDagProjection();
@@ -67,6 +72,11 @@ public final class PipelineRepresentation {
             String contentHash,
             List<PipelineSourceSummary> sourceSummaries,
             PipelineStatus status) {
+        return toView(pipeline, contentHash, sourceSummaries, status, null, null);
+    }
+
+    PipelineView toView(PipelineResource pipeline, String contentHash, List<PipelineSourceSummary> sourceSummaries,
+            PipelineStatus status, PipelineOutputNames.Description resolved, ServeResource shared) {
         Objects.requireNonNull(pipeline, "pipeline");
         Objects.requireNonNull(contentHash, "contentHash");
         Objects.requireNonNull(sourceSummaries, "sourceSummaries");
@@ -90,7 +100,7 @@ public final class PipelineRepresentation {
                 serveValue(pipeline.serve()),
                 settingsValue(pipeline.settings()),
                 pipeline.experimental(),
-                dagProjection.project(pipeline, summaries),
+                dagProjection.project(pipeline, summaries, resolved, shared),
                 contentHash,
                 status);
     }
@@ -652,7 +662,7 @@ public final class PipelineRepresentation {
             value.put("id", element.id());
             value.put("source", element.source());
             value.put("writeMode", element.writeMode() == null ? null : element.writeMode().name());
-            value.put("rename", renameValue(element.rename()));
+            value.put(RENAME_KEY, renameValue(element.rename()));
             value.put("ddl", element.ddl() == null ? null : element.ddl().name());
             value.put("onFullLoad", element.onFullLoad() == null ? null : element.onFullLoad().name());
             value.put("execution", executionValue(element.execution()));
@@ -676,8 +686,12 @@ public final class PipelineRepresentation {
         Map<String, Object> value = new LinkedHashMap<>();
         value.put("map", rename.map());
         value.put("case", rename.caseMode() == null ? null : rename.caseMode().name());
-        value.put("prefix", rename.prefix());
-        value.put("suffix", rename.suffix());
+        value.put(PREFIX_KEY, rename.prefix());
+        value.put(SUFFIX_KEY, rename.suffix());
+        if (rename.literalTables() != null) value.put("literalTables", rename.literalTables());
+        if (rename.replace() != null) {
+            value.put(REPLACE_KEY, Map.of("from", rename.replace().from(), "to", rename.replace().to()));
+        }
         return Collections.unmodifiableMap(value);
     }
 
@@ -923,7 +937,7 @@ public final class PipelineRepresentation {
                     requiredText(value, "source", path),
                     enumValue(value(value, "write_mode", "writeMode"), WriteMode.values(), WriteMode::yaml,
                             path + ".writeMode"),
-                    rename(objectOrNull(value.get("rename"), path + ".rename")),
+                    rename(objectOrNull(value.get(RENAME_KEY), path + ".rename")),
                     enumValue(value.get("ddl"), DdlPolicy.values(), DdlPolicy::yaml, path + ".ddl"),
                     enumValue(value(value, "on_full_load", "onFullLoad"), OnFullLoad.values(), OnFullLoad::yaml,
                             path + ".onFullLoad"),
@@ -984,11 +998,79 @@ public final class PipelineRepresentation {
         if (value == null) {
             return null;
         }
+        return rename(value, stringMap(objectOrNull(value.get("map"), "rename.map"), "rename.map"));
+    }
+
+    // The graph already stores explicit exceptions in tableMappings. Never fold the display
+    // name of its first table back into the rule, even when the last rule has been cleared.
+    static RenameSpec graphRename(Object raw, Map<String, String> mappings) {
+        var rules = object(raw, RENAME_KEY);
+        // Published rules include map even when no exceptions were configured.
+        Object rawMap = rules.remove("map");
+        if (rawMap != null) {
+            var published = new LinkedHashMap<String, String>();
+            object(rawMap, "rename.map").forEach((key, value) -> {
+                if (fromRef(key, "rename.map key") instanceof FromRef.Regex)
+                    throw malformed("rename.map requires literal table names");
+                published.put(key, requiredString(value, "rename.map entry"));
+            });
+            if (!published.isEmpty() && !mappings.isEmpty() && !mappings.equals(published))
+                throw malformed("rename.map conflicts with tableMappings");
+            if (mappings.isEmpty()) mappings = published;
+        }
+        if (rules.get("literalTables") instanceof List<?> names && !mappings.isEmpty()) {
+            for (Object name : names) {
+                if (!(name instanceof String table) || !table.contains(".") || !mappings.containsKey(table))
+                    throw malformed("rename.literalTables requires dotted rename.map keys");
+            }
+        }
+        for (String key : rules.keySet()) {
+            if (!java.util.Set.of(REPLACE_KEY, "case", PREFIX_KEY, SUFFIX_KEY, "literalTables").contains(key)) {
+                throw malformed("rename contains an unsupported rule");
+            }
+        }
+        if (rules.isEmpty() && mappings.isEmpty()) {
+            return null;
+        }
+        return rename(rules, mappings.isEmpty() ? null : mappings);
+    }
+
+    private static RenameSpec rename(Map<String, Object> value, Map<String, String> mappings) {
+        if (value.containsKey(REPLACE_KEY) && value.get(REPLACE_KEY) == null) {
+            throw malformed("rename.replace must be an object");
+        }
         return new RenameSpec(
-                stringMap(objectOrNull(value.get("map"), "rename.map"), "rename.map"),
-                enumValue(value.get("case"), RenameCase.values(), RenameCase::yaml, "rename.case"),
-                textOrNull(value.get("prefix"), "rename.prefix"),
-                textOrNull(value.get("suffix"), "rename.suffix"));
+                mappings,
+                renameCase(value.get("case")),
+                textOrNull(value.get(PREFIX_KEY), "rename.prefix"),
+                textOrNull(value.get(SUFFIX_KEY), "rename.suffix"),
+                replacement(objectOrNull(value.get(REPLACE_KEY), "rename.replace")),
+                stringsOrNull(value.get("literalTables"), "rename.literalTables"));
+    }
+
+    // An invalid draft value must not be echoed in preview and publication errors.
+    private static RenameCase renameCase(Object raw) {
+        String text = textOrNull(raw, "rename.case");
+        if (text == null) return null;
+        for (RenameCase mode : RenameCase.values()) {
+            if (mode.yaml().equals(text) || mode.name().equalsIgnoreCase(text)) return mode;
+        }
+        throw malformed("rename.case has an unsupported value");
+    }
+
+    private static RenameSpec.Replacement replacement(Map<String, Object> value) {
+        if (value == null) {
+            return null;
+        }
+        String from = textOrNull(value.get("from"), "rename.replace.from");
+        String to = textOrNull(value.get("to"), "rename.replace.to");
+        if (from == null || from.isEmpty()) {
+            throw malformed("rename.replace.from must be non-empty");
+        }
+        if (to == null || value.size() != 2) {
+            throw malformed("rename.replace requires exactly from and to");
+        }
+        return new RenameSpec.Replacement(from, to);
     }
 
     private static Storage storage(Map<String, Object> value) {

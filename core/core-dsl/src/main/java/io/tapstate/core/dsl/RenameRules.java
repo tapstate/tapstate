@@ -8,6 +8,7 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRef;
@@ -45,16 +46,10 @@ public final class RenameRules {
     }
 
     static void validate(Collection<Resource> batch) {
-        Map<String, SourceResource> sources = new LinkedHashMap<>();
-        for (Resource r : batch) {
-            if (r instanceof SourceResource s) {
-                sources.put(s.id(), s);
-            }
-        }
-        for (Resource r : batch) {
-            if (r instanceof PipelineResource p) {
-                checkPipeline(p, sources);
-            }
+        Map<String, Resource> byId = new LinkedHashMap<>();
+        for (var resource : batch) byId.put(resource.id(), resource);
+        for (var resource : batch) {
+            if (resource instanceof PipelineResource pipeline) checkPipeline(pipeline, byId);
         }
     }
 
@@ -134,7 +129,113 @@ public final class RenameRules {
         return selected;
     }
 
-    private static void checkPipeline(PipelineResource pipeline, Map<String, SourceResource> sources) {
+    /** A rule groups equal physical names within one writer. Distinct inputs still need explicit sharing. */
+    public static final class DestinationClaims {
+        private String original;
+        private boolean sameName = true;
+        private boolean explicit = true;
+        private String physicalKey;
+
+        public boolean add(SyncElement sync, String target, String table, String key, boolean closedPhysicalKey) {
+            var rule = sync.rename();
+            if (original == null) original = table;
+            sameName &= original.equals(table);
+            explicit &= rule != null && rule.replace() == null && rule.map() != null && target.equals(rule.map().get(key));
+            if (closedPhysicalKey) {
+                if (physicalKey == null) physicalKey = key;
+                explicit &= physicalKey.equals(key);
+            }
+            return sameName || explicit;
+        }
+    }
+
+    public static boolean renamesTables(SyncElement sync) {
+        var rule = sync.rename();
+        return rule != null && (rule.caseMode() != null || rule.replace() != null || (rule.map() != null && !rule.map().isEmpty())
+                || (rule.prefix() != null && !rule.prefix().isEmpty())
+                || (rule.suffix() != null && !rule.suffix().isEmpty()));
+    }
+
+    /** Check at composition time, including when a shared writer has changed since publication. */
+    public static void checkTransformedRename(RenameSpec rename, int index) {
+        if (rename != null && rename.replace() != null)
+            throw new DslException(DslError.COMPOSITION, "serve.sync[" + index + "].rename.replace", 0, 0, null,
+                    Map.of("detail", "Clear table replacement rules before adding a transform or view"));
+    }
+
+    private static void checkPipeline(PipelineResource pipeline, Map<String, Resource> byId) {
+        List<SyncElement> sync = switch (pipeline.serve()) {
+            case null -> null;
+            case ServeBlock.Inline inline -> inline.sync();
+            case ServeBlock.Use use -> byId.get(use.use()) instanceof ServeResource definition ? definition.sync() : null;
+        };
+        if (sync == null || sync.isEmpty()) return;
+        if (pipeline.view() != null || pipeline.transforms() != null && !pipeline.transforms().isEmpty()) {
+            for (int i = 0; i < sync.size(); i++) checkTransformedRename(sync.get(i).rename(), i);
+            checkTransformed(pipeline, byId);
+            return;
+        }
+        var declared = copyTables(pipeline, byId);
+        var selected = new LinkedHashSet<Upstream>();
+        var from = pipeline.serve() instanceof ServeBlock.Inline inline ? inline.from()
+                : ((ServeBlock.Use) pipeline.serve()).from();
+        var bindings = new LinkedHashSet<>(pipeline.sourceBindings());
+        if (from instanceof FromClause.Flow flow) for (var ref : flow.refs()) {
+            if (ref instanceof FromRef.Literal literal) selectLiteral(literal.ref(), bindings, declared, selected);
+            else if (ref instanceof FromRef.Regex regex) selectMatching(regex.pattern(), declared, selected);
+        } else selected.addAll(declared);
+        boolean open = pipeline.sources().stream().anyMatch(ref -> byId.get(ref.id()) instanceof SourceResource source
+                && (source.tables() == null || source.tables().isEmpty()
+                || source.tables().stream().anyMatch(TableRef.Regex.class::isInstance)));
+        var physical = new LinkedHashSet<String>();
+        for (var input : selected) physical.add(input.table());
+        Map<String, Map<String, String>> claimed = new LinkedHashMap<>();
+        var plain = new LinkedHashSet<String>();
+        for (int i = 0; i < sync.size(); i++) {
+            SyncElement element = sync.get(i);
+            checkBlankMapEntries(element.rename(), "serve.sync[" + i + "].rename.map");
+            // Dynamic and reusable selections defer plain writer checks. Keep
+            // the first claim so a renamed writer still cannot overlap it.
+            boolean repeat = !renamesTables(element) && !plain.add(element.source());
+            var groups = new LinkedHashMap<String, DestinationClaims>();
+            for (var input : selected) {
+                String key = TableRename.mappingKey(input.table(), input.source(), element.rename());
+                String target = TableRename.apply(key, element.rename());
+                boolean duplicate = groups.containsKey(target);
+                var group = groups.computeIfAbsent(target, ignored -> new DestinationClaims());
+                if (group.add(element, target, input.table(), key, !open && physical.contains(key)) && duplicate) continue;
+                if (!repeat || (!open && pipeline.serve() instanceof ServeBlock.Inline)) claim(target, input.table(), element, i, claimed);
+            }
+        }
+    }
+
+    private static void selectLiteral(String name, Set<String> bindings, Set<Upstream> declared, Set<Upstream> selected) {
+        int dot = name.indexOf('.');
+        if (dot > 0 && bindings.contains(name.substring(0, dot))) {
+            selected.add(new Upstream(name.substring(0, dot), name.substring(dot + 1)));
+        } else if (bindings.contains(name)) {
+            declared.stream().filter(input -> name.equals(input.source())).forEach(selected::add);
+        } else {
+            var matches = declared.stream().filter(input -> name.equals(input.table())).toList();
+            if (matches.isEmpty() && bindings.size() == 1) selected.add(new Upstream(bindings.iterator().next(), name));
+            else selected.addAll(matches);
+        }
+    }
+
+    private static void selectMatching(String expression, Set<Upstream> declared, Set<Upstream> selected) {
+        java.util.regex.Pattern pattern;
+        try {
+            pattern = java.util.regex.Pattern.compile(expression);
+        } catch (java.util.regex.PatternSyntaxException invalid) {
+            return; // Leave malformed selectors to the selector diagnostic.
+        }
+        for (var input : declared) {
+            if (pattern.matcher(input.table()).matches() || pattern.matcher(input.source()).matches()
+                    || pattern.matcher(input.source() + "." + input.table()).matches()) selected.add(input);
+        }
+    }
+
+    private static void checkTransformed(PipelineResource pipeline, Map<String, Resource> sources) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
             return;
         }
@@ -197,11 +298,10 @@ public final class RenameRules {
      * <p>A set, because the universe is one: a pipeline may list the same source twice, and one table
      * reached twice is still one table, not two colliding onto a name.
      */
-    private static Set<String> declaredTables(PipelineResource pipeline, Map<String, SourceResource> sources) {
+    private static Set<String> declaredTables(PipelineResource pipeline, Map<String, Resource> sources) {
         Set<String> tables = new LinkedHashSet<>();
         for (String sourceId : pipeline.sourceIds()) {
-            SourceResource source = sources.get(sourceId);
-            if (source == null || source.tables() == null) {
+            if (!(sources.get(sourceId) instanceof SourceResource source) || source.tables() == null) {
                 return Set.of();
             }
             for (TableRef ref : source.tables()) {
@@ -212,6 +312,19 @@ public final class RenameRules {
                         return Set.of();
                     }
                 }
+            }
+        }
+        return tables;
+    }
+
+    /** Resolve literal declarations per binding. Defer unknown names to discovery. */
+    private static Set<Upstream> copyTables(PipelineResource pipeline, Map<String, Resource> byId) {
+        var tables = new LinkedHashSet<Upstream>();
+        for (var ref : pipeline.sources()) {
+            if (!(byId.get(ref.id()) instanceof SourceResource source) || source.tables() == null) continue;
+            for (TableRef table : source.tables()) {
+                if (table instanceof TableRef.Literal literal) tables.add(new Upstream(ref.binding(), literal.name()));
+                else if (table instanceof TableRef.Spec spec) tables.add(new Upstream(ref.binding(), spec.name()));
             }
         }
         return tables;

@@ -33,6 +33,12 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
 
     static DraftPreviewModels capture(StorePort store, StoreBackedDagSource source, DraftModelInputs inputs,
             PipelineResource selected, String outputId, DraftModelSelection selection, Runnable checkActive) throws InterruptedException {
+        return capture(store, source, inputs, selected, outputId, selection, checkActive, selected);
+    }
+
+    static DraftPreviewModels capture(StorePort store, StoreBackedDagSource source, DraftModelInputs inputs,
+            PipelineResource selected, String outputId, DraftModelSelection selection, Runnable checkActive,
+            PipelineResource original) throws InterruptedException {
         String id = selected.id();
         var draft = store.drafts().get(id).orElseThrow(() -> new TapstateException(PipelineDraftError.NOT_FOUND, Map.of("id", id), null));
         if (draft.revision() != selection.revision()) throw new TapstateException(PipelineDraftError.REVISION_CONFLICT, Map.of("id", id), null);
@@ -62,7 +68,10 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
         }
         var upstream = new PipelineResource(id, null, selected.sources(), selected.transforms() == null ? List.of() : selected.transforms(),
                 null, null, null, null);
-        var plans = source.draftModelOutputs(selection.nodeId(), new ModelBranch(upstream, refs, rename), inputs, null);
+        boolean direct = sync != null && original.view() == null
+                && (original.transforms() == null || original.transforms().isEmpty());
+        var plans = source.draftModelOutputs(selection.nodeId(), new ModelBranch(upstream, refs, rename), inputs,
+                null, direct);
         var models = store.draftModels();
         var rows = DraftNodeModels.materialize(models, id, selection.revision(), plans);
         long delayMillis = 100;

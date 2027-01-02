@@ -1,6 +1,8 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
+import io.tapstate.core.dsl.RenameRules;
 import io.tapstate.core.model.PipelineConnectorNodes;
 import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.dsl.NodeModelEvidence;
@@ -336,7 +338,72 @@ final class TargetModelResolver {
         if (rename == null) {
             return target;
         }
-        return new TargetTable(TableRename.apply(target.name(), rename), target.fields(), target.indexes(), target.unwindIdentity());
+        return renamedTable(target, TableRename.apply(target.name(), rename));
+    }
+
+    private static TargetTable renamedTable(TargetTable target, String name) {
+        if (name == null || name.isBlank()) {
+            throw new TapstateException(DslError.ILLEGAL_VALUE, Map.of("path", "serve.sync.rename",
+                    "value", target.name(), "expected", "a non-blank target table name"), null);
+        }
+        return new TargetTable(name, target.fields(), target.indexes(), target.unwindIdentity());
+    }
+
+    /** Unlike affixes, case conversion and replacement can collapse distinct source names. */
+    static boolean canCollapseNames(RenameSpec rename) {
+        return rename != null && (rename.caseMode() != null || rename.replace() != null);
+    }
+
+    static boolean checksDestinations(PipelineResource pipeline, SyncElement sync) {
+        return pipeline.view() == null && (pipeline.transforms() == null || pipeline.transforms().isEmpty())
+                && RenameRules.renamesTables(sync);
+    }
+
+    /** Recheck names that could not be enumerated when the workspace was validated. */
+    static void checkDestinations(PipelineResource pipeline, List<SyncElement> sinks, Set<String> streams,
+            Map<String, TargetTable> inputs, Map<String, String> owners,
+            java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {
+        conflictingDestinations(pipeline, sinks, streams, inputs, owners, resolved, (destination, error) -> { throw error; });
+    }
+
+    record Destination(String connection, String table) {}
+
+    /** Catalog reads can omit just the conflicting landings. A writer rejects the entire request. */
+    static Set<Destination> conflictingDestinations(PipelineResource pipeline, List<SyncElement> sinks,
+            Set<String> streams, Map<String, TargetTable> inputs, Map<String, String> owners,
+            java.util.function.BiFunction<SyncElement, String, TargetTable> resolved,
+            java.util.function.BiConsumer<Destination, TapstateException> invalid) {
+        var conflicts = new LinkedHashSet<Destination>();
+        record Claim(int index, boolean renames, RenameRules.DestinationClaims group) {}
+        boolean union = RenameRules.servesUnion(pipeline);
+        var claimed = new LinkedHashMap<Destination, Claim>();
+        for (int index = 0; index < sinks.size(); index++) {
+            var sink = sinks.get(index);
+            boolean renames = checksDestinations(pipeline, sink);
+            for (String stream : streams) {
+                var model = resolved.apply(sink, stream);
+                if (model == null) continue; // An invalid single name was already diagnosed by the catalog.
+                var destination = new Destination(sink.source(), model.name());
+                var table = inputs.get(stream).name();
+                var key = mappingKey(stream, table, sink.rename(), owners);
+                var previous = claimed.get(destination);
+                if (previous == null) {
+                    var group = new RenameRules.DestinationClaims();
+                    group.add(sink, model.name(), table, key, false);
+                    claimed.put(destination, new Claim(index, renames, group));
+                    continue;
+                }
+                // Plain syncs and legacy transform rules retain their existing checks.
+                if (!previous.renames() && !renames) continue;
+                if (previous.index() == index && (union || previous.group().add(sink, model.name(), table, key, false))) continue;
+                if (!conflicts.add(destination)) continue;
+                invalid.accept(destination, new TapstateException(DslError.COMPOSITION,
+                        Map.of("path", "serve.sync.rename",
+                                "detail", "Multiple streams would write target table '" + model.name()
+                                        + "' on '" + sink.source() + "' without a shared Union"), null));
+            }
+        }
+        return conflicts;
     }
 
     /**
@@ -391,7 +458,14 @@ final class TargetModelResolver {
     static Map<String, TargetTable> syncTargets(PipelineResource pipeline, Map<String, TargetTable> targets,
             Iterable<String> streams, SyncElement sync, Map<String, String> owners) {
         var resolved = syncTargets(targets, streams, sync, owners);
-        if (!io.tapstate.core.dsl.RenameRules.servesUnion(pipeline) || resolved.size() < 2) return resolved;
+        if (resolved.size() < 2) return resolved;
+        if (!RenameRules.servesUnion(pipeline)) {
+            if (checksDestinations(pipeline, sync)) {
+                checkDestinations(pipeline, List.of(sync), resolved.keySet(), targets, owners,
+                        (sink, stream) -> resolved.get(stream));
+            }
+            return resolved;
+        }
         var shared = new LinkedHashMap<String, TargetTable>();
         boolean append = sync.writeMode() == io.tapstate.core.model.WriteMode.APPEND;
         for (var target : resolved.values()) {
@@ -654,13 +728,16 @@ final class TargetModelResolver {
 
     static TargetTable renameForStream(String stream, TargetTable target, RenameSpec rename,
             Map<String, String> sourceIdByTable) {
-        // Older Wizard artifacts used a qualified source reference. Prefer the physical table's mapping.
-        String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(target.name()));
-        String qualified = sourceId == null ? null : sourceId + "." + target.name();
-        String legacyName = rename == null || rename.map() == null || qualified == null
-                || rename.map().containsKey(target.name()) ? null : rename.map().get(qualified);
-        return legacyName == null ? rename(target, rename)
-                : new TargetTable(legacyName, target.fields(), target.indexes(), target.unwindIdentity());
+        if (rename == null) return target;
+        if (rename.map() == null) return rename(target, rename);
+        String key = mappingKey(stream, target.name(), rename, sourceIdByTable);
+        return key.equals(target.name()) ? rename(target, rename) : renamedTable(target, rename.map().get(key));
+    }
+
+    /** Keep writer selection, collision checks and catalog identity on the same mapping entry. */
+    static String mappingKey(String stream, String table, RenameSpec rename, Map<String, String> sourceIdByTable) {
+        String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(table));
+        return TableRename.mappingKey(table, sourceId, rename);
     }
 
     /** The discovered field a key column names; a key naming no discovered field is a broken source model. */

@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
@@ -41,6 +42,81 @@ class ValidationDirectMappingsTest {
         assertThat(compiled.toString()).doesNotContain("secret","password");
         assertThat(compiled.getFirst().source().config()).containsEntry("password","source-secret");
     }
+    @Test
+    void directValidationUsesTheWritersMappingBeforeReplacement() {
+        java.util.Map.of("map: {input.orders: archive}", "archive",
+                "map: {input.orders: archive, orders: physical}", "physical",
+                "map: {input.orders: archive}, literalTables: [input.orders]", "invoices").forEach((rule, destination) -> {
+            var saved = saved("serve: {from: input.orders, sync: [{id: out, source: target, rename: {"
+                    + rule + ", replace: {from: orders, to: invoices}}}]}", List.of("orders"), List.of(destination), false);
+            assertThat(ValidationDirectMappings.declare(saved)).hasSize(1);
+        });
+    }
+
+    @Test
+    void unqualifiedRoutesCannotGuessBetweenAliases() {
+        var rule = new RenameSpec(Map.of("right.orders", "archive"), null, null, null);
+        var sink = new SyncElement("out", "target", null, rule, null);
+        var aliases = List.<SourceRef>of(new SourceRef.Spec("input", null, null, "left", null),
+                new SourceRef.Spec("input", null, null, "right", null));
+        for (var order : List.of(aliases, aliases.reversed())) {
+            var flow = new PipelineResource("flow", null, order, null, null, null, null, null);
+            var right = new ValidationDeclarations.Route("input", "orders", FromRef.literal("right.orders"), List.of());
+            assertThat(ValidationSelectedDeclarations.directTable(flow, right, "orders", sink)).isEqualTo("archive");
+            for (var ref : List.of(FromRef.regex(".*orders"), FromRef.literal("orders"))) {
+                var route = new ValidationDeclarations.Route("input", "orders", ref, List.of());
+                assertThatThrownBy(() -> ValidationSelectedDeclarations.directTable(flow, route, "orders", sink))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                            assertThat(failure.args()).containsEntry("field", "selection.sourceScope");
+                        });
+            }
+        }
+    }
+
+    @Test
+    void eitherQualifiedRouteMayOwnASavedDestination() {
+        for (String refs : List.of("[left.orders, right.orders]", "[right.orders, left.orders]")) {
+            var task = saved("serve: {from: " + refs + ", sync: [{id: out, source: target, rename: {map: {left.orders: archive}}}]}",
+                    List.of("orders", "orders"), List.of("orders", "archive"), false, false,
+                    "[{id: input, as: left}, {id: input, as: right}]");
+            assertThat(ValidationDirectMappings.declare(task)).hasSize(2);
+            var inputs = task.original();
+            var spec = inputs.task().comparison();
+            var declarations = new ValidationTaskStore.DeclarationInputs(new ValidationTaskStore.Selection("flow", List.of("out")),
+                    5, spec.dependencyHashes(), inputs.canonicalResources(), UUID.randomUUID());
+            var choices = spec.mappings().stream().map(m -> new ValidationSelectedDeclarations.Choice(
+                    m.mappingId(), m.outputId(), m.source().sourceId(), m.source().table())).toList();
+            assertThatThrownBy(() -> ValidationSelectedDeclarations.preflight(declarations, choices))
+                    .isInstanceOf(TapstateException.class).hasMessageContaining("targetTableScope");
+            var requestChoices = spec.mappings().stream().map(m -> new io.tapstate.runtime.probe.ValidationEvaluation.Choice(
+                    m.mappingId(), m.outputId(), m.source().sourceId(), m.source().table())).toList();
+            var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+            var inspected = new IllegalStateException("inspected");
+            org.mockito.Mockito.doAnswer(call -> {
+                var scope = ValidationSelectedDeclarations.preflight(declarations, call.getArgument(1));
+                assertThat(scope.mappings()).extracting(m -> m.mapping().target().table()).containsExactly("orders", "archive");
+                throw inspected;
+            }).when(reader).inspect(org.mockito.Mockito.any(), org.mockito.Mockito.anyList(), org.mockito.Mockito.any(),
+                    org.mockito.Mockito.anyMap(), org.mockito.Mockito.any(), org.mockito.Mockito.anyBoolean());
+            for (boolean refresh : List.of(false, true)) {
+                var request = new io.tapstate.runtime.probe.ValidationEvaluation.Request(declarations.selection(), requestChoices,
+                        ValidationMethod.COUNT, Map.of(), spec, java.time.Instant.now().plusSeconds(5), refresh, ValidationMethod.COUNT);
+                assertThatThrownBy(() -> new NativeValidationEvaluation(reader).evaluate(request)).isSameAs(inspected);
+            }
+            var checked = ValidationSelectedDeclarations.preflight(declarations,
+                    spec.mappings().stream().map(ValidationSelectedDeclarations.Choice::saved).toList());
+            assertThat(checked.mappings()).extracting(m -> m.mapping().target().table()).containsExactly("orders", "archive");
+        }
+    }
+
+    @Test
+    void bareValidationUsesTheResolvedAlias() {
+        var task = saved("serve: {from: orders, sync: [{id: out, source: target, rename: {map: {local.orders: archive}}}]}",
+                List.of("orders"), List.of("archive"), false, false, "[{id: input, as: local}]");
+        assertThat(ValidationDirectMappings.declare(task)).hasSize(1);
+    }
+
     @Test
     void nativeValidationResolvesQualifiedAliasesOfTheSamePhysicalSource() {
         var saved = saved("serve: { from: [root_input.orders, child_input.items], sync: [{ id: out, source: target }] }",
@@ -121,6 +197,17 @@ class ValidationDirectMappingsTest {
                 List.of("items"),List.of("items"),true);
         assertThatThrownBy(()->ValidationDirectMappings.compile(excluded,ValidationDirectMappingsTest::metadata))
                 .isInstanceOf(TapstateException.class).hasMessageContaining("sourceTableScope");
+    }
+    @Test void keywordDeletionMayHideAnotherSourceInADynamicSelection() {
+        var saved = saved("serve: { from: input, sync: [{ id: out, source: target, rename: "
+                        + "{ replace: {from: old_, to: ''} } }] }",
+                List.of("orders"), List.of("orders"), true);
+        assertThatThrownBy(() -> ValidationDirectMappings.declare(saved))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                    assertThat(failure.args()).containsEntry("rule", "direct.table-scope-unknown")
+                            .containsEntry("field", "from");
+                });
     }
     @Test void dynamicRenamesMustProveOneToOneScopeWithoutProbing() {
         var saved = saved("serve: { from: input, sync: [{ id: out, source: target, rename: { case: lower } }] }",

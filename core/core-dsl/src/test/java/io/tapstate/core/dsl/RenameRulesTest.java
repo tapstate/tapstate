@@ -2,6 +2,7 @@ package io.tapstate.core.dsl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 import io.tapstate.core.model.FromRef;
@@ -19,6 +20,7 @@ import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRef;
+import io.tapstate.core.model.canonical.CanonicalWriter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +34,384 @@ import org.junit.jupiter.api.Test;
  */
 class RenameRulesTest {
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"direct", "inline", "use", "js"})
+    void reusableServeRejectsKnownReplacementConflictsBeforeDiscovery(String kind) {
+        boolean filtered = !kind.equals("direct");
+        var strip = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
+        var sink = new SyncElement("a", "tgt", null, strip, null);
+        for (var tables : List.of(List.of("old_orders", "orders"), List.of("old_"), List.of("old_items"))) {
+            if (kind.equals("js") && tables.size() > 1) continue;
+            var resources = batch(tables, List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new io.tapstate.core.model.ServeResource("shared", null, List.of(sink), null, null, null));
+            var inputs = new FromClause.Flow(tables.stream().<FromRef>map(table -> FromRef.literal("src." + table)).toList());
+            List<Step> steps = filtered ? List.of(Step.inline("f", inputs, new TransformBody.Filter("true"), null)) : null;
+            if (kind.equals("js")) steps = List.of(Step.inline("f", inputs, new TransformBody.Js("return event;"), null));
+            if (kind.equals("use")) {
+                resources.add(new io.tapstate.core.model.TransformResource("keep", null, new TransformBody.Filter("true"), null));
+                steps = List.of(Step.use("f", "keep", inputs));
+            }
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), steps, null,
+                    new ServeBlock.Use(null, "shared", filtered ? FromClause.list(FromRef.literal("f")) : inputs), null, null));
+            if (filtered) assertThatThrownBy(() -> RenameRules.validate(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+                assertThat(error.path()).isEqualTo("serve.sync[0].rename.replace");
+            });
+            else if (tables.contains("old_items")) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+                assertThat(error.code()).isEqualTo(tables.size() == 1 ? DslError.ILLEGAL_VALUE : DslError.COMPOSITION);
+                assertThat(error.path()).isEqualTo("serve.sync[0].rename");
+            });
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "transforms: [{id: f, type: filter, from: src.orders, expr: 'true'}]",
+            "view: {id: f, from: src.orders, primary_key: id}"})
+    void directReplacementCannotBeCarriedThroughATransform(String stage) {
+        var resources = batch(List.of("orders"), List.of(), List.of("tgt"));
+        resources.removeLast();
+        String yaml = """
+                version: tapstate/v1
+                kind: pipeline
+                id: transformed
+                source: src
+                %s
+                serve: {from: f, sync: [{source: tgt, rename: {map: {orders: archive}, prefix: old_, suffix: _ok, case: upper%s}}]}
+                """;
+        resources.add(new DslParser().parse(yaml.formatted(stage, ", replace: {from: old_, to: ''}")));
+        assertThatThrownBy(() -> RenameRules.validate(resources)).isInstanceOfSatisfying(DslException.class, error -> {
+            assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+            assertThat(error.path()).isEqualTo("serve.sync[0].rename.replace");
+        });
+        resources.removeLast();
+        resources.add(new DslParser().parse(yaml.formatted(stage, "")));
+        assertThatCode(() -> RenameRules.validate(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void mixedSelectionsRetainKnownInputs() {
+        for (boolean reusable : List.of(true, false)) {
+            for (boolean conflict : List.of(false, true)) {
+                var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
+                var sink = new SyncElement("a", "tgt", null, rule, null);
+                var resources = batch(List.of("old_orders", "orders"), List.of(sink), List.of("tgt"));
+                resources.removeLast();
+                var refs = new ArrayList<FromRef>();
+                refs.add(FromRef.literal("src.old_orders"));
+                if (conflict) refs.add(FromRef.literal("src.orders"));
+                resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                        List.of(TableRef.regex(".*")), null, null));
+                refs.add(FromRef.regex("other.*"));
+                var from = new FromClause.Flow(refs);
+                if (reusable) resources.add(new io.tapstate.core.model.ServeResource("shared", null, List.of(sink), null, null, null));
+                ServeBlock serve = reusable ? new ServeBlock.Use(null, "shared", from)
+                        : new ServeBlock.Inline(null, from, List.of(sink), null, null);
+                resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")),
+                        null, null, serve, null, null));
+                if (conflict) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                        error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+                else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            }
+        }
+    }
+
+    @Test
+    void qualifiedEntriesCannotHideTwoIndependentWriters() {
+        var rule = new RenameSpec(Map.of("src.a", "combined", "b", "combined", "c", "combined"), null, null, null);
+        for (var order : List.of(List.of("a", "b", "c"), List.of("b", "c", "a"))) {
+            var resources = batch(order, List.of(new SyncElement("s", "tgt", null, rule, null)), List.of("tgt"));
+            assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
+    @Test
+    void aQualifiedIdentityCannotBridgePlainAndExplicitWriters() {
+        var rule = new RenameSpec(Map.of("src.orders", "orders", "items", "orders"), null, null, null);
+        var sink = new SyncElement("sink", "tgt", null, rule, null);
+        var refs = List.<FromRef>of(FromRef.literal("src.orders"), FromRef.literal("other.orders"), FromRef.literal("src.items"));
+        for (var order : List.of(refs, refs.reversed(), List.of(refs.get(1), refs.get(0), refs.get(2)))) {
+            var task = new PipelineResource("p", null, List.of(SourceRef.bare("src"), SourceRef.bare("other")),
+                    null, null, new ServeBlock.Inline(null, new FromClause.Flow(order), List.of(sink), null, null), null, null);
+            var resources = batch(List.of("orders", "items"), List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new SourceResource("other", null, "mysql", Map.of("host", "other"), SourceMode.CDC,
+                    List.of(TableRef.literal("orders")), null, null));
+            resources.add(task);
+            assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
+    @Test
+    void aQualifiedKeyCannotHideAReplacementCollision() {
+        var rule = new RenameSpec(Map.of("src.orders", "src.orders"), null, null, null, new RenameSpec.Replacement("old_", ""));
+        var sinks = List.of(new SyncElement("s", "tgt", null, rule, null));
+        var tables = List.of("orders", "src.orders");
+        for (var order : List.of(tables, tables.reversed())) {
+            var resources = batch(tables, sinks, List.of("tgt"));
+            resources.removeLast();
+            var from = new FromClause.Flow(order.stream().map(name -> (FromRef) FromRef.literal("src." + name)).toList());
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                    new ServeBlock.Inline(null, from, sinks, null, null), null, null));
+            assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
+    @Test
+    void aRetainedExceptionDoesNotSplitUnchangedSharedTables() {
+        var sink = new SyncElement("a", "tgt", null, new RenameSpec(Map.of("customers", "clients"), null, null, null), null);
+        var resources = batch(List.of("orders"), List.of(sink), List.of("tgt"));
+        resources.removeLast();
+        resources.add(new SourceResource("other", null, "mysql", Map.of("host", "other"), SourceMode.CDC,
+                List.of(TableRef.literal("orders")), null, null));
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src"), SourceRef.bare("other")), null, null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("src.orders"), FromRef.literal("other.orders")),
+                        List.of(sink), null, null), null, null));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void reusablePlainWritersReserveTheirSharedDestination() {
+        var a = new SyncElement("a", "tgt", null, null, null);
+        var b = new SyncElement("b", "tgt", null, null, null);
+        var c = new SyncElement("c", "tgt", null, new RenameSpec(Map.of("orders", "orders"), null, null, null), null);
+        for (var sinks : List.of(List.of(a, b), List.of(a, b, c), List.of(c, a, b))) {
+            var resources = batch(List.of("orders"), sinks, List.of("tgt"));
+            resources.removeLast();
+            resources.add(new io.tapstate.core.model.ServeResource("shared", null, sinks, null, null, null));
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                    new ServeBlock.Use(null, "shared", FromClause.list(FromRef.literal("src.orders"))), null, null));
+            if (sinks.contains(c)) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOf(DslException.class);
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
+    void dynamicPlainSyncsKeepTheirClaimsAgainstRenamedWriters() {
+        var a = new SyncElement("a", "tgt", null, null, null);
+        var b = new SyncElement("b", "tgt", null, null, null);
+        for (boolean mixed : List.of(true, false)) for (String output : List.of("orders", "archive")) {
+            var c = new SyncElement("c", "tgt", null, new RenameSpec(Map.of("orders", output), null, null, null), null);
+            for (var sinks : List.of(List.of(a, b), List.of(a, b, c), List.of(c, a, b))) {
+                var resources = batch(List.of(), sinks, List.of("tgt"));
+                resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                        mixed ? List.of(TableRef.literal("orders"), TableRef.regex("items.*")) : List.of(TableRef.regex(".*")), null, null));
+                resources.set(2, new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                        new ServeBlock.Inline(null, FromRef.literal(mixed ? "src" : "src.orders"), sinks, null, null), null, null));
+                if (sinks.contains(c) && output.equals("orders"))
+                    assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOf(DslException.class);
+                else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            }
+        }
+    }
+
+    @Test
+    void qualifiedSelectionDoesNotServeItsPhysicalSibling() {
+        var rule = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("src.", ""));
+        var sink = new SyncElement("a", "tgt", null, rule, null);
+        var resources = batch(List.of("orders", "src.orders"), List.of(sink), List.of("tgt"));
+        assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOf(DslException.class);
+        resources.removeLast();
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                new ServeBlock.Inline(null, FromRef.literal("src.orders"), List.of(sink), null, null), null, null));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"absent", "empty", "mapped", "prefix", "suffix", "case", "replace"})
+    void identicalExplicitKeysKeepTheirOriginalGrouping(String mode) {
+        RenameSpec rule = switch (mode) {
+            case "replace" -> new RenameSpec(null, null, null, null, new RenameSpec.Replacement("orders", "live_orders"));
+            case "absent" -> null;
+            case "prefix" -> new RenameSpec(null, null, "live_", null);
+            case "suffix" -> new RenameSpec(null, null, null, "_v1");
+            case "case" -> new RenameSpec(null, RenameCase.UPPER, null, null);
+            case "empty" -> new RenameSpec(null, null, null, null);
+            default -> new RenameSpec(Map.of("orders", "combined"), null, null, null);
+        };
+        var sink = new SyncElement("a", "tgt", null, rule, null);
+        var resources = batch(List.of("orders"), List.of(sink), List.of("tgt"));
+        resources.removeLast();
+        resources.add(new SourceResource("other", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                List.of(TableRef.literal("orders")), null, null));
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src"), SourceRef.bare("other")), null, null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("src.orders"), FromRef.literal("other.orders")),
+                        List.of(sink), null, null), null, null);
+        resources.add(pipeline);
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        resources.removeLast();
+        resources.add(new DslParser().parse(new CanonicalWriter().write(pipeline)));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void unselectedPhysicalSiblingDoesNotReserveAQualifiedMapping() {
+        for (boolean literal : List.of(false, true)) {
+            var rule = new RenameSpec(Map.of("src.orders", "customers"), null, null, null, null,
+                    literal ? List.of("src.orders") : null);
+            var sink = new SyncElement("a", "tgt", null, rule, null);
+            var resources = batch(List.of("orders", "src.orders", "customers"), List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                    new ServeBlock.Inline(null, FromClause.list(FromRef.literal("orders"), FromRef.literal("customers")),
+                            List.of(sink), null, null), null, null));
+            if (literal) assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            else assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOf(DslException.class);
+        }
+    }
+
+    @Test
+    void onlyExplicitLiteralMarkersDisableTheQualifiedFallback() {
+        for (boolean marked : List.of(false, true)) {
+            var rule = new RenameSpec(Map.of("src.old_", "archive"), null, null, null,
+                    new RenameSpec.Replacement("old_", ""), marked ? List.of("src.old_") : null);
+            var sink = new SyncElement("a", "tgt", null, rule, null);
+            var tables = List.of("old_", "src.old_");
+            var resources = batch(tables, List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                    new ServeBlock.Inline(null, FromRef.literal("src.old_"), List.of(sink), null, null), null, null));
+            if (marked) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void closedPhysicalMappingsCannotMergeIndependentTables(boolean keyed, boolean prefix) {
+        for (String qualifier : List.of("src.", "")) {
+            var rename = new RenameSpec(Map.of(qualifier + "orders_eu", "orders", qualifier + "orders_us", "orders"),
+                    null, prefix ? "live_" : null, null);
+            var sink = new SyncElement("a", "tgt", null, rename, null, null, null,
+                    keyed ? List.of("id") : null, null);
+            var resources = batch(List.of("orders_eu", "orders_us"), List.of(sink), List.of("tgt"));
+            if (qualifier.isEmpty()) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(
+                    DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+            else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
+    void explicitLegacySharingSurvivesWorkspaceAndCanonicalPublication() {
+        for (boolean keyed : List.of(false, true)) {
+            var map = Map.of("orders_eu", "orders", "orders_us", "orders");
+            for (boolean replacement : List.of(false, true)) {
+                var rules = new RenameSpec(map, null, null, null,
+                        replacement ? new RenameSpec.Replacement("old_", "") : null);
+                var sink = new SyncElement("a", "tgt", null, rules, null, null, null,
+                        keyed ? List.of("id") : null, null);
+                var resources = batch(List.of(), List.of(sink), List.of("tgt"));
+                resources.set(0, new SourceResource("src", null, "mysql", Map.of("host", "h"), SourceMode.CDC,
+                        List.of(TableRef.regex(".*")), null, null));
+                resources.removeLast();
+                var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src")), null, null,
+                        new ServeBlock.Inline(null, FromClause.list(FromRef.literal("src.orders_eu"),
+                                FromRef.literal("src.orders_us")), List.of(sink), null, null), null, null);
+                resources.add(new DslParser().parse(new CanonicalWriter().write(pipeline)));
+                if (replacement) assertThatThrownBy(() -> Workspace.of(resources)).isInstanceOfSatisfying(
+                        DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+                else assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            }
+        }
+    }
+
+    @Test
+    void literalReplacementRoundTripsAndRequiresExactlyTwoOperands() {
+        var parser = new DslParser();
+        var writer = new CanonicalWriter();
+        var pipeline = (PipelineResource) parser.parse(replacementDocument("{from: tmp_, to: ''}"));
+        var rule = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst().rename();
+        assertThat(rule.replace().from()).isEqualTo("tmp_");
+        assertThat(rule.replace().to()).isEmpty();
+        String canonical = writer.write(pipeline);
+        assertThat(writer.write(parser.parse(canonical))).isEqualTo(canonical);
+        assertThat(canonical).contains("replace:", "from: tmp_", "to: \"\"");
+        for (String invalid : List.of("{from: '', to: y}", "{to: y}", "{from: x}",
+                "{from: x, to: y, regex: true}", "[x, y]")) {
+            assertThatThrownBy(() -> parser.parse(replacementDocument(invalid)))
+                    .isInstanceOfSatisfying(DslException.class,
+                            error -> assertThat(error.path()).contains("rename.replace"));
+        }
+    }
+
+    @Test
+    void duplicateReplacementObjectsCannotHideTheFirstRuleInEitherServeForm() {
+        for (boolean inline : List.of(true, false)) {
+            String header = inline
+                    ? "version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\nserve:\n  from: src\n  "
+                    : "version: tapstate/v1\nkind: serve\nid: reusable\n";
+            for (String first : List.of("private-first", "''")) {
+                String document = header + "sync: [{source: dst, rename: {replace: {from: " + first
+                        + ", to: ''}, replace: {from: private-second, to: ''}}}]\n";
+                assertDuplicate(document, inline ? 7 : 4, (inline ? "serve." : "") + "sync[0].rename.replace");
+            }
+        }
+    }
+
+    @Test
+    void replacementRejectsTheSecondOccurrenceOfEachOperandAtItsLocation() {
+        for (String field : List.of("from", "to")) {
+            String document = replacementPipeline("from: old_, to: next_, " + field + ": private-value");
+            assertDuplicate(document, 7, "serve.sync[0].rename.replace." + field);
+        }
+    }
+
+    private static void assertDuplicate(String document, int line, String path) {
+        String key = path.substring(path.lastIndexOf('.') + 1);
+        int column = document.lines().toList().get(line - 1).lastIndexOf(key + ":") + 1;
+        assertThatThrownBy(() -> new DslParser().parse(document))
+                .isInstanceOfSatisfying(DslException.class, error -> {
+                    assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                    assertThat(error.path()).isEqualTo(path);
+                    assertThat(error.line()).isEqualTo(line);
+                    assertThat(error.column()).isEqualTo(column);
+                    assertThat(error.getMessage()).doesNotContain("private-");
+                });
+    }
+
+    @Test
+    void replacementChecksTheYamlTypeOfEachOperandAndPreservesQuotedText() {
+        var parser = new DslParser();
+        for (var token : List.of("null", "13", "true", "false", "1.25")) {
+            for (var field : List.of("from", "to")) {
+                String operands = field.equals("from") ? "from: " + token + ", to: ''" : "from: old_, to: " + token;
+                assertThatThrownBy(() -> parser.parse(replacementPipeline(operands)))
+                        .isInstanceOfSatisfying(DslException.class, error -> {
+                            assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                            assertThat(error.path()).isEqualTo("serve.sync[0].rename.replace." + field);
+                            assertThat(error.line()).isEqualTo(7);
+                            assertThat(error.column()).isPositive();
+                        });
+            }
+            var pipeline = parser.parse(replacementPipeline("from: '" + token + "', to: '" + token + "'"));
+            var reopened = (PipelineResource) parser.parse(new CanonicalWriter().write(pipeline));
+            assertThat(((ServeBlock.Inline) reopened.serve()).sync().getFirst().rename().replace())
+                    .isEqualTo(new RenameSpec.Replacement(token, token));
+        }
+    }
+
+    private static String replacementPipeline(String operands) {
+        return replacementDocument("{" + operands + "}");
+    }
+
+    private static String replacementDocument(String value) {
+        return """
+                version: tapstate/v1
+                kind: pipeline
+                id: mirror
+                source: src
+                serve:
+                  from: src
+                  sync: [{source: dst, rename: {replace: %s}}]
+                """.formatted(value);
+    }
+
     @Test
     void rejects_a_rename_map_that_names_a_blank_target_table() {
         Throwable thrown = catchThrowable(() -> workspace(
@@ -41,6 +421,15 @@ class RenameRulesTest {
         DslException ex = (DslException) thrown;
         assertThat(ex.code()).isEqualTo(DslError.ILLEGAL_VALUE);
         assertThat(ex.path()).isEqualTo("serve.sync[0].rename.map");
+    }
+
+    @Test
+    void deletingAKeywordCannotEmptyANameOrMergeTwoTables() {
+        var strip = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
+        assertThat(catchThrowable(() -> workspace(strip, "old_"))).isInstanceOfSatisfying(
+                DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+        assertThat(catchThrowable(() -> workspace(strip, "old_orders", "orders"))).isInstanceOfSatisfying(
+                DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
     }
 
     @Test

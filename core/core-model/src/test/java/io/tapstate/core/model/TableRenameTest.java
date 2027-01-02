@@ -27,6 +27,16 @@ class TableRenameTest {
     }
 
     @Test
+    void replacesAllLiteralMatchesBeforeCaseAndAffixesUnlessAnExplicitMappingWins() {
+        var rule = new RenameSpec(Map.of("old.orders", "As.Is"), RenameCase.LOWER, "OLD_", "_V1",
+                new RenameSpec.Replacement("old.", "$X"));
+        assertThat(TableRename.apply("old.orders", rule)).isEqualTo("As.Is");
+        assertThat(TableRename.apply("old.A_old.B_OLD.C_oldx", rule)).isEqualTo("OLD_$xa_$xb_old.c_oldx_V1");
+        var strip = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("tmp_", ""));
+        assertThat(TableRename.apply("tmp_orders_tmp_v1", strip)).isEqualTo("orders_v1");
+    }
+
+    @Test
     void bulk_table_rename_applies_case_before_prefix_and_suffix() {
         assertThat(TableRename.apply("PLAYER_ADDRESS", new RenameSpec(null, RenameCase.CAMEL, "ods_", "_v1")))
                 .isEqualTo("ods_playerAddress_v1");

@@ -3,6 +3,7 @@ package io.tapstate.control.core;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.MatchFieldsRules;
+import io.tapstate.core.dsl.RenameRules;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FieldRule;
@@ -19,6 +20,7 @@ import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
+import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.Settings;
 import io.tapstate.core.model.ViewBlock;
@@ -47,6 +49,7 @@ public final class PipelineDraftCompiler {
     private static final String TRANSFORM_UNION = "union";
     private static final String TRANSFORM_AGGREGATE = "aggregate";
     private static final String FIELD_SOURCE_ID = "sourceId";
+    private static final String FIELD_REASON = "reason";
     private static final String FIELD_DESTINATION_ID = "destinationId";
     private static final String FIELD_SOURCE = "source";
     private static final String NODE_TYPE_TARGET = "target";
@@ -1317,7 +1320,7 @@ public final class PipelineDraftCompiler {
             return PipelineRepresentation.body(transform.type(), transform.fields(),
                     "wizard.transform.fields");
         } catch (TapstateException error) {
-            Object reason = error.args().get("reason");
+            Object reason = error.args().get(FIELD_REASON);
             throw new IllegalArgumentException(reason instanceof String text
                     ? text : "invalid wizard " + transform.type() + " transform", error);
         }
@@ -1342,7 +1345,7 @@ public final class PipelineDraftCompiler {
             });
             return projection;
         } catch (TapstateException error) {
-            Object reason = error.args().get("reason");
+            Object reason = error.args().get(FIELD_REASON);
             throw new IllegalArgumentException(reason instanceof String text
                     ? text : "invalid wizard map transform", error);
         }
@@ -1600,9 +1603,11 @@ public final class PipelineDraftCompiler {
         var outputs = new LinkedHashMap<String, List<String>>();
         var refs = graphOutputs(nodeId, graph, outputs, new HashSet<>(), steps);
         if (refs.isEmpty()) throw new IllegalArgumentException("node requires an input: " + nodeId);
-        var active = modelBindings(graph, outputs.keySet(), steps);
+        boolean dynamicCopy = NODE_TYPE_TARGET.equals(selected.type()) && directCopy(graph)
+                && refs.stream().anyMatch(PipelineDraftCompiler::isRegexReference);
+        var active = dynamicCopy ? graph.bindings() : modelBindings(graph, outputs.keySet(), steps);
         var rename = NODE_TYPE_TARGET.equals(selected.type())
-                ? graphTargetRename(selected, graph.nodes(), graph.inputs(), graph.bindings(), steps) : null;
+                ? graphTargetNames(selected, graph, steps) : null;
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),
                 List.copyOf(steps.values()), null, null, null, Map.of());
         return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename,
@@ -1698,11 +1703,19 @@ public final class PipelineDraftCompiler {
             throw new IllegalArgumentException("target node requires an input: " + node.id());
         }
         String targetSource = requiredNodeText(node.sourceId(), "target source", node.id());
-        RenameSpec rename = graphTargetRename(node, prepared.nodes(), prepared.inputs(), prepared.bindings(), steps);
+        RenameSpec names;
+        try {
+            names = graphTargetNames(node, prepared, steps);
+        } catch (TapstateException error) {
+            if (error.code() != ControlError.MALFORMED_REQUEST) throw error;
+            // Draft preview and publication wrap invalid input. Model reads use the typed failure directly.
+            throw new IllegalArgumentException("invalid target rename: " + error.args().get(FIELD_REASON), error);
+        }
         String serveId = allocateServeId(graph, prepared.nodes().keySet(), node.id());
         return new ServeBlock.Inline(serveId,
                 new FromClause.Flow(refs.stream().map(PipelineDraftCompiler::graphFromRef).toList()),
-                List.of(syncTarget(node.id(), targetSource, writeMode(node.config(), node.id()), rename, node.config())),
+                List.of(syncTarget(node.id(), targetSource, writeMode(node.config(), node.id()), names,
+                        node.config())),
                 null, null);
     }
 
@@ -1755,19 +1768,79 @@ public final class PipelineDraftCompiler {
         return List.copyOf(result);
     }
 
-    private static RenameSpec graphTargetRename(PipelineDraft.Node target, Map<String, PipelineDraft.Node> nodes,
-            Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps) {
+    private static boolean directCopy(GraphInputs graph) {
+        return graph.nodes().values().stream()
+                .allMatch(node -> FIELD_SOURCE.equals(node.type()) || NODE_TYPE_TARGET.equals(node.type()));
+    }
+
+    private static RenameSpec graphTargetNames(PipelineDraft.Node target, GraphInputs graph,
+            Map<String, Step.Inline> steps) {
         Map<String, String> tableMappings = graphTargetMappings(target);
-        if (!tableMappings.isEmpty()) {
-            return new RenameSpec(tableMappings, null, null, null);
+        Object rules = target.config().get("rename");
+        if (tableMappings.isEmpty() && rules == null) {
+            return legacyTargetRename(target, graph, steps);
         }
+        boolean direct = directCopy(graph);
+        var rename = PipelineRepresentation.graphRename(rules == null ? Map.of() : rules, tableMappings);
+        if (!direct) RenameRules.checkTransformedRename(rename, 0);
+        if (rename == null || rename.map() == null) return rename;
+        var literals = new java.util.TreeSet<String>();
+        if (rename.literalTables() != null) literals.addAll(rename.literalTables());
+        if (target.metadata().get("retainedLiteralTables") instanceof List<?> hidden) {
+            for (Object name : hidden) if (name instanceof String table && table.contains(".")
+                    && rename.map().containsKey(table)) literals.add(table);
+        }
+        if (literals.isEmpty()) return rename;
+        // Keep provenance through publication. An absent sibling is not a map entry and can
+        // only trigger validation if it is actually selected or discovered.
+        var selected = new LinkedHashMap<>(rename.map());
+        if (direct) {
+            var active = selectedOutputs(graph, target.id(), selected.keySet());
+            for (String table : literals) if (!active.contains(table)) selected.remove(table);
+            literals.retainAll(selected.keySet());
+        }
+        if (selected.isEmpty() && rename.caseMode() == null && rename.prefix() == null && rename.suffix() == null
+                && rename.replace() == null) return null;
+        return new RenameSpec(selected.isEmpty() ? null : selected, rename.caseMode(), rename.prefix(), rename.suffix(),
+                rename.replace(), List.copyOf(literals));
+    }
+
+    private static Set<String> selectedOutputs(GraphInputs graph, String target, Set<String> mapped) {
+        Set<String> active = new LinkedHashSet<>();
+        for (String node : graph.inputs().getOrDefault(target, List.of())) {
+            var input = graphInputBinding(graph.nodes().get(node));
+            active.addAll(input.literalTables());
+            String prefix = Pattern.quote(graph.bindings().get(node).binding()) + "\\.";
+            for (var pattern : input.regexTables()) {
+                var scoped = Pattern.compile(prefix + pattern.pattern());
+                // A dotted physical name may also match another binding's scoped selector.
+                for (var ref : graph.bindings().values()) {
+                    String binding = ref.binding();
+                    for (String table : mapped) {
+                        if (scoped.matcher(table).matches() || scoped.matcher(binding + "." + table).matches()
+                                || scoped.matcher(binding).matches()) active.add(table);
+                    }
+                }
+            }
+        }
+        return active;
+    }
+
+    private static Set<String> graphOutputTables(PipelineDraft.Node target, GraphInputs graph,
+            Map<String, Step.Inline> steps) {
+        Set<String> tables = new LinkedHashSet<>();
+        for (String input : graph.inputs().getOrDefault(target.id(), List.of())) {
+            collectOutputTables(input, graph.nodes(), graph.inputs(), graph.bindings(), steps, new HashSet<>(), tables);
+        }
+        return tables;
+    }
+
+    private static RenameSpec legacyTargetRename(PipelineDraft.Node target, GraphInputs graph,
+            Map<String, Step.Inline> steps) {
         if (target.table() == null || target.table().isBlank()) {
             return null;
         }
-        Set<String> inputTables = new LinkedHashSet<>();
-        for (String input : inputs.getOrDefault(target.id(), List.of())) {
-            collectOutputTables(input, nodes, inputs, bindings, steps, new HashSet<>(), inputTables);
-        }
+        Set<String> inputTables = graphOutputTables(target, graph, steps);
         if (inputTables.size() != 1) {
             throw new IllegalArgumentException("target table requires exactly one upstream source table: " + target.id());
         }
@@ -2172,7 +2245,7 @@ public final class PipelineDraftCompiler {
         try {
             return PipelineRepresentation.body(node.type(), payload, "graph.nodes." + node.id());
         } catch (TapstateException error) {
-            Object reason = error.args().get("reason");
+            Object reason = error.args().get(FIELD_REASON);
             throw new IllegalArgumentException(reason instanceof String text
                     ? text : "invalid graph transform: " + node.id(), error);
         }

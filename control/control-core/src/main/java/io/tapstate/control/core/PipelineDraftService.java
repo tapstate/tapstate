@@ -13,6 +13,7 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -168,7 +169,7 @@ public final class PipelineDraftService {
         if (!Objects.equals(draft.baseArtifactHash(), baseArtifactHash)) {
             return new WriteResult(PipelineDraftMutation.ARTIFACT_CONFLICT, null);
         }
-        validateNewWizardMarkers(null, draft.wizard());
+        validateDraftEdit(null, draft);
         validateSourceNodeConfigs(draft);
         PipelineDraft created = new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), 1, draft.mode(),
                 draft.name(), draft.description(), draft.graph(), draft.wizard(), baseArtifactHash, null, null,
@@ -220,7 +221,7 @@ public final class PipelineDraftService {
         if (current.revision() != expectedRevision) {
             return new WriteResult(PipelineDraftMutation.REVISION_CONFLICT, null);
         }
-        validateNewWizardMarkers(current.wizard(), replacement.wizard());
+        validateDraftEdit(current, replacement);
         validateSourceNodeConfigs(replacement);
         PipelineDraft serverOwned = new PipelineDraft(pipelineId, replacement.schemaVersion(),
                 expectedRevision + 1, current.mode(), replacement.name(), replacement.description(),
@@ -229,6 +230,35 @@ public final class PipelineDraftService {
                 Instant.now(clock), requirePrincipal(principal), editorSettings(current, replacement, settingsProvided));
         PipelineDraftMutation outcome = store.replace(pipelineId, expectedRevision, serverOwned);
         return new WriteResult(outcome, outcome == PipelineDraftMutation.REPLACED ? serverOwned : null);
+    }
+
+    private static void validateDraftEdit(PipelineDraft saved, PipelineDraft next) {
+        validateNewWizardMarkers(saved == null ? null : saved.wizard(), next.wizard());
+        if (next.graph() == null || !hasProcessing(next.graph())) return;
+        boolean existing = saved != null && saved.graph() != null && hasProcessing(saved.graph());
+        for (var node : next.graph().nodes()) {
+            if (!"target".equals(node.type()) || !(node.config().get("rename") instanceof Map<?, ?> rules)
+                    || rules.entrySet().stream().allMatch(entry -> emptyRule(entry.getKey(), entry.getValue()))) continue;
+            // Keep legacy transformed drafts editable without allowing new rules on them.
+            if (existing && saved.graph().nodes().stream().anyMatch(old -> old.id().equals(node.id())
+                    && "target".equals(old.type()) && rules.equals(old.config().get("rename")))) continue;
+            throw new TapstateException(ControlError.MALFORMED_REQUEST, Map.of(REASON,
+                    "Clear table naming rules before adding a transform or view"), null);
+        }
+    }
+
+    private static boolean emptyRule(Object key, Object value) {
+        return key instanceof String name && switch (name) {
+            case "map" -> value == null || value instanceof Map<?, ?> map && map.isEmpty();
+            case "prefix", "suffix" -> value == null || "".equals(value);
+            case "case", "replace" -> value == null;
+            case "literalTables" -> value == null || value instanceof List<?> list && list.isEmpty();
+            default -> false;
+        };
+    }
+
+    private static boolean hasProcessing(PipelineDraft.Graph graph) {
+        return graph.nodes().stream().anyMatch(node -> !"source".equals(node.type()) && !"target".equals(node.type()));
     }
 
     private record WizardMarker(String nodeId, String stepId, String column) { }
@@ -384,7 +414,7 @@ public final class PipelineDraftService {
         if (!id.equals(candidate.pipelineId()) || candidate.mode() != saved.mode()) {
             throw new TapstateException(PipelineDraftError.MODE_CONFLICT, Map.of("id", id), null);
         }
-        validateNewWizardMarkers(saved.wizard(), candidate.wizard());
+        validateDraftEdit(saved, candidate);
         var settings = editorSettings(saved, candidate, settingsProvided);
         return new PipelineDraft(id, saved.schemaVersion(), saved.revision(), saved.mode(), candidate.name(),
                 candidate.description(), candidate.graph(), candidate.wizard(), saved.baseArtifactHash(),
@@ -601,6 +631,10 @@ public final class PipelineDraftService {
             return candidate;
         } catch (DslException diagnostic) {
             throw invalidDefinition(pipelineId, diagnostic);
+        } catch (TapstateException diagnostic) {
+            if (diagnostic.code() != ControlError.MALFORMED_REQUEST) throw diagnostic;
+            throw new TapstateException(PipelineDraftError.INVALID,
+                    Map.of("id", pipelineId, REASON, diagnostic.args().get(REASON)), diagnostic);
         } catch (IllegalArgumentException error) {
             throw new TapstateException(PipelineDraftError.INVALID,
                     java.util.Map.of("id", pipelineId,
@@ -642,6 +676,8 @@ public final class PipelineDraftService {
         try {
             return (PipelineResource) validation.prepareTyped(candidate);
         } catch (TapstateException error) {
+            // A failed schema read says nothing about the validity of the submitted draft.
+            if (error.code() instanceof IoError) throw error;
             throw invalidDefinition(pipelineId, error);
         }
     }
@@ -657,6 +693,13 @@ public final class PipelineDraftService {
             "field", "level", "other");
 
     static String validationReason(ValidationDiagnostic diagnostic) {
+        // Other malformed-request reasons can contain user input. Only copy fixed preparation diagnostics.
+        if (ControlError.MALFORMED_REQUEST.code().equals(diagnostic.code())
+                && diagnostic.params().get(REASON) instanceof String safe
+                && ("source.tables contains an invalid regex".equals(safe)
+                    || "target table requires exactly one upstream source table".equals(safe))) {
+            return diagnostic.code() + ": " + safe;
+        }
         Object detail = diagnostic.params().get("detail");
         if (detail instanceof String message && !message.isBlank()) {
             return diagnostic.code() + ": " + message;
@@ -666,6 +709,11 @@ public final class PipelineDraftService {
         boolean hasPath = path instanceof String value && !value.isBlank();
         if (hasPath) {
             reason.append(" at ").append(path);
+        }
+        // Only carry the known rule expectation into the draft error. The value can be a private source name.
+        if (DslError.ILLEGAL_VALUE.code().equals(diagnostic.code()) && path instanceof String location
+                && location.endsWith(".rename") && "a non-blank target table name".equals(diagnostic.params().get("expected"))) {
+            reason.append(" (expected ").append(diagnostic.params().get("expected")).append(')');
         }
         if (DslError.UPSERT_NEEDS_KEY.code().equals(diagnostic.code())) {
             Object source = diagnostic.params().get("source");

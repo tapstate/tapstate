@@ -151,7 +151,7 @@ public final class DslParser {
     static final Set<String> BATCH_KEYS = Set.of("max_records", "max_wait");
     private static final String SOFT_DELETE_TOKEN = "soft_delete";
     private static final String FIELDS_TOKEN = "fields";
-    private static final Set<String> RENAME_KEYS = Set.of("map", "case", "prefix", "suffix");
+    private static final Set<String> RENAME_KEYS = Set.of("map", "case", "prefix", "suffix", "replace", "literalTables");
     private static final Set<String> QUERY_KEYS = Set.of("type", "backend");
     static final Set<String> PUSH_KEYS = Set.of("id", SOURCE_TOKEN, "topic", FORMAT_FIELD, OPTIONS_FIELD);
     private static final Set<String> SETTINGS_KEYS = Set.of(
@@ -983,6 +983,7 @@ public final class DslParser {
         for (int i = 0; i < items.size(); i++) {
             YamlMap s = YamlMap.requireMapping(items.get(i), pathPrefix + "sync[" + i + "]");
             s.requireOnly(SYNC_KEYS);
+            if (s.has("rename")) s.requireUniqueKeys();
             s.requirePresent(REQUIRED_SYNC_KEYS);
             requireKnownOptions(s, NO_ENGINE_OPTIONS);
             String id = s.string("id");
@@ -1006,11 +1007,28 @@ public final class DslParser {
             return null;
         }
         r.requireOnly(RENAME_KEYS);
+        if (r.has("replace") || r.has("literalTables")) r.requireUniqueKeys();
         return new RenameSpec(
                 stringMap(r, "map"),
                 enumByYaml(RenameCase.values(), RenameCase::yaml, r, "case"),
                 r.string("prefix"),
-                r.string("suffix"));
+                r.string("suffix"),
+                replacement(r.mapping("replace")),
+                r.stringList("literalTables"));
+    }
+
+    private RenameSpec.Replacement replacement(YamlMap rule) {
+        if (rule == null) {
+            return null;
+        }
+        rule.requireKnownOperands(Set.of("from", "to"));
+        rule.requireUniqueKeys();
+        String from = rule.requireStringScalar("from");
+        if (from.isEmpty()) {
+            throw rule.errorAt("from", DslError.ILLEGAL_VALUE,
+                    Map.of(VALUE_TOKEN, from, EXPECTED_TOKEN, "non-empty search text"));
+        }
+        return new RenameSpec.Replacement(from, rule.requireStringScalar("to"));
     }
 
     private List<QueryElement> queryList(List<Node> items, String pathPrefix) {

@@ -56,7 +56,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.function.BooleanSupplier;
-import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -215,9 +214,10 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
         // load to the moment it ended, and a rate computed across the first two scrapes would divide by a
         // window that had already closed.
         Instant loadBegan = Instant.now();
-        PipelineLoad load = PipelineLoad.of(plans, loadBegan);
+        PipelineLoad load;
         Map<String, CaptureHandoff> buffersByRing = new LinkedHashMap<>();
         try {
+            load = PipelineLoad.of(pipeline, plans, loadBegan);
             for (SourcePlan plan : plans) {
                 CaptureRunSpec spec = plan.spec();
                 // Written by the thread reading the load and read by whoever asks how far it has got.
@@ -878,27 +878,22 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
         }
 
         /** The load of every source among {@code plans} that reads one; a cdc-only source covers nothing. */
-        static PipelineLoad of(List<SourcePlan> plans, Instant began) {
-            List<CoveredTable> covered = new ArrayList<>();
+        static PipelineLoad of(PipelineResource pipeline, List<SourcePlan> plans, Instant began) {
+            Map<String, SourceCaptureResolution> snapshots = new LinkedHashMap<>();
+            for (SourcePlan plan : plans) {
+                if (CapturePlan.forReadMode(plan.spec().readMode()).snapshot()) snapshots.put(plan.sourceId(), plan.resolution());
+            }
+            var labels = StoreBackedDagSource.captureStreams(pipeline, snapshots);
+            Map<CoveredTable, String> keys = new LinkedHashMap<>();
             Map<CoveredTable, Long> estimates = new LinkedHashMap<>();
             for (SourcePlan plan : plans) {
-                if (CapturePlan.forReadMode(plan.spec().readMode()).snapshot()) {
-                    for (String table : plan.spec().config().streams()) {
-                        CoveredTable entry = new CoveredTable(plan.sourceId(), table);
-                        covered.add(entry);
-                        Long total = StoreBackedPipelineCaptureCoordinator.estimatedRows(plan.discovered(), table);
-                        if (total != null) {
-                            estimates.put(entry, total);
-                        }
-                    }
-                }
-            }
-            Map<String, Long> occurrences = covered.stream()
-                    .collect(Collectors.groupingBy(CoveredTable::table, Collectors.counting()));
-            Map<CoveredTable, String> keys = new LinkedHashMap<>();
-            for (CoveredTable entry : covered) {
-                keys.put(entry, occurrences.get(entry.table()) > 1
-                        ? entry.sourceId() + "." + entry.table() : entry.table());
+                if (!snapshots.containsKey(plan.sourceId())) continue;
+                labels.get(plan.sourceId()).forEach((table, label) -> {
+                    var entry = new CoveredTable(plan.sourceId(), table);
+                    keys.put(entry, label);
+                    Long total = StoreBackedPipelineCaptureCoordinator.estimatedRows(plan.discovered(), table);
+                    if (total != null) estimates.put(entry, total);
+                });
             }
             PipelineLoad result = new PipelineLoad(began, Map.copyOf(keys), Map.copyOf(estimates));
             var modes = plans.stream().map(plan -> plan.spec().readMode().yaml()).distinct().toList();

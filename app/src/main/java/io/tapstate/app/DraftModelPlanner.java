@@ -73,7 +73,10 @@ final class DraftModelPlanner {
         }
         inputs.captureDefinitions(sourceIds);
         var captured = dag.forDraftModels(inputs);
-        branches.forEach((id, branch) -> collectBranchOutputs(captured, inputs, table, id, branch, result));
+        // Branch compilation omits parallel steps and views. Check eligibility on the complete draft.
+        boolean direct = draft.mode() != PipelineDraft.Mode.DAG || draft.graph().nodes().stream()
+                .allMatch(node -> "source".equals(node.type()) || "target".equals(node.type()));
+        branches.forEach((id, branch) -> collectBranchOutputs(captured, inputs, table, id, branch, direct, result));
         return DraftTableModels.withSummaries(result);
     }
 
@@ -128,9 +131,9 @@ final class DraftModelPlanner {
     }
 
     private static void collectBranchOutputs(StoreBackedDagSource captured, DraftModelInputs inputs,
-            String table, String id, ModelBranch branch, List<PlannedOutput> result) {
+            String table, String id, ModelBranch branch, boolean direct, List<PlannedOutput> result) {
         try {
-            result.addAll(captured.draftModelOutputs(id, branch, inputs, table));
+            result.addAll(captured.draftModelOutputs(id, branch, inputs, table, direct));
         } catch (IllegalArgumentException incomplete) {
             result.add(unresolved(id, INCOMPLETE_DRAFT_NODE));
         } catch (StoreBackedDagSource.NestAliasConflictException conflict) {

@@ -221,6 +221,10 @@ class PipelineOutputNamesTest {
         assertThat(rows.getLast().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
                 .containsExactlyInAnyOrder("orders", "customers");
         assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        for (var view : List.of(rows.getFirst(), service.get("p-broken"))) {
+            assertThat(view.dag().nodes()).anyMatch(node -> node.type().equals("target"));
+            assertThat(view.dag().edges()).isNotEmpty();
+        }
         verify(schemas).getAll(ids);
     }
 
@@ -698,10 +702,7 @@ class PipelineOutputNamesTest {
                     .hasMessageContaining("TS0360004");
             assertThatThrownBy(() -> resolver.validateStart(pipeline.id()))
                     .hasMessageContaining("TS0360004");
-            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
-                    new io.tapstate.spi.store.SourceModel(List.of(
-                            new io.tapstate.spi.store.SourceTable("orders", List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()),
-                            new io.tapstate.spi.store.SourceTable("customers", List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+            discoverOrdersAndCustomers(store);
             var after = resolver.outputNameResult(pipeline);
             assertThat(after.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders", "out_customers");
             assertThat(after.unresolved()).isEmpty();
@@ -748,11 +749,267 @@ class PipelineOutputNamesTest {
         });
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void targetRemainsWiredWhileTablesLoad(boolean reusable) {
+        var store = mixedSourceStore("['/old_.*/']");
+        String sync = "sync: [{id: sink, source: target, rename: {prefix: live_}}, {id: backup, source: target, rename: {prefix: archive_}}]";
+        if (reusable) store.artifacts().save(new DslParser().parse(
+                "version: tapstate/v1\nkind: serve\nid: publish\n" + sync + "\n"));
+        pipeline(store, "serve: {from: src, " + (reusable ? "use: publish" : sync) + "}");
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.outputTargets().outputs()).isEmpty();
+            var targets = view.dag().nodes().stream().filter(n -> n.type().equals("target")).toList();
+            assertThat(targets).hasSize(2).allSatisfy(node -> {
+                assertThat(node.id()).startsWith("target:target:");
+                assertThat(node.label()).isEqualTo("src");
+            });
+            assertThat(view.dag().edges()).extracting(edge -> edge.target())
+                    .containsExactlyInAnyOrderElementsOf(targets.stream().map(node -> node.id()).toList()).doesNotHaveDuplicates();
+            assertThat(view.dag().edges()).extracting(edge -> edge.label()).containsExactlyInAnyOrder("sink", "backup");
+        }
+    }
+
+    @Test
+    void qualifiedMappingsNameTheSameTargetInTheGraphAndWriter() {
+        var store = mixedSourceStore("[orders]");
+        pipeline(store, "serve: {from: src.orders, sync: [{id: sink, source: target, rename: {map: {src.orders: archive}}}]}");
+        var view = views(store).get("p");
+        assertThat(view.outputTargets().outputs()).extracting(t -> t.table()).containsExactly("archive");
+        assertThat(view.dag().nodes()).filteredOn(n -> n.type().equals("target")).singleElement().satisfies(node -> {
+            assertThat(node.label()).isEqualTo("archive");
+            assertThat(node.id()).isEqualTo("target:target:archive");
+        });
+    }
+
+    @Test
+    void pendingRegexDoesNotConsumeADottedPhysicalName() {
+        var store = mixedSourceStore("[src.orders, '/^orders$/']");
+        pipeline(store, "serve: {from: [src.src.orders, '/^orders$/'], sync: [{id: sink, source: target}]}");
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly("src.orders", "/^orders$/"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void clearedRulesKeepDiscoveredTargets(boolean reusable) {
+        var store = mixedSourceStore("[orders, '/old_.*/']");
+        var names = List.of("orders", "old_items");
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(names.stream().map(name -> new io.tapstate.spi.store.SourceTable(name,
+                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())).toList())));
+        var resolver = new StoreBackedPipelineOutputNames(store, false);
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null, resolver);
+        for (String rule : List.of(", rename: {prefix: live_}", "", ", rename: {}")) {
+            String sync = "sync: [{id: sink, source: target" + rule + "}]";
+            if (reusable) store.artifacts().save(new DslParser().parse(
+                    "version: tapstate/v1\nkind: serve\nid: publish\n" + sync + "\n"));
+            var flow = pipeline(store, "serve: {from: src, " + (reusable ? "use: publish" : sync) + "}\n");
+            var expected = rule.contains("prefix") ? List.of("live_orders", "live_old_items") : names;
+            assertThat(new StoreBackedDagSource(store).writeTargets(flow)).extracting(t -> t.table())
+                    .containsExactlyElementsOf(expected);
+            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+                assertThat(view.outputTargets().outputs()).extracting(t -> t.table()).containsExactlyElementsOf(expected);
+                assertThat(view.dag().edges()).isNotEmpty();
+                assertThat(view.dag().nodes()).filteredOn(n -> n.type().equals("target")).singleElement()
+                        .satisfies(node -> assertThat(node.tableRefs()).containsExactlyElementsOf(expected));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "explicit", "dynamic", "regex", "bare", "qualifiedRegex"})
+    void displayedDagRetainsUnexpandedSelectorsBesideHealthyResolvedOutputs(String mode) {
+        boolean healthy = !mode.equals("missing");
+        boolean dynamic = mode.equals("dynamic") || mode.equals("regex");
+        var store = dynamic ? mixedSourceStore("['/ord.*/']") : sources();
+        if (dynamic) store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: broken\nconnector: mongodb\ntables: ['/unavailable.*/']\n"));
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, broken]\nserve: {from: "
+                + (mode.equals("qualifiedRegex") ? "[src.orders, '/^broken[.]orders$/']" : mode.equals("bare") ? "[orders, broken]" : mode.equals("regex") ? "['/ord.*/', broken]" : dynamic ? "[src, broken]" : healthy ? "[src.orders, broken]" : "broken")
+                + ", sync: [{id: sink, source: target, rename: {" + (mode.equals("bare") ? "map: {src.orders: out_orders}" : "prefix: out_") + "}}]}\n"));
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.outputTargets().unresolved()).anySatisfy(problem ->
+                    assertThat(problem.params()).containsEntry("source", "broken"));
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
+                if (healthy) {
+                    assertThat(node.label()).isEqualTo("out_orders");
+                    assertThat(node.tableRefs()).containsExactly("out_orders", mode.equals("qualifiedRegex") ? "/^broken[.]orders$/" : "broken");
+                } else {
+                    assertThat(node.label()).isEqualTo("broken");
+                    assertThat(node.id()).isEqualTo("target:target:out_broken");
+                }
+            });
+        }
+    }
+
     private static InMemoryStorePort mixedSourceStore(String selectors) {
         var store = sources();
         store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: source\nid: src\nconnector: mongodb\nmode: cdc\ntables: "
                 + selectors + "\n"));
         return store;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @ValueSource(strings = {"/ord.*/", "src.orders", "orders"})
+    void targetStaysWiredUntilDiscovery(String selector) {
+        var store = mixedSourceStore("['/ord.*/']");
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: src\n"
+                + "serve: {from: '" + selector + "', sync: [{id: sink, source: target, rename: {prefix: out_}}]}\n"));
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.label()).isEqualTo(selector));
+            assertThat(view.dag().edges()).isNotEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void pendingSelectorsRemainWiredBesideDottedOutputsOrAfterDiscovery(boolean dotted) {
+        var store = mixedSourceStore(dotted ? "[src.orders, '/^orders$/']" : "[orders]");
+        pipeline(store, dotted
+                ? "serve: {from: [src.src.orders, src.orders], sync: [{source: target, rename: {literalTables: [src.orders], map: {src.orders: special}}}]}"
+                : "serve: {from: '/^items$/', sync: [{source: target}]}");
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
+                if (dotted) assertThat(node.tableRefs()).containsExactly("special", "src.orders");
+                else assertThat(node.label()).isEqualTo("/^items$/");
+            });
+            assertThat(view.dag().edges()).isNotEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"collision", "blank", "partial", "bare"})
+    void rejectedOrPendingTargetsKeepTheirSourceEdges(String mode) {
+        boolean bare = mode.equals("bare");
+        boolean partial = bare || mode.equals("partial");
+        var store = mixedSourceStore(bare ? "[orders, '/customer.*/']" : partial ? "[orders]" : mode.equals("blank") ? "[old_]" : "[old_orders, orders]");
+        pipeline(store, bare ? "serve: {from: [orders, customers], sync: [{source: target}]}" : partial
+                ? "serve: {from: [src.orders, '/^items$/'], sync: [{source: target}]}"
+                : "serve: {from: src, sync: [{source: target, rename: {replace: {from: old_, to: ''}}}]}");
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.outputTargets().outputs()).hasSize(partial ? 1 : 0);
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement().satisfies(node -> {
+                if (partial) assertThat(node.tableRefs()).containsExactly("orders", bare ? "customers" : "/^items$/");
+                else assertThat(node.label()).isEqualTo("src");
+            });
+            assertThat(view.dag().edges()).isNotEmpty();
+        }
+    }
+
+    @Test
+    void aPendingPatternIsNotATableName() {
+        var store = mixedSourceStore("[orders, '/customer.*/']");
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: serve\nid: shared\n"
+                + "sync: [{source: target, rename: {prefix: out_}}]"));
+        pipeline(store, "serve: {use: shared, from: [src.orders, '/^customers$/']}");
+        var service = views(store);
+        for (String name : List.of("/^customers$/", "out_customers")) {
+            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+                assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                        .satisfies(node -> assertThat(node.tableRefs()).containsExactlyInAnyOrder("out_orders", name));
+            if (name.equals("out_customers")) break;
+            discoverOrdersAndCustomers(store);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void partialDiscoveryKeepsOnlyPendingSelectors(boolean regex) {
+        var store = mixedSourceStore("[orders, '/customer.*/']");
+        String pending = regex ? "/^customers$/" : "src.customers";
+        pipeline(store, "serve: {from: [orders, '" + pending + "'], sync: [{id: sink, source: target, rename: {map: {src.orders: archive}}}]}");
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst())) {
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly("archive", pending));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aPendingBindingIsNotTheKnownTablesOwner(boolean whole) {
+        var store = mixedSourceStore("[orders]");
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: ['/ord.*/']"));
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
+                + (whole ? "serve: {from: [src, other.orders], sync: [{source: target}]}"
+                : "serve: {from: [src.orders, other.orders], sync: [{source: target, rename: {prefix: out_}}]}")));
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly(whole ? "orders" : "out_orders", "other.orders"));
+    }
+
+    @Test
+    void unmatchedBareTableStaysVisibleUntilDiscovery() {
+        var store = mixedSourceStore("['/.*/']");
+        pipeline(store, "serve: {from: [orders, customers], sync: [{source: target, rename: {prefix: live_}}]}");
+        var service = views(store);
+        for (var names : List.of(List.of("orders"), List.of("orders", "customers"))) {
+            store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", names.size(),
+                    new io.tapstate.spi.store.SourceModel(names.stream().map(name -> new io.tapstate.spi.store.SourceTable(
+                            name, List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())).toList())));
+            for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+                assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                        .satisfies(node -> assertThat(node.tableRefs()).containsExactly("live_orders",
+                                names.size() == 1 ? "customers" : "live_customers"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"src", "local"})
+    void onlyUnresolvedQualifiedReferencesStayOnTheGraph(String binding) {
+        var store = mixedSourceStore(binding.equals("src") ? "[orders, '/customer.*/']" : "[orders]");
+        String source = binding.equals("src") ? "src" : "[{id: src, as: local}]";
+        store.artifacts().save(new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: " + source
+                + "\nserve: {from: [" + binding + ".orders, " + binding + ".customers], sync: [{source: target, rename: {prefix: out_}}]}"));
+        var service = views(store);
+        for (var view : List.of(service.get("p"), service.list(0, 10).getFirst()))
+            assertThat(view.dag().nodes()).filteredOn(node -> node.type().equals("target")).singleElement()
+                    .satisfies(node -> assertThat(node.tableRefs()).containsExactly("out_orders", binding + ".customers"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"other.clients", "'/^clients$/'"})
+    void otherBindingsUnservedTableCannotStealAnAlias(String clients) {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: other\nconnector: mongodb\ntables: [src.orders, clients]"));
+        var task = (PipelineResource) parser.parse("version: tapstate/v1\nkind: pipeline\nid: p\nsource: [src, other]\n"
+                + "serve: {from: [src.orders, " + clients + "], sync: [{source: target, rename: {map: {src.orders: archive}}}]}");
+        Map.of("src", List.of("orders", "customers"), "other", List.of("src.orders", "clients")).forEach((id, tables) ->
+                store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel(id, "mongodb", 0L,
+                        new io.tapstate.spi.store.SourceModel(tables.stream().map(table -> new io.tapstate.spi.store.SourceTable(
+                                table, List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())).toList()))));
+        var dag = new StoreBackedDagSource(store);
+        assertThat(dag.outputNames(task)).extracting(row -> row.table()).containsExactlyInAnyOrder("archive", "clients");
+        assertThat(dag.writeTargets(task)).extracting(row -> row.table()).containsExactlyInAnyOrder("archive", "clients");
+    }
+
+    @Test
+    void transformedCatalogKeepsPreviouslyValidSyncs() {
+        var store = mixedSourceStore("['/ord.*/']");
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "long")), List.of("id"), List.of())))));
+        var task = pipeline(store, "transforms: [{id: f, type: filter, from: src.orders, expr: 'true'}]\n"
+                + "serve: {from: f, sync: [{id: a, source: target}, {id: b, source: target, rename: {map: {orders: orders}}}]}");
+        var dag = new StoreBackedDagSource(store);
+        assertThat(dag.writeTargets(task)).hasSize(2);
+        assertThat(dag.outputNameResult(task).unresolved()).isEmpty();
+        assertThat(dag.outputNames(task)).hasSize(2);
     }
 
     @Test
@@ -945,7 +1202,7 @@ class PipelineOutputNamesTest {
             store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: " + id
                     + "\nconnector: mongodb\ntables: [orders]\n"));
         }
-        var pipeline = (PipelineResource) parser.parse("""
+        String yaml = """
                 version: tapstate/v1
                 kind: pipeline
                 id: joined
@@ -954,7 +1211,8 @@ class PipelineOutputNamesTest {
                 %sserve:
                   from: shaped
                   sync: [{id: sink, source: target%s}]
-                """.formatted(transform, rename));
+                """.formatted(transform, rename);
+        var pipeline = (PipelineResource) parser.parse(yaml);
         assertThat(new StoreBackedDagSource(store).outputNames(pipeline)).singleElement()
                 .satisfies(output -> assertThat(output.table()).isEqualTo(expected));
         store.artifacts().save(pipeline);
@@ -1366,6 +1624,113 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void aPendingSiblingDoesNotHideTheKnownAlias() {
+        var store = mixedSourceStore("[orders, '/src[.]orders/']");
+        pipeline(store, "serve: {from: src.orders, sync: [{source: target, rename: {map: {src.orders: archive}}}]}");
+        assertThat(catalog(store, Clock.fixed(LAG_AT, ZoneOffset.UTC)).list())
+                .extracting(row -> row.location().collection()).containsExactly("archive");
+    }
+
+    @Test
+    void hiddenCaptureCannotOwnTheSelectedSnapshot() {
+        var store = mixedSourceStore("[orders, src.orders, src.src.orders]");
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("version: tapstate/v1\nkind: source\nid: peer\nconnector: mongodb\ntables: [orders]"));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, peer]
+                serve: {from: [src.orders, peer.orders, src.src.src.orders], sync: [{source: target, rename: {map: {peer.orders: sibling}}}]}
+                """));
+        lag(store, Map.of("src.src.orders", 3L, "src.src.src.orders", 900L),
+                Map.of("src.src.orders", new TableSnapshot(5, 5L, 100, true),
+                        "src.src.src.orders", new TableSnapshot(2, null, null, false)));
+        assertThat(catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list())
+                .filteredOn(row -> row.location().collection().equals("src.src.orders")).singleElement().satisfies(row -> {
+                    assertThat(row.status().reason()).isEqualTo("observed");
+                    assertThat(row.status().eventAgeSeconds()).isEqualTo(4L);
+                });
+    }
+
+    @Test
+    void qualifiedStreamMeasurementsSurviveRepeatedDottedNames() {
+        var store = sources();
+        for (String id : List.of("src", "peer")) store.artifacts().save(new DslParser().parse(
+                "version: tapstate/v1\nkind: source\nid: " + id + "\nconnector: mongodb\ntables: [orders, src.orders]"));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [src, peer]
+                serve: {from: [src, peer], sync: [{source: target, rename: {map: {peer.orders: b, src.src.orders: c, peer.src.orders: d}}}]}
+                """));
+        lag(store, Map.of("src.orders", 1L, "peer.orders", 2L, "src.src.orders", 3L, "peer.src.orders", 4L));
+        assertThat(catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list())
+                .extracting(row -> row.status().eventAgeSeconds()).containsExactlyInAnyOrder(2L, 3L, 4L, 5L);
+    }
+
+    @Test
+    void pendingDottedSiblingCannotDonateItsNameToAnUnqualifiedTable() {
+        var store = mixedSourceStore("[orders, '/src[.]orders/']");
+        pipeline(store, "serve: {from: src, sync: [{source: target, rename: {prefix: live_, literalTables: [src.orders], map: {src.orders: archive}}}]}");
+        var result = catalog(store, Clock.fixed(LAG_AT, ZoneOffset.UTC)).catalog();
+        assertThat(result.unresolved()).isNotEmpty();
+        assertThat(result.items()).extracting(row -> row.location().collection()).containsExactly("live_orders");
+    }
+
+    @Test
+    void catalogIsolatesConflictingDiscoveredLandings() {
+        var store = mixedSourceStore("[old_orders, orders, customers]");
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}}}]
+                """);
+        lag(store, Map.of("old_orders", 2L, "orders", 6L, "customers", 4L));
+        var result = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+        assertThat(result.unresolved()).singleElement().satisfies(problem ->
+                assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION.code()));
+        assertThat(result.items()).singleElement().satisfies(row -> {
+            assertThat(row.location().collection()).isEqualTo("customers");
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(5L);
+        });
+    }
+
+    @Test
+    void dottedLiteralAndSiblingHaveIndependentCatalogHealthAndLag() {
+        var store = mixedSourceStore("[orders, src.orders]");
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target, rename: {map: {src.orders: special}, literalTables: [src.orders], prefix: live_}}]
+                """);
+        lag(store, Map.of("orders", 1L, "src.orders", 900L));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        var rows = query.list();
+        assertThat(rows).extracting(row -> row.id()).containsExactlyInAnyOrder("p:sink:orders", "p:sink:src.orders");
+        assertThat(rows).allSatisfy(row -> {
+            var plain = row.id().equals("p:sink:orders");
+            assertThat(row.location().collection()).isEqualTo(plain ? "live_orders" : "special");
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(plain ? 2L : 901L);
+            assertThat(query.healthTarget("p", row.id()).orElseThrow().view().location()).isEqualTo(row.location());
+        });
+        lag(store, Map.of("src.orders", 77L));
+        assertThat(query.list()).allSatisfy(row -> {
+            if (row.id().equals("p:sink:orders")) {
+                assertThat(row.status().eventAgeSeconds()).isNull();
+                assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+            } else assertThat(row.status().eventAgeSeconds()).isEqualTo(78L);
+        });
+        lag(store, Map.of("orders", 5L, "src.orders", 90L),
+                Map.of("src.orders", new TableSnapshot(2, null, null, false)));
+        assertThat(query.list()).allSatisfy(row -> {
+            if (row.id().equals("p:sink:orders")) assertThat(row.status().eventAgeSeconds()).isEqualTo(6L);
+            else assertThat(row.status().reason()).isEqualTo("snapshot-loading");
+        });
+    }
+
+    @Test
     void collidingPhysicalTargetsKeepEveryContributingInputMeasurement() {
         var store = sources();
         var pipeline = pipeline(store, """
@@ -1417,8 +1782,42 @@ class PipelineOutputNamesTest {
         assertThat(query.list()).singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(8));
         store.artifacts().save(parser.parse(definition.formatted("{prefix: out_, map: {customers: distinct, unknown.customers: out_orders}}")));
         assertThat(query.list()).singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(8));
-        store.artifacts().save(parser.parse(definition.formatted("{prefix: out_, map: {unknown.customers: out_orders}}")));
-        assertThat(query.list()).singleElement().satisfies(row -> {
+        for (String rule : List.of("{prefix: out_, map: {unknown.customers: out_orders}}",
+                "{prefix: out_, replace: {from: customer_, to: ''}}")) {
+            store.artifacts().save(parser.parse(definition.formatted(rule)));
+            assertUncertainOrders(query.catalog(), ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code(), "source");
+        }
+
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var broken = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(broken).schemas();
+        doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "unknown", "field", "schema"), null))
+                .when(schemas).get("unknown");
+        var failed = catalog(broken, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+        assertUncertainOrders(failed, IoError.DOCUMENT_UNREADABLE.code(), "id");
+        assertThat(failed.unresolved()).singleElement().satisfies(problem ->
+                assertThat(problem.params()).containsEntry("id", "unknown").containsEntry("field", "schema"));
+        verify(schemas).get("unknown");
+
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customer_lines",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        var recovered = query.catalog();
+        assertThat(recovered.unresolved()).isEmpty();
+        assertThat(recovered.items()).extracting(row -> row.location().collection())
+                .containsExactlyInAnyOrder("out_orders", "out_lines");
+        assertThat(recovered.items()).filteredOn(row -> row.location().collection().equals("out_orders"))
+                .singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(8));
+    }
+
+    private static void assertUncertainOrders(ViewCatalogService.Catalog report, String code, String argument) {
+        assertThat(report.unresolved()).singleElement().satisfies(problem -> {
+            assertThat(problem.pipelineId()).isEqualTo("p");
+            assertThat(problem.code()).isEqualTo(code);
+            assertThat(problem.params()).containsEntry(argument, "unknown");
+        });
+        assertThat(report.items()).singleElement().satisfies(row -> {
+            assertThat(row.location().collection()).isEqualTo("out_orders");
             assertThat(row.status().eventAgeSeconds()).isNull();
             assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
         });
@@ -1578,7 +1977,7 @@ class PipelineOutputNamesTest {
 
     private static ViewCatalogService catalog(InMemoryStorePort store) { return catalog(store, Clock.systemUTC()); }
 
-    private static ViewCatalogService catalog(InMemoryStorePort store, Clock clock) {
+    private static ViewCatalogService catalog(StorePort store, Clock clock) {
         var artifacts = new ArtifactQueryService(store.artifacts());
         var browser = new DataBrowserService(store.artifacts(), store.schemas(), config -> List.of(),
                 (config, collection) -> new DataBrowserTableInfo(7L, 42L, 6L),
@@ -1586,5 +1985,17 @@ class PipelineOutputNamesTest {
                 (config, request, listener) -> { throw new AssertionError("must not follow rows"); });
         return new ViewCatalogService(artifacts, new PipelineObservationQueryService(artifacts, store.observations()),
                 browser, new StoreBackedPipelineOutputNames(store, false), clock);
+    }
+
+    private static PipelineViewService views(InMemoryStorePort store) {
+        return new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(), null,
+                new StoreBackedPipelineOutputNames(store, false));
+    }
+
+    private static void discoverOrdersAndCustomers(InMemoryStorePort store) {
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new io.tapstate.spi.store.SourceTable("orders", List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()),
+                        new io.tapstate.spi.store.SourceTable("customers", List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
     }
 }

@@ -423,7 +423,9 @@ class PipelineViewServiceTest {
                 Arguments.of(new RenameSpec(Map.of("ACC_COMPOSITE", "chosen"), RenameCase.UPPER,
                         "ignored_", "_ignored"), "chosen"),
                 Arguments.of(new RenameSpec(Map.of(), null, null, "_archive"), "ACC_COMPOSITE_archive"),
-                Arguments.of(new RenameSpec(null, RenameCase.PASCAL, null, null), "AccComposite"));
+                Arguments.of(new RenameSpec(null, RenameCase.PASCAL, null, null), "AccComposite"),
+                Arguments.of(new RenameSpec(null, RenameCase.LOWER, "Raw_", "_v1",
+                        new RenameSpec.Replacement("ACC_", "")), "Raw_composite_v1"));
     }
 
     @Test

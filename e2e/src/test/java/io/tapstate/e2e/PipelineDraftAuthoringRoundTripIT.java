@@ -1,7 +1,11 @@
 package io.tapstate.e2e;
 
+import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.Step;
@@ -75,6 +79,143 @@ class PipelineDraftAuthoringRoundTripIT {
                     .containsEntry("hasArtifact", false)
                     .doesNotContainKey("observedState");
         }
+    }
+
+    @Test
+    void rejectedRenameRulesKeepTheSavedDraftAndOmitRawValuesFromHttpErrors() {
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            String incompleteId = "incomplete_target";
+            var incomplete = Map.<String, Object>of("pipelineId", incompleteId, "mode", "dag", "graph", Map.of(
+                    "nodes", List.of(Map.of("id", "target", "type", "target", "sourceId", "output")),
+                    "edges", List.of(), "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+            var stored = control.createPipelineDraft(incompleteId, incomplete);
+            assertBlockedModel(control, incompleteId, null, "incomplete-draft-node");
+            for (var example : Map.of(
+                    "bad_case", Map.entry(Map.of("case", "private-case-value"), "rename.case has an unsupported value"),
+                    "null_replace", Map.entry(java.util.Collections.singletonMap("replace", null), "rename.replace must be an object"),
+                    "bad_replace", Map.entry(Map.of("replace", Map.of("from", "", "to", "ignored")), "rename.replace.from must be non-empty"),
+                    "bad_field", Map.entry(Map.of("private-key", "ignored"), "rename contains an unsupported rule"))
+                    .entrySet()) {
+                String id = example.getKey();
+                var target = Map.of("id", "target", "type", "target", "sourceId", "output",
+                        "table", "orders", "config", Map.of("rename", example.getValue().getKey()));
+                var draft = namingDraft(id, List.of("orders"), target);
+                var saved = control.createPipelineDraft(id, draft);
+                assertBlockedModel(control, id, null, ControlError.MALFORMED_REQUEST.code());
+                // A candidate ignored in favor of the saved graph would yield incomplete-draft-node.
+                var candidate = namingDraft(incompleteId, List.of("orders"), target);
+                assertBlockedModel(control, incompleteId, candidate, ControlError.MALFORMED_REQUEST.code());
+                assertBlockedModel(control, incompleteId, null, "incomplete-draft-node");
+                assertThat(control.pipelineDraft(incompleteId)).contains(stored);
+                assertThat(control.artifact(incompleteId)).isEmpty();
+                for (String action : List.of("preview", "publish")) {
+                    var response = control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:" + action,
+                            Map.of("revision", 1), null, 400);
+                    assertThat(response.body()).doesNotContain("private-", "ignored");
+                    Map<Object, Object> error = new HashMap<>((Map<?, ?>) JsonReader.parse(response.body()));
+                    assertThat(error).containsEntry("code", PipelineDraftError.INVALID.code())
+                            .containsEntry("message", "Pipeline draft '" + id
+                                    + "' cannot be compiled: invalid target rename: " + example.getValue().getValue() + ".")
+                            .containsEntry("params", Map.of("id", id,
+                                    "reason", "invalid target rename: " + example.getValue().getValue()));
+                    assertThat(control.pipelineDraft(id)).contains(saved);
+                    assertThat(control.artifact(id)).isEmpty();
+                }
+            }
+        }
+    }
+
+    private static void assertBlockedModel(ControlPlane control, String id, Map<String, Object> candidate, String reason) {
+        String url = "/api/pipelines/" + id + "/draft:node-models";
+        var request = new HashMap<String, Object>();
+        request.put("revision", 1);
+        request.put("nodeIds", List.of("target"));
+        if (candidate != null) request.put("candidate", candidate);
+        var output = new HashMap<Object, Object>();
+        Await.until("draft target model classification", () -> {
+            var response = control.sourceRequest("POST", url, request, null, 200);
+            assertThat(response.body()).doesNotContain("private-", "ignored");
+            var rows = (List<?>) ((Map<?, ?>) JsonReader.parse(response.body())).get("outputs");
+            assertThat(rows).hasSize(1);
+            output.clear();
+            output.putAll((Map<?, ?>) rows.getFirst());
+            return !List.of("QUEUED", "DERIVING").contains(output.get("phase"));
+        }, output::toString);
+        assertThat(output).containsEntry("nodeId", "target").containsEntry("phase", "BLOCKED")
+                .containsEntry("diagnostic", reason);
+        assertThat(output.get("model")).isNull();
+        assertThat(output.get("modelId")).isNull();
+        assertThat(output.get("table")).isNull();
+        assertThat(output.get("stream")).isNull();
+    }
+
+    @Test
+    void aDraftAppliesTableNamingRulesToNewSelectionsAndKeepsExplicitNames(@TempDir Path directory)
+            throws Exception {
+        String pipeline = "naming_rules";
+        Path input = Files.createDirectory(directory.resolve("input"));
+        Path output = Files.createDirectory(directory.resolve("output"));
+        List<String> tables = List.of("old_orders", "old_items", "old_returns");
+        var rows = List.of("101,1", "202,2", "303,3");
+        for (int i = 0; i < tables.size(); i++) {
+            FileEndpoints.replaceTable(input.resolve(tables.get(i) + ".csv"), "id,seq\n" + rows.get(i) + "\n");
+        }
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            control.apply(Map.of("input.tap.yml", Workspaces.cdcSourceYaml("input", input, tables, Map.of()),
+                    "output.tap.yml", Workspaces.targetYaml("output", output)));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+
+            var rules = Map.of("replace", Map.of("from", "old_", "to", ""), "case", "upper",
+                    "prefix", "live_", "suffix", "_v1");
+            var config = Map.of("rename", rules, "tableMappings",
+                    List.of(Map.of("sourceTable", "old_items", "targetTable", "custom_lines")));
+            var target = Map.of("id", "target", "type", "target", "sourceId", "output",
+                    "table", "live_ORDERS_v1", "config", config);
+            var saved = control.createPipelineDraft(pipeline, namingDraft(pipeline, tables.subList(0, 2), target));
+            var savedNodes = (List<?>) ((Map<?, ?>) saved.get("graph")).get("nodes");
+            Map<Object, Object> persisted = new HashMap<>((Map<?, ?>) savedNodes.getLast());
+            assertThat(persisted).containsEntry("config", config);
+
+            String endpoint = "/api/pipelines/" + pipeline + "/draft";
+            control.sourceRequest("PUT", endpoint, namingDraft(pipeline, tables, persisted), "\"1\"", 200);
+            var preview = control.sourceRequest("POST", endpoint + ":preview", Map.of("revision", 2), null, 200);
+            var dsl = (String) ((Map<?, ?>) JsonReader.parse(preview.body())).get("dsl");
+            assertThat(dsl).contains("replace:", "custom_lines").doesNotContain("live_RETURNS_v1");
+            control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 2), null, 200);
+            var published = (PipelineResource) new DslParser().parse(control.artifact(pipeline).orElseThrow().canonicalForm());
+            var rename = ((ServeBlock.Inline) published.serve()).sync().getFirst().rename();
+            assertThat(rename.map()).containsExactlyEntriesOf(Map.of("old_items", "custom_lines"));
+            assertThat(TableRename.apply("old_returns", rename)).isEqualTo("live_RETURNS_v1");
+
+            control.lifecycle(pipeline, LifecycleVerb.START);
+            var landed = List.of("live_ORDERS_v1", "custom_lines", "live_RETURNS_v1");
+            Await.until("all three named tables", () -> landed.stream()
+                    .allMatch(table -> Files.exists(output.resolve(table + ".csv"))),
+                    () -> String.valueOf(control.pipelineStatus(pipeline)));
+            control.stop(pipeline, false);
+            Await.until("naming pipeline stopped before server shutdown",
+                    () -> control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent(),
+                    () -> String.valueOf(control.pipelineStatus(pipeline)));
+            for (int i = 0; i < landed.size(); i++) {
+                assertThat(Files.readAllLines(output.resolve(landed.get(i) + ".csv")))
+                        .containsExactly("id,seq", rows.get(i));
+            }
+        }
+    }
+
+    private static Map<String, Object> namingDraft(String pipeline, List<String> tables, Map<?, ?> target) {
+        var source = Map.of("id", "source", "type", "source", "sourceId", "input", "table", tables.getFirst(),
+                "config", Map.of("tables", tables.stream().map(table -> Map.of("table", table)).toList()));
+        return Map.of("pipelineId", pipeline, "mode", "dag", "graph", Map.of(
+                "nodes", List.of(source, target),
+                "edges", List.of(Map.of("id", "copy", "source", "source", "target", "target")),
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
     }
 
     @Test

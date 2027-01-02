@@ -9,6 +9,7 @@ import org.yaml.snakeyaml.nodes.SequenceNode;
 import org.yaml.snakeyaml.nodes.Tag;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,11 +24,11 @@ import java.util.Set;
 final class YamlMap {
 
     private final String path;                                  // "" at the document root
-    private final Node self;                                    // the mapping this view reads
+    private final MappingNode self;                             // the mapping this view reads
     private final Map<String, Node> values = new LinkedHashMap<>();
     private final Map<String, Node> keyNodes = new LinkedHashMap<>();
 
-    private YamlMap(String path, Node self) {
+    private YamlMap(String path, MappingNode self) {
         this.path = path;
         this.self = self;
     }
@@ -35,11 +36,33 @@ final class YamlMap {
     static YamlMap of(MappingNode node, String path) {
         YamlMap m = new YamlMap(path, node);
         for (NodeTuple tuple : node.getValue()) {
-            String key = ((ScalarNode) tuple.getKeyNode()).getValue();
+            String key = requireScalar(tuple.getKeyNode(), path);
             m.values.put(key, tuple.getValueNode());
             m.keyNodes.put(key, tuple.getKeyNode());
         }
         return m;
+    }
+
+    /** Composition retains every occurrence even when the key lookup has a single entry. */
+    void requireUniqueKeys() {
+        if (self.getValue().size() == values.size()) return;
+        var seen = new HashSet<String>();
+        for (var entry : self.getValue()) {
+            String key = requireScalar(entry.getKeyNode(), path);
+            if (!seen.add(key)) {
+                throw error(DslError.ILLEGAL_VALUE, childPath(key), entry.getKeyNode(),
+                        Map.of("value", "duplicate key", "expected", "one occurrence per key"));
+            }
+        }
+    }
+
+    /** Locate the submitted key while keeping its text out of the diagnostic and its path. */
+    void requireKnownOperands(Set<String> allowed) {
+        for (var entry : self.getValue()) {
+            if (!allowed.contains(requireScalar(entry.getKeyNode(), path))) {
+                throw error(DslError.UNKNOWN_FIELD, path, entry.getKeyNode(), Map.of("field", "replacement operand"));
+            }
+        }
     }
 
     /** Rejects any key outside {@code allowed} with code {@link DslError#UNKNOWN_FIELD} (§11.5). */
@@ -101,6 +124,11 @@ final class YamlMap {
      */
     String requireString(String key) {
         return require(key, string(key));
+    }
+
+    /** Read a required text operand without coercing other YAML scalar types. */
+    String requireStringScalar(String key) {
+        return requireStringScalar(require(key, node(key)), childPath(key));
     }
 
     /**
