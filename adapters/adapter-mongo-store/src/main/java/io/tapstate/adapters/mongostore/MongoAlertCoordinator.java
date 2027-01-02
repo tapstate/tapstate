@@ -729,17 +729,19 @@ final class MongoAlertCoordinator implements AlertStore {
 
     @Override public boolean deliveryIntentsEmpty() {
         // Any row retains the original scoped checks, even when its ID or format is unknown.
-        return poll(true, (session, current) -> current.deliveryIntentsEmpty() != null
+        return poll(true, null, (session, current) -> current.deliveryIntentsEmpty() != null
                 ? current.deliveryIntentsEmpty()
                 : SystemCollections.ALERT_DELIVERY_INTENTS.on(db).find(session)
                         .hintString("_id_").projection(new Document("_id",1)).limit(1).first()==null);
     }
 
     private <T> T poll(java.util.function.BiFunction<ClientSession, Document, T> read) {
-        return poll(false, (session, current) -> read.apply(session, current.version()));
+        // Distinguish planning probes from node lifecycle reads that use the same host aggregate.
+        return poll(false, "tapstate.alert.planning.poll", (session, current) -> read.apply(session, current.version()));
     }
 
-    private <T> T poll(boolean includeDelivery, java.util.function.BiFunction<ClientSession, HostReading, T> read) {
+    private <T> T poll(boolean includeDelivery, String comment,
+            java.util.function.BiFunction<ClientSession, HostReading, T> read) {
         host.locallyActive().run();
         var verified = domain.currentAlertSchema();
         var budget = new MongoReadBudget(Duration.ofSeconds(10));
@@ -752,7 +754,7 @@ final class MongoAlertCoordinator implements AlertStore {
         };
         return domain.alertPollingRead(budget, session -> {
             host.locallyActive().run();
-            var facts = bindings.admittedAlertHost(session, includeDelivery, budget);
+            var facts = bindings.admittedAlertHost(session, includeDelivery, budget, comment);
             return facts == null ? null : checked.apply(session, admittedHost(facts));
         }, session -> checked.apply(session, currentHost(session, false, includeDelivery)));
     }
