@@ -428,16 +428,27 @@ class MongoWorkloadGeneratorIT {
             "join.live.basic.standard, 100, 96, 706",
             "unwind.live.basic.standard, 80, 96, 514",
             "copy.live.basic.standard, 90, 96, 409",
-            "copy.backlog.fixed-iud.standard, 90, 96, 622"
+            "copy.backlog.fixed-iud.standard, 90, 96, 622",
+            "map.backlog.basic.standard, 100, 96, 730",
+            "join.live.late-dimension.standard, 100, 32, 243",
+            "nest.live.child-update.standard, 20, 32, 671",
+            "join.live.basic.standard, 100, 96, 706",
+            "unwind.backlog.basic.standard, 80, 96, 552",
+            "aggregate.backlog.basic.standard, 100, 96, 578"
     })
     void formalCdcSourceWithOneSlowAcknowledgement(String id, int rate, int batchSize, int delayMillis)
             throws Exception {
         var definition = definition(id);
         boolean backlog = id.contains(".backlog.");
         boolean lifecycle = id.equals("join.lifecycle.release.standard");
+        boolean nestChildUpdate = id.equals("nest.live.child-update.standard");
         var rows = new HashMap<String, Integer>();
         definition.getDocument("workload_spec").getDocument("scenario").getDocument("inputs")
                 .keySet().forEach(table -> rows.put(table, 160));
+        if (nestChildUpdate) {
+            rows.put("children", 320);
+            rows.put("roots", 80);
+        }
         for (boolean batched : List.of(false, true)) {
             withSource(source -> {
                 var clock = new AtomicLong();
@@ -461,6 +472,7 @@ class MongoWorkloadGeneratorIT {
                     phaseWrites.set(0);
                     scored.set(true);
                 };
+                var mix = nestChildUpdate ? new Mix(0, 70, 30) : null;
                 var windows = new ArrayList<MongoWorkloadGenerator.PhaseReport>();
                 var live = new LiveWindow(rate, lifecycle ? Duration.ofSeconds(10) : Duration.ofMillis(200),
                         Duration.ofSeconds(10));
@@ -473,7 +485,7 @@ class MongoWorkloadGeneratorIT {
                     }
                 } else {
                     windows.add(backlog ? prepared.pacedBacklog(live, null, score).batch()
-                                        : prepared.inject(live, null, null, score).measured());
+                                        : prepared.inject(live, mix, null, score).measured());
                 }
                 var rates = new ArrayList<Double>();
                 for (var window : windows) {
